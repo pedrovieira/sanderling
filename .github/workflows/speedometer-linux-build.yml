@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build guarded calls in shared machine code on Preview 25 Linux
+name: Speedometer 3.1 - build ordinary key enumeration on Preview 25 Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: portablecalls25
-            revision: 66b876e86339bd0698edd9c191e66dc3234b14f6
+          - label: keyorder25
+            revision: c5959a8627162732a10d40adb28c2d262196180b
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
