@@ -7624,7 +7624,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        HTMLCollection::children(cx, &self.window, self.upcast())
+        // Sanderling: match `Element::Children` and `DocumentFragment::Children`.
+        self.upcast::<Node>().children_collection(cx)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
