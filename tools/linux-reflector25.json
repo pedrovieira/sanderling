@@ -1,0 +1,21 @@
+{
+  "description": "DOM reflector vs Preview 25 and PR 9",
+  "builds": {
+    "W": {
+      "run": 52958987957,
+      "artifact": "linux-prconfirmed25",
+      "revision": "45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81"
+    },
+    "D": {
+      "run": 52969756549,
+      "artifact": "linux-reflector25",
+      "revision": "ca80a3cf45fb921effe742e443d2e2efaacd88c4"
+    }
+  },
+  "cases": [
+    [
+      "dom-reflector-realms.js",
+      "reflector realms ok"
+    ]
+  ]
+}
