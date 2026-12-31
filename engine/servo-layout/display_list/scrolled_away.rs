@@ -48,6 +48,19 @@ pub(super) fn near_parts(scroll_tree: &ScrollTree) -> Vec<Option<LayoutRect>> {
     parts
 }
 
+/// Only a long scroller can leave out a distant area. Filters can bring it back into view.
+pub(super) fn is_far(
+    parts: &[Option<LayoutRect>],
+    index: usize,
+    filtered: bool,
+    area: impl FnOnce() -> LayoutRect,
+) -> bool {
+    let Some(Some(near)) = parts.get(index) else {
+        return false;
+    };
+    !filtered && !near.intersects(&area())
+}
+
 /// What the current display list has of the elements that are not in it as a whole.
 #[derive(Default)]
 pub(crate) struct PaintedParts(FxHashMap<ExternalScrollId, LayoutRect>);
@@ -149,6 +162,20 @@ mod tests {
         assert_eq!(parts[..2], [None, None]);
         let part = parts[2].unwrap();
         assert_eq!((part.min.y, part.max.y), (6100., 14_700.));
+    }
+
+    #[test]
+    fn only_measure_areas_that_can_be_left_out() {
+        let short = near_parts(&tree(8000., 0.));
+        let long = near_parts(&tree(50_000., 10_000.));
+        let unexpected = || -> LayoutRect { panic!("asked for an area when painting everything") };
+        assert!(!is_far(&short, 2, false, unexpected));
+        assert!(!is_far(&long, 1, false, unexpected));
+        assert!(!is_far(&long, 2, true, unexpected));
+
+        let rect = |y| Box2D::new(Point2D::new(0., y), Point2D::new(50., y + 50.));
+        assert!(is_far(&long, 2, false, || rect(200.)));
+        assert!(!is_far(&long, 2, false, || rect(6100.)));
     }
 
     #[test]

@@ -210,7 +210,7 @@ impl PaintTraversalHandler for HitTest<'_> {
     fn leaves_out(
         &mut self,
         state: &TraversalState,
-        area: PhysicalRect<Au>,
+        area: impl FnOnce() -> PhysicalRect<Au>,
         _stacking_context: Option<&BoxFragment>,
     ) -> bool {
         if !self.hit_test_clip_id(state.clip_id) {
@@ -218,7 +218,7 @@ impl PaintTraversalHandler for HitTest<'_> {
         }
         self.location_in_spatial_node(state.spatial_id)
             .is_some_and(|(point, _)| {
-                !area
+                !area()
                     .translate(state.origin.to_vector())
                     .to_webrender()
                     // Rectangles are rounded when they get to the painter.

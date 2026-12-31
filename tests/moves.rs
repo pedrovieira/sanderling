@@ -201,4 +201,23 @@ fn moving_elements_are_in_the_right_place() {
             "..#.#..#",
         );
     }
+
+    // Lengthen a short list until only part is painted, then shrink it again.
+    // The row under the mouse must agree with the picture throughout.
+    browser.check(
+        "list.innerHTML = `
+            <section id=firstRow class=black style='margin-left:50px;height:100px'></section>
+            <section></section>
+            <section id=lastRow class=black style='width:50px;height:100px'></section>`",
+        "..#..#.#",
+    );
+    let row_at = |x| browser.evaluate(&format!("document.elementFromPoint({x}, 25).id"));
+    assert_eq!(row_at(275), JSValue::String("firstRow".to_owned()));
+    browser.check(
+        "list.children[1].style.height = '10000px'; list.scrollTop = list.scrollHeight",
+        "..#.#..#",
+    );
+    assert_eq!(row_at(225), JSValue::String("lastRow".to_owned()));
+    browser.check("list.children[1].style.height = '0'; list.scrollTop = 0", "..#..#.#");
+    assert_eq!(row_at(275), JSValue::String("firstRow".to_owned()));
 }

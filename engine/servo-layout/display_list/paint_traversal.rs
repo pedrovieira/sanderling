@@ -214,7 +214,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     fragment.style().get_effects().filter.0.is_empty() &&
                     self.handler.leaves_out(
                         state,
-                        fragment.painted_area_for_parent(),
+                        || fragment.painted_area_for_parent(),
                         Some(fragment),
                     )
             })
@@ -354,7 +354,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
                 if self
                     .handler
-                    .leaves_out(state, box_fragment.painted_area_for_parent(), None)
+                    .leaves_out(state, || box_fragment.painted_area_for_parent(), None)
                 {
                     return false;
                 }
@@ -397,7 +397,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             Fragment::Positioning(positioning_fragment) => {
                 if self.handler.leaves_out(
                     state,
-                    positioning_fragment.painted_area_for_parent(),
+                    || positioning_fragment.painted_area_for_parent(),
                     None,
                 ) {
                     return false;
@@ -489,7 +489,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 }
                 if self
                     .handler
-                    .leaves_out(state, box_fragment.painted_area_for_parent(), None)
+                    .leaves_out(state, || box_fragment.painted_area_for_parent(), None)
                 {
                     return;
                 }
@@ -502,7 +502,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             Fragment::Positioning(positioning_fragment)
                 if self.handler.leaves_out(
                     state,
-                    positioning_fragment.painted_area_for_parent(),
+                    || positioning_fragment.painted_area_for_parent(),
                     None,
                 ) => {},
             Fragment::Positioning(positioning_fragment) if positioning_fragment.is_line_box() => {
@@ -685,11 +685,12 @@ pub(crate) trait PaintTraversalHandler {
     );
 
     /// Sanderling: Whether nothing that is painted within `area` with this state matters.
+    /// Finding the area can visit the whole subtree. Ask for it only when needed.
     /// `stacking_context` is the box that established it, if this is asked for a whole one.
     fn leaves_out(
         &mut self,
         state: &TraversalState,
-        area: PhysicalRect<Au>,
+        area: impl FnOnce() -> PhysicalRect<Au>,
         stacking_context: Option<&BoxFragment>,
     ) -> bool;
 

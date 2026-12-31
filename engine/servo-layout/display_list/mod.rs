@@ -1098,18 +1098,12 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     fn leaves_out(
         &mut self,
         state: &TraversalState,
-        area: PhysicalRect<Au>,
+        area: impl FnOnce() -> PhysicalRect<Au>,
         stacking_context: Option<&BoxFragment>,
     ) -> bool {
-        let Some(Some(near_part)) = self.near_parts.get(state.spatial_id.index) else {
-            return false;
-        };
-        // Filters can bring things from far away into view.
-        if self.filters > 0 {
-            return false;
-        }
-        let area = area.translate(state.origin.to_vector()).to_webrender();
-        if near_part.intersects(&area) {
+        if !scrolled_away::is_far(&self.near_parts, state.spatial_id.index, self.filters > 0, || {
+            area().translate(state.origin.to_vector()).to_webrender()
+        }) {
             return false;
         }
         // The painter has to know what fades, or each step takes a new display list.
