@@ -27,8 +27,8 @@ use style::computed_values::mix_blend_mode::T as MixBlendMode;
 use style::properties::{ComputedValues, LonghandId, PropertyId};
 use style::values::computed::url::{ComputedUrl, UrlOrNone};
 use style::values::computed::{
-    CSSPixelLength, Color, FillRule, LengthPercentage, SVGPaint, StrokeLinecap, StrokeLinejoin,
-    TextAnchor, TransformBox, VectorEffect, Visibility,
+    CSSPixelLength, Color, FillRule, FontStyle, FontWeight, LengthPercentage, SVGPaint,
+    StrokeLinecap, StrokeLinejoin, TextAnchor, TransformBox, VectorEffect, Visibility,
 };
 use style::values::generics::basic_shape::ClipPath;
 use style::values::generics::length::{GenericLengthPercentageOrAuto, GenericSize};
@@ -56,81 +56,307 @@ use crate::dom::text::Text;
 const MAX_DEPTH: usize = 200;
 
 bitflags! {
-    /// Sanderling: stack bitset of SVG attributes already written on the current element,
-    /// replacing a per-element `FxHashSet<String>` and per-attribute `String` allocations.
+    /// Sanderling: stack bitset of non-geometry SVG attributes already written on the current
+    /// element so duplicate `xlink:href` / picture attributes are never emitted twice.
     #[derive(Clone, Copy, Default)]
-    struct WrittenAttrs: u32 {
-        const CX = 1 << 0;
-        const CY = 1 << 1;
-        const R = 1 << 2;
-        const RX = 1 << 3;
-        const RY = 1 << 4;
-        const X = 1 << 5;
-        const Y = 1 << 6;
-        const WIDTH = 1 << 7;
-        const HEIGHT = 1 << 8;
-        const XLINK_HREF = 1 << 9;
-        const PICTURE = 1 << 10;
-        const COLOR = 1 << 11;
-        const FILL = 1 << 12;
-        const STROKE = 1 << 13;
-        const FILL_OPACITY = 1 << 14;
-        const FILL_RULE = 1 << 15;
-        const STROKE_OPACITY = 1 << 16;
-        const STROKE_WIDTH = 1 << 17;
-        const STROKE_LINECAP = 1 << 18;
-        const STROKE_LINEJOIN = 1 << 19;
-        const STROKE_MITERLIMIT = 1 << 20;
-        const STROKE_DASHARRAY = 1 << 21;
-        const STROKE_DASHOFFSET = 1 << 22;
-        const VISIBILITY = 1 << 23;
-        const OPACITY = 1 << 24;
-        const DISPLAY = 1 << 25;
-
-        const INHERITED_STYLE = Self::FILL_OPACITY.bits() |
-            Self::FILL_RULE.bits() |
-            Self::STROKE_OPACITY.bits() |
-            Self::STROKE_WIDTH.bits() |
-            Self::STROKE_LINECAP.bits() |
-            Self::STROKE_LINEJOIN.bits() |
-            Self::STROKE_MITERLIMIT.bits() |
-            Self::STROKE_DASHARRAY.bits() |
-            Self::STROKE_DASHOFFSET.bits();
+    struct WrittenAttrs: u8 {
+        const XLINK_HREF = 1 << 0;
+        const PICTURE = 1 << 1;
     }
 }
 
-impl WrittenAttrs {
+/// Sanderling: Geometry attribute slots resolved from Stylo for `circle`/`ellipse`/`rect`/`image`,
+/// checked in a single pass alongside `element.attrs()` instead of scanning `attrs()` 3-6 times.
+const GEOM_CX: usize = 0;
+const GEOM_CY: usize = 1;
+const GEOM_R: usize = 2;
+const GEOM_RX: usize = 3;
+const GEOM_RY: usize = 4;
+const GEOM_X: usize = 5;
+const GEOM_Y: usize = 6;
+const GEOM_WIDTH: usize = 7;
+const GEOM_HEIGHT: usize = 8;
+
+const GEOM_NAMES: [&str; 9] = [
+    "cx", "cy", "r", "rx", "ry", "x", "y", "width", "height",
+];
+
+#[inline]
+fn geom_slot(name: &str) -> Option<usize> {
+    Some(match name {
+        "cx" => GEOM_CX,
+        "cy" => GEOM_CY,
+        "r" => GEOM_R,
+        "rx" => GEOM_RX,
+        "ry" => GEOM_RY,
+        "x" => GEOM_X,
+        "y" => GEOM_Y,
+        "width" => GEOM_WIDTH,
+        "height" => GEOM_HEIGHT,
+        _ => return None,
+    })
+}
+
+struct GeometryOverrides {
+    active: u16,
+    seen: u16,
+    values: [f32; 9],
+}
+
+impl GeometryOverrides {
     #[inline]
-    fn from_attr_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "cx" => Self::CX,
-            "cy" => Self::CY,
-            "r" => Self::R,
-            "rx" => Self::RX,
-            "ry" => Self::RY,
-            "x" => Self::X,
-            "y" => Self::Y,
-            "width" => Self::WIDTH,
-            "height" => Self::HEIGHT,
-            "xlink:href" => Self::XLINK_HREF,
-            "color" => Self::COLOR,
-            "fill" => Self::FILL,
-            "stroke" => Self::STROKE,
-            "fill-opacity" => Self::FILL_OPACITY,
-            "fill-rule" => Self::FILL_RULE,
-            "stroke-opacity" => Self::STROKE_OPACITY,
-            "stroke-width" => Self::STROKE_WIDTH,
-            "stroke-linecap" => Self::STROKE_LINECAP,
-            "stroke-linejoin" => Self::STROKE_LINEJOIN,
-            "stroke-miterlimit" => Self::STROKE_MITERLIMIT,
-            "stroke-dasharray" => Self::STROKE_DASHARRAY,
-            "stroke-dashoffset" => Self::STROKE_DASHOFFSET,
-            "visibility" => Self::VISIBILITY,
-            "opacity" => Self::OPACITY,
-            "display" => Self::DISPLAY,
-            _ => return None,
-        })
+    fn empty() -> Self {
+        Self {
+            active: 0,
+            seen: 0,
+            values: [0.0; 9],
+        }
     }
+
+    #[inline]
+    fn set(&mut self, slot: usize, pixels: Option<f32>) {
+        if let Some(px) = pixels {
+            self.active |= 1u16 << slot;
+            self.values[slot] = px;
+        }
+    }
+
+    fn from_style(tag_name: &str, style: &ComputedValues) -> Self {
+        let mut out = Self::empty();
+        match tag_name {
+            "rect" => {
+                let svg = style.get_svg();
+                let pos = style.get_position();
+                if let GenericLengthPercentageOrAuto::LengthPercentage(l) = &svg.rx {
+                    out.set(GEOM_RX, lp_px(&l.0, style));
+                }
+                if let GenericLengthPercentageOrAuto::LengthPercentage(l) = &svg.ry {
+                    out.set(GEOM_RY, lp_px(&l.0, style));
+                }
+                out.set(GEOM_X, lp_px(&svg.x, style));
+                out.set(GEOM_Y, lp_px(&svg.y, style));
+                if let GenericSize::LengthPercentage(l) = &pos.width {
+                    out.set(GEOM_WIDTH, lp_px(&l.0, style));
+                }
+                if let GenericSize::LengthPercentage(l) = &pos.height {
+                    out.set(GEOM_HEIGHT, lp_px(&l.0, style));
+                }
+            },
+            "circle" => {
+                let svg = style.get_svg();
+                out.set(GEOM_CX, lp_px(&svg.cx, style));
+                out.set(GEOM_CY, lp_px(&svg.cy, style));
+                out.set(GEOM_R, lp_px(&svg.r.0, style));
+            },
+            "ellipse" => {
+                let svg = style.get_svg();
+                out.set(GEOM_CX, lp_px(&svg.cx, style));
+                out.set(GEOM_CY, lp_px(&svg.cy, style));
+                if let GenericLengthPercentageOrAuto::LengthPercentage(l) = &svg.rx {
+                    out.set(GEOM_RX, lp_px(&l.0, style));
+                }
+                if let GenericLengthPercentageOrAuto::LengthPercentage(l) = &svg.ry {
+                    out.set(GEOM_RY, lp_px(&l.0, style));
+                }
+            },
+            "image" => {
+                let svg = style.get_svg();
+                let pos = style.get_position();
+                out.set(GEOM_X, lp_px(&svg.x, style));
+                out.set(GEOM_Y, lp_px(&svg.y, style));
+                if let GenericSize::LengthPercentage(l) = &pos.width {
+                    out.set(GEOM_WIDTH, lp_px(&l.0, style));
+                }
+                if let GenericSize::LengthPercentage(l) = &pos.height {
+                    out.set(GEOM_HEIGHT, lp_px(&l.0, style));
+                }
+            },
+            _ => {},
+        }
+        out
+    }
+}
+
+/// Sanderling: Returns true when `name` is an SVG presentation attribute that Stylo
+/// synthesizes into `ComputedValues` and `write_style` emits, so emitting the raw attribute
+/// would be redundant and force `usvg` to parse and deduplicate it twice.
+#[inline]
+fn is_handled_by_write_style(
+    name: &str,
+    style: &ComputedValues,
+    is_root: bool,
+    emits_font: bool,
+) -> bool {
+    match name {
+        "color"
+        | "fill-opacity"
+        | "fill-rule"
+        | "stroke-opacity"
+        | "stroke-width"
+        | "stroke-linecap"
+        | "stroke-linejoin"
+        | "stroke-miterlimit"
+        | "stroke-dasharray"
+        | "stroke-dashoffset"
+        | "text-anchor" => true,
+        "fill" => !matches!(
+            style.get_inherited_svg().fill.kind,
+            SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke
+        ),
+        "stroke" => !matches!(
+            style.get_inherited_svg().stroke.kind,
+            SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke
+        ),
+        "visibility"
+        | "opacity"
+        | "display"
+        | "stop-color"
+        | "stop-opacity"
+        | "flood-color"
+        | "flood-opacity"
+        | "lighting-color" => !is_root,
+        "font-family" | "font-size" | "font-style" | "font-weight" | "letter-spacing" => {
+            emits_font
+        },
+        _ => false,
+    }
+}
+
+/// Sanderling: Returns true for attributes that may contain `url(#id)` references.
+#[inline]
+fn may_contain_url(name: &str) -> bool {
+    matches!(
+        name,
+        "fill"
+            | "stroke"
+            | "clip-path"
+            | "mask"
+            | "mask-image"
+            | "filter"
+            | "marker"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "style"
+    )
+}
+
+/// Sanderling: Fast inline parser for plain ASCII decimal/px lengths (e.g. `12`, `-4.5`, `100px`)
+/// used to compare geometry attributes against Stylo computed pixels without `str::parse::<f32>`.
+#[inline]
+fn parse_fast_px(raw: &str) -> Option<f32> {
+    let s = raw.trim();
+    let s = s.strip_suffix("px").unwrap_or(s);
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let neg = if bytes[0] == b'-' {
+        i = 1;
+        true
+    } else if bytes[0] == b'+' {
+        i = 1;
+        false
+    } else {
+        false
+    };
+    if i >= bytes.len() {
+        return None;
+    }
+    let mut int_part: u64 = 0;
+    let mut digits = 0u32;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            if digits >= 15 {
+                return s.parse::<f32>().ok();
+            }
+            int_part = int_part * 10 + (b - b'0') as u64;
+            digits += 1;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i == bytes.len() {
+        if digits == 0 {
+            return None;
+        }
+        let v = int_part as f32;
+        return Some(if neg { -v } else { v });
+    }
+    if bytes[i] == b'.' {
+        i += 1;
+        let mut frac: u64 = 0;
+        let mut frac_digits = 0u32;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_digit() {
+                if frac_digits < 9 {
+                    frac = frac * 10 + (b - b'0') as u64;
+                    frac_digits += 1;
+                } else {
+                    return s.parse::<f32>().ok();
+                }
+                i += 1;
+            } else {
+                return s.parse::<f32>().ok();
+            }
+        }
+        if digits == 0 && frac_digits == 0 {
+            return None;
+        }
+        const POW10: [f64; 10] = [
+            1.0,
+            10.0,
+            100.0,
+            1_000.0,
+            10_000.0,
+            100_000.0,
+            1_000_000.0,
+            10_000_000.0,
+            100_000_000.0,
+            1_000_000_000.0,
+        ];
+        let v = (int_part as f64 + frac as f64 / POW10[frac_digits as usize]) as f32;
+        return Some(if neg { -v } else { v });
+    }
+    s.parse::<f32>().ok()
+}
+
+/// Sanderling: Fast zero-`fmt` float formatter for common values (`0`, `1`, and exact integers)
+/// with `write!` fallback for fractional floats.
+#[inline]
+fn push_f32(out: &mut String, val: f32) {
+    if val == 0.0 {
+        out.push('0');
+        return;
+    }
+    if val == 1.0 {
+        out.push('1');
+        return;
+    }
+    if val.fract() == 0.0 && (-2_000_000.0..=2_000_000.0).contains(&val) {
+        let mut n = val as i32;
+        if n < 0 {
+            out.push('-');
+            n = -n;
+        }
+        let mut buf = [0u8; 10];
+        let mut pos = buf.len();
+        let mut u = n as u32;
+        while u > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (u % 10) as u8;
+            u /= 10;
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+            out.push_str(s);
+            return;
+        }
+    }
+    _ = write!(out, "{val}");
 }
 
 /// What a `style` attribute can say that is not among the computed styles here.
@@ -169,12 +395,12 @@ pub(crate) fn serialize(cx: &mut JSContext, svg: &Element) -> String {
     page.set_fragment(None);
     let mut writer = Writer {
         // Sanderling: preallocate to avoid early geometric reallocations on typical inline SVGs.
-        xml: String::with_capacity(512),
+        xml: String::with_capacity(1024),
         page: page.into(),
         ..Default::default()
     };
     writer.root = DomRoot::downcast(DomRoot::from_ref(svg));
-    writer.element(svg, None, 0);
+    writer.element(svg, None, None, 0, false);
 
     // What the drawing refers to in other places of the page, and what that refers to.
     let mut others = String::new();
@@ -184,7 +410,7 @@ pub(crate) fn serialize(cx: &mut JSContext, svg: &Element) -> String {
         }
         if let Some(element) = find(cx, svg, &id) {
             let main = std::mem::take(&mut writer.xml);
-            writer.element(&element, None, 1);
+            writer.element(&element, None, None, 1, false);
             others.push_str(&std::mem::replace(&mut writer.xml, main));
         }
         // Also if there is none, or it has another id by now, to not look for it again.
@@ -251,19 +477,70 @@ struct Writer {
 }
 
 impl Writer {
-    fn element(&mut self, element: &Element, parent: Option<&ComputedValues>, depth: usize) {
+    fn element(
+        &mut self,
+        element: &Element,
+        parent: Option<&ComputedValues>,
+        emitted_font: Option<&ComputedValues>,
+        depth: usize,
+        parent_collects_text: bool,
+    ) {
         let name = element.local_name();
+        let name_str: &str = &**name;
+        // Sanderling: skip non-rendered elements ignored by `usvg` (especially `<title>`
+        // tooltips attached to every bar/dot in chart libraries like Observable Plot).
         if !element.is_svg_element() ||
             depth > MAX_DEPTH ||
-            !is_plain_name(name) ||
-            &**name == "script" ||
-            &**name == "foreignObject"
+            !is_plain_name(name_str) ||
+            matches!(
+                name_str,
+                "script"
+                    | "foreignObject"
+                    | "title"
+                    | "desc"
+                    | "metadata"
+                    | "animate"
+                    | "animateTransform"
+                    | "animateMotion"
+                    | "set"
+                    | "mpath"
+            )
         {
             return;
         }
+        // Sanderling: Servo's Stylo already resolves `<style>` rules into `ComputedValues`, so
+        // skip emitting `<style>` into the `usvg` XML unless it mentions one of the few
+        // properties in `FROM_STYLE_ATTRIBUTE` that `write_style` does not emit. This avoids
+        // `usvg`'s `simplecss` parsing/matching and keeps inherited style diffing exact.
+        if name_str == "style" {
+            let needs_style_block = element.upcast::<Node>().children().any(|child| {
+                child.is::<Text>() && {
+                    let data = child.downcast::<CharacterData>().unwrap().data();
+                    FROM_STYLE_ATTRIBUTE
+                        .iter()
+                        .any(|prop| data.contains(prop))
+                }
+            });
+            if !needs_style_block {
+                return;
+            }
+        }
         let is_root = depth == 0;
+        let is_text = matches!(name_str, "text" | "tspan" | "textPath");
+        // Sanderling: O(1) check whether a `<g>` directly starts with `<text>` (e.g. chart axis
+        // tick label groups) so `font-*` can be hoisted once onto `<g>` and inherited by all
+        // sibling `<text>`s without polluting non-text icon SVGs.
+        let hoist_group_font = !is_root &&
+            name_str == "g" &&
+            element
+                .upcast::<Node>()
+                .children()
+                .find_map(DomRoot::downcast::<Element>)
+                .is_some_and(|child| &**child.local_name() == "text");
+        let emits_font = is_text || hoist_group_font;
+
         self.xml.push('<');
-        self.xml.push_str(name);
+        self.xml.push_str(name_str);
         if is_root {
             self.xml.push_str(
                 " xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"",
@@ -285,35 +562,63 @@ impl Writer {
                 style
                     .as_ref()
                     .is_some_and(|style| self.write_transform(element, style, depth));
-        if let Some(style) = &style {
-            write_geometry(&mut self.xml, element, style, &mut written);
-        }
+        let mut geom = match &style {
+            Some(style) if !self.is_text_measured => GeometryOverrides::from_style(name_str, style),
+            _ => GeometryOverrides::empty(),
+        };
         for attribute in element.attrs().borrow().iter() {
             let local_name = &**attribute.local_name();
             let is_link = local_name == "xlink:href" || *attribute.namespace() == ns!(xlink);
-            let name = match *attribute.namespace() {
+            let attr_name = match *attribute.namespace() {
                 _ if is_link && local_name.ends_with("href") => "xlink:href",
                 ns!() if is_plain_name(local_name) => local_name,
                 ns!(xml) if local_name == "space" => "xml:space",
                 _ => continue,
             };
-            if self.is_text_measured && !MEASURED_ATTRIBUTES.contains(&name) {
+            if self.is_text_measured && !MEASURED_ATTRIBUTES.contains(&attr_name) {
                 continue;
             }
-            let value = &**attribute.value();
-            let value = &*local_urls(&self.page, value);
             // The layout of the page takes care of the outer element's own style and size.
-            if is_root && matches!(name, "width" | "height" | "preserveAspectRatio" | "x" | "y") {
+            if is_root &&
+                matches!(
+                    attr_name,
+                    "width" | "height" | "preserveAspectRatio" | "x" | "y"
+                )
+            {
                 continue;
             }
-            if has_transform && matches!(name, "transform" | "transform-origin") {
+            if has_transform && matches!(attr_name, "transform" | "transform-origin") {
                 continue;
             }
-            if name == "style" {
+            // Event handlers, notes for scripts, non-`usvg` interaction/a11y attributes, and
+            // `xmlns` set as a plain attribute by scripts.
+            if matches!(
+                attr_name,
+                "xmlns" | "pointer-events" | "cursor" | "role" | "tabindex" | "focusable"
+            ) || attr_name.starts_with("on") ||
+                attr_name.starts_with("data-") ||
+                attr_name.starts_with("aria-")
+            {
+                continue;
+            }
+            // Sanderling: skip raw presentation attributes that Stylo already synthesized into
+            // `ComputedValues` and `write_style` emits (with parent diffing), avoiding double
+            // serialization and `usvg` attribute deduplication scans.
+            if !self.is_text_measured &&
+                let Some(computed) = &style &&
+                is_handled_by_write_style(attr_name, computed, is_root, emits_font)
+            {
+                continue;
+            }
+            let raw_value = &**attribute.value();
+            if attr_name == "style" {
                 if !is_root {
+                    let value = local_urls(&self.page, raw_value);
                     for declaration in value.split(';') {
-                        let name = declaration.split(':').next().unwrap_or_default().trim();
-                        if FROM_STYLE_ATTRIBUTE.contains(&name) && !declaration.contains("var(") {
+                        let decl_name = declaration.split(':').next().unwrap_or_default().trim();
+                        if FROM_STYLE_ATTRIBUTE.contains(&decl_name) &&
+                            !declaration.contains("var(")
+                        {
                             self.style_buf.push_str(declaration);
                             self.style_buf.push(';');
                         }
@@ -321,22 +626,41 @@ impl Writer {
                 }
                 continue;
             }
-            // Event handlers and notes for scripts, and names that are there twice, which XML does
-            // not allow. Scripts often set `xmlns` as if it was an attribute like the others.
-            if name == "xmlns" ||
-                name.starts_with("on") ||
-                name.starts_with("data-") ||
-                name.starts_with("aria-")
+            // Sanderling: single-pass geometry override check (replaces 3-6 linear attribute
+            // scans per `<rect>`/`<circle>`/`<ellipse>`/`<image>`).
+            if geom.active != 0 &&
+                let Some(slot) = geom_slot(attr_name)
             {
-                continue;
+                let bit = 1u16 << slot;
+                if geom.active & bit != 0 {
+                    if geom.seen & bit != 0 {
+                        continue;
+                    }
+                    geom.seen |= bit;
+                    let pixels = geom.values[slot];
+                    if !parse_fast_px(raw_value).is_some_and(|n| (n - pixels).abs() < 0.02) {
+                        self.xml.push(' ');
+                        self.xml.push_str(attr_name);
+                        self.xml.push_str("=\"");
+                        push_f32(&mut self.xml, pixels);
+                        self.xml.push('"');
+                        continue;
+                    }
+                }
             }
-            if let Some(flag) = WrittenAttrs::from_attr_name(name) {
-                if written.contains(flag) {
+            if attr_name == "xlink:href" {
+                if written.contains(WrittenAttrs::XLINK_HREF) {
                     continue;
                 }
-                written.insert(flag);
+                written.insert(WrittenAttrs::XLINK_HREF);
             }
-            match name {
+            let value = if may_contain_url(attr_name) {
+                local_urls(&self.page, raw_value)
+            } else {
+                Cow::Borrowed(raw_value)
+            };
+            let value = &*value;
+            match attr_name {
                 "id" => {
                     self.ids.insert(value.to_owned());
                 },
@@ -356,7 +680,7 @@ impl Writer {
                     }
                     if let Some(id) = value.strip_prefix('#') {
                         self.wanted.push(id.to_owned());
-                    } else if &**element.local_name() == "use" {
+                    } else if name_str == "use" {
                         let id = self.other_file(element, value).unwrap_or_default();
                         self.xml.push_str(" xlink:href=\"#");
                         escape(&mut self.xml, &id);
@@ -364,33 +688,58 @@ impl Writer {
                         continue;
                     }
                 },
-                _ => want_urls(&mut self.wanted, value),
+                _ if may_contain_url(attr_name) => want_urls(&mut self.wanted, value),
+                _ => {},
             }
             self.xml.push(' ');
-            self.xml.push_str(name);
+            self.xml.push_str(attr_name);
             self.xml.push_str("=\"");
             escape(&mut self.xml, value);
             self.xml.push('"');
         }
-        if self.style_buf.contains("url(") {
-            let rewritten = match local_urls(&self.page, &self.style_buf) {
-                Cow::Owned(rewritten) => Some(rewritten),
-                Cow::Borrowed(_) => None,
-            };
-            if let Some(rewritten) = rewritten {
-                self.style_buf = rewritten;
+        // Emit any stylesheet-driven geometry attributes that were absent from `element.attrs()`.
+        let missing_geom = geom.active & !geom.seen;
+        if missing_geom != 0 {
+            for (slot, attr_name) in GEOM_NAMES.iter().enumerate() {
+                if missing_geom & (1u16 << slot) != 0 {
+                    let pixels = geom.values[slot];
+                    if pixels != 0.0 {
+                        self.xml.push(' ');
+                        self.xml.push_str(attr_name);
+                        self.xml.push_str("=\"");
+                        push_f32(&mut self.xml, pixels);
+                        self.xml.push('"');
+                    }
+                }
             }
         }
-        want_urls(&mut self.wanted, &self.style_buf);
+        if !self.style_buf.is_empty() {
+            if self.style_buf.contains("url(") {
+                let rewritten = match local_urls(&self.page, &self.style_buf) {
+                    Cow::Owned(rewritten) => Some(rewritten),
+                    Cow::Borrowed(_) => None,
+                };
+                if let Some(rewritten) = rewritten {
+                    self.style_buf = rewritten;
+                }
+                want_urls(&mut self.wanted, &self.style_buf);
+            }
+        }
 
         if self.is_text_measured {
             self.style_buf.clear();
             write_text_style(&mut self.style_buf, style.as_deref());
         } else if let Some(style) = &style {
-            let is_text = matches!(&**name, "text" | "tspan" | "textPath");
-            let style_start = self.style_buf.len();
-            write_style(&mut self.style_buf, style, parent, written, is_root, is_text);
-            want_urls(&mut self.wanted, &self.style_buf[style_start..]);
+            write_style(
+                &mut self.style_buf,
+                &mut self.wanted,
+                name_str,
+                style,
+                parent,
+                emitted_font,
+                is_root,
+                emits_font,
+            );
         }
         if !self.style_buf.is_empty() {
             self.xml.push_str(" style=\"");
@@ -399,21 +748,47 @@ impl Writer {
         }
         self.xml.push('>');
 
+        let content_start = self.xml.len();
+        let child_parent = style.as_deref().or(parent);
+        let child_emitted_font = if emits_font && style.is_some() {
+            style.as_deref()
+        } else {
+            emitted_font
+        };
+        // Sanderling: `usvg` only reads XML text nodes inside text elements, `<style>`, or
+        // `<a>` nested within text; skipping whitespace/text nodes elsewhere cuts XML and
+        // `roxmltree` work.
+        let collect_text = is_text ||
+            matches!(name_str, "tref" | "style") ||
+            (parent_collects_text && name_str == "a");
         let is_foreign = !self.is_measuring && shows_foreign_object(element);
         for child in element.upcast::<Node>().children() {
             if is_foreign {
                 break;
             }
             if let Some(child) = child.downcast::<Element>() {
-                self.element(child, style.as_deref().or(parent), depth + 1);
-            } else if child.is::<Text>() {
+                self.element(
+                    child,
+                    child_parent,
+                    child_emitted_font,
+                    depth + 1,
+                    collect_text,
+                );
+            } else if collect_text && child.is::<Text>() {
                 let text = child.downcast::<CharacterData>().unwrap();
                 escape(&mut self.xml, &text.data());
             }
         }
-        self.xml.push_str("</");
-        self.xml.push_str(name);
-        self.xml.push('>');
+        // Sanderling: emit self-closing `<elem .../>` for empty leaf shapes (except root `<svg>`
+        // where `serialize` may append `<defs>` before `</svg>`).
+        if !is_root && self.xml.len() == content_start {
+            self.xml.pop();
+            self.xml.push_str("/>");
+        } else {
+            self.xml.push_str("</");
+            self.xml.push_str(name_str);
+            self.xml.push('>');
+        }
         self.viewport = viewport;
     }
 
@@ -444,7 +819,31 @@ impl Writer {
         let Some([a, b, c, d, e, f]) = css_transform(style, self.viewport, bounds) else {
             return false;
         };
-        _ = write!(self.xml, " transform=\"matrix({a} {b} {c} {d} {e} {f})\"");
+        // Sanderling: emit compact `translate(...)` for pure translations and avoid `std::fmt`
+        // for integer/0/1 matrix entries.
+        if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 {
+            self.xml.push_str(" transform=\"translate(");
+            push_f32(&mut self.xml, e);
+            if f != 0.0 {
+                self.xml.push(' ');
+                push_f32(&mut self.xml, f);
+            }
+            self.xml.push_str(")\"");
+        } else {
+            self.xml.push_str(" transform=\"matrix(");
+            push_f32(&mut self.xml, a);
+            self.xml.push(' ');
+            push_f32(&mut self.xml, b);
+            self.xml.push(' ');
+            push_f32(&mut self.xml, c);
+            self.xml.push(' ');
+            push_f32(&mut self.xml, d);
+            self.xml.push(' ');
+            push_f32(&mut self.xml, e);
+            self.xml.push(' ');
+            push_f32(&mut self.xml, f);
+            self.xml.push_str(")\"");
+        }
         true
     }
 
@@ -487,7 +886,7 @@ impl Writer {
             viewport: self.viewport,
             ..Default::default()
         };
-        writer.element(element, None, depth.max(1));
+        writer.element(element, None, None, depth.max(1), false);
         let hash = {
             let mut hasher = FxHasher::default();
             writer.xml.hash(&mut hasher);
@@ -627,10 +1026,10 @@ pub(crate) fn text_bounds(
             escape(&mut writer.xml, characters);
             writer.xml.push_str("</text>");
         },
-        None if &**element.local_name() == "text" => writer.element(element, None, 1),
+        None if &**element.local_name() == "text" => writer.element(element, None, None, 1, true),
         None => {
             writer.xml.push_str("<text>");
-            writer.element(element, None, 1);
+            writer.element(element, None, None, 1, true);
             writer.xml.push_str("</text>");
         },
     }
@@ -639,7 +1038,7 @@ pub(crate) fn text_bounds(
             let Some(path) = find(cx, element, &id)
         {
             let main = std::mem::take(&mut writer.xml);
-            writer.element(&path, None, 1);
+            writer.element(&path, None, None, 1, false);
             let definition = std::mem::replace(&mut writer.xml, main);
             writer
                 .xml
@@ -685,13 +1084,16 @@ fn write_resolved_longhand(out: &mut String, name: &str, style: &ComputedValues,
     out.push(';');
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_style(
     out: &mut String,
+    wanted: &mut Vec<String>,
+    tag_name: &str,
     style: &ComputedValues,
     parent: Option<&ComputedValues>,
-    written: WrittenAttrs,
+    emitted_font: Option<&ComputedValues>,
     is_root: bool,
-    is_text: bool,
+    emits_font: bool,
 ) {
     // Without this, a declaration of the element itself without a semicolon would go on.
     if !out.is_empty() {
@@ -699,10 +1101,8 @@ fn write_style(
     }
     let color = style.get_inherited_text().color;
     let parent_color = parent.map(|parent| parent.get_inherited_text().color);
-    let omit_root_color = is_root &&
-        !written.contains(WrittenAttrs::COLOR) &&
-        is_legacy_srgb(color, 0.0, 0.0, 0.0);
-    if !omit_root_color && (written.contains(WrittenAttrs::COLOR) || parent_color != Some(color)) {
+    let omit_root_color = is_root && is_legacy_srgb(color, 0.0, 0.0, 0.0);
+    if !omit_root_color && parent_color != Some(color) {
         out.push_str("color:");
         write_css_color(out, color);
         out.push(';');
@@ -710,64 +1110,68 @@ fn write_style(
 
     let svg = style.get_inherited_svg();
     let parent_svg = parent.map(|parent| parent.get_inherited_svg());
-    for (name, flag, paint, parent_paint, is_root_default) in [
-        (
-            "fill",
-            WrittenAttrs::FILL,
-            &svg.fill,
-            parent_svg.map(|svg| &svg.fill),
-            matches!(
-                &svg.fill.kind,
-                SVGPaintKind::Color(Color::Absolute(c)) if is_legacy_srgb(*c, 0.0, 0.0, 0.0)
+    let zoom = style.effective_zoom;
+    let zoom_same = parent.is_none_or(|parent| parent.effective_zoom == zoom);
+    // Sanderling: 1-instruction pointer equality on Stylo's shared `InheritedSvg` Arc skips all
+    // inherited SVG properties (including fill/stroke when not using `currentcolor` with a
+    // changed `color`) on >90% of sibling chart primitives.
+    let svg_ptr_eq = parent_svg.is_some_and(|parent| std::ptr::eq(parent, svg));
+    let color_changed = parent_color != Some(color);
+    if !svg_ptr_eq || color_changed {
+        for (name, paint, parent_paint, is_root_default) in [
+            (
+                "fill",
+                &svg.fill,
+                parent_svg.map(|svg| &svg.fill),
+                matches!(
+                    &svg.fill.kind,
+                    SVGPaintKind::Color(Color::Absolute(c)) if is_legacy_srgb(*c, 0.0, 0.0, 0.0)
+                ),
             ),
-        ),
-        (
-            "stroke",
-            WrittenAttrs::STROKE,
-            &svg.stroke,
-            parent_svg.map(|svg| &svg.stroke),
-            matches!(svg.stroke.kind, SVGPaintKind::None),
-        ),
-    ] {
-        let has_attr = written.contains(flag);
-        if is_root && !has_attr && is_root_default {
-            continue;
-        }
-        // `currentcolor` is inherited as such.
-        let uses_color = matches!(&paint.kind, SVGPaintKind::Color(color) if !color.is_absolute());
-        if has_attr || parent_paint != Some(paint) || (uses_color && parent_color != Some(color)) {
-            write_css_paint(out, name, paint, color);
+            (
+                "stroke",
+                &svg.stroke,
+                parent_svg.map(|svg| &svg.stroke),
+                matches!(svg.stroke.kind, SVGPaintKind::None),
+            ),
+        ] {
+            if is_root && is_root_default {
+                continue;
+            }
+            // `currentcolor` is inherited as such.
+            let uses_color =
+                matches!(&paint.kind, SVGPaintKind::Color(color) if !color.is_absolute());
+            if parent_paint != Some(paint) || (uses_color && color_changed) {
+                write_css_paint(out, wanted, name, paint, color);
+            }
         }
     }
 
     // Sanderling: compare inherited SVG fields directly against `parent_svg` and omit SVG/usvg
     // defaults on the root `<svg>` (not on `<defs>` elements where `parent == None, depth > 0`).
-    let zoom = style.effective_zoom;
-    let zoom_same = parent.is_none_or(|parent| parent.effective_zoom == zoom);
-    let is_inherited = parent_svg.is_some_and(|parent| std::ptr::eq(parent, svg)) && zoom_same;
-    if !is_inherited || written.intersects(WrittenAttrs::INHERITED_STYLE) {
-        let should_write = |flag: WrittenAttrs, is_default: bool, same_as_parent: bool| {
-            if written.contains(flag) {
-                true
-            } else if is_root {
+    let is_inherited = svg_ptr_eq && zoom_same;
+    if !is_inherited {
+        let should_write = |is_default: bool, same_as_parent: bool| {
+            if is_root {
                 !is_default
             } else {
-                !is_inherited && !same_as_parent
+                !same_as_parent
             }
         };
 
         if should_write(
-            WrittenAttrs::FILL_OPACITY,
             matches!(svg.fill_opacity, GenericSVGOpacity::Opacity(v) if v == 1.0),
             parent_svg.is_some_and(|p| p.fill_opacity == svg.fill_opacity),
         ) {
             out.push_str("fill-opacity:");
-            _ = svg.fill_opacity.to_css(&mut CssWriter::new(out));
+            match svg.fill_opacity {
+                GenericSVGOpacity::Opacity(v) => push_f32(out, v),
+                _ => _ = svg.fill_opacity.to_css(&mut CssWriter::new(out)),
+            }
             out.push(';');
         }
 
         if should_write(
-            WrittenAttrs::FILL_RULE,
             svg.fill_rule == FillRule::Nonzero,
             parent_svg.is_some_and(|p| p.fill_rule == svg.fill_rule),
         ) {
@@ -778,17 +1182,18 @@ fn write_style(
         }
 
         if should_write(
-            WrittenAttrs::STROKE_OPACITY,
             matches!(svg.stroke_opacity, GenericSVGOpacity::Opacity(v) if v == 1.0),
             parent_svg.is_some_and(|p| p.stroke_opacity == svg.stroke_opacity),
         ) {
             out.push_str("stroke-opacity:");
-            _ = svg.stroke_opacity.to_css(&mut CssWriter::new(out));
+            match svg.stroke_opacity {
+                GenericSVGOpacity::Opacity(v) => push_f32(out, v),
+                _ => _ = svg.stroke_opacity.to_css(&mut CssWriter::new(out)),
+            }
             out.push(';');
         }
 
         if should_write(
-            WrittenAttrs::STROKE_WIDTH,
             matches!(
                 &svg.stroke_width,
                 GenericSVGLength::LengthPercentage(l)
@@ -798,15 +1203,21 @@ fn write_style(
         ) {
             if zoom.is_one() {
                 out.push_str("stroke-width:");
-                _ = svg.stroke_width.to_css(&mut CssWriter::new(out));
-                out.push(';');
+                if let GenericSVGLength::LengthPercentage(l) = &svg.stroke_width &&
+                    let Some(len) = l.0.to_length()
+                {
+                    push_f32(out, len.px());
+                    out.push_str("px;");
+                } else {
+                    _ = svg.stroke_width.to_css(&mut CssWriter::new(out));
+                    out.push(';');
+                }
             } else {
                 write_resolved_longhand(out, "stroke-width", style, LonghandId::StrokeWidth);
             }
         }
 
         if should_write(
-            WrittenAttrs::STROKE_LINECAP,
             svg.stroke_linecap == StrokeLinecap::Butt,
             parent_svg.is_some_and(|p| p.stroke_linecap == svg.stroke_linecap),
         ) {
@@ -818,7 +1229,6 @@ fn write_style(
         }
 
         if should_write(
-            WrittenAttrs::STROKE_LINEJOIN,
             svg.stroke_linejoin == StrokeLinejoin::Miter,
             parent_svg.is_some_and(|p| p.stroke_linejoin == svg.stroke_linejoin),
         ) {
@@ -830,17 +1240,15 @@ fn write_style(
         }
 
         if should_write(
-            WrittenAttrs::STROKE_MITERLIMIT,
             svg.stroke_miterlimit.0 == 4.0,
             parent_svg.is_some_and(|p| p.stroke_miterlimit == svg.stroke_miterlimit),
         ) {
             out.push_str("stroke-miterlimit:");
-            _ = svg.stroke_miterlimit.to_css(&mut CssWriter::new(out));
+            push_f32(out, svg.stroke_miterlimit.0);
             out.push(';');
         }
 
         if should_write(
-            WrittenAttrs::STROKE_DASHARRAY,
             matches!(&svg.stroke_dasharray, GenericSVGStrokeDashArray::Values(v) if v.is_empty()),
             zoom_same && parent_svg.is_some_and(|p| p.stroke_dasharray == svg.stroke_dasharray),
         ) {
@@ -859,7 +1267,6 @@ fn write_style(
         }
 
         if should_write(
-            WrittenAttrs::STROKE_DASHOFFSET,
             matches!(
                 &svg.stroke_dashoffset,
                 GenericSVGLength::LengthPercentage(l)
@@ -869,8 +1276,15 @@ fn write_style(
         ) {
             if zoom.is_one() {
                 out.push_str("stroke-dashoffset:");
-                _ = svg.stroke_dashoffset.to_css(&mut CssWriter::new(out));
-                out.push(';');
+                if let GenericSVGLength::LengthPercentage(l) = &svg.stroke_dashoffset &&
+                    let Some(len) = l.to_length()
+                {
+                    push_f32(out, len.px());
+                    out.push_str("px;");
+                } else {
+                    _ = svg.stroke_dashoffset.to_css(&mut CssWriter::new(out));
+                    out.push(';');
+                }
             } else {
                 write_resolved_longhand(
                     out,
@@ -880,10 +1294,71 @@ fn write_style(
                 );
             }
         }
+
+        if should_write(
+            svg.text_anchor == TextAnchor::Start,
+            parent_svg.is_some_and(|p| p.text_anchor == svg.text_anchor),
+        ) {
+            out.push_str("text-anchor:");
+            out.push_str(text_anchor_str(svg.text_anchor));
+            out.push(';');
+        }
+
+        // Non-attribute-hint inherited SVG properties: emit when different from parent (or when
+        // non-default with `parent == None`).
+        if parent_svg.map_or(svg.clip_rule != FillRule::Nonzero, |p| {
+            p.clip_rule != svg.clip_rule
+        }) {
+            out.push_str(match svg.clip_rule {
+                FillRule::Nonzero => "clip-rule:nonzero;",
+                FillRule::Evenodd => "clip-rule:evenodd;",
+            });
+        }
+        if parent_svg.map_or(svg.paint_order.0 != 0, |p| p.paint_order != svg.paint_order) {
+            out.push_str("paint-order:");
+            _ = svg.paint_order.to_css(&mut CssWriter::new(out));
+            out.push(';');
+        }
+        for (name, marker, parent_marker) in [
+            (
+                "marker-start",
+                &svg.marker_start,
+                parent_svg.map(|p| &p.marker_start),
+            ),
+            (
+                "marker-mid",
+                &svg.marker_mid,
+                parent_svg.map(|p| &p.marker_mid),
+            ),
+            (
+                "marker-end",
+                &svg.marker_end,
+                parent_svg.map(|p| &p.marker_end),
+            ),
+        ] {
+            if let UrlOrNone::Url(url) = marker &&
+                parent_marker != Some(marker)
+            {
+                if let Some(id) = url_fragment(url) {
+                    out.push_str(name);
+                    out.push_str(":url(#");
+                    out.push_str(&id);
+                    out.push_str(");");
+                    wanted.push(id.into_owned());
+                } else {
+                    let start = out.len();
+                    out.push_str(name);
+                    out.push(':');
+                    _ = url.to_css(&mut CssWriter::new(out));
+                    out.push(';');
+                    want_urls(wanted, &out[start..]);
+                }
+            }
+        }
     }
 
-    if is_text {
-        write_font(out, style);
+    if emits_font {
+        write_font_diff(out, style, emitted_font);
     }
 
     // The layout of the page applies the outer element's own ones.
@@ -891,9 +1366,9 @@ fn write_style(
         return;
     }
     let visibility = style.get_inherited_box().visibility;
-    if written.contains(WrittenAttrs::VISIBILITY) ||
-        parent.is_some_and(|parent| parent.get_inherited_box().visibility != visibility)
-    {
+    if parent.map_or(visibility != Visibility::Visible, |parent| {
+        parent.get_inherited_box().visibility != visibility
+    }) {
         out.push_str(match visibility {
             Visibility::Visible => "visibility:visible;",
             Visibility::Hidden => "visibility:hidden;",
@@ -902,8 +1377,10 @@ fn write_style(
     }
     let effects = style.get_effects();
     let opacity = effects.opacity;
-    if opacity != 1. || written.contains(WrittenAttrs::OPACITY) {
-        _ = write!(out, "opacity:{opacity};");
+    if opacity != 1.0 {
+        out.push_str("opacity:");
+        push_f32(out, opacity);
+        out.push(';');
     }
     if effects.mix_blend_mode != MixBlendMode::Normal {
         out.push_str("mix-blend-mode:");
@@ -911,7 +1388,9 @@ fn write_style(
         out.push(';');
     }
     if !effects.filter.0.is_empty() {
+        let start = out.len();
         write_resolved_longhand(out, "filter", style, LonghandId::Filter);
+        want_urls(wanted, &out[start..]);
     }
 
     let own_svg = style.get_svg();
@@ -921,68 +1400,41 @@ fn write_style(
         out.push_str("clip-path:url(#");
         out.push_str(&id);
         out.push_str(");");
+        wanted.push(id.into_owned());
     }
 
-    // Sanderling: direct Stylo checks for the 12 non-attribute-hint SVG properties, avoiding
-    // 12 `computed_value_to_string` heap allocations per SVG element.
-    let stop_color = own_svg.stop_color.resolve_to_absolute(&color);
-    if !is_legacy_srgb(stop_color, 0.0, 0.0, 0.0) {
-        out.push_str("stop-color:");
-        write_css_color(out, stop_color);
-        out.push(';');
-    }
-    if own_svg.stop_opacity != 1.0 {
-        out.push_str("stop-opacity:");
-        _ = own_svg.stop_opacity.to_css(&mut CssWriter::new(out));
-        out.push(';');
-    }
-    let flood_color = own_svg.flood_color.resolve_to_absolute(&color);
-    if !is_legacy_srgb(flood_color, 0.0, 0.0, 0.0) {
-        out.push_str("flood-color:");
-        write_css_color(out, flood_color);
-        out.push(';');
-    }
-    if own_svg.flood_opacity != 1.0 {
-        out.push_str("flood-opacity:");
-        _ = own_svg.flood_opacity.to_css(&mut CssWriter::new(out));
-        out.push(';');
-    }
-    let lighting_color = own_svg.lighting_color.resolve_to_absolute(&color);
-    if !is_legacy_srgb(lighting_color, 1.0, 1.0, 1.0) {
-        out.push_str("lighting-color:");
-        write_css_color(out, lighting_color);
-        out.push(';');
-    }
-    if svg.clip_rule != FillRule::Nonzero {
-        out.push_str("clip-rule:evenodd;");
-    }
-    if svg.text_anchor != TextAnchor::Start {
-        out.push_str("text-anchor:");
-        out.push_str(text_anchor_str(svg.text_anchor));
-        out.push(';');
-    }
-    if svg.paint_order.0 != 0 {
-        out.push_str("paint-order:");
-        _ = svg.paint_order.to_css(&mut CssWriter::new(out));
-        out.push(';');
-    }
-    for (name, marker) in [
-        ("marker-start", &svg.marker_start),
-        ("marker-mid", &svg.marker_mid),
-        ("marker-end", &svg.marker_end),
-    ] {
-        if let UrlOrNone::Url(url) = marker {
-            if let Some(id) = url_fragment(url) {
-                out.push_str(name);
-                out.push_str(":url(#");
-                out.push_str(&id);
-                out.push_str(");");
-            } else {
-                out.push_str(name);
-                out.push(':');
-                _ = url.to_css(&mut CssWriter::new(out));
-                out.push(';');
-            }
+    // Sanderling: gate element-specific color/opacity checks on the exact SVG elements that use
+    // them (`<stop>`, `<feFlood>`/`<feDropShadow>`, `<feDiffuseLighting>`/`<feSpecularLighting>`).
+    if tag_name == "stop" {
+        let stop_color = own_svg.stop_color.resolve_to_absolute(&color);
+        if !is_legacy_srgb(stop_color, 0.0, 0.0, 0.0) {
+            out.push_str("stop-color:");
+            write_css_color(out, stop_color);
+            out.push(';');
+        }
+        if own_svg.stop_opacity != 1.0 {
+            out.push_str("stop-opacity:");
+            push_f32(out, own_svg.stop_opacity);
+            out.push(';');
+        }
+    } else if matches!(tag_name, "feFlood" | "feDropShadow") {
+        let flood_color = own_svg.flood_color.resolve_to_absolute(&color);
+        if !is_legacy_srgb(flood_color, 0.0, 0.0, 0.0) {
+            out.push_str("flood-color:");
+            write_css_color(out, flood_color);
+            out.push(';');
+        }
+        if own_svg.flood_opacity != 1.0 {
+            out.push_str("flood-opacity:");
+            push_f32(out, own_svg.flood_opacity);
+            out.push(';');
+        }
+    } else if matches!(tag_name, "feDiffuseLighting" | "feSpecularLighting") {
+        let lighting_color = own_svg.lighting_color.resolve_to_absolute(&color);
+        if !is_legacy_srgb(lighting_color, 1.0, 1.0, 1.0) {
+            out.push_str("lighting-color:");
+            write_css_color(out, lighting_color);
+            out.push(';');
         }
     }
     if own_svg.vector_effect != VectorEffect::NONE {
@@ -993,38 +1445,76 @@ fn write_style(
 
     if style.get_box().display.is_none() {
         out.push_str("display:none;");
-    } else if written.contains(WrittenAttrs::DISPLAY) {
-        out.push_str("display:inline;");
     }
 }
 
-fn write_font(out: &mut String, style: &ComputedValues) {
+/// Sanderling: emit `font-*` and `letter-spacing` diffed against the nearest ancestor that
+/// already emitted font properties (pointer-equal `Font` Arc skips all 4 font properties in
+/// one instruction), and omit `usvg` defaults (`normal`/`400`/`0`) when no ancestor emitted them.
+fn write_font_diff(out: &mut String, style: &ComputedValues, emitted_font: Option<&ComputedValues>) {
     let font = style.get_font();
-    out.push_str("font-family:");
-    _ = font.font_family.to_css(&mut CssWriter::new(out));
-    out.push_str(";font-size:");
-    let font_size =
-        CSSPixelLength::new(style.effective_zoom.unzoom(font.font_size.computed_size().px()));
-    _ = font_size.to_css(&mut CssWriter::new(out));
-    out.push_str(";font-style:");
-    _ = font.font_style.to_css(&mut CssWriter::new(out));
-    out.push_str(";font-weight:");
-    _ = font.font_weight.to_css(&mut CssWriter::new(out));
-    out.push(';');
+    let zoom = style.effective_zoom;
+    let prev_font = emitted_font.map(|prev| prev.get_font());
+    let zoom_same = emitted_font.is_some_and(|prev| prev.effective_zoom == zoom);
+    let font_ptr_eq = prev_font.is_some_and(|prev| std::ptr::eq(prev, font)) && zoom_same;
 
-    if let Some(len) = style.get_inherited_text().letter_spacing.0.to_length() {
-        let px = style.effective_zoom.unzoom(len.px());
-        if px != 0. {
-            out.push_str("letter-spacing:");
-            _ = CSSPixelLength::new(px).to_css(&mut CssWriter::new(out));
+    if !font_ptr_eq {
+        if prev_font.is_none_or(|prev| prev.font_family != font.font_family) {
+            out.push_str("font-family:");
+            _ = font.font_family.to_css(&mut CssWriter::new(out));
             out.push(';');
         }
+        let font_size_px = zoom.unzoom(font.font_size.computed_size().px());
+        let prev_size_same = emitted_font.is_some_and(|prev| {
+            prev.effective_zoom.unzoom(prev.get_font().font_size.computed_size().px()) ==
+                font_size_px
+        });
+        if !prev_size_same {
+            out.push_str("font-size:");
+            push_f32(out, font_size_px);
+            out.push_str("px;");
+        }
+        if prev_font.map_or(font.font_style != FontStyle::NORMAL, |prev| {
+            prev.font_style != font.font_style
+        }) {
+            out.push_str("font-style:");
+            _ = font.font_style.to_css(&mut CssWriter::new(out));
+            out.push(';');
+        }
+        if prev_font.map_or(font.font_weight != FontWeight::NORMAL, |prev| {
+            prev.font_weight != font.font_weight
+        }) {
+            out.push_str("font-weight:");
+            _ = font.font_weight.to_css(&mut CssWriter::new(out));
+            out.push(';');
+        }
+    }
+
+    let letter_spacing_px = style
+        .get_inherited_text()
+        .letter_spacing
+        .0
+        .to_length()
+        .map_or(0.0, |len| zoom.unzoom(len.px()));
+    let prev_letter_spacing_px = emitted_font
+        .and_then(|prev| {
+            prev.get_inherited_text()
+                .letter_spacing
+                .0
+                .to_length()
+                .map(|len| prev.effective_zoom.unzoom(len.px()))
+        })
+        .unwrap_or(0.0);
+    if letter_spacing_px != prev_letter_spacing_px {
+        out.push_str("letter-spacing:");
+        push_f32(out, letter_spacing_px);
+        out.push_str("px;");
     }
 }
 
 fn write_text_style(out: &mut String, style: Option<&ComputedValues>) {
     if let Some(style) = style {
-        write_font(out, style);
+        write_font_diff(out, style, None);
         out.push_str("text-anchor:");
         out.push_str(text_anchor_str(style.get_inherited_svg().text_anchor));
         out.push(';');
@@ -1049,241 +1539,13 @@ fn lp_px(lp: &LengthPercentage, style: &ComputedValues) -> Option<f32> {
         .map(|len| style.effective_zoom.unzoom(len.px()))
 }
 
-fn write_geometry_attr(
+fn write_css_paint(
     out: &mut String,
-    element: &Element,
+    wanted: &mut Vec<String>,
     name: &str,
-    local: &LocalName,
-    flag: WrittenAttrs,
-    pixels: Option<f32>,
-    written: &mut WrittenAttrs,
+    paint: &SVGPaint,
+    current_color: AbsoluteColor,
 ) {
-    let Some(pixels) = pixels else {
-        return;
-    };
-    let is_same = match element.get_attribute_string_ref(local) {
-        Some(attribute) => (&**attribute.value())
-            .trim()
-            .trim_end_matches("px")
-            .parse::<f32>()
-            .is_ok_and(|number| (number - pixels).abs() < 0.02),
-        None => pixels == 0.,
-    };
-    if !is_same {
-        _ = write!(out, " {name}=\"{pixels}\"");
-        written.insert(flag);
-    }
-}
-
-/// The place and size that stylesheets give a shape, if its attributes say something else.
-fn write_geometry(
-    out: &mut String,
-    element: &Element,
-    style: &ComputedValues,
-    written: &mut WrittenAttrs,
-) {
-    let svg = style.get_svg();
-    match &**element.local_name() {
-        "circle" => {
-            write_geometry_attr(
-                out,
-                element,
-                "cx",
-                &local_name!("cx"),
-                WrittenAttrs::CX,
-                lp_px(&svg.cx, style),
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "cy",
-                &local_name!("cy"),
-                WrittenAttrs::CY,
-                lp_px(&svg.cy, style),
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "r",
-                &local_name!("r"),
-                WrittenAttrs::R,
-                lp_px(&svg.r.0, style),
-                written,
-            );
-        },
-        "ellipse" => {
-            let rx = match &svg.rx {
-                GenericLengthPercentageOrAuto::LengthPercentage(l) => lp_px(&l.0, style),
-                GenericLengthPercentageOrAuto::Auto => None,
-            };
-            let ry = match &svg.ry {
-                GenericLengthPercentageOrAuto::LengthPercentage(l) => lp_px(&l.0, style),
-                GenericLengthPercentageOrAuto::Auto => None,
-            };
-            write_geometry_attr(
-                out,
-                element,
-                "cx",
-                &local_name!("cx"),
-                WrittenAttrs::CX,
-                lp_px(&svg.cx, style),
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "cy",
-                &local_name!("cy"),
-                WrittenAttrs::CY,
-                lp_px(&svg.cy, style),
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "rx",
-                &local_name!("rx"),
-                WrittenAttrs::RX,
-                rx,
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "ry",
-                &local_name!("ry"),
-                WrittenAttrs::RY,
-                ry,
-                written,
-            );
-        },
-        "rect" => {
-            let pos = style.get_position();
-            let rx = match &svg.rx {
-                GenericLengthPercentageOrAuto::LengthPercentage(l) => lp_px(&l.0, style),
-                GenericLengthPercentageOrAuto::Auto => None,
-            };
-            let ry = match &svg.ry {
-                GenericLengthPercentageOrAuto::LengthPercentage(l) => lp_px(&l.0, style),
-                GenericLengthPercentageOrAuto::Auto => None,
-            };
-            let width = match &pos.width {
-                GenericSize::LengthPercentage(l) => lp_px(&l.0, style),
-                _ => None,
-            };
-            let height = match &pos.height {
-                GenericSize::LengthPercentage(l) => lp_px(&l.0, style),
-                _ => None,
-            };
-            write_geometry_attr(
-                out,
-                element,
-                "rx",
-                &local_name!("rx"),
-                WrittenAttrs::RX,
-                rx,
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "ry",
-                &local_name!("ry"),
-                WrittenAttrs::RY,
-                ry,
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "x",
-                &local_name!("x"),
-                WrittenAttrs::X,
-                lp_px(&svg.x, style),
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "y",
-                &local_name!("y"),
-                WrittenAttrs::Y,
-                lp_px(&svg.y, style),
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "width",
-                &local_name!("width"),
-                WrittenAttrs::WIDTH,
-                width,
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "height",
-                &local_name!("height"),
-                WrittenAttrs::HEIGHT,
-                height,
-                written,
-            );
-        },
-        "image" => {
-            let pos = style.get_position();
-            let width = match &pos.width {
-                GenericSize::LengthPercentage(l) => lp_px(&l.0, style),
-                _ => None,
-            };
-            let height = match &pos.height {
-                GenericSize::LengthPercentage(l) => lp_px(&l.0, style),
-                _ => None,
-            };
-            write_geometry_attr(
-                out,
-                element,
-                "x",
-                &local_name!("x"),
-                WrittenAttrs::X,
-                lp_px(&svg.x, style),
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "y",
-                &local_name!("y"),
-                WrittenAttrs::Y,
-                lp_px(&svg.y, style),
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "width",
-                &local_name!("width"),
-                WrittenAttrs::WIDTH,
-                width,
-                written,
-            );
-            write_geometry_attr(
-                out,
-                element,
-                "height",
-                &local_name!("height"),
-                WrittenAttrs::HEIGHT,
-                height,
-                written,
-            );
-        },
-        _ => {},
-    }
-}
-
-fn write_css_paint(out: &mut String, name: &str, paint: &SVGPaint, current_color: AbsoluteColor) {
     match &paint.kind {
         SVGPaintKind::None => {
             out.push_str(name);
@@ -1302,16 +1564,55 @@ fn write_css_paint(out: &mut String, name: &str, paint: &SVGPaint, current_color
                 out.push_str(":url(#");
                 out.push_str(&id);
                 out.push_str(");");
+                wanted.push(id.into_owned());
             }
         },
         SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke => {},
     }
 }
 
-/// In a notation that every SVG library knows.
+/// Sanderling: emit compact `#rgb` / `#rrggbb` / `#rrggbbaa` hex without `std::fmt`.
+/// `usvg`'s `svgtypes::Color` parses `#` hex without the heap `String` allocation and float
+/// parses it performs for `rgb(...)`/`rgba(...)`, and stores `(r, g, b, a)` as `u8`.
 #[inline]
 fn write_css_color(out: &mut String, color: AbsoluteColor) {
-    _ = color.into_srgb_legacy().to_css(&mut CssWriter::new(out));
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let srgb = color.into_srgb_legacy();
+    let r = (srgb.components.0 * 255.0).round().clamp(0.0, 255.0) as u8;
+    let g = (srgb.components.1 * 255.0).round().clamp(0.0, 255.0) as u8;
+    let b = (srgb.components.2 * 255.0).round().clamp(0.0, 255.0) as u8;
+    let a = (srgb.alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    let mut buf = [0u8; 9];
+    buf[0] = b'#';
+    let len = if a == 255 {
+        if (r >> 4) == (r & 0xf) && (g >> 4) == (g & 0xf) && (b >> 4) == (b & 0xf) {
+            buf[1] = HEX[(r & 0xf) as usize];
+            buf[2] = HEX[(g & 0xf) as usize];
+            buf[3] = HEX[(b & 0xf) as usize];
+            4
+        } else {
+            buf[1] = HEX[(r >> 4) as usize];
+            buf[2] = HEX[(r & 0xf) as usize];
+            buf[3] = HEX[(g >> 4) as usize];
+            buf[4] = HEX[(g & 0xf) as usize];
+            buf[5] = HEX[(b >> 4) as usize];
+            buf[6] = HEX[(b & 0xf) as usize];
+            7
+        }
+    } else {
+        buf[1] = HEX[(r >> 4) as usize];
+        buf[2] = HEX[(r & 0xf) as usize];
+        buf[3] = HEX[(g >> 4) as usize];
+        buf[4] = HEX[(g & 0xf) as usize];
+        buf[5] = HEX[(b >> 4) as usize];
+        buf[6] = HEX[(b & 0xf) as usize];
+        buf[7] = HEX[(a >> 4) as usize];
+        buf[8] = HEX[(a & 0xf) as usize];
+        9
+    };
+    if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+        out.push_str(s);
+    }
 }
 
 thread_local! {

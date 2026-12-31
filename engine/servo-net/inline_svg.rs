@@ -14,9 +14,11 @@
 //! before anything shows. Otherwise text would show without the icons next to it, until the page's
 //! scripts leave time for another layout.
 
+use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
 use log::{debug, warn};
@@ -49,10 +51,20 @@ const MAX_OVERFLOW: i32 = 1000;
 const SPARE: i32 = 16;
 
 /// Sanderling: bounded cross-element caches for parsed `usvg::Tree`s and rendered pixmaps.
+/// Raise single-pixmap limit to 2 MiB so chart SVGs (e.g. 800x500) can hit `PixmapCache`.
 const MAX_CACHED_TREES: usize = 256;
 const MAX_CACHED_PIXMAPS: usize = 512;
-const MAX_SINGLE_CACHED_PIXMAP: usize = 256 * 1024;
-const MAX_PIXMAP_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SINGLE_CACHED_PIXMAP: usize = 2 * 1024 * 1024;
+const MAX_PIXMAP_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Sanderling: upper capacity cap for retaining the thread-local buffer used to inject
+/// `width`/`height` into viewBox-less SVGs.
+const MAX_POOLED_INJECTED_XML_CAP: usize = 512 * 1024;
+
+thread_local! {
+    /// Sanderling: reusable scratch buffer for injecting root `width`/`height` into
+    /// `SvgFit::NoViewBox` SVGs without geometric `format!` reallocations.
+    static INJECTED_XML_BUF: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 /// Sanderling: flush queued `DeleteImage` IPCs once this many accumulate so GPU memory stays
 /// bounded when a page removes `<svg>` elements without updating any others.
 const MAX_PENDING_DELETES: usize = 256;
@@ -137,7 +149,7 @@ impl From<InlineSvgBox> for InlineSvgBoxKey {
 #[derive(Clone, Eq)]
 struct TreeCacheKey {
     xml_hash: u64,
-    xml: Arc<str>,
+    xml: Arc<String>,
     injected_size: Option<(i32, i32, u32)>,
 }
 
@@ -145,7 +157,7 @@ impl PartialEq for TreeCacheKey {
     fn eq(&self, other: &Self) -> bool {
         self.xml_hash == other.xml_hash
             && self.injected_size == other.injected_size
-            && self.xml == other.xml
+            && (Arc::ptr_eq(&self.xml, &other.xml) || *self.xml == *other.xml)
     }
 }
 
@@ -159,7 +171,7 @@ impl Hash for TreeCacheKey {
 #[derive(Clone, Eq)]
 struct PixmapCacheKey {
     xml_hash: u64,
-    xml: Arc<str>,
+    xml: Arc<String>,
     fit: SvgFitKey,
     svg_box: InlineSvgBoxKey,
 }
@@ -169,7 +181,7 @@ impl PartialEq for PixmapCacheKey {
         self.xml_hash == other.xml_hash
             && self.fit == other.fit
             && self.svg_box == other.svg_box
-            && self.xml == other.xml
+            && (Arc::ptr_eq(&self.xml, &other.xml) || *self.xml == *other.xml)
     }
 }
 
@@ -286,17 +298,28 @@ const PICTURE_SCHEME: &str = "sanderling-picture:";
 /// for them. The elements own them. They can come from other sites, so only inline drawings may use
 /// them, whose pixels no script can read. SVG files must not: a script can draw those to a canvas.
 #[derive(Clone, Default)]
-pub(crate) struct InlineSvgPictures(Arc<Mutex<FxHashMap<String, Weak<Vec<u8>>>>>);
+pub(crate) struct InlineSvgPictures {
+    map: Arc<Mutex<FxHashMap<String, Weak<Vec<u8>>>>>,
+    /// Sanderling: fast-path flag so SVGs on pages without fetched `<image>` pictures skip
+    /// scanning the entire serialized XML for `PICTURE_SCHEME`.
+    has_any: Arc<AtomicBool>,
+}
 
 impl InlineSvgPictures {
     fn add(&self, picture: &Arc<Vec<u8>>) -> String {
         // Nobody can guess it, so only the elements that fetched a picture can show it.
         let address = format!("{PICTURE_SCHEME}{}", Uuid::new_v4());
         debug!("A picture for inline drawings is {address}");
-        let mut pictures = self.0.lock();
+        let mut pictures = self.map.lock();
         pictures.retain(|_, picture| picture.strong_count() > 0);
         pictures.insert(address.clone(), Arc::downgrade(picture));
+        self.has_any.store(true, Ordering::Relaxed);
         address
+    }
+
+    #[inline]
+    fn has_any(&self) -> bool {
+        self.has_any.load(Ordering::Relaxed)
     }
 
     pub(crate) fn resolve(
@@ -304,7 +327,7 @@ impl InlineSvgPictures {
         address: &str,
         options: &usvg::Options,
     ) -> Option<usvg::ImageKind> {
-        let picture = self.0.lock().get(address)?.upgrade()?;
+        let picture = self.map.lock().get(address)?.upgrade()?;
         read_picture(picture, options)
     }
 }
@@ -321,17 +344,19 @@ struct SpareKeys {
 }
 
 struct StoredSource {
-    xml: Arc<str>,
+    // Sanderling: `Arc<String>` moves the existing XML buffer in O(1) without allocating and
+    // copying 100-250 KB on every frame as `Arc<str>::from(String)` did.
+    xml: Arc<String>,
     xml_hash: u64,
     fit: SvgFit,
     has_pictures: bool,
 }
 
-impl From<InlineSvgSource> for StoredSource {
-    fn from(source: InlineSvgSource) -> Self {
-        let has_pictures = source.xml.contains(PICTURE_SCHEME);
+impl StoredSource {
+    fn from_source(source: InlineSvgSource, may_have_pictures: bool) -> Self {
+        let has_pictures = may_have_pictures && source.xml.contains(PICTURE_SCHEME);
         let xml_hash = hash_xml(&source.xml);
-        let xml: Arc<str> = Arc::from(source.xml);
+        let xml = Arc::new(source.xml);
         Self {
             xml,
             xml_hash,
@@ -421,7 +446,7 @@ impl InlineSvgs {
 
     fn update_one(&self, source: InlineSvgSource) -> (InlineSvgUpdate, Option<ImageUpdate>) {
         let id = source.id;
-        let stored = StoredSource::from(source);
+        let stored = StoredSource::from_source(source, self.pictures.has_any());
         let svg = {
             let mut svgs = self.svgs.lock();
             let Some(svg) = svgs.get(&id) else {
@@ -440,6 +465,17 @@ impl InlineSvgs {
             svg.clone()
         };
         let mut svg = svg.lock();
+        // Sanderling: skip re-parsing and re-rendering when the element is already drawn with
+        // identical XML and fit.
+        if svg.is_current &&
+            svg.source.as_ref().is_some_and(|prev| {
+                prev.xml_hash == stored.xml_hash &&
+                    prev.fit == stored.fit &&
+                    *prev.xml == *stored.xml
+            })
+        {
+            return (InlineSvgUpdate::Redrawn, None);
+        }
         svg.source = Some(stored);
         svg.tree = None;
         svg.is_current = false;
@@ -603,11 +639,18 @@ impl InlineSvgs {
             return (None, take_delete_image(svg));
         };
         let fit = source.fit;
-        let pixmap_key = (!source.has_pictures).then(|| PixmapCacheKey {
-            xml_hash: source.xml_hash,
-            xml: source.xml.clone(),
-            fit: fit.into(),
-            svg_box: svg_box.into(),
+        let base_bytes = (size.width as usize)
+            .saturating_mul(size.height as usize)
+            .saturating_mul(4);
+        // Sanderling: skip pixmap cache lookup when the base area already exceeds the cacheable
+        // pixmap limit (e.g. 2000x1000 charts), avoiding an unnecessary lock and key clone.
+        let pixmap_key = (!source.has_pictures && base_bytes <= MAX_SINGLE_CACHED_PIXMAP).then(|| {
+            PixmapCacheKey {
+                xml_hash: source.xml_hash,
+                xml: source.xml.clone(),
+                fit: fit.into(),
+                svg_box: svg_box.into(),
+            }
         });
 
         // Sanderling: check rendered pixmap cache before parsing XML or rendering.
@@ -725,17 +768,39 @@ impl InlineSvgs {
             svg.tree = Some((injected_size, Some(tree.clone())));
             return Some(tree);
         }
-        let with_size = needs_size.then(|| {
+        let tree = if needs_size {
+            // Sanderling: inject root `width`/`height` using a pre-sized thread-local buffer to
+            // avoid `format!`'s repeated geometric reallocations on large chart SVGs.
+            let mut buf = INJECTED_XML_BUF
+                .with(|cell| cell.borrow_mut().take())
+                .unwrap_or_default();
+            buf.clear();
+            buf.reserve(source.xml.len() + 64);
             let (start, rest) = source.xml.split_at("<svg".len());
             let width = svg_box.size.width as f32 / svg_box.scale;
             let height = svg_box.size.height as f32 / svg_box.scale;
-            format!("{start} width=\"{width}\" height=\"{height}\"{rest}")
-        });
-        let xml_str = with_size.as_deref().unwrap_or(&source.xml);
-        let tree = usvg::Tree::from_str(xml_str, &self.options)
-            .inspect_err(|error| warn!("Could not read an inline SVG: {error}"))
-            .ok()
-            .map(Arc::new);
+            buf.push_str(start);
+            _ = write!(buf, " width=\"{width}\" height=\"{height}\"");
+            buf.push_str(rest);
+            let tree = usvg::Tree::from_str(&buf, &self.options)
+                .inspect_err(|error| warn!("Could not read an inline SVG: {error}"))
+                .ok()
+                .map(Arc::new);
+            if buf.capacity() <= MAX_POOLED_INJECTED_XML_CAP {
+                buf.clear();
+                let _ = INJECTED_XML_BUF.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        *slot = Some(buf);
+                    }
+                });
+            }
+            tree
+        } else {
+            usvg::Tree::from_str(&source.xml, &self.options)
+                .inspect_err(|error| warn!("Could not read an inline SVG: {error}"))
+                .ok()
+                .map(Arc::new)
+        };
         svg.tree = Some((injected_size, tree.clone()));
         if let (Some(key), Some(tree)) = (tree_key, &tree) {
             self.tree_cache.lock().insert(key, tree.clone());
@@ -784,13 +849,19 @@ impl InlineSvgs {
         let length = size.width() as usize * size.height() as usize * 4;
         let pixels = if length >= MIN_POOLED_SVG_BYTES {
             // Sanderling: check out a per-size pool so parallel `resvg::render` calls run
-            // unlocked, and zero the buffer because reused shared memory holds prior pixels.
-            let mut pool = {
+            // unlocked. Fresh pools always allocate zero-initialized shared memory, so only
+            // reused pools need `pixels.fill(0)`.
+            let (mut pool, needs_zero) = {
                 let mut pools = self.upload_pools.lock();
-                pools.get_mut(&length).and_then(Vec::pop).unwrap_or_default()
+                match pools.get_mut(&length).and_then(Vec::pop) {
+                    Some(pool) => (pool, true),
+                    None => (GenericSharedMemoryPool::default(), false),
+                }
             };
             let pixels = match pool.filled::<std::convert::Infallible>(length, |pixels| {
-                pixels.fill(0);
+                if needs_zero {
+                    pixels.fill(0);
+                }
                 let pixmap = PixmapMut::from_bytes(pixels, size.width(), size.height());
                 resvg::render(tree, transform, &mut pixmap.expect("The length is right"));
                 Ok(())
