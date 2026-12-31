@@ -4,7 +4,7 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 use app_units::{AU_PER_PX, Au};
 use clip::Clip;
@@ -14,14 +14,18 @@ use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
 use layout_api::{CaretPlace, ReflowStatistics};
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
+use rustc_hash::FxHashMap;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
+use servo_geometry::MaxRect;
 use servo_url::ServoUrl;
+use smallvec::SmallVec;
 use style::Zero;
 use style::color::{AbsoluteColor, ColorSpace};
+use style::computed_values::background_attachment::SingleComputedValue as BackgroundAttachment;
 use style::computed_values::background_blend_mode::SingleComputedValue as BackgroundBlendMode;
 use style::computed_values::border_image_outset::T as BorderImageOutset;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
@@ -33,6 +37,7 @@ use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::style_structs::Border;
 use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
+use style::values::computed::image::Image as ComputedImageLayer;
 use style::values::computed::{
     BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
@@ -55,12 +60,12 @@ use webrender_api::{
 };
 use wr::units::LayoutVector2D;
 
-use crate::context::{ImageResolver, ResolvedImage};
+use crate::context::{ImageResolver, ResolveImageError, ResolvedImage};
 use crate::display_list::background::BackgroundPainter;
 use crate::display_list::conversions::FilterToWebRender;
 pub(crate) use crate::display_list::conversions::ToWebRender;
 use crate::display_list::paint_traversal::{
-    PaintTraversal, PaintTraversalHandler, PaintTraversalScratch, TraversalState,
+    DeferredStep8Item, PaintTraversalHandler, PaintTraversalScratch, TraversalState,
 };
 use crate::fades::{self, FadingFragment, Names};
 use crate::fragment_tree::{
@@ -102,14 +107,236 @@ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
 static UNFOCUSED_SELECTION_COLOR: LazyLock<AbsoluteColor> =
     LazyLock::new(|| AbsoluteColor::srgb_legacy(200, 200, 200, 1.0));
 
+/// Sanderling: exact byte length of the trailing WebRender `DisplayItem` red zone appended
+/// by `wr::DisplayListBuilder::end()`, probed once without forking `webrender_api`.
+static DISPLAY_ITEM_RED_ZONE_LEN: LazyLock<usize> = LazyLock::new(|| {
+    let mut probe = wr::DisplayListBuilder::new(wr::PipelineId::default());
+    probe.begin();
+    probe.end().1.into_data().0.items_data.len()
+});
+
+/// Sanderling: maximum entries retained per `LayoutThread` in the subtree display-list byte cache.
+const MAX_DISPLAY_LIST_CACHE_ENTRIES: usize = 2048;
+
+/// Sanderling: maximum total cached display-list item bytes per `LayoutThread`.
+const MAX_DISPLAY_LIST_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Sanderling: maximum fragments walked per cached subtree so validation remains O(small).
+const MAX_CACHED_SUBTREE_FRAGMENTS: u32 = 256;
+
+/// Sanderling: minimum serialized WebRender byte length worth storing in the chunk cache.
+const MIN_CACHED_CHUNK_BYTES: usize = 48;
+
+/// Sanderling: minimum glyph count for a single-text-fragment `LineBox` to be cached
+/// independently (multi-child line boxes are always eligible).
+const MIN_CACHED_LINE_BOX_GLYPHS: usize = 8;
+
+/// Sanderling: precomputed scroll-invariant effective clip state for each [`ClipId`] in
+/// [`StackingContextTreeClipStore`].
+#[derive(Clone, Copy)]
+struct EffectiveClip {
+    /// True if any non-mask clip in this chain has an empty rectangle (`min >= max`), or the
+    /// intersection of same-spatial non-mask clips in this chain is empty. Nothing clipped by
+    /// an empty chain can ever be visible at any scroll offset.
+    is_empty: bool,
+    /// Spatial node in which `rect` is valid, or `None` if no non-mask clip exists.
+    spatial_id: Option<ScrollTreeNodeId>,
+    /// Intersection of consecutive non-mask clip rects sharing `spatial_id`.
+    rect: LayoutRect,
+}
+
+/// Sanderling: active non-scrollable cull bounds in the current fragment's coordinate space.
+#[derive(Clone, Copy)]
+enum CullRect {
+    Empty,
+    Rect(LayoutRect),
+    None,
+}
+
+#[inline]
+fn layout_rect_is_empty(rect: &LayoutRect) -> bool {
+    rect.min.x >= rect.max.x ||
+        rect.min.y >= rect.max.y ||
+        rect.min.x.is_nan() ||
+        rect.min.y.is_nan() ||
+        rect.max.x.is_nan() ||
+        rect.max.y.is_nan()
+}
+
+#[inline]
+fn intersect_layout_rects(a: &LayoutRect, b: &LayoutRect) -> LayoutRect {
+    LayoutRect::new(
+        LayoutPoint::new(a.min.x.max(b.min.x), a.min.y.max(b.min.y)),
+        LayoutPoint::new(a.max.x.min(b.max.x), a.max.y.min(b.max.y)),
+    )
+}
+
+#[inline]
+fn layout_rects_disjoint(a: &LayoutRect, b: &LayoutRect) -> bool {
+    a.max.x <= b.min.x || a.min.x >= b.max.x || a.max.y <= b.min.y || a.min.y >= b.max.y
+}
+
+fn compute_effective_clip(clip: &Clip, effective_clips: &[EffectiveClip]) -> EffectiveClip {
+    let parent = if clip.parent_clip_id == ClipId::INVALID {
+        None
+    } else {
+        Some(effective_clips[clip.parent_clip_id.0])
+    };
+    let parent_empty = parent.is_some_and(|p| p.is_empty);
+
+    if clip.mask.is_some() {
+        return parent.unwrap_or(EffectiveClip {
+            is_empty: false,
+            spatial_id: None,
+            rect: LayoutRect::zero(),
+        });
+    }
+
+    let clip_empty = layout_rect_is_empty(&clip.rect);
+    let (spatial_id, rect) = match parent {
+        Some(p) if p.spatial_id == Some(clip.parent_scroll_node_id) => (
+            Some(clip.parent_scroll_node_id),
+            intersect_layout_rects(&p.rect, &clip.rect),
+        ),
+        _ => (Some(clip.parent_scroll_node_id), clip.rect),
+    };
+    let is_empty = parent_empty || clip_empty || layout_rect_is_empty(&rect);
+    EffectiveClip {
+        is_empty,
+        spatial_id,
+        rect,
+    }
+}
+
+/// Sanderling: which WebRender builder currently receives `DisplayListBuilder::wr()` calls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActiveWrTarget {
+    Header,
+    Items,
+    Record,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CachedChunkKind {
+    StackingContext {
+        is_real_sc: bool,
+        in_3d_context: bool,
+    },
+    StackingContainer {
+        is_block_level: bool,
+    },
+    LineBox,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CachedChunkMeta {
+    kind: CachedChunkKind,
+    origin_x: i32,
+    origin_y: i32,
+    wr_spatial_id: SpatialId,
+    wr_clip_chain_id: ClipChainId,
+}
+
+enum CachedFragmentWeak {
+    Box(Weak<BoxFragment>),
+    Positioning(Weak<PositioningFragment>),
+}
+
+impl CachedFragmentWeak {
+    #[inline]
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Box(w) => w.strong_count() > 0,
+            Self::Positioning(w) => w.strong_count() > 0,
+        }
+    }
+
+    #[inline]
+    fn matches_box(&self, fragment: &Arc<BoxFragment>) -> bool {
+        match self {
+            Self::Box(w) => {
+                w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(fragment))
+            },
+            Self::Positioning(_) => false,
+        }
+    }
+
+    #[inline]
+    fn matches_positioning(&self, fragment: &Arc<PositioningFragment>) -> bool {
+        match self {
+            Self::Positioning(w) => {
+                w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(fragment))
+            },
+            Self::Box(_) => false,
+        }
+    }
+}
+
+/// Sanderling: run-length encoded `ComputedValues` strong guard preventing pointer ABA and
+/// catching 100% of repaint-only `repair_style` mutations (including `SharedInlineStyles` on
+/// `TextFragment` and `display: contents`).
+struct StyleGuardRun {
+    style: ServoArc<ComputedValues>,
+    count: u16,
+}
+
+struct CachedDisplayChunk {
+    fragment: CachedFragmentWeak,
+    meta: CachedChunkMeta,
+    style_guards: SmallVec<[StyleGuardRun; 4]>,
+    visited_count: u32,
+    sc_count: u32,
+    bytes: Vec<u8>,
+}
+
+enum CachedEntry {
+    Hit(CachedDisplayChunk),
+    Uncacheable {
+        fragment: CachedFragmentWeak,
+        meta: CachedChunkMeta,
+    },
+}
+
+impl CachedEntry {
+    #[inline]
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Hit(chunk) => chunk.fragment.is_alive(),
+            Self::Uncacheable { fragment, .. } => fragment.is_alive(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CacheLookup {
+    Hit,
+    Uncacheable,
+    Miss,
+}
+
+/// Sanderling: per-`LayoutThread` Blink-style subtree display-list byte-slice cache and
+/// reusable WebRender chunk builders.
+#[derive(Default)]
+struct DisplayListChunkCache {
+    entries: FxHashMap<usize, CachedEntry>,
+    cached_bytes: usize,
+    dpr_bits: u32,
+    pipeline_id: wr::PipelineId,
+    item_wr: Option<wr::DisplayListBuilder>,
+    record_wr: Option<wr::DisplayListBuilder>,
+    assembled_items: Vec<u8>,
+}
+
 /// Sanderling: reusable scratch buffers persisted across display list builds on
 /// [`crate::layout_impl::LayoutThread`] to avoid per-frame `Vec` allocations.
 #[derive(Default)]
 pub(crate) struct DisplayListScratch {
     pub(crate) clip_map: Vec<ClipChainId>,
+    effective_clips: Vec<EffectiveClip>,
     pub(crate) glyph_buffer: Vec<GlyphInstance>,
     pub(crate) painted_frames: Vec<(ScrollTreeNodeId, LayoutRect)>,
     pub(crate) traversal: PaintTraversalScratch,
+    chunk_cache: DisplayListChunkCache,
 }
 
 pub(crate) struct DisplayListBuilder<'a> {
@@ -123,7 +350,58 @@ pub(crate) struct DisplayListBuilder<'a> {
     current_reference_frame_scroll_node_id: ScrollTreeNodeId,
 
     /// The [`wr::DisplayListBuilder`] for this Servo [`DisplayListBuilder`].
+    /// Sanderling: when chunked assembly is active, this header builder owns all spatial
+    /// nodes and clip definitions (maintaining monotonic ClipId/ClipChainId counters).
     pub webrender_display_list_builder: &'a mut wr::DisplayListBuilder,
+
+    /// Sanderling: reusable WebRender builder for uncached drawing primitives between chunks.
+    item_wr: &'a mut wr::DisplayListBuilder,
+
+    /// Sanderling: reusable WebRender builder for recording one candidate cacheable chunk.
+    record_wr: &'a mut wr::DisplayListBuilder,
+
+    /// Sanderling: paint-ordered stream of serialized drawing item bytes (no red zone).
+    assembled_items: &'a mut Vec<u8>,
+
+    /// Sanderling: persistent subtree byte-slice cache entries for this `LayoutThread`.
+    chunk_entries: &'a mut FxHashMap<usize, CachedEntry>,
+
+    /// Sanderling: total serialized bytes currently stored in `chunk_entries`.
+    cached_bytes: &'a mut usize,
+
+    /// Sanderling: which WebRender builder currently receives `self.wr()` calls.
+    active_wr: ActiveWrTarget,
+
+    /// Sanderling: whether any item was pushed into `item_wr` since the last flush.
+    item_wr_dirty: bool,
+
+    /// Sanderling: whether chunk caching / assembly is enabled for this display list build.
+    chunk_cache_enabled: bool,
+
+    /// Sanderling: whether `item_wr` was started for chunk assembly on this build.
+    used_chunk_assembly: bool,
+
+    /// Sanderling: monotonically incremented whenever a transient clip is created on the
+    /// header builder; any chunk that allocates transient clips is excluded from caching.
+    transient_clips_count: u64,
+
+    /// Sanderling: monotonically incremented on any side effect outside `wr` (images, fading,
+    /// masks, iframes, selection, carets, or culled items); blocks caching the enclosing chunk.
+    cache_blocker_count: u64,
+
+    /// Sanderling: precomputed scroll-invariant effective clip bounds parallel to `clip_map`.
+    effective_clips: &'a mut Vec<EffectiveClip>,
+
+    /// Sanderling: whether non-scrollable clip/viewport culling is active on this build.
+    culling_enabled: bool,
+
+    /// Sanderling: inflated viewport bounds for non-scrollable `root_reference_frame_id`
+    /// (`position: fixed`) culling (`None` during paper printing).
+    viewport_cull_rect: Option<LayoutRect>,
+
+    /// Sanderling: viewport bounds on non-scrollable `overflow: clip` axes for
+    /// `root_scroll_node_id` (`None` when both axes can scroll or during paper printing).
+    root_scroll_cull_rect: Option<LayoutRect>,
 
     /// The [`PaintDisplayListInfo`] used to collect display list items and metadata.
     pub paint_info: &'a mut PaintDisplayListInfo,
@@ -273,7 +551,8 @@ impl DisplayListBuilder<'_> {
         // the display list for printing the serialized version when `finalize()` is called.
         // We need to call this before adding any display items so that they are printed
         // during `finalize()`.
-        if debug.is_enabled(DiagnosticsLoggingOption::DisplayList) {
+        let dump_display_list = debug.is_enabled(DiagnosticsLoggingOption::DisplayList);
+        if dump_display_list {
             webrender_display_list_builder.dump_serialized_display_list();
         }
 
@@ -299,18 +578,104 @@ impl DisplayListBuilder<'_> {
         );
         let collect_lcp = paint_timing_eligible && !halt_lcp && lcp_enabled;
 
+        let clip_count = stacking_context_tree.clip_store.0.len();
         scratch.clip_map.clear();
-        scratch
-            .clip_map
-            .reserve(stacking_context_tree.clip_store.0.len());
+        scratch.clip_map.reserve(clip_count);
+        scratch.effective_clips.clear();
+        scratch.effective_clips.reserve(clip_count);
         scratch.glyph_buffer.clear();
         scratch.painted_frames.clear();
+
+        let dpr_bits = device_pixel_ratio.get().to_bits();
+        let chunk_cache = &mut scratch.chunk_cache;
+        if chunk_cache.dpr_bits != dpr_bits || chunk_cache.pipeline_id != pipeline_id {
+            chunk_cache.entries.clear();
+            chunk_cache.cached_bytes = 0;
+            chunk_cache.dpr_bits = dpr_bits;
+            chunk_cache.pipeline_id = pipeline_id;
+            chunk_cache.item_wr = None;
+            chunk_cache.record_wr = None;
+        }
+        let item_wr = chunk_cache
+            .item_wr
+            .get_or_insert_with(|| wr::DisplayListBuilder::new(pipeline_id));
+        let record_wr = chunk_cache
+            .record_wr
+            .get_or_insert_with(|| wr::DisplayListBuilder::new(pipeline_id));
+        chunk_cache.assembled_items.clear();
+        let assembled_items = &mut chunk_cache.assembled_items;
+        let chunk_entries = &mut chunk_cache.entries;
+        let cached_bytes = &mut chunk_cache.cached_bytes;
+
+        let chunk_cache_enabled =
+            !dump_display_list && paint_timing_tracking.is_empty() && highlighted_dom_node.is_none();
+        let culling_enabled =
+            paint_timing_tracking.is_empty() && highlighted_dom_node.is_none() && caret_place.is_none();
+
+        let viewport_size = paint_info.viewport_details.size;
+        let viewport_rect = LayoutRect::from_size(viewport_size.cast_unit());
+        let is_paper = paint_info.viewport_details.is_paper;
+        let viewport_cull_rect = if is_paper {
+            None
+        } else {
+            Some(viewport_rect.inflate(2.0, 2.0))
+        };
+        let root_scroll_cull_rect = if is_paper {
+            None
+        } else {
+            let clip_x = fragment_tree.viewport_scroll_sensitivity.x.is_empty();
+            let clip_y = fragment_tree.viewport_scroll_sensitivity.y.is_empty();
+            if clip_x || clip_y {
+                let max = LayoutRect::max_rect();
+                let min_x = if clip_x {
+                    viewport_rect.min.x - 2.0
+                } else {
+                    max.min.x
+                };
+                let max_x = if clip_x {
+                    viewport_rect.max.x + 2.0
+                } else {
+                    max.max.x
+                };
+                let min_y = if clip_y {
+                    viewport_rect.min.y - 2.0
+                } else {
+                    max.min.y
+                };
+                let max_y = if clip_y {
+                    viewport_rect.max.y + 2.0
+                } else {
+                    max.max.y
+                };
+                Some(LayoutRect::new(
+                    LayoutPoint::new(min_x, min_y),
+                    LayoutPoint::new(max_x, max_y),
+                ))
+            } else {
+                None
+            }
+        };
 
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
         let mut builder = DisplayListBuilder {
             fragment_tree,
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
-            webrender_display_list_builder,
+            webrender_display_list_builder: &mut *webrender_display_list_builder,
+            item_wr: &mut *item_wr,
+            record_wr: &mut *record_wr,
+            assembled_items: &mut *assembled_items,
+            chunk_entries: &mut *chunk_entries,
+            cached_bytes: &mut *cached_bytes,
+            active_wr: ActiveWrTarget::Header,
+            item_wr_dirty: false,
+            chunk_cache_enabled,
+            used_chunk_assembly: false,
+            transient_clips_count: 0,
+            cache_blocker_count: 0,
+            effective_clips: &mut scratch.effective_clips,
+            culling_enabled,
+            viewport_cull_rect,
+            root_scroll_cull_rect,
             paint_info,
             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
             paint_body_background: true,
@@ -344,11 +709,17 @@ impl DisplayListBuilder<'_> {
             builder.add_clip_to_display_list(clip);
         }
 
+        // Sanderling: once all spatial nodes and clip-store clips are emitted into the header
+        // builder, switch drawing primitives to `item_wr` when chunk caching is enabled so clean
+        // subtrees can replay raw WebRender item byte slices in exact paint order.
+        if builder.chunk_cache_enabled {
+            builder.item_wr.begin();
+            builder.active_wr = ActiveWrTarget::Items;
+            builder.used_chunk_assembly = true;
+        }
+
         // Add a single hit test that covers the entire viewport, so that WebRender knows
         // which pipeline it hits when doing hit testing.
-        let pipeline_id = builder.paint_info.pipeline_id;
-        let viewport_size = builder.paint_info.viewport_details.size;
-        let viewport_rect = LayoutRect::from_size(viewport_size.cast_unit());
         builder.wr().push_hit_test(
             viewport_rect,
             ClipChainId::INVALID,
@@ -357,14 +728,58 @@ impl DisplayListBuilder<'_> {
             (0, 0), /* tag */
         );
 
-        PaintTraversal::traverse_with_scratch(
+        DisplayListTraversal::traverse_with_scratch(
             &stacking_context_tree.root_stacking_context,
             &mut builder,
             &mut scratch.traversal,
         );
         builder.paint_dom_inspector_highlight();
 
-        webrender_display_list_builder.end().1
+        let used_chunk_assembly = builder.used_chunk_assembly;
+        let item_wr_dirty = builder.item_wr_dirty;
+        if used_chunk_assembly {
+            // Sanderling: sweep dead Weak entries once per frame so dropped fragments and
+            // their guarded ComputedValues are released promptly.
+            let entries = &mut *builder.chunk_entries;
+            let cached_bytes = &mut *builder.cached_bytes;
+            entries.retain(|_, entry| {
+                let alive = entry.is_alive();
+                if !alive && let CachedEntry::Hit(chunk) = entry {
+                    *cached_bytes = cached_bytes.saturating_sub(chunk.bytes.len());
+                }
+                alive
+            });
+        }
+        drop(builder);
+
+        if !used_chunk_assembly {
+            return webrender_display_list_builder.end().1;
+        }
+
+        let red_zone = *DISPLAY_ITEM_RED_ZONE_LEN;
+        let (_, tail_built) = item_wr.end();
+        let tail_payload = tail_built.into_data().0;
+        let tail_len = if item_wr_dirty {
+            tail_payload.items_data.len().saturating_sub(red_zone)
+        } else {
+            0
+        };
+
+        let (_, header_built) = webrender_display_list_builder.end();
+        let (mut payload, descriptor) = header_built.into_data();
+        let header_len = payload.items_data.len().saturating_sub(red_zone);
+
+        let total_len = header_len + assembled_items.len() + tail_len + red_zone;
+        let mut final_items = Vec::with_capacity(total_len);
+        final_items.extend_from_slice(&payload.items_data[..header_len]);
+        final_items.extend_from_slice(assembled_items);
+        if tail_len > 0 {
+            final_items.extend_from_slice(&tail_payload.items_data[..tail_len]);
+        }
+        final_items.resize(total_len, 0);
+        payload.items_data = final_items;
+
+        BuiltDisplayList::from_data(payload, descriptor)
     }
 
     #[inline]
@@ -372,8 +787,256 @@ impl DisplayListBuilder<'_> {
         !self.paint_timing_tracking.is_empty()
     }
 
+    #[inline]
     fn wr(&mut self) -> &mut wr::DisplayListBuilder {
-        self.webrender_display_list_builder
+        match self.active_wr {
+            ActiveWrTarget::Header => self.webrender_display_list_builder,
+            ActiveWrTarget::Items => {
+                self.item_wr_dirty = true;
+                self.item_wr
+            },
+            ActiveWrTarget::Record => self.record_wr,
+        }
+    }
+
+    #[inline]
+    fn can_use_chunk_cache(&self) -> bool {
+        self.chunk_cache_enabled &&
+            self.active_wr == ActiveWrTarget::Items &&
+            self.painted_frames.is_empty()
+    }
+
+    #[inline]
+    fn active_cull_rect(&self, state: &TraversalState) -> CullRect {
+        if !self.culling_enabled || !self.painted_frames.is_empty() {
+            return CullRect::None;
+        }
+
+        let mut rect: Option<LayoutRect> = None;
+        if state.clip_id != ClipId::INVALID {
+            let ec = self.effective_clips[state.clip_id.0];
+            if ec.is_empty {
+                return CullRect::Empty;
+            }
+            if ec.spatial_id == Some(state.spatial_id) {
+                rect = Some(ec.rect);
+            }
+        }
+
+        let space_rect = if state.spatial_id == self.paint_info.root_reference_frame_id {
+            self.viewport_cull_rect
+        } else if state.spatial_id == self.paint_info.root_scroll_node_id {
+            self.root_scroll_cull_rect
+        } else {
+            None
+        };
+
+        match (rect, space_rect) {
+            (Some(a), Some(b)) => {
+                let inter = intersect_layout_rects(&a, &b);
+                if layout_rect_is_empty(&inter) {
+                    CullRect::Empty
+                } else {
+                    CullRect::Rect(inter)
+                }
+            },
+            (Some(r), None) | (None, Some(r)) => CullRect::Rect(r),
+            (None, None) => CullRect::None,
+        }
+    }
+
+    #[inline]
+    fn should_cull_rect(&mut self, state: &TraversalState, bounds: &LayoutRect) -> bool {
+        let culled = match self.active_cull_rect(state) {
+            CullRect::Empty => true,
+            CullRect::Rect(cull) => layout_rects_disjoint(bounds, &cull),
+            CullRect::None => false,
+        };
+        if culled {
+            // Sanderling: never cache a partially-culled chunk, because an ancestor clip
+            // rect can expand on a later frame while retaining the same ClipChainId.
+            self.cache_blocker_count += 1;
+        }
+        culled
+    }
+
+    fn flush_items_to_assembled(&mut self) {
+        if !self.item_wr_dirty {
+            return;
+        }
+        debug_assert_eq!(self.active_wr, ActiveWrTarget::Items);
+        let (_, built) = self.item_wr.end();
+        let payload = built.into_data().0;
+        let red_zone = *DISPLAY_ITEM_RED_ZONE_LEN;
+        let content_len = payload.items_data.len().saturating_sub(red_zone);
+        if content_len > 0 {
+            self.assembled_items
+                .extend_from_slice(&payload.items_data[..content_len]);
+        }
+        self.item_wr.begin();
+        self.item_wr_dirty = false;
+    }
+
+    fn begin_chunk_record(&mut self) {
+        debug_assert_eq!(self.active_wr, ActiveWrTarget::Items);
+        self.flush_items_to_assembled();
+        self.record_wr.begin();
+        self.active_wr = ActiveWrTarget::Record;
+    }
+
+    fn end_chunk_record(&mut self) -> Vec<u8> {
+        debug_assert_eq!(self.active_wr, ActiveWrTarget::Record);
+        self.active_wr = ActiveWrTarget::Items;
+        let (_, built) = self.record_wr.end();
+        let mut items_data = built.into_data().0.items_data;
+        let red_zone = *DISPLAY_ITEM_RED_ZONE_LEN;
+        let content_len = items_data.len().saturating_sub(red_zone);
+        items_data.truncate(content_len);
+        items_data
+    }
+
+    fn try_replay_box_chunk(
+        &mut self,
+        fragment: &Arc<BoxFragment>,
+        is_root: bool,
+        meta: CachedChunkMeta,
+    ) -> CacheLookup {
+        let ptr = Arc::as_ptr(fragment) as usize;
+        let caret_node = self.caret_place.map(|place| place.node());
+        let Some(entry) = self.chunk_entries.get(&ptr) else {
+            return CacheLookup::Miss;
+        };
+        match entry {
+            CachedEntry::Uncacheable {
+                fragment: weak,
+                meta: cached_meta,
+            } => {
+                if weak.matches_box(fragment) && *cached_meta == meta {
+                    return CacheLookup::Uncacheable;
+                }
+                self.chunk_entries.remove(&ptr);
+                CacheLookup::Miss
+            },
+            CachedEntry::Hit(chunk) => {
+                if chunk.fragment.matches_box(fragment) &&
+                    chunk.meta == meta &&
+                    validate_box_subtree_guards(fragment, is_root, caret_node, chunk)
+                {
+                    if self.item_wr_dirty {
+                        let (_, built) = self.item_wr.end();
+                        let payload = built.into_data().0;
+                        let red_zone = *DISPLAY_ITEM_RED_ZONE_LEN;
+                        let content_len = payload.items_data.len().saturating_sub(red_zone);
+                        if content_len > 0 {
+                            self.assembled_items
+                                .extend_from_slice(&payload.items_data[..content_len]);
+                        }
+                        self.item_wr.begin();
+                        self.item_wr_dirty = false;
+                    }
+                    self.assembled_items.extend_from_slice(&chunk.bytes);
+                    return CacheLookup::Hit;
+                }
+                if let Some(CachedEntry::Hit(old)) = self.chunk_entries.remove(&ptr) {
+                    *self.cached_bytes = self.cached_bytes.saturating_sub(old.bytes.len());
+                }
+                CacheLookup::Miss
+            },
+        }
+    }
+
+    fn try_replay_line_box_chunk(
+        &mut self,
+        fragment: &Arc<PositioningFragment>,
+        meta: CachedChunkMeta,
+    ) -> CacheLookup {
+        let ptr = Arc::as_ptr(fragment) as usize;
+        let caret_node = self.caret_place.map(|place| place.node());
+        let Some(entry) = self.chunk_entries.get(&ptr) else {
+            return CacheLookup::Miss;
+        };
+        match entry {
+            CachedEntry::Uncacheable {
+                fragment: weak,
+                meta: cached_meta,
+            } => {
+                if weak.matches_positioning(fragment) && *cached_meta == meta {
+                    return CacheLookup::Uncacheable;
+                }
+                self.chunk_entries.remove(&ptr);
+                CacheLookup::Miss
+            },
+            CachedEntry::Hit(chunk) => {
+                if chunk.fragment.matches_positioning(fragment) &&
+                    chunk.meta == meta &&
+                    validate_line_box_guards(fragment, caret_node, chunk)
+                {
+                    if self.item_wr_dirty {
+                        let (_, built) = self.item_wr.end();
+                        let payload = built.into_data().0;
+                        let red_zone = *DISPLAY_ITEM_RED_ZONE_LEN;
+                        let content_len = payload.items_data.len().saturating_sub(red_zone);
+                        if content_len > 0 {
+                            self.assembled_items
+                                .extend_from_slice(&payload.items_data[..content_len]);
+                        }
+                        self.item_wr.begin();
+                        self.item_wr_dirty = false;
+                    }
+                    self.assembled_items.extend_from_slice(&chunk.bytes);
+                    return CacheLookup::Hit;
+                }
+                if let Some(CachedEntry::Hit(old)) = self.chunk_entries.remove(&ptr) {
+                    *self.cached_bytes = self.cached_bytes.saturating_sub(old.bytes.len());
+                }
+                CacheLookup::Miss
+            },
+        }
+    }
+
+    fn insert_cache_entry(&mut self, ptr: usize, entry: CachedEntry) {
+        let new_bytes = match &entry {
+            CachedEntry::Hit(chunk) => chunk.bytes.len(),
+            CachedEntry::Uncacheable { .. } => 0,
+        };
+        if let Some(CachedEntry::Hit(old)) = self.chunk_entries.remove(&ptr) {
+            *self.cached_bytes = self.cached_bytes.saturating_sub(old.bytes.len());
+        }
+        if self.chunk_entries.len() >= MAX_DISPLAY_LIST_CACHE_ENTRIES ||
+            *self.cached_bytes + new_bytes > MAX_DISPLAY_LIST_CACHE_BYTES
+        {
+            let cached_bytes = &mut *self.cached_bytes;
+            self.chunk_entries.retain(|_, existing| {
+                let alive = existing.is_alive();
+                if !alive && let CachedEntry::Hit(chunk) = existing {
+                    *cached_bytes = cached_bytes.saturating_sub(chunk.bytes.len());
+                }
+                alive
+            });
+            if self.chunk_entries.len() >= MAX_DISPLAY_LIST_CACHE_ENTRIES ||
+                *self.cached_bytes + new_bytes > MAX_DISPLAY_LIST_CACHE_BYTES
+            {
+                return;
+            }
+        }
+        *self.cached_bytes += new_bytes;
+        self.chunk_entries.insert(ptr, entry);
+    }
+
+    /// Sanderling: routes `masks::text_clip` clip definitions to the header WebRender builder
+    /// and marks any enclosing recorded chunk uncacheable.
+    pub(super) fn build_text_clip(
+        &mut self,
+        fragment_builder: &BuilderForBoxFragment,
+        state: &TraversalState,
+    ) -> Option<ClipChainId> {
+        self.transient_clips_count += 1;
+        self.cache_blocker_count += 1;
+        let prev = self.active_wr;
+        self.active_wr = ActiveWrTarget::Header;
+        let clip = self.text_clip(fragment_builder, state);
+        self.active_wr = prev;
+        clip
     }
 
     /// Sanderling: names the opacity of an element that fades, see [`crate::fades`].
@@ -383,6 +1046,7 @@ impl DisplayListBuilder<'_> {
         stacking_context: &StackingContext,
         opacity: f32,
     ) -> wr::PropertyBinding<f32> {
+        self.cache_blocker_count += 1;
         let key = fragment
             .base
             .tag
@@ -450,6 +1114,7 @@ impl DisplayListBuilder<'_> {
         rect: PhysicalRect<Au>,
         style: &ComputedValues,
     ) {
+        self.cache_blocker_count += 1;
         let rect = rect.to_webrender();
         let color = rgba(match style.get_caret_color().0 {
             ColorOrAuto::Color(ref caret_color) => style.resolve_color(caret_color),
@@ -594,6 +1259,8 @@ impl DisplayListBuilder<'_> {
             self.clip_map.len(),
             "Clips should be added in order"
         );
+        let effective_clip = compute_effective_clip(clip, self.effective_clips);
+        self.effective_clips.push(effective_clip);
         let clip_chain_id = self.define_clip_chain_for_clip(clip);
         self.clip_map.push(clip_chain_id);
         clip_chain_id
@@ -611,24 +1278,33 @@ impl DisplayListBuilder<'_> {
             return None;
         }
 
+        // Sanderling: define transient clips on the header builder so ClipId/ClipChainId
+        // counters remain monotonic across chunk boundaries, and block caching of any
+        // chunk that allocates transient clip IDs.
+        self.transient_clips_count += 1;
         let spatial_id = self.spatial_id(state.spatial_id);
         let clip_id = if radii.is_zero() {
-            self.wr().define_clip_rect(spatial_id, rect)
+            self.webrender_display_list_builder
+                .define_clip_rect(spatial_id, rect)
         } else {
-            self.wr().define_clip_rounded_rect(
-                spatial_id,
-                ComplexClipRegion {
-                    rect,
-                    radii,
-                    mode: ClipMode::Clip,
-                },
-            )
+            self.webrender_display_list_builder
+                .define_clip_rounded_rect(
+                    spatial_id,
+                    ComplexClipRegion {
+                        rect,
+                        radii,
+                        mode: ClipMode::Clip,
+                    },
+                )
         };
         let parent_clip_chain_id = match self.clip_chain_id(state.clip_id) {
             ClipChainId::INVALID => None,
             parent => Some(parent),
         };
-        Some(self.wr().define_clip_chain(parent_clip_chain_id, [clip_id]))
+        Some(
+            self.webrender_display_list_builder
+                .define_clip_chain(parent_clip_chain_id, [clip_id]),
+        )
     }
 
     fn push_webrender_stacking_context_for_transform_if_necessary(
@@ -1120,6 +1796,12 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             return;
         }
 
+        // Sanderling: fast-skip all box painting when clipped by a zero-area clip chain.
+        if matches!(self.active_cull_rect(state), CullRect::Empty) {
+            self.cache_blocker_count += 1;
+            return;
+        }
+
         // Sanderling: fast-skip `BuilderForBoxFragment` and style borrows completely for
         // plain non-painting boxes when no iframes need hit-test cover.
         if sf.contains(BoxStyleFlags::HAS_SELF_PAINT) || !self.painted_frames.is_empty() {
@@ -1132,6 +1814,7 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     }
 
     fn visit_iframe(&mut self, state: &TraversalState, fragment: &Arc<IFrameFragment>) {
+        self.cache_blocker_count += 1;
         fragment.base.visit_fragment(self);
 
         let style = fragment.style.borrow();
@@ -1213,6 +1896,12 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .unwrap_or(fragment.clip)
             .translate(containing_block.origin.to_vector())
             .to_webrender();
+        let is_selected = fragment.selected.load(Ordering::Relaxed);
+        if is_selected {
+            self.cache_blocker_count += 1;
+        } else if self.should_cull_rect(state, &clip) {
+            return;
+        }
         self.cover_frames(state, clip, &style);
         let common = self.common_properties(state, clip, &style);
 
@@ -1308,6 +1997,11 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         fragment: &Arc<TextFragment>,
     ) {
         fragment.base.visit_fragment(self);
+
+        if matches!(self.active_cull_rect(state), CullRect::Empty) {
+            self.cache_blocker_count += 1;
+            return;
+        }
 
         let style = fragment.style();
         if style.get_inherited_box().visibility != Visibility::Visible {
@@ -1426,6 +2120,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         {
             return;
         }
+        if matches!(self.active_cull_rect(state), CullRect::Empty) {
+            self.cache_blocker_count += 1;
+            return;
+        }
         let fragment = fragment.with_style();
         BuilderForBoxFragment::new(&fragment, state.origin).build_outline(self, state)
     }
@@ -1439,6 +2137,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .ensure_style_flags()
             .contains(BoxStyleFlags::IS_VISIBLE)
         {
+            return;
+        }
+        if matches!(self.active_cull_rect(state), CullRect::Empty) {
+            self.cache_blocker_count += 1;
             return;
         }
         let fragment = fragment.with_style();
@@ -1497,6 +2199,34 @@ impl Fragment {
         // NB: The order of painting text components (CSS Text Decoration Module Level 3) is:
         // shadows, underline, overline, text, text-emphasis, and then line-through.
         let rect = fragment.base.rect().translate(state.origin.to_vector());
+        let shadows = &parent_style.get_inherited_text().text_shadow;
+        let has_selection = fragment.run_data.has_selection.load(Ordering::Acquire);
+
+        // Sanderling: fast-cull text fragments strictly outside active non-scrollable clips
+        // before running `collect_glyphs` when there are no shadows, decorations, or selection.
+        if shadows.0.is_empty() &&
+            state.text_decorations.is_none() &&
+            !fragment.is_empty_for_text_cursor &&
+            !has_selection
+        {
+            match builder.active_cull_rect(state) {
+                CullRect::Empty => {
+                    builder.cache_blocker_count += 1;
+                    return;
+                },
+                CullRect::Rect(cull) => {
+                    let em = fragment.font_metrics.em_size;
+                    let horiz_pad = rect.size.width.max(em * 4);
+                    let conservative_bounds = rect.inflate(horiz_pad, em).to_webrender();
+                    if layout_rects_disjoint(&conservative_bounds, &cull) {
+                        builder.cache_blocker_count += 1;
+                        return;
+                    }
+                },
+                CullRect::None => {},
+            }
+        }
+
         let mut baseline_origin = rect.origin;
         baseline_origin.y += fragment.font_metrics.ascent;
 
@@ -1518,11 +2248,18 @@ impl Fragment {
         // ascent are big enough and then just expand the advance-based boundaries by
         // twice the size of the biggest advance in the advance dimention.
         let glyph_bounds = rect.inflate(largest_advance * 2, Au::zero()).to_webrender();
+        if shadows.0.is_empty() &&
+            state.text_decorations.is_none() &&
+            !fragment.is_empty_for_text_cursor &&
+            !has_selection &&
+            builder.should_cull_rect(state, &glyph_bounds)
+        {
+            return;
+        }
         let common = builder.common_properties(state, glyph_bounds, parent_style);
 
         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
         // back).
-        let shadows = &parent_style.get_inherited_text().text_shadow;
         for shadow in shadows.0.iter().rev() {
             builder.wr().push_shadow(
                 &wr::SpaceAndClipInfo {
@@ -1575,12 +2312,20 @@ impl Fragment {
                 fragment.font_metrics.em_size.to_f32_px(),
                 (square.bottom - square.top).to_f32_px(),
             );
+            let wr = match builder.active_wr {
+                ActiveWrTarget::Header => &mut *builder.webrender_display_list_builder,
+                ActiveWrTarget::Items => {
+                    builder.item_wr_dirty = true;
+                    &mut *builder.item_wr
+                },
+                ActiveWrTarget::Record => &mut *builder.record_wr,
+            };
             builder.glyph_buffer.retain(|glyph| {
                 if glyph.index != square.glyph {
                     return true;
                 }
                 let corner = glyph.point + LayoutVector2D::new(0.0, square.top.to_f32_px());
-                builder.webrender_display_list_builder.push_rect(
+                wr.push_rect(
                     &common,
                     LayoutRect::from_origin_and_size(corner, size),
                     rgba(glyph_fill_color),
@@ -1590,7 +2335,15 @@ impl Fragment {
         }
 
         if !builder.glyph_buffer.is_empty() {
-            builder.webrender_display_list_builder.push_text(
+            let wr = match builder.active_wr {
+                ActiveWrTarget::Header => &mut *builder.webrender_display_list_builder,
+                ActiveWrTarget::Items => {
+                    builder.item_wr_dirty = true;
+                    &mut *builder.item_wr
+                },
+                ActiveWrTarget::Record => &mut *builder.record_wr,
+            };
+            wr.push_text(
                 &common,
                 glyph_bounds,
                 builder.glyph_buffer,
@@ -1838,6 +2591,8 @@ impl Fragment {
         let Some(selection) = run_data.selection() else {
             return;
         };
+        // Sanderling: text fragments with active selection or caret must not be byte-cached.
+        builder.cache_blocker_count += 1;
 
         // The selection character range is in pre-transformed character offsets, so use the
         // OffsetMap contained within `run_data` to convert it to post-transformed character
@@ -2144,18 +2899,24 @@ impl<'a> BuilderForBoxFragment<'a> {
             //  value associated with the bottom-most background image layer.”
             let layer_index = b.background_image.0.len() - 1;
             let bounds = painter.painting_area(self, builder, layer_index);
-            let common = painter.common_properties(self, builder, state, layer_index, bounds);
-            builder
-                .wr()
-                .push_rect(&common, bounds, rgba(background_color));
+            let is_fixed_attachment = painter.painting_area_override.is_none() &&
+                painter.positioning_area_override.is_none() &&
+                *background::get_cyclic(&b.background_attachment.0, layer_index) ==
+                    BackgroundAttachment::Fixed;
+            if is_fixed_attachment || !builder.should_cull_rect(state, &bounds) {
+                let common = painter.common_properties(self, builder, state, layer_index, bounds);
+                builder
+                    .wr()
+                    .push_rect(&common, bounds, rgba(background_color));
 
-            // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
-            // First paint ... includes non-default background paint and the enclosing box of an iframe.
-            // The spec is vague. See also: https://github.com/w3c/paint-timing/issues/122
-            if builder.needs_paint_timing_work() &&
-                background_color != builder.shell_background_color
-            {
-                builder.mark_is_paintable();
+                // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
+                // First paint ... includes non-default background paint and the enclosing box of an iframe.
+                // The spec is vague. See also: https://github.com/w3c/paint-timing/issues/122
+                if builder.needs_paint_timing_work() &&
+                    background_color != builder.shell_background_color
+                {
+                    builder.mark_is_paintable();
+                }
             }
         }
 
@@ -2178,6 +2939,10 @@ impl<'a> BuilderForBoxFragment<'a> {
         let style = self.fragment.style();
         let effects = style.get_effects();
         if effects.backdrop_filter.0.is_empty() {
+            return;
+        }
+
+        if builder.should_cull_rect(state, &self.border_rect) {
             return;
         }
 
@@ -2250,6 +3015,13 @@ impl<'a> BuilderForBoxFragment<'a> {
     ) {
         let style = painter.style;
         let b = style.get_background();
+        // Sanderling: fast-exit for the overwhelmingly common `background-image: none` case.
+        if b.background_image.0.len() == 1 &&
+            matches!(b.background_image.0[0], ComputedImageLayer::None) &&
+            b.background_blend_mode.0[0] == BackgroundBlendMode::Normal
+        {
+            return;
+        }
         let need_blend_container = b
             .background_blend_mode
             .0
@@ -2288,9 +3060,18 @@ impl<'a> BuilderForBoxFragment<'a> {
         let node = self.fragment.base.tag.map(|tag| tag.node);
         // Reverse because the property is top layer first, we want to paint bottom layer first.
         for (index, image) in b.background_image.0.iter().enumerate().rev() {
-            let Ok(resolved_image) = builder.image_resolver.resolve_image(node, image) else {
-                continue;
+            let resolved_image = match builder.image_resolver.resolve_image(node, image) {
+                Ok(resolved_image) => resolved_image,
+                Err(ResolveImageError::None) => continue,
+                Err(_) => {
+                    builder.cache_blocker_count += 1;
+                    continue;
+                },
             };
+            let is_fixed_attachment = painter.painting_area_override.is_none() &&
+                painter.positioning_area_override.is_none() &&
+                *background::get_cyclic(&b.background_attachment.0, index) ==
+                    BackgroundAttachment::Fixed;
             match resolved_image {
                 ResolvedImage::Gradient(_) | ResolvedImage::Color(_) => {
                     let intrinsic = NaturalSizes::empty();
@@ -2299,6 +3080,9 @@ impl<'a> BuilderForBoxFragment<'a> {
                     else {
                         continue;
                     };
+                    if !is_fixed_attachment && builder.should_cull_rect(state, &layer.bounds) {
+                        continue;
+                    }
 
                     let needs_blending = layer.blend_mode != BackgroundBlendMode::Normal;
                     if needs_blending {
@@ -2355,6 +3139,9 @@ impl<'a> BuilderForBoxFragment<'a> {
                     }
                 },
                 ResolvedImage::Image { image, size, url } => {
+                    // Sanderling: background images update `image_resolver` liveness timestamps
+                    // (`forget_old_images`) and may be animated/vector-rasterized.
+                    builder.cache_blocker_count += 1;
                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
                     let dppx = 1.0;
                     let intrinsic =
@@ -2546,13 +3333,15 @@ impl<'a> BuilderForBoxFragment<'a> {
                     .translate(self.fragment.content_rect().origin.to_vector())
                     .translate(self.containing_block_origin.to_vector())
                     .to_webrender();
-                common.clip_rect = border_rect;
-                builder.wr().push_border(
-                    &common,
-                    border_rect,
-                    border_widths.to_webrender(),
-                    details,
-                );
+                if !builder.should_cull_rect(state, &border_rect) {
+                    common.clip_rect = border_rect;
+                    builder.wr().push_border(
+                        &common,
+                        border_rect,
+                        border_widths.to_webrender(),
+                        details,
+                    );
+                }
                 row_sum += *row_size;
             }
             column_sum += *column_size;
@@ -2576,6 +3365,10 @@ impl<'a> BuilderForBoxFragment<'a> {
 
         // `border-image` replaces an element's border entirely.
         if self.build_border_image(builder, state, border, border_widths) {
+            return;
+        }
+
+        if builder.should_cull_rect(state, &self.border_rect) {
             return;
         }
 
@@ -2607,11 +3400,16 @@ impl<'a> BuilderForBoxFragment<'a> {
         border: &Border,
         border_widths: SideOffsets2D<f32, LayoutPixel>,
     ) -> bool {
+        // Sanderling: fast-exit before computing border-image geometry for normal borders.
+        if matches!(border.border_image_source, ComputedImageLayer::None) {
+            return false;
+        }
         let style = self.fragment.style();
         let border_style_struct = style.get_border();
         let border_image_outset =
             resolve_border_image_outset(border_style_struct.border_image_outset, border_widths);
         let border_image_area = self.border_rect.to_rect().outer_rect(border_image_outset);
+        let border_image_box = border_image_area.to_box2d();
         let border_image_size = border_image_area.size;
         let border_image_widths = resolve_border_image_width(
             &border_style_struct.border_image_width,
@@ -2621,18 +3419,29 @@ impl<'a> BuilderForBoxFragment<'a> {
         let border_image_repeat = &border_style_struct.border_image_repeat;
         let border_image_fill = border_style_struct.border_image_slice.fill;
         let border_image_slice = &border_style_struct.border_image_slice.offsets;
-        let common = builder.common_properties(state, border_image_area.to_box2d(), style);
+        let common = builder.common_properties(state, border_image_box, style);
 
         let stops = Vec::new();
         let mut width = border_image_size.width;
         let mut height = border_image_size.height;
         let node = self.fragment.base.tag.map(|tag| tag.node);
-        let source = match builder
+        let resolved_source = match builder
             .image_resolver
             .resolve_image(node, &border.border_image_source)
         {
-            Err(_) => return false,
-            Ok(ResolvedImage::Image { image, size, .. }) => {
+            Err(ResolveImageError::None) => return false,
+            Err(_) => {
+                builder.cache_blocker_count += 1;
+                return false;
+            },
+            Ok(resolved) => resolved,
+        };
+        if builder.should_cull_rect(state, &border_image_box) {
+            return true;
+        }
+        let source = match resolved_source {
+            ResolvedImage::Image { image, size, .. } => {
+                builder.cache_blocker_count += 1;
                 let scale = builder.device_pixel_ratio.get();
                 let raster_size = Size2D::new(size.width * scale, size.height * scale).to_i32();
                 let Some(key) =
@@ -2661,7 +3470,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                 let image_rendering = style.get_image_rendering().to_webrender();
                 NinePatchBorderSource::Image(key, image_rendering)
             },
-            Ok(ResolvedImage::Gradient(gradient)) => {
+            ResolvedImage::Gradient(gradient) => {
                 match gradient::build(style, gradient, border_image_size, builder) {
                     WebRenderGradient::Linear(gradient) => {
                         NinePatchBorderSource::Gradient(gradient)
@@ -2674,7 +3483,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                     },
                 }
             },
-            Ok(ResolvedImage::Color(color)) => {
+            ResolvedImage::Color(color) => {
                 // NinePatchBorderSource doesn't support a lone color, so pretend that
                 // its a linear gradient.
                 let color = rgba(style.resolve_color(color));
@@ -2708,12 +3517,9 @@ impl<'a> BuilderForBoxFragment<'a> {
             repeat_horizontal: border_image_repeat.0.to_webrender(),
             repeat_vertical: border_image_repeat.1.to_webrender(),
         });
-        builder.wr().push_border(
-            &common,
-            border_image_area.to_box2d(),
-            border_image_widths,
-            details,
-        );
+        builder
+            .wr()
+            .push_border(&common, border_image_box, border_image_widths, details);
         builder.wr().push_stops(&stops);
         true
     }
@@ -2741,6 +3547,9 @@ impl<'a> BuilderForBoxFragment<'a> {
             offset.max(-self.border_rect.width() / 2.0 + width),
             offset.max(-self.border_rect.height() / 2.0 + width),
         );
+        if builder.should_cull_rect(state, &outline_rect) {
+            return;
+        }
         let common = builder.common_properties(state, outline_rect, style);
         let widths = SideOffsets2D::new_all_same(width);
         let border_style = match outline.outline_style {
@@ -2799,6 +3608,9 @@ impl<'a> BuilderForBoxFragment<'a> {
                         .inflate(extra_size_from_blur, extra_size_from_blur)
                 },
             };
+            if builder.should_cull_rect(state, &clip_rect) {
+                continue;
+            }
             let border_radius = match clip_mode {
                 BoxShadowClipMode::Inset => {
                     // The `border-radius` value applies to the border box, but inset shadows
@@ -3201,5 +4013,1268 @@ impl BaseFragment {
             panic!("Unknown FragmentStatus value");
         }
         self.set_status(FragmentStatus::Clean);
+    }
+}
+
+/// Sanderling: unified precheck / style-guard collection / hit-validation walker for
+/// [`DisplayListChunkCache`]. Using the exact same deterministic fragment order for both
+/// collection and validation guarantees zero false positives on repaint-only `repair_style`
+/// (including `SharedInlineStyles` on `TextFragment` and `display: contents`) and catches
+/// any child toggling `StackingContext` status.
+enum GuardWalk<'a> {
+    Precheck,
+    Collect(&'a mut SmallVec<[StyleGuardRun; 4]>),
+    Validate {
+        guards: &'a [StyleGuardRun],
+        run_idx: usize,
+        run_seen: u16,
+    },
+}
+
+impl GuardWalk<'_> {
+    #[inline]
+    fn require_clean(&self) -> bool {
+        !matches!(self, GuardWalk::Precheck)
+    }
+
+    #[inline]
+    fn check_or_push_style(&mut self, style: &ServoArc<ComputedValues>) -> bool {
+        match self {
+            GuardWalk::Precheck => true,
+            GuardWalk::Collect(guards) => {
+                if let Some(last) = guards.last_mut() &&
+                    last.count < u16::MAX &&
+                    ServoArc::ptr_eq(&last.style, style)
+                {
+                    last.count += 1;
+                } else {
+                    guards.push(StyleGuardRun {
+                        style: style.clone(),
+                        count: 1,
+                    });
+                }
+                true
+            },
+            GuardWalk::Validate {
+                guards,
+                run_idx,
+                run_seen,
+            } => {
+                let Some(run) = guards.get(*run_idx) else {
+                    return false;
+                };
+                if !ServoArc::ptr_eq(&run.style, style) {
+                    return false;
+                }
+                *run_seen += 1;
+                if *run_seen == run.count {
+                    *run_idx += 1;
+                    *run_seen = 0;
+                }
+                true
+            },
+        }
+    }
+
+    #[inline]
+    fn is_finished(&self) -> bool {
+        match self {
+            GuardWalk::Precheck | GuardWalk::Collect(_) => true,
+            GuardWalk::Validate {
+                guards,
+                run_idx,
+                run_seen,
+            } => *run_idx == guards.len() && *run_seen == 0,
+        }
+    }
+}
+
+fn walk_box_subtree_for_cache(
+    box_fragment: &BoxFragment,
+    is_root: bool,
+    in_line_box_step8: bool,
+    caret_node: Option<OpaqueNode>,
+    walk: &mut GuardWalk<'_>,
+    visited_count: &mut u32,
+    sc_count: &mut u32,
+) -> bool {
+    if box_fragment
+        .base
+        .flags
+        .intersects(
+            FragmentFlags::IS_ROOT_ELEMENT |
+                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
+                FragmentFlags::IS_COLLAPSED,
+        )
+    {
+        return false;
+    }
+
+    let sf = box_fragment.ensure_style_flags();
+    if !is_root &&
+        sf.intersects(BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER)
+    {
+        *sc_count += 1;
+        return true;
+    }
+
+    if in_line_box_step8 &&
+        !sf.contains(BoxStyleFlags::IS_ATOMIC_INLINE) &&
+        !sf.contains(BoxStyleFlags::IS_INLINE_BOX)
+    {
+        // Avoid caching line boxes that contain block-in-inline splits.
+        return false;
+    }
+
+    *visited_count += 1;
+    if *visited_count > MAX_CACHED_SUBTREE_FRAGMENTS {
+        return false;
+    }
+
+    if walk.require_clean() &&
+        box_fragment.base.status.load(Ordering::Relaxed) != FragmentStatus::Clean as u8
+    {
+        return false;
+    }
+
+    if caret_node.is_some() &&
+        box_fragment
+            .base
+            .tag
+            .is_some_and(|tag| Some(tag.node) == caret_node)
+    {
+        return false;
+    }
+
+    if matches!(box_fragment.background_mode, BackgroundMode::Extra(_)) ||
+        sf.contains(BoxStyleFlags::SCROLLS_VIA_INPUT) ||
+        box_fragment.generated_clip_id().is_some() ||
+        box_fragment.generated_scroll_tree_node_id().is_some()
+    {
+        return false;
+    }
+
+    if !matches!(walk, GuardWalk::Precheck) && !walk.check_or_push_style(&box_fragment.style()) {
+        return false;
+    }
+
+    // Atomic inlines, flex/grid items, and replaced elements enter `traverse_stacking_container`
+    // / `traverse_replaced_content`, leaving line-box Step 8 mode.
+    let children_in_line_box_step8 = in_line_box_step8 &&
+        !box_fragment.is_replaced() &&
+        !sf.contains(BoxStyleFlags::IS_ATOMIC_INLINE) &&
+        !box_fragment.is_flex_or_grid_item();
+
+    for child in &box_fragment.children {
+        if !walk_fragment_for_cache(
+            child,
+            children_in_line_box_step8,
+            caret_node,
+            walk,
+            visited_count,
+            sc_count,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn walk_fragment_for_cache(
+    fragment: &Fragment,
+    in_line_box_step8: bool,
+    caret_node: Option<OpaqueNode>,
+    walk: &mut GuardWalk<'_>,
+    visited_count: &mut u32,
+    sc_count: &mut u32,
+) -> bool {
+    match fragment {
+        Fragment::Box(child_box) => {
+            if child_box.base.flags.contains(FragmentFlags::IS_COLLAPSED) {
+                return true;
+            }
+            walk_box_subtree_for_cache(
+                child_box,
+                false,
+                in_line_box_step8,
+                caret_node,
+                walk,
+                visited_count,
+                sc_count,
+            )
+        },
+        Fragment::Float(float_box) => {
+            if in_line_box_step8 {
+                return true;
+            }
+            if float_box.ensure_style_flags().intersects(
+                BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER,
+            ) {
+                *sc_count += 1;
+                return true;
+            }
+            walk_box_subtree_for_cache(
+                float_box,
+                false,
+                false,
+                caret_node,
+                walk,
+                visited_count,
+                sc_count,
+            )
+        },
+        Fragment::Positioning(pos) => {
+            if in_line_box_step8 {
+                return true;
+            }
+            *visited_count += 1;
+            if *visited_count > MAX_CACHED_SUBTREE_FRAGMENTS {
+                return false;
+            }
+            if walk.require_clean() &&
+                pos.base.status.load(Ordering::Relaxed) != FragmentStatus::Clean as u8
+            {
+                return false;
+            }
+            for child in &pos.children {
+                if !walk_fragment_for_cache(
+                    child,
+                    false,
+                    caret_node,
+                    walk,
+                    visited_count,
+                    sc_count,
+                ) {
+                    return false;
+                }
+            }
+            true
+        },
+        Fragment::Text(text) => {
+            *visited_count += 1;
+            if *visited_count > MAX_CACHED_SUBTREE_FRAGMENTS {
+                return false;
+            }
+            if walk.require_clean() &&
+                text.base.status.load(Ordering::Relaxed) != FragmentStatus::Clean as u8
+            {
+                return false;
+            }
+            if text.run_data.has_selection.load(Ordering::Acquire) {
+                return false;
+            }
+            if !matches!(walk, GuardWalk::Precheck) && !walk.check_or_push_style(&text.style()) {
+                return false;
+            }
+            true
+        },
+        Fragment::Image(img) => {
+            *visited_count += 1;
+            if *visited_count > MAX_CACHED_SUBTREE_FRAGMENTS {
+                return false;
+            }
+            if walk.require_clean() &&
+                img.base.status.load(Ordering::Relaxed) != FragmentStatus::Clean as u8
+            {
+                return false;
+            }
+            if img.selected.load(Ordering::Relaxed) {
+                return false;
+            }
+            if !matches!(walk, GuardWalk::Precheck) &&
+                !walk.check_or_push_style(&img.style.borrow())
+            {
+                return false;
+            }
+            true
+        },
+        Fragment::AbsoluteOrFixedPositionedPlaceholder(_) => true,
+        Fragment::LayoutRoot(_) | Fragment::IFrame(_) => false,
+    }
+}
+
+fn walk_line_box_for_cache(
+    pos: &PositioningFragment,
+    caret_node: Option<OpaqueNode>,
+    walk: &mut GuardWalk<'_>,
+    visited_count: &mut u32,
+    sc_count: &mut u32,
+) -> bool {
+    if walk.require_clean() &&
+        pos.base.status.load(Ordering::Relaxed) != FragmentStatus::Clean as u8
+    {
+        return false;
+    }
+    for child in &pos.children {
+        if !walk_fragment_for_cache(child, true, caret_node, walk, visited_count, sc_count) {
+            return false;
+        }
+    }
+    true
+}
+
+fn precheck_box_subtree_recordable(
+    box_fragment: &BoxFragment,
+    is_root: bool,
+    caret_node: Option<OpaqueNode>,
+) -> bool {
+    let mut visited_count = 0;
+    let mut sc_count = 0;
+    walk_box_subtree_for_cache(
+        box_fragment,
+        is_root,
+        false,
+        caret_node,
+        &mut GuardWalk::Precheck,
+        &mut visited_count,
+        &mut sc_count,
+    )
+}
+
+fn collect_box_subtree_guards(
+    box_fragment: &BoxFragment,
+    is_root: bool,
+    caret_node: Option<OpaqueNode>,
+) -> Option<(SmallVec<[StyleGuardRun; 4]>, u32, u32)> {
+    let mut guards = SmallVec::new();
+    let mut visited_count = 0;
+    let mut sc_count = 0;
+    if walk_box_subtree_for_cache(
+        box_fragment,
+        is_root,
+        false,
+        caret_node,
+        &mut GuardWalk::Collect(&mut guards),
+        &mut visited_count,
+        &mut sc_count,
+    ) {
+        Some((guards, visited_count, sc_count))
+    } else {
+        None
+    }
+}
+
+fn validate_box_subtree_guards(
+    box_fragment: &BoxFragment,
+    is_root: bool,
+    caret_node: Option<OpaqueNode>,
+    chunk: &CachedDisplayChunk,
+) -> bool {
+    let mut walk = GuardWalk::Validate {
+        guards: &chunk.style_guards,
+        run_idx: 0,
+        run_seen: 0,
+    };
+    let mut visited_count = 0;
+    let mut sc_count = 0;
+    walk_box_subtree_for_cache(
+        box_fragment,
+        is_root,
+        false,
+        caret_node,
+        &mut walk,
+        &mut visited_count,
+        &mut sc_count,
+    ) && visited_count == chunk.visited_count &&
+        sc_count == chunk.sc_count &&
+        walk.is_finished()
+}
+
+fn precheck_line_box_recordable(
+    pos: &PositioningFragment,
+    caret_node: Option<OpaqueNode>,
+) -> bool {
+    let mut visited_count = 0;
+    let mut sc_count = 0;
+    walk_line_box_for_cache(
+        pos,
+        caret_node,
+        &mut GuardWalk::Precheck,
+        &mut visited_count,
+        &mut sc_count,
+    )
+}
+
+fn collect_line_box_guards(
+    pos: &PositioningFragment,
+    caret_node: Option<OpaqueNode>,
+) -> Option<(SmallVec<[StyleGuardRun; 4]>, u32, u32)> {
+    let mut guards = SmallVec::new();
+    let mut visited_count = 0;
+    let mut sc_count = 0;
+    if walk_line_box_for_cache(
+        pos,
+        caret_node,
+        &mut GuardWalk::Collect(&mut guards),
+        &mut visited_count,
+        &mut sc_count,
+    ) {
+        Some((guards, visited_count, sc_count))
+    } else {
+        None
+    }
+}
+
+fn validate_line_box_guards(
+    pos: &PositioningFragment,
+    caret_node: Option<OpaqueNode>,
+    chunk: &CachedDisplayChunk,
+) -> bool {
+    let mut walk = GuardWalk::Validate {
+        guards: &chunk.style_guards,
+        run_idx: 0,
+        run_seen: 0,
+    };
+    let mut visited_count = 0;
+    let mut sc_count = 0;
+    walk_line_box_for_cache(
+        pos,
+        caret_node,
+        &mut walk,
+        &mut visited_count,
+        &mut sc_count,
+    ) && visited_count == chunk.visited_count &&
+        sc_count == chunk.sc_count &&
+        walk.is_finished()
+}
+
+#[inline]
+fn line_box_worth_caching(pos: &PositioningFragment) -> bool {
+    if pos.children.len() >= 2 {
+        return true;
+    }
+    match pos.children.first() {
+        Some(Fragment::Text(text)) => {
+            let glyphs: usize = text.glyphs.iter().map(|slice| slice.glyph_count()).sum();
+            glyphs >= MIN_CACHED_LINE_BOX_GLYPHS
+        },
+        Some(Fragment::Box(_)) => true,
+        _ => false,
+    }
+}
+
+/// Sanderling: specialized display-list traversal mirroring [`paint_traversal::PaintTraversal`]
+/// with Blink-style subtree display-list byte-slice caching at isolated `StackingContext`,
+/// `StackingContainer` (flex/grid items & atomic inlines), and `LineBox` boundaries.
+struct DisplayListTraversal<'a, 'b, 's> {
+    builder: &'a mut DisplayListBuilder<'b>,
+    paint_timing_tracking: PaintTimingTracking,
+    outlines: &'s mut Vec<(TraversalState, Arc<BoxFragment>)>,
+    floats: &'s mut Vec<Option<(TraversalState, Arc<BoxFragment>)>>,
+    step8_items: &'s mut Vec<Option<(TraversalState, DeferredStep8Item)>>,
+}
+
+impl<'a, 'b, 's> DisplayListTraversal<'a, 'b, 's> {
+    fn traverse_with_scratch(
+        root_stacking_context: &StackingContext,
+        builder: &'a mut DisplayListBuilder<'b>,
+        scratch: &'s mut PaintTraversalScratch,
+    ) {
+        scratch.clear();
+        let paint_timing_tracking = builder.paint_timing_tracking();
+        DisplayListTraversal {
+            builder,
+            paint_timing_tracking,
+            outlines: &mut scratch.outlines,
+            floats: &mut scratch.floats,
+            step8_items: &mut scratch.step8_items,
+        }
+        .traverse_stacking_context(&TraversalState::default(), root_stacking_context);
+        // Ensure no Arc<BoxFragment>/Arc<PositioningFragment>/Rc is retained across frames.
+        scratch.clear();
+    }
+
+    fn traverse_stacking_context(
+        &mut self,
+        state: &TraversalState,
+        stacking_context: &StackingContext,
+    ) {
+        if self.builder.can_use_chunk_cache() &&
+            stacking_context.children.is_empty() &&
+            stacking_context.reference_frame_info.is_none() &&
+            stacking_context.text_decorations.is_none() &&
+            let StackingContextFragments::Fragment(root_fragment) = &stacking_context.fragment &&
+            !root_fragment.children.is_empty()
+        {
+            let root_sf = root_fragment.ensure_style_flags();
+            if !root_sf.intersects(
+                BoxStyleFlags::HAS_OPACITY_LT_1 |
+                    BoxStyleFlags::HAS_EFFECTIVE_TRANSFORM |
+                    BoxStyleFlags::SCROLLS_VIA_INPUT,
+            ) && root_fragment.generated_clip_id().is_none() &&
+                root_fragment.generated_scroll_tree_node_id().is_none()
+            {
+                let meta = CachedChunkMeta {
+                    kind: CachedChunkKind::StackingContext {
+                        is_real_sc: stacking_context.context_type ==
+                            StackingContextType::StackingContext,
+                        in_3d_context: stacking_context.participates_in_a_3d_rendering_context,
+                    },
+                    origin_x: stacking_context.containing_block_origin.x.0,
+                    origin_y: stacking_context.containing_block_origin.y.0,
+                    wr_spatial_id: self.builder.spatial_id(stacking_context.scroll_tree_node_id),
+                    wr_clip_chain_id: self.builder.clip_chain_id(stacking_context.clip_id),
+                };
+                match self
+                    .builder
+                    .try_replay_box_chunk(root_fragment, true, meta)
+                {
+                    CacheLookup::Hit => return,
+                    CacheLookup::Uncacheable => {
+                        self.traverse_stacking_context_uncached(state, stacking_context);
+                        return;
+                    },
+                    CacheLookup::Miss => {
+                        let caret_node = self.builder.caret_place.map(|place| place.node());
+                        if precheck_box_subtree_recordable(root_fragment, true, caret_node) {
+                            let blockers_before = self.builder.cache_blocker_count;
+                            let clips_before = self.builder.transient_clips_count;
+                            self.builder.begin_chunk_record();
+                            self.traverse_stacking_context_uncached(state, stacking_context);
+                            let bytes = self.builder.end_chunk_record();
+                            self.builder.assembled_items.extend_from_slice(&bytes);
+                            let ptr = Arc::as_ptr(root_fragment) as usize;
+                            if self.builder.cache_blocker_count == blockers_before &&
+                                self.builder.transient_clips_count == clips_before &&
+                                bytes.len() >= MIN_CACHED_CHUNK_BYTES &&
+                                let Some((style_guards, visited_count, sc_count)) =
+                                    collect_box_subtree_guards(root_fragment, true, caret_node)
+                            {
+                                self.builder.insert_cache_entry(
+                                    ptr,
+                                    CachedEntry::Hit(CachedDisplayChunk {
+                                        fragment: CachedFragmentWeak::Box(Arc::downgrade(
+                                            root_fragment,
+                                        )),
+                                        meta,
+                                        style_guards,
+                                        visited_count,
+                                        sc_count,
+                                        bytes,
+                                    }),
+                                );
+                            } else {
+                                self.builder.insert_cache_entry(
+                                    ptr,
+                                    CachedEntry::Uncacheable {
+                                        fragment: CachedFragmentWeak::Box(Arc::downgrade(
+                                            root_fragment,
+                                        )),
+                                        meta,
+                                    },
+                                );
+                            }
+                            return;
+                        }
+                    },
+                }
+            }
+        }
+
+        self.traverse_stacking_context_uncached(state, stacking_context);
+    }
+
+    fn traverse_stacking_context_uncached(
+        &mut self,
+        state: &TraversalState,
+        stacking_context: &StackingContext,
+    ) {
+        let old_outlines_length = self.outlines.len();
+        let state = state.push_stacking_context(stacking_context, self.paint_timing_tracking);
+        let stacking_context_state = self.builder.visit_stacking_context(stacking_context);
+
+        if let StackingContextFragments::Root = &stacking_context.fragment {
+            self.builder.visit_box_for_root_background(&state);
+        }
+
+        let root_fragment = stacking_context.fragment();
+        if let Some(root_fragment) = root_fragment {
+            let root_sf = root_fragment.ensure_style_flags();
+            if !root_sf.contains(BoxStyleFlags::IS_INLINE_BOX) {
+                self.handle_box_with_flags(&state, root_fragment, root_sf);
+            }
+        }
+
+        let mut children = stacking_context.children.iter().peekable();
+        while children.peek().is_some_and(|child| child.z_index < 0) {
+            self.traverse_stacking_context(
+                &state,
+                children.next().expect("Should have a value due to peek."),
+            );
+        }
+
+        if let Some(root_fragment) = root_fragment {
+            self.traverse_stacking_context_inner(&state, root_fragment);
+        }
+
+        for child in children {
+            assert!(child.z_index >= 0);
+            self.traverse_stacking_context(&state, child);
+        }
+
+        if old_outlines_length < self.outlines.len() {
+            for (state, outline_fragment) in &self.outlines[old_outlines_length..] {
+                self.builder.visit_box_for_outline(state, outline_fragment);
+            }
+            self.outlines.truncate(old_outlines_length);
+        }
+
+        self.builder
+            .leave_stacking_context(&state, stacking_context_state);
+    }
+
+    fn traverse_stacking_context_inner(
+        &mut self,
+        state: &TraversalState,
+        root: &Arc<BoxFragment>,
+    ) {
+        let old_float_length = self.floats.len();
+        let old_step8_length = self.step8_items.len();
+        let root_sf = root.ensure_style_flags();
+        let is_inline = root_sf.contains(BoxStyleFlags::IS_INLINE_BOX);
+        let is_replaced = root.is_replaced();
+
+        let inner_state = if !root.children.is_empty() || is_inline || is_replaced {
+            Some(state.push_box_fragment(root, root_sf, self.paint_timing_tracking))
+        } else {
+            None
+        };
+
+        if !is_replaced && let Some(ref inner_state) = inner_state {
+            for child in root.children.iter() {
+                self.traverse_block_level_descendants_decorations(
+                    inner_state,
+                    child,
+                    is_inline, /* in_line_box */
+                );
+            }
+        }
+
+        if root_sf.contains(BoxStyleFlags::HAS_COLLAPSED_TABLE_BORDERS) {
+            self.builder
+                .visit_box_for_collapsed_table_borders(state, root);
+        }
+
+        let floats_end = self.floats.len();
+        if old_float_length < floats_end {
+            for i in old_float_length..floats_end {
+                let (float_state, float_fragment) = self.floats[i]
+                    .take()
+                    .expect("Deferred float item should only be taken once");
+                self.handle_box(&float_state, &float_fragment);
+                self.traverse_stacking_context_inner(&float_state, &float_fragment);
+            }
+            self.floats.truncate(old_float_length);
+        }
+
+        if is_inline {
+            let inner_state = inner_state.expect("Computed above when is_inline");
+            let line_box_rect = PhysicalRect::new(inner_state.origin, root.content_rect().size);
+            self.traverse_box_in_a_line_box(
+                state,
+                root,
+                line_box_rect,
+                true, /* at_stacking_context_root */
+            );
+            self.step8_items.truncate(old_step8_length);
+        } else if is_replaced {
+            let inner_state = inner_state.expect("Computed above when is_replaced");
+            self.traverse_replaced_content(&inner_state, root);
+            self.step8_items.truncate(old_step8_length);
+        } else {
+            let step8_end = self.step8_items.len();
+            if old_step8_length < step8_end {
+                for i in old_step8_length..step8_end {
+                    let (item_state, item) = self.step8_items[i]
+                        .take()
+                        .expect("Deferred step 8 item should only be taken once");
+                    match item {
+                        DeferredStep8Item::LineBox(positioning_fragment) => {
+                            self.traverse_line_box_step8(&item_state, &positioning_fragment);
+                        },
+                        DeferredStep8Item::FlexOrGridItem(box_fragment) => {
+                            if box_fragment.is_replaced() {
+                                let sf = box_fragment.ensure_style_flags();
+                                self.handle_box_with_flags(&item_state, &box_fragment, sf);
+                                let inner_state = item_state.push_box_fragment(
+                                    &box_fragment,
+                                    sf,
+                                    self.paint_timing_tracking,
+                                );
+                                self.traverse_replaced_content(&inner_state, &box_fragment);
+                            } else {
+                                self.traverse_stacking_container(
+                                    &item_state,
+                                    &box_fragment,
+                                    true, /* is_block_level */
+                                );
+                            }
+                        },
+                        DeferredStep8Item::ReplacedBox(box_fragment) => {
+                            self.traverse_replaced_content(&item_state, &box_fragment);
+                        },
+                        DeferredStep8Item::AtomicInline(box_fragment) => {
+                            self.traverse_line_boxes_and_replaced_for_box(
+                                &item_state,
+                                &box_fragment,
+                                false, /* at_root_of_stacking_context */
+                            );
+                        },
+                    }
+                }
+                self.step8_items.truncate(old_step8_length);
+            }
+        }
+    }
+
+    fn traverse_line_box_step8(
+        &mut self,
+        item_state: &TraversalState,
+        positioning_fragment: &Arc<PositioningFragment>,
+    ) {
+        let line_box_rect =
+            PhysicalRect::new(item_state.origin, positioning_fragment.base.rect().size);
+
+        if self.builder.can_use_chunk_cache() &&
+            item_state.text_decorations.is_none() &&
+            line_box_worth_caching(positioning_fragment)
+        {
+            let meta = CachedChunkMeta {
+                kind: CachedChunkKind::LineBox,
+                origin_x: item_state.origin.x.0,
+                origin_y: item_state.origin.y.0,
+                wr_spatial_id: self.builder.spatial_id(item_state.spatial_id),
+                wr_clip_chain_id: self.builder.clip_chain_id(item_state.clip_id),
+            };
+            match self
+                .builder
+                .try_replay_line_box_chunk(positioning_fragment, meta)
+            {
+                CacheLookup::Hit => return,
+                CacheLookup::Uncacheable => {
+                    for child in &positioning_fragment.children {
+                        self.traverse_fragment_in_a_line_box(item_state, child, line_box_rect);
+                    }
+                    return;
+                },
+                CacheLookup::Miss => {
+                    let caret_node = self.builder.caret_place.map(|place| place.node());
+                    if precheck_line_box_recordable(positioning_fragment, caret_node) {
+                        let outlines_before = self.outlines.len();
+                        let blockers_before = self.builder.cache_blocker_count;
+                        let clips_before = self.builder.transient_clips_count;
+                        self.builder.begin_chunk_record();
+                        for child in &positioning_fragment.children {
+                            self.traverse_fragment_in_a_line_box(item_state, child, line_box_rect);
+                        }
+                        let bytes = self.builder.end_chunk_record();
+                        self.builder.assembled_items.extend_from_slice(&bytes);
+                        let ptr = Arc::as_ptr(positioning_fragment) as usize;
+                        if self.outlines.len() == outlines_before &&
+                            self.builder.cache_blocker_count == blockers_before &&
+                            self.builder.transient_clips_count == clips_before &&
+                            bytes.len() >= MIN_CACHED_CHUNK_BYTES &&
+                            let Some((style_guards, visited_count, sc_count)) =
+                                collect_line_box_guards(positioning_fragment, caret_node)
+                        {
+                            self.builder.insert_cache_entry(
+                                ptr,
+                                CachedEntry::Hit(CachedDisplayChunk {
+                                    fragment: CachedFragmentWeak::Positioning(Arc::downgrade(
+                                        positioning_fragment,
+                                    )),
+                                    meta,
+                                    style_guards,
+                                    visited_count,
+                                    sc_count,
+                                    bytes,
+                                }),
+                            );
+                        } else {
+                            self.builder.insert_cache_entry(
+                                ptr,
+                                CachedEntry::Uncacheable {
+                                    fragment: CachedFragmentWeak::Positioning(Arc::downgrade(
+                                        positioning_fragment,
+                                    )),
+                                    meta,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                },
+            }
+        }
+
+        for child in &positioning_fragment.children {
+            self.traverse_fragment_in_a_line_box(item_state, child, line_box_rect);
+        }
+    }
+
+    fn traverse_stacking_container(
+        &mut self,
+        state: &TraversalState,
+        root: &Arc<BoxFragment>,
+        is_block_level: bool,
+    ) {
+        if self.builder.can_use_chunk_cache() &&
+            state.text_decorations.is_none() &&
+            !root.children.is_empty() &&
+            root.generated_clip_id().is_none() &&
+            root.generated_scroll_tree_node_id().is_none()
+        {
+            let meta = CachedChunkMeta {
+                kind: CachedChunkKind::StackingContainer { is_block_level },
+                origin_x: state.origin.x.0,
+                origin_y: state.origin.y.0,
+                wr_spatial_id: self.builder.spatial_id(state.spatial_id),
+                wr_clip_chain_id: self.builder.clip_chain_id(state.clip_id),
+            };
+            match self.builder.try_replay_box_chunk(root, true, meta) {
+                CacheLookup::Hit => return,
+                CacheLookup::Uncacheable => {
+                    self.traverse_stacking_container_uncached(state, root, is_block_level);
+                    return;
+                },
+                CacheLookup::Miss => {
+                    let caret_node = self.builder.caret_place.map(|place| place.node());
+                    if precheck_box_subtree_recordable(root, true, caret_node) {
+                        let blockers_before = self.builder.cache_blocker_count;
+                        let clips_before = self.builder.transient_clips_count;
+                        self.builder.begin_chunk_record();
+                        self.traverse_stacking_container_uncached(state, root, is_block_level);
+                        let bytes = self.builder.end_chunk_record();
+                        self.builder.assembled_items.extend_from_slice(&bytes);
+                        let ptr = Arc::as_ptr(root) as usize;
+                        if self.builder.cache_blocker_count == blockers_before &&
+                            self.builder.transient_clips_count == clips_before &&
+                            bytes.len() >= MIN_CACHED_CHUNK_BYTES &&
+                            let Some((style_guards, visited_count, sc_count)) =
+                                collect_box_subtree_guards(root, true, caret_node)
+                        {
+                            self.builder.insert_cache_entry(
+                                ptr,
+                                CachedEntry::Hit(CachedDisplayChunk {
+                                    fragment: CachedFragmentWeak::Box(Arc::downgrade(root)),
+                                    meta,
+                                    style_guards,
+                                    visited_count,
+                                    sc_count,
+                                    bytes,
+                                }),
+                            );
+                        } else {
+                            self.builder.insert_cache_entry(
+                                ptr,
+                                CachedEntry::Uncacheable {
+                                    fragment: CachedFragmentWeak::Box(Arc::downgrade(root)),
+                                    meta,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                },
+            }
+        }
+
+        self.traverse_stacking_container_uncached(state, root, is_block_level);
+    }
+
+    fn traverse_stacking_container_uncached(
+        &mut self,
+        state: &TraversalState,
+        root: &Arc<BoxFragment>,
+        is_block_level: bool,
+    ) {
+        let old_outlines_length = self.outlines.len();
+
+        if is_block_level {
+            self.handle_box(state, root);
+        }
+
+        self.traverse_stacking_context_inner(state, root);
+
+        if old_outlines_length < self.outlines.len() {
+            for (state, outline_fragment) in &self.outlines[old_outlines_length..] {
+                self.builder.visit_box_for_outline(state, outline_fragment);
+            }
+            self.outlines.truncate(old_outlines_length);
+        }
+    }
+
+    fn traverse_block_level_descendants_decorations(
+        &mut self,
+        state: &TraversalState,
+        fragment: &Fragment,
+        in_line_box: bool,
+    ) {
+        match fragment {
+            Fragment::LayoutRoot(layout_root_fragment) => {
+                self.traverse_block_level_descendants_decorations(
+                    state,
+                    &layout_root_fragment.inner(),
+                    in_line_box,
+                );
+            },
+            Fragment::Box(box_fragment) => {
+                if box_fragment
+                    .base
+                    .flags
+                    .contains(FragmentFlags::IS_COLLAPSED)
+                {
+                    return;
+                }
+
+                let sf = box_fragment.ensure_style_flags();
+
+                if sf.intersects(
+                    BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER,
+                ) {
+                    return;
+                }
+
+                if box_fragment.is_flex_or_grid_item() {
+                    if !in_line_box {
+                        self.step8_items.push(Some((
+                            state.clone(),
+                            DeferredStep8Item::FlexOrGridItem(box_fragment.clone()),
+                        )));
+                    }
+                    return;
+                }
+                if sf.contains(BoxStyleFlags::IS_ATOMIC_INLINE) {
+                    if !in_line_box {
+                        self.step8_items.push(Some((
+                            state.clone(),
+                            DeferredStep8Item::AtomicInline(box_fragment.clone()),
+                        )));
+                    }
+                    return;
+                }
+
+                if !sf.contains(BoxStyleFlags::IS_INLINE_BOX) {
+                    self.handle_box_with_flags(state, box_fragment, sf);
+                }
+
+                if box_fragment.is_replaced() {
+                    if !in_line_box {
+                        let inner_state =
+                            state.push_box_fragment(box_fragment, sf, self.paint_timing_tracking);
+                        self.step8_items.push(Some((
+                            inner_state,
+                            DeferredStep8Item::ReplacedBox(box_fragment.clone()),
+                        )));
+                    }
+                    return;
+                }
+
+                if !box_fragment.children.is_empty() {
+                    let state_for_children =
+                        state.push_box_fragment(box_fragment, sf, self.paint_timing_tracking);
+                    for child in box_fragment.children.iter() {
+                        self.traverse_block_level_descendants_decorations(
+                            &state_for_children,
+                            child,
+                            in_line_box,
+                        );
+                    }
+                }
+
+                if sf.contains(BoxStyleFlags::HAS_COLLAPSED_TABLE_BORDERS) {
+                    self.builder
+                        .visit_box_for_collapsed_table_borders(state, box_fragment);
+                }
+            },
+            Fragment::Float(float_box_fragment) => {
+                if !float_box_fragment.ensure_style_flags().intersects(
+                    BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER,
+                ) {
+                    self.floats.push(Some((
+                        state.without_text_decorations(),
+                        float_box_fragment.clone(),
+                    )));
+                }
+            },
+            Fragment::Positioning(positioning_fragment) => {
+                self.builder.visit_positioning(state, positioning_fragment);
+
+                if positioning_fragment.children.is_empty() {
+                    return;
+                }
+
+                if positioning_fragment.is_line_box() {
+                    let line_state = state.push_positioning_fragment(
+                        positioning_fragment,
+                        self.paint_timing_tracking,
+                    );
+                    if positioning_fragment
+                        .children
+                        .iter()
+                        .any(|child| !matches!(child, Fragment::Text(..)))
+                    {
+                        for child in positioning_fragment.children.iter() {
+                            self.traverse_block_level_descendants_decorations(
+                                &line_state,
+                                child,
+                                true, /* in_line_box */
+                            );
+                        }
+                    }
+                    if !in_line_box {
+                        self.step8_items.push(Some((
+                            line_state,
+                            DeferredStep8Item::LineBox(positioning_fragment.clone()),
+                        )));
+                    }
+                } else {
+                    let child_state = state.push_positioning_fragment(
+                        positioning_fragment,
+                        self.paint_timing_tracking,
+                    );
+                    for child in positioning_fragment.children.iter() {
+                        self.traverse_block_level_descendants_decorations(
+                            &child_state,
+                            child,
+                            in_line_box,
+                        );
+                    }
+                }
+            },
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
+            Fragment::Text(..) |
+            Fragment::Image(..) |
+            Fragment::IFrame(..) => {},
+        }
+    }
+
+    fn traverse_line_boxes_and_replaced_for_box(
+        &mut self,
+        state: &TraversalState,
+        fragment: &Arc<BoxFragment>,
+        at_root_of_stacking_context: bool,
+    ) {
+        let sf = fragment.ensure_style_flags();
+        let is_flex_or_grid = fragment.is_flex_or_grid_item();
+        if fragment.is_replaced() {
+            if is_flex_or_grid {
+                self.handle_box_with_flags(state, fragment, sf);
+            }
+
+            let inner_state = state.push_box_fragment(fragment, sf, self.paint_timing_tracking);
+            self.traverse_replaced_content(&inner_state, fragment);
+            return;
+        }
+
+        if !at_root_of_stacking_context && is_flex_or_grid {
+            self.traverse_stacking_container(state, fragment, true /* is_block_level */);
+            return;
+        }
+
+        if fragment.children.is_empty() {
+            return;
+        }
+
+        let inner_state = state.push_box_fragment(fragment, sf, self.paint_timing_tracking);
+        for child in fragment.children.iter() {
+            self.traverse_line_boxes_and_replaced(
+                &inner_state,
+                child,
+                false, /* at_root_of_stacking_context */
+            );
+        }
+    }
+
+    fn traverse_line_boxes_and_replaced(
+        &mut self,
+        state: &TraversalState,
+        fragment: &Fragment,
+        at_root_of_stacking_context: bool,
+    ) {
+        match fragment {
+            Fragment::LayoutRoot(layout_root_fragment) => self.traverse_line_boxes_and_replaced(
+                state,
+                &layout_root_fragment.inner(),
+                at_root_of_stacking_context,
+            ),
+            Fragment::Box(box_fragment) => {
+                if box_fragment
+                    .base
+                    .flags
+                    .contains(FragmentFlags::IS_COLLAPSED)
+                {
+                    return;
+                }
+
+                if box_fragment.ensure_style_flags().intersects(
+                    BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER,
+                ) {
+                    return;
+                }
+                self.traverse_line_boxes_and_replaced_for_box(
+                    state,
+                    box_fragment,
+                    at_root_of_stacking_context,
+                );
+            },
+            Fragment::Positioning(positioning_fragment) if positioning_fragment.is_line_box() => {
+                if positioning_fragment.children.is_empty() {
+                    return;
+                }
+                let state = state
+                    .push_positioning_fragment(positioning_fragment, self.paint_timing_tracking);
+                self.traverse_line_box_step8(&state, positioning_fragment);
+            },
+            Fragment::Positioning(positioning_fragment) => {
+                if !positioning_fragment.children.is_empty() {
+                    let state = state.push_positioning_fragment(
+                        positioning_fragment,
+                        self.paint_timing_tracking,
+                    );
+                    for child in &positioning_fragment.children {
+                        self.traverse_line_boxes_and_replaced(
+                            &state, child, false, /* at_root_of_stacking_context */
+                        );
+                    }
+                }
+            },
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
+            Fragment::Float(..) |
+            Fragment::IFrame(_) |
+            Fragment::Image(_) |
+            Fragment::Text(..) => {},
+        }
+    }
+
+    fn traverse_fragment_in_a_line_box(
+        &mut self,
+        state: &TraversalState,
+        fragment: &Fragment,
+        line_box_rect: PhysicalRect<Au>,
+    ) {
+        match fragment {
+            Fragment::LayoutRoot(layout_root_fragment) => self.traverse_fragment_in_a_line_box(
+                state,
+                &layout_root_fragment.inner(),
+                line_box_rect,
+            ),
+            Fragment::Box(box_fragment) => self.traverse_box_in_a_line_box(
+                state,
+                box_fragment,
+                line_box_rect,
+                false, /* at_stacking_context_root */
+            ),
+            Fragment::Text(text_fragment) => {
+                self.builder.visit_text(state, line_box_rect, text_fragment);
+            },
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
+            Fragment::Float(..) |
+            Fragment::Positioning(..) => {},
+            Fragment::Image(..) | Fragment::IFrame(..) => {
+                unreachable!("Unexpected replaced content direct descendant of inline.")
+            },
+        }
+    }
+
+    fn traverse_box_in_a_line_box(
+        &mut self,
+        state: &TraversalState,
+        box_fragment: &Arc<BoxFragment>,
+        line_box_rect: PhysicalRect<Au>,
+        at_stacking_context_root: bool,
+    ) {
+        let sf = box_fragment.ensure_style_flags();
+        if !at_stacking_context_root &&
+            sf.intersects(BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER)
+        {
+            return;
+        }
+
+        let is_atomic_inline_level = sf.contains(BoxStyleFlags::IS_ATOMIC_INLINE);
+        if !is_atomic_inline_level && !sf.contains(BoxStyleFlags::IS_INLINE_BOX) {
+            self.traverse_line_boxes_and_replaced_for_box(
+                state,
+                box_fragment,
+                at_stacking_context_root,
+            );
+            return;
+        }
+
+        self.handle_box_with_flags(state, box_fragment, sf);
+
+        if box_fragment.is_replaced() {
+            let state = state.push_box_fragment(box_fragment, sf, self.paint_timing_tracking);
+            self.traverse_replaced_content(&state, box_fragment);
+        } else if is_atomic_inline_level || box_fragment.is_flex_or_grid_item() {
+            self.traverse_stacking_container(state, box_fragment, false /* is_block_level */);
+        } else if !box_fragment.children.is_empty() {
+            let state = state.push_box_fragment(box_fragment, sf, self.paint_timing_tracking);
+            for child in &box_fragment.children {
+                self.traverse_fragment_in_a_line_box(&state, child, line_box_rect);
+            }
+        }
+    }
+
+    fn traverse_replaced_content(
+        &mut self,
+        state: &TraversalState,
+        box_fragment: &Arc<BoxFragment>,
+    ) {
+        for child in &box_fragment.children {
+            match child {
+                Fragment::LayoutRoot(layout_root_fragment) => {
+                    let box_fragment = layout_root_fragment.inner_box_fragment();
+                    if !box_fragment.ensure_style_flags().intersects(
+                        BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER,
+                    ) {
+                        self.traverse_stacking_container(
+                            &state.without_text_decorations(),
+                            &box_fragment,
+                            true, /* is_block_level */
+                        );
+                    }
+                },
+                Fragment::Image(image_fragment) => {
+                    let containing_block =
+                        PhysicalRect::new(state.origin, box_fragment.content_rect().size);
+                    self.builder
+                        .visit_image(state, containing_block, image_fragment);
+                },
+                Fragment::IFrame(iframe_fragment) => {
+                    self.builder.visit_iframe(state, iframe_fragment);
+                },
+                Fragment::Box(box_fragment)
+                    if box_fragment.ensure_style_flags().intersects(
+                        BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER,
+                    ) => {},
+                Fragment::Box(box_fragment) => {
+                    self.traverse_stacking_container(
+                        &state.without_text_decorations(),
+                        box_fragment,
+                        true, /* is_block_level */
+                    );
+                },
+                _ => {},
+            }
+        }
+    }
+
+    #[inline]
+    fn handle_box(&mut self, state: &TraversalState, fragment: &Arc<BoxFragment>) {
+        self.handle_box_with_flags(state, fragment, fragment.ensure_style_flags());
+    }
+
+    #[inline]
+    fn handle_box_with_flags(
+        &mut self,
+        state: &TraversalState,
+        fragment: &Arc<BoxFragment>,
+        sf: BoxStyleFlags,
+    ) {
+        if sf.contains(BoxStyleFlags::HAS_OUTLINE) {
+            self.outlines.push((state.clone(), fragment.clone()));
+        }
+        self.builder.visit_box(state, fragment);
     }
 }
