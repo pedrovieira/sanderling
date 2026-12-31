@@ -1,6 +1,7 @@
-"""Verify the combined native-call and traversal study from hosted Linux artifacts.
+"""Verify the combined and portable call studies from hosted Linux artifacts.
 
 python tools/review_combined_calls.py HOST0.zip HOST1.zip HOST2.zip HOST3.zip HOST4.zip HOST5.zip PRICING.zip REPORTS.zip NEW_DIR [--behavior BEHAVIOR.zip]
+python tools/review_combined_calls.py --portable HOST0.zip HOST1.zip HOST2.zip HOST3.zip HOST4.zip PRICING.zip REPORTS.zip NEW_DIR --behavior BEHAVIOR.zip
 """
 import argparse
 from collections import Counter
@@ -17,12 +18,11 @@ from zipfile import ZipFile
 import zlib
 
 
-SAME_BASE = "RIFNC"
-KEYS = SAME_BASE + "H"
 LABELS = {
     "R": "Published Preview 25", "I": "PR 9 rebased on 25", "F": "Direct traversal",
     "N": "Native calls", "C": "Direct traversal with native calls",
     "H": "PR 9 head on Preview 22",
+    "P": "Shared call records on C",
 }
 REVISIONS = {
     "R": "6889cf77503a0725d4bed18a0093929ae17cbb46",
@@ -31,6 +31,7 @@ REVISIONS = {
     "N": "a175fb8d6fc2db3ff2912088e9a5ae2f4dbaf7a3",
     "C": "79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d",
     "H": "e1de3a4ff8606faebd056083de5b9434bb12655f",
+    "P": "66b876e86339bd0698edd9c191e66dc3234b14f6",
 }
 PINNED = {
     "R": "2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79",
@@ -39,14 +40,51 @@ PINNED = {
     "N": "84bfd67dfa2fca914c55c0cdf4cba5c4880bbaddac4e274f4e56031f47b4512e",
     "C": "86c6370e3e20c74166551c9c5576dd7df602e8fa5b292c922c25c480f0199e39",
     "H": "ccbc17878370b551c882b91a521aa111bdb974bf0bdfded45471c752ba116bf2",
+    "P": "b07591667a74d614c6525e0a61624fe6feaa78a0b951e13de1fda7f22c9f1c22",
 }
 UPSTREAM = "1386415be8fef2f6b6bbdbe1828872471c5d802a"
 ACTION_LIST = "b5e56fdac8e979dda3ec8b0516b7fcbcc53cb16ebae79cac80b796ed545477c8"
-FORWARD = ["".join(KEYS[(k+n) % 6] for n in (0, 1, 5, 2, 4, 3)) for k in range(6)]
-ORDERS = FORWARD + [row[::-1] for row in FORWARD]
-# C vs F isolates native calls on traversal. C vs N isolates traversal on native calls.
-PAIRS = [(a, b) for a in reversed(SAME_BASE) for b in SAME_BASE[:SAME_BASE.index(a)] + "H"]
-T95 = {6: 2.57058184, 20: 2.09302405, 30: 2.04522964}
+T95 = {5: 2.77644511, 6: 2.57058184, 20: 2.09302405, 30: 2.04522964}
+GATES = {
+    52941043179: "speedometer-linux-build.yml",
+    52941476341: "speedometer-portable-checks.yml",
+    52941932427: "speedometer-portable-probe.yml",
+    52942960291: "speedometer-kept-compat.yml",
+}
+
+
+class Study:
+    def __init__(self, same_base, offsets, targeted):
+        self.same_base = same_base
+        self.keys = same_base + "H"
+        self.hosts = len(self.keys)
+        self.targeted = targeted
+        forward = ["".join(self.keys[(k+n) % self.hosts] for n in offsets) for k in range(self.hosts)]
+        self.orders = forward + [row[::-1] for row in forward]
+        self.pairs = [(a, b) for a in reversed(same_base) for b in same_base[:same_base.index(a)] + "H"]
+
+    def rounds(self, host):
+        return host+1, host+1+self.hosts
+
+    def validate(self):
+        for k in self.keys:
+            check(re.fullmatch("[0-9a-f]{64}", PINNED[k]), f"Pin the {k} executable SHA-256 first")
+        check(all(Counter(row) == Counter(self.keys) for row in self.orders), "Invalid build order")
+        check(all(Counter(col) == Counter(self.keys*2) for col in zip(*self.orders, strict=True)), "Unbalanced positions")
+        neighbors = Counter(pair for row in self.orders for pair in pairwise(row))
+        check(neighbors == Counter({(a, b): 2 for a in self.keys for b in self.keys if a != b}), "Unbalanced adjacencies")
+        check(all(self.orders[i] == self.orders[i+self.hosts][::-1] for i in range(self.hosts)), "Wrong host pairs")
+
+
+COMBINED = Study("RIFNC", (0, 1, 5, 2, 4, 3), "FC")
+PORTABLE = Study("RICP", (0, 1, 4, 2, 3), "CP")
+
+
+def check_gates(evidence):
+    check([r["id"] for r in evidence] == list(GATES), "Missing portable prerequisites")
+    for row in evidence:
+        check(row["path"] == ".github/workflows/" + GATES[row["id"]] and row["conclusion"] == "success"
+              and row["run_attempt"] > 0 and re.fullmatch("[0-9a-f]{40}", row["head_sha"]), "Failed prerequisite")
 
 
 def check(ok, why):
@@ -161,8 +199,8 @@ def session(files, host, r, pos, key, completed, digest, seen):
     return row, detail
 
 
-def check_host(files, host, hashes, seen, scores, suites):
-    expected = [(r, pos, k) for r in (host+1, host+7) for pos, k in enumerate(ORDERS[r-1], 1)]
+def check_host(files, host, hashes, seen, scores, suites, study):
+    expected = [(r, pos, k) for r in study.rounds(host) for pos, k in enumerate(study.orders[r-1], 1)]
     order = parse(files["orders.json"])
     check([(row["round"], row["position"], row["label"]) for row in order] == expected,
           f"Host {host} completion order mismatch")
@@ -181,7 +219,7 @@ def check_host(files, host, hashes, seen, scores, suites):
             suites.setdefault(suite, {})[r, k] = record
 
 
-def check_page(files, page, hostname):
+def check_page(files, page, hostname, keys):
     check(not any(f.startswith("round-") or PurePosixPath(f).name in {"score.json", "raw.json", "orders.json"}
                   for f in files), f"Scored session in {page} archive")
     name = page + ".jsonl"
@@ -197,11 +235,11 @@ def check_page(files, page, hostname):
         check(page == "reports", "Unknown page job")
         count, answer, fields = 40, [[6000, 1000, 2000, 600]], {"metrics"}
     rows = [parse(line) for line in files[name].decode("utf-8-sig").splitlines()]
-    check(len(rows) == len(KEYS) * count, f"{page} sample count")
+    check(len(rows) == len(keys) * count, f"{page} sample count")
     sample = {}
-    rng, planned = Random(11), list(KEYS)
+    rng, planned = Random(11), list(keys)
     for i in range(count):
-        group = rows[i*len(KEYS):(i+1)*len(KEYS)]
+        group = rows[i*len(keys):(i+1)*len(keys)]
         order = [x["build"] for x in group]
         if i % 2 == 0:
             rng.shuffle(planned)
@@ -219,13 +257,13 @@ def check_page(files, page, hostname):
     return sample
 
 
-def check_behavior(files, hashes):
+def check_behavior(files, hashes, study):
     """Inspect the separate behavior job if supplied. Never execute JS or launch a browser."""
     check(not any(f.startswith("round-") or PurePosixPath(f).name in {
           "score.json", "raw.json", "orders.json", "pricing.jsonl", "reports.jsonl"
           } for f in files), "Unexpected scoring or page data in the behavior archive")
 
-    def identical(template, keys=SAME_BASE):
+    def identical(template, keys=study.same_base):
         copies = {files[template.format(k)] for k in keys}
         check(len(copies) == 1 and b"" not in copies, f"Different or empty {template}")
         return copies.pop()
@@ -241,7 +279,24 @@ def check_behavior(files, hashes):
                                           for j, r in enumerate(frame)), "Bad mixed-image geometry")
         mixed.add(identical(f"mixed/{{}}/{i}.jpg"))
     check(len(mixed) == 3, "Repeated mixed-image captures")
-    subset = "FC"
+    if study is PORTABLE:
+        # The head runs on Preview 22. Require complete independent captures and
+        # avoid claiming that cross-version pixels should match Preview 25.
+        check(len(parse(files["H-geometry.json"])["rows"]) == 59 and len(parse(files["H-fragment.json"])[1]) >= 30
+              and files["H-fragment.jpg"].startswith(b"\xff\xd8"), "Missing PR head geometry")
+        for i, count in enumerate((104, 160, 244)):
+            check(len(parse(files[f"mixed/H/{i}.json"])) == count, "Missing PR head image geometry")
+        check(len({files[f"mixed/H/{i}.jpg"] for i in range(3)}) == 3, "Repeated PR head images")
+        expected = []
+        for i in range(6):
+            n = 51 + 6*i
+            expected.append([f"portable {i}", *[32768*n]*3, 131071, 16384*n, "portable calls ok", "realms ok", 8192*n])
+        for k in study.same_base:
+            log = files[f"{k}-portable37-clean.log"]
+            evidence = parse(files[f"{k}-portable37-clean.json"])
+            check(evidence == dict(binary_sha256=hashes[k], log_sha256=sha256(log).hexdigest(), visits=expected)
+                  and b"PORTABLE37 " not in log, f"Invalid portable call checks for {k}")
+    subset = study.targeted
     check(parse(files["targeted/builds.json"]) == {k: hashes[k] for k in subset}, "Wrong targeted executables")
     ids = "root panel relative leaf inline atomic turned item sticky scroll last bottom modal popup".split()
     rgb, jpeg = set(), set()
@@ -267,14 +322,15 @@ def check_behavior(files, hashes):
 
 
 def effect(records, field, a, b, *, pages=False):
-    # Each score host runs round r and the reversed order in round r+6.
-    # For navigation times the independent blocks are successive reverse pairs.
-    rounds = range(len(records) // len(KEYS)) if pages else range(1, len(ORDERS)+1)
+    # Score rounds in the second half reverse the first half on each host.
+    # Navigation times use consecutive reverse pairs.
+    rounds = sorted({r for r, _ in records})
     ratios = [(records[i, a][field], records[i, b][field]) for i in rounds]
     if any(min(x, y) == 0 for x, y in ratios):
         return dict(change_pct="", low_pct="", high_pct="", wins="", blocks="", block_pct="")
     logs = [math.log(x/y) for x, y in ratios]
-    pairs = zip(logs[::2], logs[1::2], strict=True) if pages else zip(logs[:6], logs[6:], strict=True)
+    mid = len(logs) // 2
+    pairs = zip(logs[::2], logs[1::2], strict=True) if pages else zip(logs[:mid], logs[mid:], strict=True)
     blocks = list(map(mean, pairs))
     n = len(blocks)
     center = mean(blocks)
@@ -285,8 +341,8 @@ def effect(records, field, a, b, *, pages=False):
                 blocks=n, block_pct=json.dumps([math.expm1(x)*100 for x in blocks]))
 
 
-def comparisons(scores, suites, pages):
-    for a, b in PAIRS:
+def comparisons(scores, suites, pages, study):
+    for a, b in study.pairs:
         for field in ("score", "early", "late"):
             yield dict(candidate=a, reference=b, group="Speedometer", field=field, **effect(scores, field, a, b))
         for page, records in pages.items():
@@ -298,55 +354,60 @@ def comparisons(scores, suites, pages):
                 yield dict(candidate=a, reference=b, group=name, field=field, **effect(records, field, a, b))
 
 
-def report(scores, effects, suites, archives):
+def report(scores, effects, suites, archives, study):
     values = {(v["candidate"], v["reference"], v["group"], v["field"]): v for v in effects}
 
     def pct(v):
         return f"{v:+.2f}%" if v != "" else "n/a"
 
-    lines = ["# Linux Speedometer 3.1 with native calls and direct traversal", "",
-             "Verified 72 sessions, 41,760 timed actions and 600 separate navigation answers. "
-             "Each of six scoring jobs ran a six-build order and its reverse. Pricing and reports each ran "
+    portable = study is PORTABLE
+    count = "five" if portable else "six"
+    title = "shared call records" if portable else "native calls and direct traversal"
+    lines = [f"# Linux Speedometer 3.1 with {title}", "",
+             f"Verified {len(scores)} sessions, {len(scores)*580:,} timed actions and {study.hosts*100} separate navigation answers. "
+             f"Each of {count} scoring jobs ran a {count}-build order and its reverse. Pricing and reports each ran "
              "in a separate hosted VM job.", "",
-             " · ".join(f"{k} = {label}" for k, label in LABELS.items()), "",
+             " · ".join(f"{k} = {LABELS[k]}" for k in study.keys), "",
              "H is the original PR 9 head on Preview 22. Comparisons against H include upstream version "
              "differences. I carries the inlining changes on Preview 25 for comparisons on that base.", "",
-             "| Host | Round | Order | " + " | ".join(KEYS) + " |", "| --- | ---: | --- |" + " ---: |" * len(KEYS)]
-    for h in range(6):
-        for r in (h+1, h+7):
-            lines.append(f"| {h} | {r} | {ORDERS[r-1]} | " + " | ".join(f"{scores[r,k]['score']:.5f}" for k in KEYS) + " |")
+             "| Host | Round | Order | " + " | ".join(study.keys) + " |", "| --- | ---: | --- |" + " ---: |" * study.hosts]
+    for h in range(study.hosts):
+        for r in study.rounds(h):
+            lines.append(f"| {h} | {r} | {study.orders[r-1]} | " + " | ".join(f"{scores[r,k]['score']:.5f}" for k in study.keys) + " |")
     lines += ["", "## Paired score changes", "",
               "Higher is faster. Each host contributes the mean of its two within-round log ratios. "
-              "The approximate 95% intervals use six host means and five degrees of freedom. "
+              f"The approximate 95% intervals use {count} host means and {'four' if portable else 'five'} degrees of freedom. "
               "Early covers iterations 1–2 and late covers 3–10.", "",
               "| Pair | Change | 95% interval | Wins | Early | Late |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
-    for a, b in PAIRS:
+    for a, b in study.pairs:
         full, early, late = [values[a, b, "Speedometer", metric] for metric in ("score", "early", "late")]
         lines.append(f"| {a} vs {b} | {pct(full['change_pct'])} | {pct(full['low_pct'])} to {pct(full['high_pct'])} | "
-                     f"{full['wins']}/12 | {pct(early['change_pct'])} | {pct(late['change_pct'])} |")
+                     f"{full['wins']}/{len(study.orders)} | {pct(early['change_pct'])} | {pct(late['change_pct'])} |")
     lines += ["", "## Navigation times", "",
               "Lower is faster. These geometric mean changes pair builds in each round. Page intervals in effects.csv "
               "use 30 reversed pairs from the pricing VM and 20 reversed pairs from the reports VM. "
               "Each page measures variation within its own job.", "",
               "| Pair | Pricing load | Cold call | Warm calls | Report load | Aggregation |",
               "| --- | ---: | ---: | ---: | ---: | ---: |"]
-    for a, b in PAIRS:
+    for a, b in study.pairs:
         parts = [pct(values[a, b, p, f]["change_pct"]) for p, f in (
             ("pricing", "load_ms"), ("pricing", "calls"), ("pricing", "repeated"),
             ("reports", "load_ms"), ("reports", "metrics"))]
         lines.append(f"| {a} vs {b} | " + " | ".join(parts) + " |")
-    lines += ["", "## Suite changes against each component", "",
-              "These exploratory rows show the lowest and highest changes in suite time for C against F and N. "
+    candidate, refs = ("P", "C") if portable else ("C", "FN")
+    title = "Suite changes against the parent" if portable else "Suite changes against each component"
+    lines += ["", "## " + title, "",
+              f"These exploratory rows show the lowest and highest changes in suite time for {candidate} against {' and '.join(refs)}. "
               "Suite totals use geometric means over ten iterations. Sync and Async each use the mean of "
               "per-iteration phase sums. All changes use paired ratios. Zero phase means give n/a. "
               "Intervals in effects.csv have no adjustment for multiple comparisons.", "",
               "| Pair | Suite | Total | Sync | Async |", "| --- | --- | ---: | ---: | ---: |"]
-    for b in "FN":
-        ranked = sorted(suites, key=lambda s: values["C", b, s, "geomean_ms"]["change_pct"])
+    for b in refs:
+        ranked = sorted(suites, key=lambda s: values[candidate, b, s, "geomean_ms"]["change_pct"])
         for s in (ranked[0], ranked[-1]):
-            parts = [pct(values["C", b, s, k]["change_pct"]) for k in ("geomean_ms", "sync_ms", "async_ms")]
-            lines.append(f"| C vs {b} | {s} | " + " | ".join(parts) + " |")
-    lines += ["", "All six source revisions and executable hashes are pinned. Each job's manifests and every "
+            parts = [pct(values[candidate, b, s, k]["change_pct"]) for k in ("geomean_ms", "sync_ms", "async_ms")]
+            lines.append(f"| {candidate} vs {b} | {s} | " + " | ".join(parts) + " |")
+    lines += ["", f"All {count} source revisions and executable hashes are pinned. Each job's manifests and every "
               "scored session were checked against those values. The original PR head has a separate input "
               "manifest and lockfile. See builds.csv and archives.csv for provenance.",
               "", "Job identity comes from the hosted workflow. GitHub can reuse hostnames across jobs."]
@@ -358,19 +419,18 @@ def report(scores, effects, suites, archives):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archives", type=Path, nargs=6, metavar="HOST_ZIP")
+    parser.add_argument("--portable", action="store_true", help="Review the five-build shared-call study")
+    parser.add_argument("archives", type=Path, nargs="+", metavar="HOST_ZIP")
     parser.add_argument("pricing", type=Path, metavar="PRICING_ZIP")
     parser.add_argument("reports", type=Path, metavar="REPORTS_ZIP")
     parser.add_argument("output", type=Path, metavar="NEW_DIRECTORY")
     parser.add_argument("--behavior", type=Path, metavar="BEHAVIOR_ZIP", help="Also compare saved geometry and frames.")
     args = parser.parse_args()
-    for k in ("C", "H"):
-        check(re.fullmatch("[0-9a-f]{64}", PINNED[k]), f"Pin the {k} executable SHA-256 first")
+    study = PORTABLE if args.portable else COMBINED
+    study.validate()
+    check(len(args.archives) == study.hosts, f"Expected {study.hosts} scoring archives")
+    check(not args.portable or args.behavior, "Include the portable behavior archive")
     check(not args.output.exists(), "Output directory must be new")
-    check(all(Counter(col) == Counter(KEYS*2) for col in zip(*ORDERS, strict=True)), "Unbalanced positions")
-    neighbors = Counter(pair for row in ORDERS for pair in pairwise(row))
-    check(neighbors == Counter({(a, b): 2 for a in KEYS for b in KEYS if a != b}), "Unbalanced adjacencies")
-    check(all(ORDERS[i] == ORDERS[i+6][::-1] for i in range(6)), "Expected reversed host pairs")
     scores, suites, seen, archives, pages = {}, {}, {}, [], {}
     jobs = dict(enumerate(args.archives))
     jobs.update(pricing=args.pricing, reports=args.reports)
@@ -378,9 +438,14 @@ def main():
         jobs["behavior"] = args.behavior
     for host, path in jobs.items():
         files = read_zip(path)
-        # The same-base behavior job can install five executables or install
-        # all six and restrict render comparisons to the five on Preview 25.
-        keys = SAME_BASE if host == "behavior" and "H.sha256" not in files else KEYS
+        keys = study.keys
+        if args.portable:
+            check_gates(parse(files["gates.json"]))
+            if host == 0:
+                gates = files["gates.json"]
+            check(files["gates.json"] == gates, "Prerequisites differ across jobs")
+        elif host == "behavior" and "H.sha256" not in files:
+            keys = study.same_base
         hashes = manifest(files, keys)
         current_lock = lockfile(files, "inputs.sha256")
         head_lock = lockfile(files, "H-inputs.sha256") if "H" in keys or "H-inputs.sha256" in files else ""
@@ -388,7 +453,7 @@ def main():
         if host == 0:
             reference = hashes
             common = {name: files[name] for name in ("rust.txt", "inputs.sha256", "H-inputs.sha256",
-                      "releases.txt", *[f"{k}.sha256" for k in KEYS])}
+                      "releases.txt", *[f"{k}.sha256" for k in study.keys])}
         check(hashes == {k: reference[k] for k in keys}, f"Different executables in {path}")
         names = ["rust.txt", "inputs.sha256", "releases.txt", *[f"{k}.sha256" for k in keys]]
         if head_lock:
@@ -404,28 +469,38 @@ def main():
                              rust_sha256=sha256(files["rust.txt"]).hexdigest(), cpu_sha256=sha256(files["cpu.txt"]).hexdigest(),
                              graphics_sha256=sha256(files["graphics.txt"]).hexdigest()))
         if isinstance(host, int):
-            check_host(files, host, hashes, seen, scores, suites)
+            check_host(files, host, hashes, seen, scores, suites, study)
         elif host in ("pricing", "reports"):
-            pages[host] = check_page(files, host, hostname)
+            pages[host] = check_page(files, host, hostname, study.keys)
         else:
-            check_behavior(files, reference)
+            check_behavior(files, reference, study)
     check(len({row["sha256"] for row in archives}) == len(archives), "Repeated job archive")
     counts = Counter(row["hostname"].casefold() for row in archives)
     for row in archives:
         row["repeated_hostname"] = counts[row["hostname"].casefold()] > 1
-    check(len(scores) == 72 and len(suites) == 20 and all(len(v) == 72 for v in suites.values()), "Missing sessions")
-    effects = list(comparisons(scores, suites, pages))
-    text = report(scores, effects, suites, archives)
-    if args.behavior:
+    size = len(study.orders)*len(study.keys)
+    check(len(scores) == size and len(suites) == 20 and all(len(v) == size for v in suites.values()), "Missing sessions")
+    effects = list(comparisons(scores, suites, pages, study))
+    text = report(scores, effects, suites, archives, study)
+    if args.portable:
+        text += ("\nP vs C measures the change from adding guarded records to shared code. "
+                 "R, I, C and P matched on six cross-navigation JS checks per build, fragment captures, "
+                 "59 geometry records and 508 mixed-image targets. C and P matched on all three targeted RGB frames. "
+                 "H ran its own JS and rendering checks on Preview 22.\n")
+        text += "\nRecorded successful prerequisites include " + ", ".join(
+            f"[{path}](https://github.com/sanderlingbrowser/sanderling/actions/runs/{run})"
+            for run, path in GATES.items()) + ".\n"
+    elif args.behavior:
         text += ("\nR, I, F, N and C matched on fragment captures, 59 geometry records and 508 mixed-image hit targets. "
                  "F and C also matched on three targeted geometry states and full RGB frames. "
                  "The browser job checks the other JS fixture answers inline and prints them to its log.\n")
     else:
         text += "\nThe behavior artifact was omitted. Geometry and pixel equality remain unverified.\n"
-    text += ("\nH has a separate CI job for its JavaScript and legacy rendering checks. "
-             "This report does not verify that job's result or claim cross-version pixel equality.\n")
+    if not args.portable:
+        text += ("\nH has a separate CI job for its JavaScript and legacy rendering checks. "
+                 "This report does not verify that job's result or claim cross-version pixel equality.\n")
     args.output.mkdir(parents=True)
-    builds = [dict(key=k, label=LABELS[k], revision=REVISIONS[k], sha256=reference[k]) for k in KEYS]
+    builds = [dict(key=k, label=LABELS[k], revision=REVISIONS[k], sha256=reference[k]) for k in study.keys]
     for name, rows in (("archives", archives), ("builds", builds), ("sessions", list(scores.values())),
                        ("suites", [v for group in suites.values() for v in group.values()]),
                        ("pages", [v for group in pages.values() for v in group.values()]), ("effects", effects)):
