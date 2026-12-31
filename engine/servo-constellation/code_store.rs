@@ -14,34 +14,43 @@
 //! can put anything here. It must only ever get to processes of the same site or extension, which
 //! such a page can harm anyway: [`crate::gateway`] says which site or extension a process is of,
 //! and the process has no say in that. The browser never executes the code itself, and validates
-//! magic, executable build fingerprint, length, and SHA-256 checksum on every disk read.
+//! magic, executable build fingerprint, length, and fast 128-bit payload checksum on every disk
+//! read (while `j8cranelift::kept` validates its build SHA-256 and per-function bytecode SHA-256).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+use servo_base::generic_channel::{GenericSender, GenericSharedMemory};
 use servo_url::Host;
 
 /// How much there is for one site or extension at most. Processes give no more (`machine_code.rs` in script).
-// Sanderling: raised from 4 MiB to 16 MiB to accommodate large apps (e.g. Gmail, LastPass).
-pub(crate) const MOST_FOR_A_SITE: usize = 16 << 20;
+// Sanderling: raised from 16 MiB to 32 MiB to keep full Tier-2 Ion caches for large apps like Gmail.
+pub(crate) const MOST_FOR_A_SITE: usize = 32 << 20;
 
 /// How much there is in RAM for all sites and extensions. Those that were used last stay.
-const MOST_IN_MEMORY: usize = 96 << 20;
+// Sanderling: raised from 96 MiB to 128 MiB to match 32 MiB per-site cap.
+const MOST_IN_MEMORY: usize = 128 << 20;
 
 /// How much there is on disk across `sites/` and `ext/`. Oldest files by mtime are evicted first.
-const MOST_ON_DISK: u64 = 256 << 20;
+// Sanderling: raised from 256 MiB to 384 MiB to match 32 MiB per-site cap.
+const MOST_ON_DISK: u64 = 384 << 20;
 
-/// Disk file header magic.
-const FILE_MAGIC: [u8; 8] = *b"SNDCODE1";
+/// Sanderling: blobs larger than this are inserted into RAM without copying on `router-proxy` and
+/// snapshotted into browser-owned shared memory on `CodeStoreWriter` before checksum + disk write.
+const INLINE_COPY_THRESHOLD: usize = 64 << 10;
 
-/// Fixed binary header size: 8B magic + 32B build key + 32B payload SHA-256 + 4B payload length.
-const HEADER_LEN: usize = 8 + 32 + 32 + 4;
+/// Disk file header magic (v2: 128-bit fast 4-lane word-wise payload checksum).
+const FILE_MAGIC: [u8; 8] = *b"SNDCODE2";
+
+/// Fixed binary header size: 8B magic + 32B build key + 16B payload checksum + 4B payload length.
+const HEADER_LEN: usize = 8 + 32 + 16 + 4;
 
 const SITES_SUBDIR: &str = "sites";
 const EXT_SUBDIR: &str = "ext";
@@ -73,9 +82,13 @@ static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Default::default);
 
 enum DiskOp {
     Write {
-        folder: PathBuf,
-        path: PathBuf,
-        code: Arc<Vec<u8>>,
+        site: CodeKey,
+        folder: Option<PathBuf>,
+        path: Option<PathBuf>,
+        code: GenericSharedMemory,
+        generation: u64,
+        seq: u64,
+        needs_snapshot: bool,
     },
     Delete(PathBuf),
     ClearSites {
@@ -96,10 +109,36 @@ fn writer() -> Option<&'static crossbeam_channel::Sender<DiskOp>> {
                 .spawn(move || {
                     for op in rx {
                         match op {
-                            DiskOp::Write { folder, path, code } => {
-                                if let Some(build) = build_key()
-                                    && let Some(encoded) = encode_file(&build, &code)
-                                    && write_atomic(&path, &encoded).is_ok()
+                            DiskOp::Write {
+                                site,
+                                folder,
+                                path,
+                                code,
+                                generation,
+                                seq,
+                                needs_snapshot,
+                            } => {
+                                // Sanderling: snapshot large shared-memory payloads into
+                                // browser-owned memory off `router-proxy` so the sender cannot
+                                // mutate bytes mid-checksum or mid-write, then write header +
+                                // payload directly without a 32 MiB combined `Vec<u8>`.
+                                let owned = if needs_snapshot {
+                                    let copy = GenericSharedMemory::from_bytes(&code);
+                                    let mut store = STORE.lock();
+                                    if store.generation == generation
+                                        && let Some(entry) = store.sites.get_mut(&site)
+                                        && entry.last == seq
+                                    {
+                                        entry.code = copy.clone();
+                                    }
+                                    copy
+                                } else {
+                                    code
+                                };
+                                if let (Some(folder), Some(path)) = (folder, path)
+                                    && let Some(build) = build_key()
+                                    && let Some(header) = encode_header(&build, &owned)
+                                    && write_atomic_parts(&path, &header, &owned).is_ok()
                                 {
                                     evict_disk_lru(&folder, MOST_ON_DISK, &path);
                                 }
@@ -120,6 +159,62 @@ fn writer() -> Option<&'static crossbeam_channel::Sender<DiskOp>> {
             spawned.ok().map(|_| tx)
         })
         .as_ref()
+}
+
+type OnGiven = Box<dyn FnOnce() + Send + 'static>;
+
+enum ReadOp {
+    Prefetch(CodeKey),
+    Get {
+        site: CodeKey,
+        reply: GenericSender<Option<GenericSharedMemory>>,
+        on_given: OnGiven,
+    },
+}
+
+/// Sanderling: dedicated background thread for disk reads and checksum verification so
+/// `browser/router-proxy` never blocks on file I/O or 16-32 MiB integrity scans.
+static READER: OnceLock<Option<crossbeam_channel::Sender<ReadOp>>> = OnceLock::new();
+
+fn reader() -> Option<&'static crossbeam_channel::Sender<ReadOp>> {
+    READER
+        .get_or_init(|| {
+            let (tx, rx) = crossbeam_channel::bounded::<ReadOp>(64);
+            let spawned = std::thread::Builder::new()
+                .name("CodeStoreReader".to_owned())
+                .spawn(move || {
+                    for op in rx {
+                        match op {
+                            ReadOp::Prefetch(site) => {
+                                let _ = load_from_disk_into_store(&site);
+                            },
+                            ReadOp::Get {
+                                site,
+                                reply,
+                                on_given,
+                            } => {
+                                finish_get(&site, reply, on_given);
+                            },
+                        }
+                    }
+                });
+            spawned.ok().map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn finish_get(
+    site: &CodeKey,
+    reply: GenericSender<Option<GenericSharedMemory>>,
+    on_given: OnGiven,
+) {
+    if let Some(code) = load_from_disk_into_store(site) {
+        on_given();
+        GIVEN.fetch_add(1, Ordering::Relaxed);
+        let _ = reply.send(Some(code));
+    } else {
+        let _ = reply.send(None);
+    }
 }
 
 fn delete_disk_file(path: PathBuf) {
@@ -144,19 +239,24 @@ struct Store {
 }
 
 struct Stored {
-    code: Arc<Vec<u8>>,
+    code: GenericSharedMemory,
     last: u64,
 }
 
 impl Store {
-    fn put_arc(&mut self, site: CodeKey, code: Arc<Vec<u8>>) -> Option<Arc<Vec<u8>>> {
+    fn put_shared(
+        &mut self,
+        site: CodeKey,
+        code: GenericSharedMemory,
+    ) -> Option<(GenericSharedMemory, u64)> {
         if code.is_empty() || code.len() > MOST_FOR_A_SITE || self.distrusted.contains(&site) {
             return None;
         }
         self.clock += 1;
+        let seq = self.clock;
         let stored = Stored {
-            code: Arc::clone(&code),
-            last: self.clock,
+            code: code.clone(),
+            last: seq,
         };
         self.sites.insert(site, stored);
         while self.size() > MOST_IN_MEMORY {
@@ -166,22 +266,23 @@ impl Store {
             };
             self.sites.remove(&site);
         }
-        Some(code)
+        Some((code, seq))
     }
 
-    fn put(&mut self, site: CodeKey, code: &[u8]) -> Option<Arc<Vec<u8>>> {
+    #[cfg(test)]
+    fn put(&mut self, site: CodeKey, code: &[u8]) -> Option<GenericSharedMemory> {
         if code.is_empty() || code.len() > MOST_FOR_A_SITE || self.distrusted.contains(&site) {
             return None;
         }
-        // A copy: whoever gave the memory can still write to it.
-        self.put_arc(site, Arc::new(code.to_vec()))
+        self.put_shared(site, GenericSharedMemory::from_bytes(code))
+            .map(|(stored, _)| stored)
     }
 
     fn size(&self) -> usize {
         self.sites.values().map(|stored| stored.code.len()).sum()
     }
 
-    fn get(&mut self, site: &CodeKey) -> Option<Arc<Vec<u8>>> {
+    fn get(&mut self, site: &CodeKey) -> Option<GenericSharedMemory> {
         self.clock += 1;
         let stored = self.sites.get_mut(site)?;
         stored.last = self.clock;
@@ -192,6 +293,75 @@ impl Store {
         self.sites.remove(&site);
         self.distrusted.insert(site);
     }
+}
+
+/// Sanderling: fast pure-Rust 128-bit 4-lane word-wise payload checksum (~10+ GB/s even under
+/// `opt-level = "s"`). Replaces slow scalar SHA-256 over 16-32 MiB payloads on disk load/save;
+/// `j8cranelift::kept` still verifies cryptographic build and per-function bytecode SHA-256.
+fn fast_checksum128(data: &[u8]) -> [u8; 16] {
+    const P1: u64 = 0x9e37_79b1_85eb_ca87;
+    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const P3: u64 = 0x1656_67b1_9e37_79f9;
+    const P4: u64 = 0x85eb_ca77_c2b2_ae63;
+    const P5: u64 = 0x27d4_eb2f_1656_67c5;
+
+    #[inline(always)]
+    fn mix64(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    let len = data.len() as u64;
+    let mut s0: u64 = P1 ^ len;
+    let mut s1: u64 = P2.wrapping_add(len.wrapping_mul(P5));
+    let mut s2: u64 = P3 ^ len.rotate_left(17);
+    let mut s3: u64 = P4.wrapping_sub(len.rotate_right(13));
+
+    let (blocks, rem) = data.as_chunks::<32>();
+    for block in blocks {
+        let w0 = u64::from_le_bytes([
+            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
+        ]);
+        let w2 = u64::from_le_bytes([
+            block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+        ]);
+        let w3 = u64::from_le_bytes([
+            block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+        ]);
+        s0 = (s0 ^ w0).wrapping_mul(P1).rotate_left(27);
+        s1 = (s1 ^ w1).wrapping_mul(P2).rotate_left(31);
+        s2 = (s2 ^ w2).wrapping_mul(P3).rotate_left(29);
+        s3 = (s3 ^ w3).wrapping_mul(P4).rotate_left(23);
+    }
+
+    let (words, tail) = rem.as_chunks::<8>();
+    for (i, w) in words.iter().enumerate() {
+        let v = u64::from_le_bytes(*w);
+        match i {
+            0 => s0 = (s0 ^ v).wrapping_mul(P1).rotate_left(27),
+            1 => s1 = (s1 ^ v).wrapping_mul(P2).rotate_left(31),
+            _ => s2 = (s2 ^ v).wrapping_mul(P3).rotate_left(29),
+        }
+    }
+    if !tail.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..tail.len()].copy_from_slice(tail);
+        let v = u64::from_le_bytes(buf) ^ ((tail.len() as u64) << 56);
+        s3 = (s3 ^ v).wrapping_mul(P4).rotate_left(23);
+    }
+
+    let lo = mix64(s0 ^ s2.rotate_left(19) ^ s1.wrapping_mul(P5) ^ len);
+    let hi = mix64(s1 ^ s3.rotate_left(23) ^ s2.wrapping_mul(P1) ^ len.wrapping_mul(P3));
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&lo.to_le_bytes());
+    out[8..].copy_from_slice(&hi.to_le_bytes());
+    out
 }
 
 /// Sanderling: pure-Rust FIPS 180-4 SHA-256 used for file checksums, build-fingerprint hashing,
@@ -336,44 +506,66 @@ fn build_key() -> Option<[u8; 32]> {
     *KEY
 }
 
-fn encode_file(build: &[u8; 32], code: &[u8]) -> Option<Vec<u8>> {
+fn encode_header(build: &[u8; 32], code: &[u8]) -> Option<[u8; HEADER_LEN]> {
     if code.is_empty() || code.len() > MOST_FOR_A_SITE {
         return None;
     }
     let payload_len = u32::try_from(code.len()).ok()?;
-    let digest = sha256(code);
-    let mut out = Vec::with_capacity(HEADER_LEN + code.len());
-    out.extend_from_slice(&FILE_MAGIC);
-    out.extend_from_slice(build);
-    out.extend_from_slice(&digest);
-    out.extend_from_slice(&payload_len.to_le_bytes());
-    out.extend_from_slice(code);
-    Some(out)
+    let checksum = fast_checksum128(code);
+    let mut header = [0u8; HEADER_LEN];
+    header[0..8].copy_from_slice(&FILE_MAGIC);
+    header[8..40].copy_from_slice(build);
+    header[40..56].copy_from_slice(&checksum);
+    header[56..60].copy_from_slice(&payload_len.to_le_bytes());
+    Some(header)
 }
 
-fn decode_file(expected_build: &[u8; 32], bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() < HEADER_LEN {
-        return None;
+enum ReadResult {
+    Missing,
+    Invalid,
+    Valid(GenericSharedMemory),
+}
+
+/// Sanderling: reads header, validates magic/build/length, streams payload directly into
+/// `GenericSharedMemory` with zero intermediate `Vec<u8>`, and verifies `fast_checksum128`.
+fn read_disk_file(expected_build: &[u8; 32], path: &Path) -> ReadResult {
+    let Ok(mut file) = fs::File::open(path) else {
+        return ReadResult::Missing;
+    };
+    let Ok(meta) = file.metadata() else {
+        return ReadResult::Invalid;
+    };
+    let mut header = [0u8; HEADER_LEN];
+    if file.read_exact(&mut header).is_err() {
+        return ReadResult::Invalid;
     }
-    if bytes[0..8] != FILE_MAGIC || bytes[8..40] != *expected_build {
-        return None;
+    if header[0..8] != FILE_MAGIC || header[8..40] != *expected_build {
+        return ReadResult::Invalid;
     }
-    let len_bytes: [u8; 4] = bytes[72..76].try_into().ok()?;
+    let Ok(len_bytes) = <[u8; 4]>::try_from(&header[56..60]) else {
+        return ReadResult::Invalid;
+    };
     let payload_len = u32::from_le_bytes(len_bytes) as usize;
     if payload_len == 0
         || payload_len > MOST_FOR_A_SITE
-        || bytes.len() != HEADER_LEN + payload_len
+        || meta.len() != (HEADER_LEN + payload_len) as u64
     {
-        return None;
+        return ReadResult::Invalid;
     }
-    let payload = &bytes[HEADER_LEN..];
-    if sha256(payload) != bytes[40..72] {
-        return None;
+    let mut read_ok = false;
+    let shmem = GenericSharedMemory::filled(payload_len, |buf| {
+        read_ok = file.read_exact(buf).is_ok();
+    });
+    if !read_ok {
+        return ReadResult::Invalid;
     }
-    Some(payload.to_vec())
+    if fast_checksum128(&shmem) != header[40..56] {
+        return ReadResult::Invalid;
+    }
+    ReadResult::Valid(shmem)
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+fn write_atomic_parts(path: &Path, header: &[u8], payload: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -384,7 +576,13 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .and_then(|n| n.to_str())
         .unwrap_or("code");
     let tmp = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
-    if let Err(err) = fs::write(&tmp, data) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(header)?;
+        file.write_all(payload)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -455,30 +653,117 @@ pub fn flush_code_store() {
     }
 }
 
-pub(crate) fn put(site: CodeKey, code: &[u8]) {
+/// Sanderling: stores shared-memory machine code into RAM immediately without copying large
+/// payloads on `browser/router-proxy`, then snapshots + checksums + writes on `CodeStoreWriter`.
+pub(crate) fn put_shared(site: CodeKey, code: GenericSharedMemory) {
     if !IS_ON.load(Ordering::Relaxed) || code.is_empty() || code.len() > MOST_FOR_A_SITE {
         return;
     }
-    let (stored, folder) = {
+    let needs_snapshot = code.len() > INLINE_COPY_THRESHOLD;
+    let initial = if needs_snapshot {
+        code
+    } else {
+        GenericSharedMemory::from_bytes(&code)
+    };
+    let (stored, seq, folder, generation) = {
         let mut store = STORE.lock();
-        let Some(stored) = store.put(site.clone(), code) else {
+        let Some((stored, seq)) = store.put_shared(site.clone(), initial) else {
             return;
         };
-        (stored, store.folder.clone())
+        (stored, seq, store.folder.clone(), store.generation)
     };
-    if let Some(folder) = folder
+    if (folder.is_some() || needs_snapshot)
         && let Some(tx) = writer()
     {
-        let path = disk_path(&folder, &site);
+        let path = folder.as_ref().map(|f| disk_path(f, &site));
         let _ = tx.try_send(DiskOp::Write {
+            site,
             folder,
             path,
             code: stored,
+            generation,
+            seq,
+            needs_snapshot,
         });
     }
 }
 
-pub(crate) fn get(site: &CodeKey) -> Option<Arc<Vec<u8>>> {
+/// Sanderling: queues a non-blocking background disk load into RAM `GenericSharedMemory` for
+/// `site` if it is not already cached, distrusted, or disabled. Never increments `GIVEN`.
+pub(crate) fn prefetch(site: CodeKey) {
+    if !IS_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    {
+        let store = STORE.lock();
+        if store.distrusted.contains(&site)
+            || store.sites.contains_key(&site)
+            || store.folder.is_none()
+        {
+            return;
+        }
+    }
+    if let Some(tx) = reader() {
+        let _ = tx.try_send(ReadOp::Prefetch(site));
+    }
+}
+
+/// Sanderling: answers `GetMachineCode` immediately (< 10 µs) when already in RAM or disabled;
+/// offloads any disk read and checksum verification onto `CodeStoreReader` so `router-proxy`
+/// never blocks.
+pub(crate) fn get_async(
+    site: CodeKey,
+    reply: GenericSender<Option<GenericSharedMemory>>,
+    on_given: impl FnOnce() + Send + 'static,
+) {
+    if !IS_ON.load(Ordering::Relaxed) {
+        let _ = reply.send(None);
+        return;
+    }
+    let needs_disk = {
+        let mut store = STORE.lock();
+        if store.distrusted.contains(&site) {
+            drop(store);
+            let _ = reply.send(None);
+            return;
+        }
+        if let Some(code) = store.get(&site) {
+            drop(store);
+            on_given();
+            GIVEN.fetch_add(1, Ordering::Relaxed);
+            let _ = reply.send(Some(code));
+            return;
+        }
+        store.folder.is_some()
+    };
+    if !needs_disk {
+        let _ = reply.send(None);
+        return;
+    }
+    if let Some(tx) = reader() {
+        match tx.try_send(ReadOp::Get {
+            site,
+            reply,
+            on_given: Box::new(on_given),
+        }) {
+            Ok(()) => return,
+            Err(err) => {
+                if let ReadOp::Get {
+                    site,
+                    reply,
+                    on_given,
+                } = err.into_inner()
+                {
+                    finish_get(&site, reply, on_given);
+                }
+                return;
+            },
+        }
+    }
+    finish_get(&site, reply, Box::new(on_given));
+}
+
+fn load_from_disk_into_store(site: &CodeKey) -> Option<GenericSharedMemory> {
     if !IS_ON.load(Ordering::Relaxed) {
         return None;
     }
@@ -488,17 +773,19 @@ pub(crate) fn get(site: &CodeKey) -> Option<Arc<Vec<u8>>> {
             return None;
         }
         if let Some(code) = store.get(site) {
-            GIVEN.fetch_add(1, Ordering::Relaxed);
             return Some(code);
         }
         (store.folder.clone()?, store.generation)
     };
     let path = disk_path(&folder, site);
-    let raw = fs::read(&path).ok()?;
     let build = build_key()?;
-    let Some(payload) = decode_file(&build, &raw) else {
-        delete_disk_file(path);
-        return None;
+    let shmem = match read_disk_file(&build, &path) {
+        ReadResult::Valid(shmem) => shmem,
+        ReadResult::Invalid => {
+            delete_disk_file(path);
+            return None;
+        },
+        ReadResult::Missing => return None,
     };
     let mut store = STORE.lock();
     if !IS_ON.load(Ordering::Relaxed)
@@ -508,10 +795,15 @@ pub(crate) fn get(site: &CodeKey) -> Option<Arc<Vec<u8>>> {
         return None;
     }
     if let Some(existing) = store.get(site) {
-        GIVEN.fetch_add(1, Ordering::Relaxed);
         return Some(existing);
     }
-    let code = store.put_arc(site.clone(), Arc::new(payload))?;
+    let (code, _) = store.put_shared(site.clone(), shmem)?;
+    Some(code)
+}
+
+#[cfg(test)]
+pub(crate) fn get(site: &CodeKey) -> Option<GenericSharedMemory> {
+    let code = load_from_disk_into_store(site)?;
     GIVEN.fetch_add(1, Ordering::Relaxed);
     Some(code)
 }
@@ -590,8 +882,8 @@ mod tests {
         store.put(site("a.com"), &[2, 3]);
         store.put(site("b.com"), &[4]);
         store.put(site("b.com"), &[]);
-        assert_eq!(**store.get(&site("a.com")).unwrap(), [2, 3]);
-        assert_eq!(**store.get(&site("b.com")).unwrap(), [4]);
+        assert_eq!(&*store.get(&site("a.com")).unwrap(), [2, 3]);
+        assert_eq!(&*store.get(&site("b.com")).unwrap(), [4]);
         assert!(store.get(&site("c.com")).is_none());
     }
 
@@ -640,24 +932,61 @@ mod tests {
     }
 
     #[test]
+    fn fast_checksum128_detects_modifications() {
+        assert_eq!(fast_checksum128(b""), fast_checksum128(b""));
+        assert_ne!(fast_checksum128(b""), fast_checksum128(b"\0"));
+        let mut payload: Vec<u8> = (0..1027).map(|i| (i * 37 % 251) as u8).collect();
+        let baseline = fast_checksum128(&payload);
+        for pos in [0, 7, 15, 23, 31, 32, 511, 1024, 1026] {
+            payload[pos] ^= 0x01;
+            assert_ne!(fast_checksum128(&payload), baseline, "flip at {pos}");
+            payload[pos] ^= 0x01;
+        }
+        assert_eq!(fast_checksum128(&payload), baseline);
+    }
+
+    #[test]
     fn disk_file_roundtrip_and_integrity_checks() {
+        let dir = std::env::temp_dir().join(format!(
+            "sanderling-code-store-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("sample.bin");
         let build = sha256(b"build-v1");
         let other_build = sha256(b"build-v2");
-        let payload = b"compiled-machine-code-bytes";
-        let encoded = encode_file(&build, payload).unwrap();
-        assert_eq!(decode_file(&build, &encoded).unwrap(), payload);
+        let payload = b"compiled-machine-code-bytes-longer-than-32-bytes-for-4-lane-check";
+        let header = encode_header(&build, payload).unwrap();
+        write_atomic_parts(&path, &header, payload).unwrap();
+
+        let got = match read_disk_file(&build, &path) {
+            ReadResult::Valid(got) => Some(got),
+            ReadResult::Missing | ReadResult::Invalid => None,
+        };
+        assert_eq!(&*got.unwrap(), payload);
         // Different build key must be rejected.
-        assert!(decode_file(&other_build, &encoded).is_none());
+        assert!(matches!(read_disk_file(&other_build, &path), ReadResult::Invalid));
+
+        let encoded = fs::read(&path).unwrap();
         // Corrupt magic must be rejected.
         let mut bad_magic = encoded.clone();
         bad_magic[0] ^= 0xff;
-        assert!(decode_file(&build, &bad_magic).is_none());
-        // Corrupt payload byte must fail SHA-256 check.
+        fs::write(&path, &bad_magic).unwrap();
+        assert!(matches!(read_disk_file(&build, &path), ReadResult::Invalid));
+
+        // Corrupt payload byte must fail 128-bit checksum.
         let mut bad_payload = encoded.clone();
         *bad_payload.last_mut().unwrap() ^= 0x01;
-        assert!(decode_file(&build, &bad_payload).is_none());
+        fs::write(&path, &bad_payload).unwrap();
+        assert!(matches!(read_disk_file(&build, &path), ReadResult::Invalid));
+
         // Truncated file must be rejected.
-        assert!(decode_file(&build, &encoded[..encoded.len() - 1]).is_none());
+        fs::write(&path, &encoded[..encoded.len() - 1]).unwrap();
+        assert!(matches!(read_disk_file(&build, &path), ReadResult::Invalid));
+
+        // Missing file must return Missing.
+        let _ = fs::remove_dir_all(&dir);
+        assert!(matches!(read_disk_file(&build, &path), ReadResult::Missing));
     }
 
     #[test]
@@ -681,14 +1010,15 @@ mod tests {
         let build = sha256(b"test-build");
         let a = disk_path(&dir, &site("a.test"));
         let b = disk_path(&dir, &CodeKey::Extension("ext1".to_owned()));
-        let bytes = encode_file(&build, &[42u8; 512]).unwrap();
-        write_atomic(&a, &bytes).unwrap();
+        let payload = [42u8; 512];
+        let header = encode_header(&build, &payload).unwrap();
+        write_atomic_parts(&a, &header, &payload).unwrap();
         // Ensure distinct mtime order when possible.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        write_atomic(&b, &bytes).unwrap();
+        write_atomic_parts(&b, &header, &payload).unwrap();
         assert!(a.is_file() && b.is_file());
         // Cap below 2 files so oldest (`a`) is evicted while newly written (`b`) stays.
-        evict_disk_lru(&dir, bytes.len() as u64, &b);
+        evict_disk_lru(&dir, (header.len() + payload.len()) as u64, &b);
         assert!(!a.exists());
         assert!(b.is_file());
         let _ = fs::remove_dir_all(&dir);

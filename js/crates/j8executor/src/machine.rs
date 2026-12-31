@@ -918,6 +918,9 @@ pub struct Machine {
     /// By instruction: by which number it is entered there, or [`Machine::NO_ENTRY`].
     entries: Box<[u16]>,
     sites: Box<[Site]>,
+    /// Sanderling: whether this machine code was compiled with Tier-2 Ion (`IsaKind::ScriptOpt`)
+    /// rather than Tier-1 Fastalloc.
+    opted: bool,
     #[expect(dead_code, reason = "held, not read")]
     memory: Box<dyn core::any::Any + Send + Sync>,
 }
@@ -946,7 +949,19 @@ impl Machine {
         for (number, &pc) in (1..Self::NO_ENTRY).zip(entries) {
             numbers[pc as usize] = number;
         }
-        (entries.len() < usize::from(Self::NO_ENTRY)).then(|| Self { enter, launcher, entries: numbers.into(), sites, memory })
+        (entries.len() < usize::from(Self::NO_ENTRY)).then(|| Self { enter, launcher, entries: numbers.into(), sites, opted: false, memory })
+    }
+
+    /// Sanderling: marks whether this machine code is Tier-2 Ion-optimized.
+    #[must_use]
+    pub fn with_opted(mut self, opted: bool) -> Self {
+        self.opted = opted;
+        self
+    }
+
+    /// Sanderling: returns whether this machine code is Tier-2 Ion-optimized.
+    pub fn is_opted(&self) -> bool {
+        self.opted
     }
 }
 
@@ -1757,12 +1772,16 @@ pub(crate) struct Heat {
     samples: Cell<u32>,
     /// All sites, if they are of more than one.
     all_sites: core::cell::RefCell<Box<[Site]>>,
+    /// Sanderling: whether a portable Tier-2 Ion version has already been saved to (or loaded from) the shelf.
+    opted_kept: Cell<bool>,
+    /// Sanderling: whether the active code is portable Tier-2 Ion (uses `SEEN_OPTED` before page specialization).
+    opted_from_shelf: Cell<bool>,
 }
 
 impl Default for Heat {
     fn default() -> Self {
         // The first call is the first look.
-        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0) }
+        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0), opted_kept: Cell::new(false), opted_from_shelf: Cell::new(false) }
     }
 }
 
@@ -1892,7 +1911,7 @@ impl Heat {
                 && !old.entries.is_empty()
             {
                 // The numbers of the newer one's sites come after these.
-                let rest = Machine { enter: old.enter, launcher: old.launcher, entries: Box::default(), sites: old.sites.iter().map(Site::again).collect(), memory: Box::new(()) };
+                let rest = Machine { enter: old.enter, launcher: old.launcher, entries: Box::default(), sites: old.sites.iter().map(Site::again).collect(), opted: old.opted, memory: Box::new(()) };
                 let new = OnceBox::default();
                 new.get_or_init(|| Some(rest));
                 *made = Arc::new(new);
@@ -1996,6 +2015,9 @@ impl Executor<'_> {
         /// A million steps, some milliseconds. With 16 times as many, the most of a game's functions kept their simple code for minutes, and a frame took
         /// twice as long.
         const SEEN: u32 = 32;
+        /// Sanderling: require sustained hotness before upgrading already Tier-2 Ion shelf code
+        /// into a page-specialized `trusts = true` version, preventing warm-boot JIT burn.
+        const SEEN_OPTED: u32 = 512;
         for f in st.frames.iter().rev().take(DEEP) {
             // SAFETY: a frame's code lives as long as the frame.
             let loaded: &Loaded = unsafe { f.loaded.get() };
@@ -2005,7 +2027,8 @@ impl Executor<'_> {
                 self.take_up(loaded, prepared);
             } else if heat.simple.get() && matches!(*heat.stage.borrow(), Stage::Made) {
                 heat.samples.set(heat.samples.get() + 1);
-                if heat.samples.get() < SEEN {
+                let needed = if heat.opted_from_shelf.get() { SEEN_OPTED } else { SEEN };
+                if heat.samples.get() < needed {
                     continue;
                 }
                 heat.simple.set(false);
@@ -2113,23 +2136,22 @@ impl Executor<'_> {
         }
         if matches!(*heat.stage.borrow(), Stage::New) {
             let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode(), loaded.nature()));
-            /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
-            // Sanderling: collect 1 call/turn of IC and call feedback for potential Tier-2 upgrade,
-            // then switch to cached native code immediately on the next call/turn.
-            const LEARN: u32 = 1;
             let found = machine.is_some();
-            if found {
+            if let Some(machine) = machine {
+                // Sanderling: install cached machine code immediately on Call #1 (no `LEARN`
+                // interpreter delay). Tier-2 `opted` hits require `SEEN_OPTED` samples before any
+                // page-specialized recompile; Tier-1 hits (`!opted`) remain eligible for portable
+                // Tier-2 Ion upgrade at `SEEN`.
+                let opted = machine.is_opted();
                 let made = Arc::new(OnceBox::default());
-                made.get_or_init(|| machine);
+                made.get_or_init(|| Some(machine));
                 heat.stage.replace(Stage::Asked(made));
+                heat.opted_kept.set(opted);
+                heat.opted_from_shelf.set(opted);
+                heat.simple.set(!self.lasts(loaded) && self.debug.is_none());
+                heat.samples.set(0);
             } else {
                 heat.stage.replace(Stage::Interpreted);
-            }
-            if found && self.machine_threshold.0 > LEARN && !self.lasts(loaded) && self.debug.is_none() {
-                prepared.watch();
-                prepared.record_calls(loaded.bytecode());
-                heat.simple.set(true);
-                return heat.count.set(self.machine_threshold.0 - LEARN);
             }
             if !found && self.machine_threshold.0 > 1 {
                 if self.wasm_tier.is_some() && self.debug.is_none() {
@@ -2183,8 +2205,15 @@ impl Executor<'_> {
         let sites = heat.all.borrow().iter().flat_map(|m| m.get()).flatten().map(|m| m.sites.len()).sum();
         /// A function that was compiled so often is one for which little stays as it was.
         const VERSIONS: usize = 32;
-        // Of a page's script only the first machine code is kept, and what comes after it is made for this page.
-        let shelf = self.shelf_of(loaded).filter(|shelf| shelf.lasts() || !heat.is_made());
+        // Sanderling: keep both Tier-1 (`!heat.is_made()`) and the first Tier-2 Ion upgrade
+        // (`!heat.opted_kept.get()`) portable on the shelf (`trusts = false`, 1-level inlining,
+        // `IsaKind::ScriptOpt`) so warm launches reuse Ion code without recompiling. Any later
+        // upgrade sets `shelf = None` for deep page-specific (`trusts = true`) specialization.
+        let persist_opted = heat.is_made() && !heat.opted_kept.get();
+        let shelf = self.shelf_of(loaded).filter(|shelf| shelf.lasts() || !heat.is_made() || persist_opted);
+        if persist_opted && shelf.is_some() {
+            heat.opted_kept.set(true);
+        }
         // What is kept would be wrong elsewhere.
         let trusts = TRUSTS.load(core::sync::atomic::Ordering::Relaxed) && shelf.is_none() && heat.all.borrow().len() < VERSIONS;
         let mut kept = trusts.then(crate::Relied::default);
@@ -2194,7 +2223,14 @@ impl Executor<'_> {
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
         let first = heat.all.borrow().is_empty();
         let alone = first && self.begins_simple(loaded);
-        heat.simple.set(alone || first && shelf.is_some_and(|shelf| !shelf.lasts()));
+        let portable_again = shelf.is_some_and(|shelf| !shelf.lasts());
+        if persist_opted && portable_again {
+            heat.opted_from_shelf.set(true);
+            heat.simple.set(true);
+        } else {
+            heat.opted_from_shelf.set(false);
+            heat.simple.set(alone || first && portable_again);
+        }
         heat.samples.set(0);
         if !alone {
             self.callees(&mut callees, &mut all, (None, more), (&loaded.bytecode().insns, prepared), kept.as_mut());
@@ -3220,12 +3256,20 @@ impl Executor<'_> {
                 (&*ctx.exe.cast::<Executor<'_>>(), &mut *ctx.a.cast::<Scope<'_, '_>>(), [places as usize & 0xFFFF, places as usize >> 16, key as usize].map(|r| *window.add(r)))
             };
             let Some(o) = of.as_object() else { return 0 };
-            if o.put_next_element(a.mc, &a.context, key, value) || o.put_element(a.mc, key, value) || exe.lookups.set_private(a.mc, of, key, value) {
-                return 1;
-            }
-            if a.typed_set_number(of, key, value) {
-                exe.views.keep(o, false);
-                return 1;
+            // Sanderling: fast-path string-keyed stores on plain non-array objects, bypassing
+            // array element, private-field, and TypedArray checks (and lookup caches for dicts).
+            if matches!(key.kind(), ValueKind::String(_)) && o.is_plain() && !o.is_array() {
+                if o.get().props().is_dict() {
+                    return a.put_quietly(o, key, value).into();
+                }
+            } else {
+                if o.put_next_element(a.mc, &a.context, key, value) || o.put_element(a.mc, key, value) || exe.lookups.set_private(a.mc, of, key, value) {
+                    return 1;
+                }
+                if a.typed_set_number(of, key, value) {
+                    exe.views.keep(o, false);
+                    return 1;
+                }
             }
             if exe.lookups.set_keyed(a, of, key, value) {
                 return 1;

@@ -190,6 +190,13 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-storage-clear>
     fn Clear(&self) {
+        let area = self.area();
+        // Sanderling: skip the synchronous storage IPC when `known_storage` already knows this
+        // storage area is empty (nothing changes and no `storage` event would be broadcast).
+        if known_storage::is_empty(&area) {
+            return;
+        }
+
         let (sender, receiver) =
             generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
 
@@ -201,7 +208,7 @@ impl StorageMethods<crate::DomTypeHolder> for Storage {
         ))
         .unwrap();
         let has_changed = receiver.recv().unwrap();
-        known_storage::note_clear(&self.area());
+        known_storage::note_clear(&area);
         if has_changed {
             self.broadcast_change_notification(None, None, None);
         }

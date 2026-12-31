@@ -55,9 +55,9 @@ impl Head {
 static SPARE: Mutex<Vec<Pages>> = Mutex::new(Vec::new());
 
 /// How many are kept.
-// Sanderling: retain up to 32 chunks (2 MiB max process-wide) to avoid kernel alloc/free churn
-// during heavy SPA compilation bursts.
-const SPARES: usize = 32;
+// Sanderling: retain up to 128 chunks (8 MiB max process-wide) so bytecode chunk drops during
+// heavy SPA compilation bursts (e.g. Gmail) do not invoke synchronous `VirtualFree` on `Script#1`.
+const SPARES: usize = 128;
 
 fn spare() -> MutexGuard<'static, Vec<Pages>> {
     SPARE.lock().unwrap_or_else(PoisonError::into_inner)

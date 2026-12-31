@@ -168,7 +168,54 @@ impl<'scope> Scope<'scope, '_> {
 
     /// `o[key] = v` for an object that is no array, if that runs no script and there is no error: true if it is done.
     pub fn put_quietly(&mut self, o: JsObject<'scope>, key: Value<'scope>, v: Value<'scope>) -> bool {
-        if !o.is_plain() || o.is_array() || !matches!(self.find_keyed(o, key), Some(None | Some(Slot::Data(_)))) {
+        if !o.is_plain() || o.is_array() {
+            return false;
+        }
+        // Sanderling: single-pass fast path for string keys on ordinary objects (avoids the
+        // triple/quadruple property lookup + double prototype walk of `find_keyed` + `object_set`
+        // + `ordinary_put`). `has_ordinary_properties()` excludes Proxy, Exotic, Resolving,
+        // Unmade, Array, TypedArray, namespaces, Arguments, and boxed String objects.
+        if let ValueKind::String(s) = key.kind()
+            && o.has_ordinary_properties()
+        {
+            let k: &str = &s;
+            let props = o.props();
+            if let Some((i, prop)) = props.lookup(k) {
+                if prop.writable && matches!(prop.slot, Slot::Data(_)) {
+                    props.set_slot(self.mc, i, Slot::Data(v));
+                    return true;
+                }
+                return false;
+            }
+            if o.non_extensible() {
+                return false;
+            }
+            let mut cur = o.proto();
+            while let Some(proto) = cur {
+                if !proto.has_ordinary_properties() {
+                    return false;
+                }
+                if let Some((_, p)) = proto.props().lookup(k) {
+                    if !p.writable || !matches!(p.slot, Slot::Data(_)) {
+                        return false;
+                    }
+                    break;
+                }
+                cur = proto.proto();
+            }
+            if props.is_dict()
+                && o.flags() & (crate::Object::FLAG_WATCHED | crate::Object::FLAG_GLOBAL) == 0
+                && (o.digit_keys() || !k.as_bytes().first().is_some_and(u8::is_ascii_digit))
+            {
+                // Sanderling: append directly into the dictionary without a second `Dict::find`;
+                // `Dict::push` calls `Dict::moves()` -> `places::changed()` on reallocation/compact.
+                props.push(self.mc, k, Property::data(v), false, || crate::Root::Nobody);
+                return true;
+            }
+            o.store_str(self.mc, k, Property::data(v));
+            return true;
+        }
+        if !matches!(self.find_keyed(o, key), Some(None | Some(Slot::Data(_)))) {
             return false;
         }
         match key.kind() {

@@ -37,7 +37,9 @@ const PART_SIZE: usize = 64 * 1024 - 512;
 
 /// The most memory for what was read, in bytes. An entry goes to memory for good when it is read,
 /// so keeping more would not help.
-const CACHE_SIZE: usize = 4 * 1024 * 1024;
+/// Sanderling: raised from 4 MiB to 16 MiB so redb caches multi-MB SPA bundles and B-tree pages
+/// across bursts of concurrent subresource reads.
+const CACHE_SIZE: usize = 16 * 1024 * 1024;
 
 /// This data structure will be per [`HttpCacheAssignment`]. Currently, we only store HttpCacheAssignment::Public and otherwise return zero.
 /// As this data structure stores the state of the cache, no other instance may use the same file.
@@ -312,10 +314,26 @@ impl DiskCache {
             self.delete_sync([(key, place)]);
             return None;
         }
-        let bytes = {
-            let _span = profile_traits::trace_span!("query disk cache").entered();
-            self.read_bytes(place, size).ok()
-        };
+        // Sanderling: offload synchronous redb page reads and `postcard` deserialization onto
+        // Tokio's blocking pool so multi-MB cached JS bundles never stall async network workers.
+        let this = self.clone();
+        let value: Option<Vec<CachedResource>> = tokio::task::spawn_blocking(move || {
+            let bytes = {
+                let _span = profile_traits::trace_span!("query disk cache").entered();
+                this.read_bytes(place, size).ok()?
+            };
+            let _span = profile_traits::trace_span!("deserialize cache request").entered();
+            match postcard::from_bytes(&bytes) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    error!("Could not deserialize cached resource");
+                    None
+                },
+            }
+        })
+        .await
+        .ok()
+        .flatten();
         {
             let mut state = self.state.lock();
             if state.generation == generation && !state.index.entries.contains_key(&key) {
@@ -330,15 +348,8 @@ impl DiskCache {
                 }
             }
         }
-        let bytes = bytes?;
-        let _span = profile_traits::trace_span!("deserialize cache request").entered();
-        let Ok(value) = postcard::from_bytes(&bytes) else {
-            error!("Could not deserialize cached resource");
-            return None;
-        };
-        let deserialized_vec_cached_response = std::sync::Arc::new(TokioRwLock::new(value));
-
-        Some(deserialized_vec_cached_response)
+        let value = value?;
+        Some(Arc::new(TokioRwLock::new(value)))
     }
 
     /// Stores a [`CacheEntry`]` to disk.

@@ -5,7 +5,8 @@
 //! Sanderling: hands the machine code of a site's or extension's scripts on to the next process
 //! that has pages of it, by way of the browser (`code_store.rs` in the constellation).
 
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use js::{give_machine_code, take_machine_code_later};
@@ -17,13 +18,23 @@ use servo_url::ServoUrl;
 use servo_url::origin::EXTENSION_SCHEME;
 
 /// How much the browser takes.
-// Sanderling: raised from 4 MiB to 16 MiB to match `code_store::MOST_FOR_A_SITE`.
-const MOST: usize = 16 << 20;
+// Sanderling: raised from 16 MiB to 32 MiB to match `code_store::MOST_FOR_A_SITE` and `Kept::MOST_FOR_NOW`.
+const MOST: usize = 32 << 20;
 
 /// Minimum interval before the background flusher sends another update if `store()` just ran.
 const MIN_BACKGROUND_GAP: Duration = Duration::from_secs(1);
 
 static LAST_STORED: Mutex<Option<Instant>> = Mutex::new(None);
+
+type WakeState = Option<(ScriptToConstellationSender, WebViewId, PipelineId, bool)>;
+
+/// Sanderling: wake channel for the background `MachineCodeStore` thread so `ScriptThread`
+/// can request an async flush via [`request_store_async`] without blocking.
+static WAKE: (Mutex<WakeState>, Condvar) = (Mutex::new(None), Condvar::new());
+
+/// Sanderling: set once `MachineCodeStore` has spawned so early `request_store_async` calls
+/// cannot pre-arm `WAKE` before `ask()` runs.
+static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// To be called for each page before it loads. The first one asks the browser what there is, so that
 /// the answer is there when the first script comes.
@@ -58,28 +69,63 @@ pub(crate) fn ask(
                 Some(Box::new(Code(code)))
             }))
         };
-        // Sanderling: flush compiled machine code shortly after initial load settles (~2.5s) and
-        // periodically thereafter whenever new functions compile, so short sessions and quiet
-        // long-lived extension processes persist code reliably without interfering with boot.
+        // Sanderling: defer initial background flush from 2.5s to 10s so it never fires mid-load
+        // on heavy SPAs like Gmail, while waking immediately on `request_store_async(...)`.
         let browser = browser.clone();
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("MachineCodeStore".to_owned())
             .spawn(move || {
-                let mut delays = [
-                    Duration::from_millis(2500),
-                    Duration::from_secs(6),
-                    Duration::from_secs(15),
-                ]
-                .into_iter();
+                let mut delays = [Duration::from_millis(10_000), Duration::from_secs(15)]
+                    .into_iter();
+                let mut current = (browser, webview, page);
                 loop {
                     let wait = delays.next().unwrap_or(Duration::from_secs(30));
-                    std::thread::sleep(wait);
-                    if !store_inner(&browser, webview, page, false) {
+                    let woke = {
+                        let (lock, cv) = &WAKE;
+                        let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+                        let (mut guard, _) = cv
+                            .wait_timeout_while(guard, wait, |slot| {
+                                slot.as_ref().is_none_or(|(_, _, _, pending)| !*pending)
+                            })
+                            .unwrap_or_else(|err| err.into_inner());
+                        if let Some((b, wv, p, pending)) = guard.as_mut()
+                            && *pending
+                        {
+                            *pending = false;
+                            Some((b.clone(), *wv, *p))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(target) = woke {
+                        current = target;
+                    }
+                    if !store_inner(&current.0, current.1, current.2, false) {
                         break;
                     }
                 }
-            });
+            })
+            .is_ok()
+        {
+            THREAD_STARTED.store(true, Ordering::Release);
+        }
     });
+}
+
+/// Sanderling: wake the background `MachineCodeStore` thread to flush new compiled code
+/// without blocking `ScriptThread`.
+pub(crate) fn request_store_async(
+    browser: &ScriptToConstellationSender,
+    webview: WebViewId,
+    page: PipelineId,
+) {
+    if !opts::get().multiprocess || !THREAD_STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let (lock, cv) = &WAKE;
+    let mut guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+    *guard = Some((browser.clone(), webview, page, true));
+    cv.notify_one();
 }
 
 /// Gives what is new to the browser. The pages that ran the scripts have to be there still.

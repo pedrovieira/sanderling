@@ -23,7 +23,7 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 
-use super::{Compiler, DebugInfo, Frame, LEVELS_HERE, Level, STACK_BASE, STACK_PER_LEVEL, Tables, arena_for, stack_address};
+use super::{Compiler, DebugInfo, Frame, LEVELS_HERE, Level, STACK_BASE, STACK_PER_LEVEL, Tables, arena_for, available_stack_bytes, stack_address};
 use crate::class_info::ClassInfo;
 use crate::crew;
 use crate::eval::EvalCaller;
@@ -36,6 +36,15 @@ pub(super) const SHALLOW: usize = 512 << 10;
 
 /// The native stack a function is compiled in where it is called; one that takes more gets a thread.
 const STACK_HERE: usize = LEVELS_HERE * STACK_PER_LEVEL;
+
+/// Sanderling: native stack budget safely usable on the current thread for in-place lazy
+/// compilation, keeping at least `STACK_BASE` (1 MiB) headroom on large stacks (e.g. `Script#1`'s
+/// 32 MiB stack) while preserving the existing `STACK_HERE` floor on standard smaller threads.
+fn stack_budget_here() -> usize {
+    available_stack_bytes()
+        .saturating_sub(STACK_BASE)
+        .max(STACK_HERE)
+}
 
 /// The largest tree of a function parsed on its own that stays for the functions inside it, which are often called next.
 const KEEP: usize = 2 << 20;
@@ -259,11 +268,19 @@ impl Stub {
     }
 
     fn compile_now(&self, src: &Source<'_>, state: &mut State) -> Unit {
-        let what = match self.compile_within(src, state, stack_address().saturating_sub(STACK_HERE)) {
+        let stack = STACK_BASE.saturating_add(self.around.shared.levels.saturating_mul(STACK_PER_LEVEL));
+        // Sanderling: if the current thread already has enough native stack for this script's
+        // nesting (plus `STACK_BASE` reserve), compile directly in place without bouncing onto
+        // `crew::on_stack` + `Condvar::wait`.
+        let floor = if available_stack_bytes() >= stack {
+            0
+        } else {
+            stack_address().saturating_sub(stack_budget_here())
+        };
+        let what = match self.compile_within(src, state, floor) {
             Outcome::Done(unit) => return unit,
             Outcome::Refused(e) => e.to_string(),
             Outcome::TooDeep => {
-                let stack = STACK_BASE + self.around.shared.levels * STACK_PER_LEVEL;
                 match crew::on_stack(stack, || self.compile_within(src, state, 0)) {
                     Ok(Outcome::Done(unit)) => return unit,
                     Ok(Outcome::Refused(e)) => e.to_string(),
@@ -342,10 +359,13 @@ impl Stub {
         // SAFETY: the arena is boxed, and what borrows from it is used only while it is in `state`.
         let arena: &'static Allocator = unsafe { &*core::ptr::from_ref::<Allocator>(&*alloc) };
         let mut whole = None;
+        // Sanderling: when `floor > 0`, allow nesting up to the current thread's usable stack
+        // budget instead of hardcoded `LEVELS_HERE = 100`.
+        let levels_here = if floor > 0 { stack_budget_here() / STACK_PER_LEVEL } else { usize::MAX };
         let found = match self.source().and_then(|at| Some((at, script.get(at.start as usize..at.end as usize)?))) {
             Some((at, text)) => {
                 // Each level takes a character at least, and no part of a script nests deeper than all of it.
-                if floor > 0 && text.len().min(shared.levels) > LEVELS_HERE && !matches!(Nesting::of(text), Nesting::Known(n) | Nesting::Loose(n) if n <= LEVELS_HERE) {
+                if floor > 0 && text.len().min(shared.levels) > levels_here && !matches!(Nesting::of(text), Nesting::Known(n) | Nesting::Loose(n) if n <= levels_here) {
                     return None;
                 }
                 let alone = matches!(self.flavor.kind, Kind::Normal | Kind::Arrow);
@@ -368,7 +388,7 @@ impl Stub {
         };
         let found = found.or_else(|| {
             // What the text means depends on what is around it: `new.target` in an arrow function.
-            if floor > 0 && shared.levels > LEVELS_HERE {
+            if floor > 0 && shared.levels > levels_here {
                 return None;
             }
             // SAFETY: `shared` keeps the text for longer than any tree, and it is there when somebody looks at one.

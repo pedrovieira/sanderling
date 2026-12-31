@@ -2070,21 +2070,41 @@ impl Executor<'_> {
 
     /// The constructor that `class` hands all of its work to: itself unless it is a derived one without anything of its own, or that is not known yet. No
     /// script sees that the others in between are left out.
+    // Sanderling: `prepared.forwards` is only ever true for derived constructors (`Op::ConstructForward`),
+    // so short-circuit on `!loaded.derived` (inline bool on `Loaded`) without chasing `prepared` or `proto`.
+    #[inline]
     fn maker<'scope>(&self, class: Value<'scope>) -> Value<'scope> {
-        let mut at = class;
-        while let Some(o) = at.as_object()
-            && let Some(closure) = o.closure()
-            && self.debug.is_none()
-            && self.code(&closure).prepared.get().is_some_and(|prepared| prepared.forwards)
-            && let Some(parent) = o.get().proto()
-            && match parent.closure() {
-                Some(closure) => self.code(&closure).constructs || self.code(&closure).class_constructor,
-                None => parent.native().is_some_and(|native| native.constructor),
-            }
-        {
-            at = parent.into();
+        if self.debug.is_some() {
+            return class;
         }
-        at
+        let Some(o) = class.as_object() else { return class };
+        let Some(closure) = o.closure() else { return class };
+        let loaded = self.code(&closure);
+        if !loaded.derived {
+            return class;
+        }
+        self.maker_derived(o, loaded)
+    }
+
+    fn maker_derived<'a, 'scope>(&'a self, mut o: JsObject<'scope>, mut loaded: &'a Loaded) -> Value<'scope> {
+        loop {
+            if !loaded.derived || !loaded.prepared.get().is_some_and(|prepared| prepared.forwards) {
+                return o.into();
+            }
+            let Some(parent) = o.get().proto() else { return o.into() };
+            match parent.closure() {
+                Some(closure) => {
+                    let parent_loaded = self.code(&closure);
+                    if !parent_loaded.constructs && !parent_loaded.class_constructor {
+                        return o.into();
+                    }
+                    o = parent;
+                    loaded = parent_loaded;
+                }
+                None if parent.native().is_some_and(|native| native.constructor) => return parent.into(),
+                None => return o.into(),
+            }
+        }
     }
 
     fn function_object<'scope>(&self, a: &Scope<'scope, '_>, mut closure: Closure<'scope>) -> JsObject<'scope> {

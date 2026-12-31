@@ -175,6 +175,8 @@ struct Code {
     has_asked: bool,
     /// Whether it got some.
     is_given: bool,
+    /// Sanderling: whether background disk prefetch has already been queued for this process.
+    prefetched: bool,
     /// When it stored some last.
     stored: Option<Instant>,
 }
@@ -393,6 +395,18 @@ impl Rights {
             is_in_frame: load.parent_place.is_some(),
         };
         known.starters.insert(page, starter);
+        let already_prefetched = known.code.prefetched;
+        drop(known);
+        // Sanderling: prefetch persisted machine code off the router-proxy thread as soon as
+        // this process's verified `CodeKey` is established, overlapping disk I/O with navigation.
+        if !already_prefetched && let Some(key) = self.code_site() {
+            let mut known = self.known.write();
+            if !known.code.prefetched {
+                known.code.prefetched = true;
+                drop(known);
+                code_store::prefetch(key);
+            }
+        }
     }
 
     /// For the pages of private windows: see [`Self::code_site`].
@@ -423,24 +437,54 @@ impl Rights {
         }
     }
 
+    #[cfg(test)]
     fn store_code(&self, code: &[u8]) {
+        self.store_code_shared(GenericSharedMemory::from_bytes(code));
+    }
+
+    /// Sanderling: stores shared-memory machine code without copying large payloads on
+    /// `browser/router-proxy`.
+    fn store_code_shared(&self, code: GenericSharedMemory) {
         let Some(site) = self.code_site() else {
             return;
         };
-        let stored = &mut self.known.write().code.stored;
-        if stored.is_none_or(|stored| stored.elapsed() >= CODE_TIME) {
-            code_store::put(site, code);
-            *stored = Some(Instant::now());
+        let mut known = self.known.write();
+        if known
+            .code
+            .stored
+            .is_none_or(|stored| stored.elapsed() >= CODE_TIME)
+        {
+            known.code.stored = Some(Instant::now());
+            drop(known);
+            code_store::put_shared(site, code);
         }
     }
 
+    /// Sanderling: replies to `GetMachineCode` asynchronously via `code_store::get_async` so
+    /// `browser/router-proxy` never blocks on disk I/O or checksum verification.
+    fn send_stored_code(&self, answer: GenericSender<Option<GenericSharedMemory>>) {
+        if std::mem::replace(&mut self.known.write().code.has_asked, true) {
+            _ = answer.send(None);
+            return;
+        }
+        let Some(site) = self.code_site() else {
+            _ = answer.send(None);
+            return;
+        };
+        let rights = self.clone();
+        code_store::get_async(site, answer, move || {
+            rights.known.write().code.is_given = true;
+        });
+    }
+
+    #[cfg(test)]
     fn stored_code(&self) -> Option<GenericSharedMemory> {
         if std::mem::replace(&mut self.known.write().code.has_asked, true) {
             return None;
         }
         let code = code_store::get(&self.code_site()?)?;
         self.known.write().code.is_given = true;
-        Some(GenericSharedMemory::from_bytes(&code))
+        Some(code)
     }
 
     /// The process has crashed.
@@ -1072,26 +1116,24 @@ pub(crate) fn constellation(
     let (sender, receiver) = generic_channel::channel().expect("could not make a channel");
     let rights = rights.clone();
     receiver.route_to(
-        move |message: Result<(_, _, ScriptToConstellationMessage), SendError>| {
-            match &message {
-                Ok((_, _, ScriptToConstellationMessage::StoreMachineCode(code))) => {
-                    return rights.store_code(code);
-                },
-                Ok((_, _, ScriptToConstellationMessage::GetMachineCode(answer))) => {
-                    _ = answer.send(rights.stored_code());
-                    return;
-                },
-                Ok((webview, _, message @ ScriptToConstellationMessage::InputEventsHandled(_)))
-                    if !rights.has_webview(*webview) =>
-                {
-                    return refuse(&rights, message.into());
-                },
-                Ok((_, _, message)) if !rights.check_script_message(message) => {
-                    return refuse(&rights, message.into());
-                },
-                _ => {},
-            }
-            _ = to.send(message.map(|message| (event_loop, message)));
+        move |message: Result<(_, _, ScriptToConstellationMessage), SendError>| match message {
+            Ok((_, _, ScriptToConstellationMessage::StoreMachineCode(code))) => {
+                rights.store_code_shared(code);
+            },
+            Ok((_, _, ScriptToConstellationMessage::GetMachineCode(answer))) => {
+                rights.send_stored_code(answer);
+            },
+            Ok((webview, _, ref msg @ ScriptToConstellationMessage::InputEventsHandled(_)))
+                if !rights.has_webview(webview) =>
+            {
+                refuse(&rights, msg.into());
+            },
+            Ok((_, _, ref msg)) if !rights.check_script_message(msg) => {
+                refuse(&rights, msg.into());
+            },
+            other => {
+                _ = to.send(other.map(|message| (event_loop, message)));
+            },
         },
     );
     sender

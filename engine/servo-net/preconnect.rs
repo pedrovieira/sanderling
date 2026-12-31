@@ -48,7 +48,14 @@ const IDLE: Duration = Duration::from_secs(90);
 /// Servers that nearly always send on to another one: the stylesheets of Google Fonts, which a
 /// large part of all sites use, name files on a second server. Pages only ask for those after their
 /// first layout, and would wait for that connection before their text can show.
-const COMPANIONS: [(&str, &str); 1] = [("fonts.googleapis.com", "https://fonts.gstatic.com")];
+/// Sanderling: also warm static JS/CSS CDNs for Gmail (`mail.google.com`).
+const COMPANIONS: [(&str, &[&str]); 2] = [
+    ("fonts.googleapis.com", &["https://fonts.gstatic.com"]),
+    (
+        "mail.google.com",
+        &["https://www.gstatic.com/", "https://ssl.gstatic.com/"],
+    ),
+];
 
 /// The connections for everything but private pages.
 static PUBLIC: OnceLock<Arc<Clients>> = OnceLock::new();
@@ -192,20 +199,24 @@ impl EarlyConnector {
         })
     }
 
-    /// Connects to the server that comes after this one, unless that was done before.
+    /// Connects to the servers that come after this one, unless that was done before.
     fn prepare_companion(&self, uri: &Uri) {
-        let companion = COMPANIONS
+        let Some((_, companions)) = COMPANIONS
             .iter()
-            .find(|(host, _)| uri.host() == Some(host))
-            .and_then(|(_, companion)| Url::parse(companion).ok());
-        if let Some(url) = companion &&
-            // It may have another proxy.
-            matches!(proxy::choose(&url), Choice::Now(routes) if routes == self.routes) &&
-            let Ok(companion) = url[..Position::BeforePath].parse::<Uri>() &&
-            let Some(site) = site(&companion) &&
-            !self.is_connected(&site)
-        {
-            self.prepare(companion);
+            .find(|(host, _)| uri.host() == Some(*host))
+        else {
+            return;
+        };
+        for companion in *companions {
+            if let Ok(url) = Url::parse(companion) &&
+                // It may have another proxy.
+                matches!(proxy::choose(&url), Choice::Now(routes) if routes == self.routes) &&
+                let Ok(companion) = url[..Position::BeforePath].parse::<Uri>() &&
+                let Some(site) = site(&companion) &&
+                !self.is_connected(&site)
+            {
+                self.prepare(companion);
+            }
         }
     }
 

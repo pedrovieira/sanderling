@@ -187,6 +187,7 @@ use crate::runtime::script_runtime::{
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
 use crate::tasks::task_queue::{QueuedTask, TaskQueue};
+use crate::tasks::task_source::TaskSourceName;
 
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
 
@@ -528,6 +529,9 @@ pub struct ScriptThread {
     has_room: Cell<bool>,
     /// Whether the memory was not tidied up yet since the last page has loaded.
     is_settling: Cell<bool>,
+    /// Sanderling: when this thread last processed real script, network, input, or rendering work,
+    /// so [`Self::tidy_up_after_load`] avoids interrupting actively hydrating SPAs.
+    last_activity: Cell<Instant>,
     /// Added for Sanderling: when [`Self::keep_memory_low`] last looked.
     last_memory_check: Cell<Option<Instant>>,
 
@@ -1306,6 +1310,7 @@ impl ScriptThread {
                     is_second_look: Default::default(),
                     has_room: Default::default(),
                     is_settling: Default::default(),
+                    last_activity: Cell::new(Instant::now()),
                     last_memory_check: Default::default(),
                     memory_after_collection: Cell::new(usize::MAX),
                     closed_pages: Default::default(),
@@ -1516,9 +1521,12 @@ impl ScriptThread {
     fn tidy_up_after_load(&self, cx: &mut JSContext) {
         const MUCH: u32 = 16 << 20;
         const BUSY: u32 = 2 << 20;
-        const MOST_PUT_OFF: u8 = 8;
+        // Sanderling: allow actively hydrating SPAs (e.g. Gmail) longer quiet windows before
+        // running post-load `collect_garbage()`, while genuinely idle pages still tidy up ~2-3s
+        // after activity stops.
+        const MOST_PUT_OFF: u8 = 12;
         const LITTLE: u32 = 128 << 10;
-        const SOON: Duration = Duration::from_secs(1);
+        const SOON: Duration = Duration::from_secs(2);
         const LATER: Duration = Duration::from_secs(3);
 
         // SAFETY: This only reads a number.
@@ -1576,17 +1584,20 @@ impl ScriptThread {
             // Scripts have hardly run since the last time, and no frame has gone away.
             return;
         }
-        // Sanderling: treat heap growth, a large drop, or an automatic GC running since the timer
-        // was armed as busy — otherwise an automatic J8 GC lowering `JSGC_BYTES` fools
-        // `tidy_up_after_load` into running `collect_garbage()` mid-load. Respect the `u32::MAX`
-        // sentinel (used by deferred / second-look timers) and `MOST_PUT_OFF` cap so `is_settling`
-        // always terminates once scripts settle.
+        // Sanderling: treat heap growth, a large drop, an automatic GC running since the timer was
+        // armed, or recent script/network/rendering activity as busy — otherwise an automatic J8 GC
+        // lowering `JSGC_BYTES` or steady SPA hydration fools `tidy_up_after_load` into running
+        // `collect_garbage()` mid-load. Respect the `u32::MAX` sentinel (used by deferred /
+        // second-look timers) and `MOST_PUT_OFF` cap so `is_settling` always terminates once
+        // scripts settle.
         let heap_at_timer = self.heap_at_timer.get();
         let collected_since_timer = self.collection_count.get() != self.collections_at_timer.get();
+        let recently_active = self.last_activity.get().elapsed() < SOON;
         let is_busy = heap_at_timer != u32::MAX &&
             (heap > heap_at_timer.saturating_add(BUSY) ||
                 collected_since_timer ||
-                heap_at_timer.saturating_sub(heap) > BUSY);
+                heap_at_timer.saturating_sub(heap) > BUSY ||
+                recently_active);
         if is_busy && self.times_put_off.get() < MOST_PUT_OFF {
             self.times_put_off.set(self.times_put_off.get() + 1);
             self.schedule_tidy_up(heap, SOON);
@@ -1610,7 +1621,9 @@ impl ScriptThread {
         const CHECK_AFTER: Duration = Duration::from_secs(1);
         const MIN_GROWTH: usize = 64 * 1024 * 1024;
         const MAX_GROWTH: usize = 128 * 1024 * 1024;
-        const GROWTH_WHILE_LOADING: usize = 256 * 1024 * 1024;
+        // Sanderling: allow 512 MiB growth while loading/settling so large SPAs do not trigger
+        // mid-load `collect_garbage()` cascades; idle tidy-up still shrinks afterwards.
+        const GROWTH_WHILE_LOADING: usize = 512 * 1024 * 1024;
         /// A collection takes up to a quarter of a second, which can be seen while a page animates.
         const MAX_GROWTH_WHILE_ANIMATING: usize = 512 * 1024 * 1024;
         const GROWTH_IN_A_GAME: usize = 512 * 1024 * 1024;
@@ -1781,7 +1794,9 @@ impl ScriptThread {
 
         if let Some((page, document)) = self.documents.borrow().iter().next() {
             let browser = &self.senders.pipeline_to_constellation_sender;
-            machine_code::store(browser, document.webview_id(), page);
+            // Sanderling: persist compiled machine code asynchronously so GC never blocks
+            // `Script#1` serializing tens of MiB of machine code.
+            machine_code::request_store_async(browser, document.webview_id(), page);
         }
         let is_animating = self.is_animating();
         let started = Instant::now();
@@ -2282,6 +2297,7 @@ impl ScriptThread {
             )
         });
         let _step = Step::long("round of the event loop");
+        let mut had_activity = false;
 
         loop {
             debug!("Handling event: {event:?}");
@@ -2291,7 +2307,7 @@ impl ScriptThread {
                 .borrow_mut()
                 .dispatch_completed_timers();
 
-            self.sort_in(cx, event, &mut sequential);
+            had_activity |= self.sort_in(cx, event, &mut sequential);
 
             // If any of our input sources has an event pending, we'll perform another
             // iteration and check for events. If there are no events pending, we'll move
@@ -2308,6 +2324,7 @@ impl ScriptThread {
             .put_in_order(&mut sequential, last_look_for_tasks);
         while let Some(message) = sequential.pop_front() {
             self.turns.note(&message);
+            had_activity |= Self::is_activity_message(&message);
             let is_input = Turns::is_urgent(&message);
             let result = match message
                 .pipeline_id()
@@ -2329,7 +2346,12 @@ impl ScriptThread {
             }
             self.render_between_messages(cx);
             self.wait_for_first_pictures(cx, false);
-            self.take_new_messages(cx, &mut sequential, &mut last_look_for_tasks);
+            self.take_new_messages(
+                cx,
+                &mut sequential,
+                &mut last_look_for_tasks,
+                &mut had_activity,
+            );
         }
         debug!("Done processing messages");
 
@@ -2349,6 +2371,12 @@ impl ScriptThread {
         };
         self.wait_for_first_pictures(cx, false);
 
+        // Sanderling: bump `last_activity` at most once per event-loop round that processed real
+        // script/network/input/rendering work (ignoring bare tidy-up timer wakeups).
+        if had_activity || built_any_display_lists {
+            self.last_activity.set(Instant::now());
+        }
+
         self.leave_room_while_loading(cx);
         self.tidy_up_after_load(cx);
         self.keep_memory_low(cx);
@@ -2364,13 +2392,119 @@ impl ScriptThread {
         ControlFlow::Continue(())
     }
 
+    /// Sanderling: whether `message` represents real page activity (scripts, network, input,
+    /// fonts, images, layout/resizes) as opposed to internal housekeeping such as a bare
+    /// `TimerFired` wakeup from the post-load tidy-up timer.
+    fn is_activity_message(message: &MixedMessage) -> bool {
+        match message {
+            MixedMessage::FromScript(
+                MainThreadScriptMsg::Common(CommonScriptMsg::CollectReports(_)) |
+                MainThreadScriptMsg::Inactive |
+                MainThreadScriptMsg::WakeUp,
+            ) => false,
+            MixedMessage::FromScript(_) | MixedMessage::FromImageCache(_) => true,
+            MixedMessage::FromConstellation(
+                ScriptThreadMessage::SpawnPipeline(..) |
+                ScriptThreadMessage::NavigateIframe(..) |
+                ScriptThreadMessage::SendInputEvent(..) |
+                ScriptThreadMessage::PostMessage { .. } |
+                ScriptThreadMessage::Reload(..) |
+                ScriptThreadMessage::Resize(..) |
+                ScriptThreadMessage::EvaluateJavaScript(..) |
+                ScriptThreadMessage::WebDriverScriptCommand(..) |
+                ScriptThreadMessage::IFrameLoadFinished { .. } |
+                ScriptThreadMessage::WebFontLoadFinished(..) |
+                ScriptThreadMessage::DispatchStorageEvent(..) |
+                ScriptThreadMessage::ForwardKeyboardScroll(..) |
+                ScriptThreadMessage::SetScrollStates(..) |
+                ScriptThreadMessage::UpdatePinchZoomInfos(..) |
+                ScriptThreadMessage::EmbedderControlResponse(..) |
+                ScriptThreadMessage::SetUserContents(..),
+            ) => true,
+            MixedMessage::FromConstellation(_) => false,
+            #[cfg(feature = "devtools")]
+            MixedMessage::FromDevtools(_) => true,
+            #[cfg(feature = "webgpu")]
+            MixedMessage::FromWebGPUServer(_) => true,
+            MixedMessage::TimerFired => false,
+        }
+    }
+
+    /// Sanderling: whether `message` may reflect external or HTTP `Set-Cookie` mutations.
+    /// Avoids wiping `known_cookies` on unrelated timer, image, font, animation, or non-network
+    /// script tasks.
+    fn message_may_change_cookies(message: &MixedMessage) -> bool {
+        match message {
+            MixedMessage::FromConstellation(inner) => !matches!(
+                inner,
+                ScriptThreadMessage::TickAllAnimations(..) |
+                    ScriptThreadMessage::WebFontLoadFinished(..) |
+                    ScriptThreadMessage::SendImageKeysBatch(..) |
+                    ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(..) |
+                    ScriptThreadMessage::PaintMetric(..) |
+                    ScriptThreadMessage::SetScrollStates(..) |
+                    ScriptThreadMessage::RefreshCursor(..)
+            ),
+            MixedMessage::FromScript(MainThreadScriptMsg::NavigationResponse { .. }) => true,
+            MixedMessage::FromScript(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+                category,
+                _,
+                _,
+                task_source,
+            ))) => {
+                matches!(
+                    category,
+                    ScriptThreadEventCategory::NetworkEvent |
+                        ScriptThreadEventCategory::StylesheetLoad |
+                        ScriptThreadEventCategory::WebSocketEvent |
+                        ScriptThreadEventCategory::NavigationAndTraversalEvent |
+                        ScriptThreadEventCategory::ServiceWorkerEvent |
+                        ScriptThreadEventCategory::WorkerEvent
+                ) || matches!(
+                    task_source,
+                    TaskSourceName::Networking |
+                        TaskSourceName::DeferredFetch |
+                        TaskSourceName::WebSocket |
+                        TaskSourceName::NavigationAndTraversal |
+                        TaskSourceName::RemoteEvent
+                )
+            },
+            #[cfg(feature = "devtools")]
+            MixedMessage::FromDevtools(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Sanderling: whether `message` may reflect external `localStorage`/`sessionStorage` changes
+    /// or navigation/origin transitions. Local mutations already update `known_storage` in
+    /// `storage.rs`, and cross-tab/cross-process mutations arrive via `DispatchStorageEvent`.
+    fn message_may_change_storage(message: &MixedMessage) -> bool {
+        match message {
+            MixedMessage::FromConstellation(
+                ScriptThreadMessage::DispatchStorageEvent(..) |
+                ScriptThreadMessage::NavigateIframe(..) |
+                ScriptThreadMessage::Reload(..) |
+                ScriptThreadMessage::UpdatePipelineId(..) |
+                ScriptThreadMessage::UpdateHistoryState(..) |
+                ScriptThreadMessage::UnloadDocument(..) |
+                ScriptThreadMessage::ExitPipeline(..) |
+                ScriptThreadMessage::WebDriverScriptCommand(..),
+            ) => true,
+            MixedMessage::FromScript(MainThreadScriptMsg::NavigationResponse { .. }) => true,
+            #[cfg(feature = "devtools")]
+            MixedMessage::FromDevtools(_) => true,
+            _ => false,
+        }
+    }
+
     /// Handles a message at once if scripts have nothing to do with it. Others go to `sequential`.
+    /// Returns `true` if immediate page activity was handled.
     fn sort_in(
         &self,
         cx: &mut JSContext,
         event: MixedMessage,
         sequential: &mut VecDeque<MixedMessage>,
-    ) {
+    ) -> bool {
         // https://html.spec.whatwg.org/multipage/#event-loop-processing-model step 7
         match event {
             // This has to be handled before the ResizeMsg below,
@@ -2379,19 +2513,26 @@ impl ScriptThread {
             MixedMessage::FromConstellation(ScriptThreadMessage::SpawnPipeline(
                 new_pipeline_info,
             )) => {
+                // Sanderling: invalidate cached cookies/storage on new pipeline/origin navigation.
+                known_cookies::forget();
+                known_storage::forget();
                 self.spawn_pipeline(cx, new_pipeline_info);
+                true
             },
             // Added for Sanderling: no script runs for this, so it does not wait for the scripts in
             // `sequential`. The next rendering shows the image.
             MixedMessage::FromImageCache(message) => {
                 self.handle_msg_from_image_cache(cx, message);
+                true
             },
             MixedMessage::FromScript(MainThreadScriptMsg::Inactive) => {
                 // An event came-in from a document that is not fully-active, it has been stored by the task-queue.
                 // Continue without adding it to "sequential".
+                false
             },
             _ => {
                 sequential.push_back(event);
+                false
             },
         }
     }
@@ -2404,6 +2545,7 @@ impl ScriptThread {
         cx: &mut JSContext,
         sequential: &mut VecDeque<MixedMessage>,
         last_look_for_tasks: &mut Instant,
+        had_activity: &mut bool,
     ) {
         // Without other tasks, the next round comes at once.
         if sequential.is_empty() {
@@ -2411,7 +2553,8 @@ impl ScriptThread {
         }
         let mut has_news = false;
         while let Ok(Ok(message)) = self.receivers.constellation_receiver.try_recv() {
-            self.sort_in(cx, MixedMessage::FromConstellation(message), sequential);
+            *had_activity |=
+                self.sort_in(cx, MixedMessage::FromConstellation(message), sequential);
             has_news = true;
         }
         if last_look_for_tasks.elapsed() >= Turns::LONGEST_WAIT {
@@ -2422,7 +2565,7 @@ impl ScriptThread {
                     .dispatch_completed_timers();
                 let fully_active = self.get_fully_active_document_ids();
                 while let Some(message) = self.receivers.try_recv(&self.task_queue, &fully_active) {
-                    self.sort_in(cx, message, sequential);
+                    *had_activity |= self.sort_in(cx, message, sequential);
                     has_news = true;
                 }
             }
@@ -2435,8 +2578,15 @@ impl ScriptThread {
 
     fn handle_message(&self, cx: &mut JSContext, message: MixedMessage) -> ControlFlow<()> {
         debug!("Processing: {message:?}");
-        known_cookies::forget();
-        known_storage::forget();
+        // Sanderling: only invalidate cookie/storage caches on messages that can actually mutate
+        // them (HTTP/network responses, navigations, `DispatchStorageEvent`, etc.) rather than on
+        // every timer, image, animation, or unrelated script task.
+        if Self::message_may_change_cookies(&message) {
+            known_cookies::forget();
+        }
+        if Self::message_may_change_storage(&message) {
+            known_storage::forget();
+        }
 
         // If we've received the closed signal from the BHM, only handle exit messages.
         if self.closing.load(Ordering::SeqCst) {

@@ -47,9 +47,9 @@ impl Default for Cranelift {
     fn default() -> Self {
         // A page whose scripts run for a moment only is done before the compiler helps, and while it works the scripts are slower. With 30, pages that make
         // thousands of elements in one go took a tenth longer.
-        // Sanderling: lower initial compile threshold (400 -> 200) and patience (1000 -> 150) so
-        // heavy SPAs like Gmail transition out of the interpreter into Tier-1 Fastalloc quickly.
-        Self { threshold: 200, patience: 150, waits: false, behind: false }
+        // Sanderling: lower initial compile threshold (200 -> 100) and patience (150 -> 40) so
+        // warm-up Closure helpers called 100-199 times also JIT on Pass 1 and persist into Pass 2.
+        Self { threshold: 100, patience: 40, waits: false, behind: false }
     }
 }
 
@@ -132,16 +132,17 @@ impl Tier for Cranelift {
         let key = job.key();
         let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
+        let opted = job.again;
         let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.script(isa, &job)).flatten() {
             Some((code, entries)) => {
                 let size = code.len();
                 batch.add([code, Vec::new()], move |at, memory| {
                     if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
-                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
+                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size, opted);
                     }
                     let sites = script::merged(&job).iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), m.up)).collect();
                     // SAFETY: the code is a function of that kind, and `Script` keeps to the rules.
-                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }));
+                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }).map(|m| m.with_opted(opted)));
                 });
             }
             None => job.install(None),

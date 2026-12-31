@@ -16,8 +16,10 @@ use servo_base::id::WebViewId;
 use servo_url::ImmutableOrigin;
 use storage_traits::webstorage_thread::WebStorageType;
 
-/// A script that runs for long may wait for what another page writes.
-const LONGEST: Duration = Duration::from_millis(50);
+/// Sanderling: safety TTL fallback in case a storage mutation did not emit `DispatchStorageEvent`
+/// (e.g. out-of-band clear); local writes update in place and cross-tab/process mutations
+/// invalidate immediately on `DispatchStorageEvent`.
+const LONGEST: Duration = Duration::from_millis(1000);
 
 /// What a page may read: its own storage, and which one of the two.
 #[derive(Clone, PartialEq)]
@@ -91,6 +93,14 @@ pub(crate) fn has(area: &Area, name: &str, value: &str) -> bool {
 
 pub(crate) fn names<R>(area: &Area, get: impl FnOnce(&[String]) -> R) -> Option<R> {
     with(area, |known| known.names.as_deref().map(get))
+}
+
+/// Sanderling: true when `area` is known in the cache to have zero items.
+pub(crate) fn is_empty(area: &Area) -> bool {
+    with(area, |known| {
+        Some(known.names.as_deref().is_some_and(<[String]>::is_empty))
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) fn keep_item(area: &Area, name: String, value: Option<String>) {

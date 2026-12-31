@@ -421,6 +421,30 @@ pub(crate) fn stack_address() -> usize {
     core::ptr::from_ref(core::hint::black_box(&here)).addr()
 }
 
+/// Sanderling: bytes of native stack still available on the current thread before its reserved
+/// stack limit. On Windows this queries `GetCurrentThreadStackLimits` (Win8+) so threads spawned
+/// with a large stack (e.g. Servo's 32 MiB `Script#1`) compile directly in place instead of
+/// bouncing onto a `Compiler` thread via `crew::on_stack`.
+#[cfg(windows)]
+pub(crate) fn available_stack_bytes() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let mut low = 0usize;
+    let mut high = 0usize;
+    // SAFETY: `low` and `high` are valid writable local `usize` variables;
+    // `GetCurrentThreadStackLimits` writes the current thread's stack bounds into them.
+    unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+    let _ = high;
+    core::ptr::from_ref(&low).addr().saturating_sub(low)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn available_stack_bytes() -> usize {
+    STACK_BASE + LEVELS_HERE * STACK_PER_LEVEL
+}
+
 /// Placeholder for a function whose code is still being compiled.
 fn pending(none: &Arc<Code>) -> Function {
     Function { name: "".into(), kind: FunctionKind::NormalFunction, strict: false, length: 0, scope: None, source: None, code: Arc::clone(none), deferred: None }
@@ -649,7 +673,14 @@ impl Compiler<'_, '_> {
             Nesting::Loose(n) if n <= MAX_LOOSE_LEVELS => n,
             Nesting::Known(_) | Nesting::Loose(_) => return Err(Error::Range(format!("{}: the code nests too deeply", src.file))),
         };
-        crew::on_stack(STACK_BASE + levels * STACK_PER_LEVEL, || compile(levels))
+        let needed = STACK_BASE.saturating_add(levels.saturating_mul(STACK_PER_LEVEL));
+        // Sanderling: if the current thread already has enough native stack (with `STACK_BASE`
+        // reserve, e.g. Servo's 32 MiB `Script#1`), compile directly on this thread instead of
+        // bouncing onto a `Compiler` thread and stalling on `Condvar::wait`.
+        if available_stack_bytes() >= needed {
+            return compile(levels);
+        }
+        crew::on_stack(needed, || compile(levels))
             .unwrap_or_else(|e| Err(Error::Range(format!("{}: no stack for code that nests {levels} levels: {e}", src.file))))
     }
 

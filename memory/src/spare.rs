@@ -13,10 +13,10 @@ use crate::system;
 // costlier than Unix `madvise`, so keep a larger warm spare pool across bursty page-load phases
 // while preserving the existing Linux limits (and `memory/tests/spare.rs`). `release_memory()`
 // still returns everything when idle.
-const MOST: usize = if cfg!(windows) { 64 << 20 } else { 32 << 20 };
+const MOST: usize = if cfg!(windows) { 96 << 20 } else { 32 << 20 };
 /// For how many milliseconds to keep it at most. Nothing looks after this while the program rests:
 /// `release_memory` is for that.
-const TIME: u32 = if cfg!(windows) { 3000 } else { 1000 };
+const TIME: u32 = if cfg!(windows) { 10_000 } else { 1000 };
 /// Larger blocks go back at once.
 const LARGEST: usize = 8 << 20;
 /// How many large blocks to look at for one that fits.

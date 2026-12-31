@@ -89,6 +89,10 @@ const STARTUP_DELAY: Duration = Duration::from_secs(3);
 /// Sanderling: maximum time to defer non-blocking extension service-worker wakeups while waiting
 /// for the initial page to finish loading.
 const STARTUP_DEFER_LIMIT: Duration = Duration::from_secs(5);
+/// Sanderling: brief settle grace window after `LoadStatus::Complete` before flushing deferred
+/// extension service-worker wakeups so SPAs (e.g. Gmail) can finish hydrating without CPU
+/// contention from background pages.
+const STARTUP_SETTLE_GRACE: Duration = Duration::from_secs(2);
 
 /// How long a background page stays open with nothing to do. The same as in Chrome.
 const IDLE_LIMIT: Duration = Duration::from_secs(30);
@@ -651,6 +655,7 @@ impl Extensions {
         if self.defer_wakeups_until.take().is_none() {
             return;
         }
+        self.browser_started();
         for installed in self.all().iter() {
             installed
                 .session
@@ -723,17 +728,17 @@ impl Extensions {
         self.pass_on_proxies();
         self.pass_on_tabs();
         let now = Instant::now();
-        let startup_at = self.startup_at.get().filter(|startup_at| {
-            let is_due = *startup_at <= now;
-            if is_due {
-                self.browser_started();
-            }
-            !is_due
-        });
         let defer_until = self.defer_wakeups_until.get().filter(|deadline| {
             let is_due = *deadline <= now;
             if is_due {
                 self.flush_deferred_wakeups();
+            }
+            !is_due
+        });
+        let startup_at = self.startup_at.get().filter(|startup_at| {
+            let is_due = *startup_at <= now;
+            if is_due {
+                self.browser_started();
             }
             !is_due
         });
@@ -945,7 +950,9 @@ impl Extensions {
         let status_text = match status {
             LoadStatus::Started => "loading",
             LoadStatus::Complete | LoadStatus::Stopped => {
-                self.browser_started();
+                if !self.is_deferring_wakeups() {
+                    self.browser_started();
+                }
                 "complete"
             }
             LoadStatus::HeadParsed => return,
@@ -955,12 +962,16 @@ impl Extensions {
             "tabs.onUpdated",
             |id, tab| json!([id, { "status": status_text }, tab]),
         );
-        // Sanderling: flush deferred service-worker wakeups once the first real page finishes.
+        // Sanderling: tighten the deferred-wakeup deadline to a brief SPA-settle grace window
+        // when the first real page hits `LoadStatus::Complete`, letting `tick()` flush wakeups
+        // and fire `browser_started()` once the SPA finishes hydrating (or earlier if the startup
+        // limit expires).
         if status == LoadStatus::Complete
-            && self.is_deferring_wakeups()
+            && let Some(deadline) = self.defer_wakeups_until.get()
             && tab.url().is_some_and(|url| url.scheme() != "about")
         {
-            self.flush_deferred_wakeups();
+            self.defer_wakeups_until
+                .set(Some(deadline.min(Instant::now() + STARTUP_SETTLE_GRACE)));
         }
     }
 

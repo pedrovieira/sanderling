@@ -967,8 +967,10 @@ struct Chunks {
 
 #[cfg(all(mapped, not(miri)))]
 impl Chunks {
-    /// From this many blocks on (2 MiB), another thread gives the memory back: that takes the system a tenth of a millisecond for each MiB, and longer on some.
-    const MANY: usize = 64;
+    /// From this many blocks on (2 MiB on Unix; 1 block on Windows), another thread gives the memory back: that takes the system a tenth of a millisecond for each MiB, and longer on some.
+    // Sanderling: on Windows, even a small `VirtualFree(MEM_DECOMMIT)` causes kernel TLB
+    // shootdowns that stall `Script#1`, so always hand decommits off asynchronously to `paragc-give`.
+    const MANY: usize = if cfg!(windows) { 1 } else { 64 };
 
     #[cfg(unix)]
     fn all(&self) -> std::sync::MutexGuard<'_, Vec<usize>> {
