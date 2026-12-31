@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build the PR merge candidate with ordinary key enumeration on Preview 25 Linux
+name: Speedometer 3.1 - build the interpreter cached key count candidate on Preview 25 Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: prkeyorder25
-            revision: 925ac2103327811f8f17d56c62ecfa4452b9a328
+          - label: keycount25
+            revision: c324edd7a4b4e193425f78b424246d0d495e6e42
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
