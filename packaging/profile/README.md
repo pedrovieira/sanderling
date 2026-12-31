@@ -70,5 +70,5 @@ Training excluded Speedometer, pricing and report aggregation.
 The [merge step](https://github.com/sanderlingbrowser/sanderling/blob/ea1d4bd45d43ca9ca4e999a83fff40384b1c48fe/.github/workflows/linux-native-training.yml#L74-L88)
 combines the shared record and both runs with weight one each. Copy `evidence/blended.profdata.xz` from the
 `linux-native-training` artifact to `packaging/profile/linux.profdata.xz`. Build as usual and look for
-`Using linux.profdata.xz`. The selector checks `--target`, `CARGO_BUILD_TARGET` and the Rust host.
-Pass `--target` when cross-compiling with a target set only in a Cargo configuration file.
+`Using linux.profdata.xz`. Without an explicit `--target`, the selector asks the pinned nightly Cargo
+for its configured target. Cross builds, multiple targets and failed lookups use the shared record.

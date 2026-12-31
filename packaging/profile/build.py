@@ -2,6 +2,7 @@
 """Runs `cargo build` with the record of what runs often: `build.py --profile preview --locked --bin sanderling`.
 
 With PROFILE_RECORD=folder the program makes a record instead, see README.md."""
+import json
 import lzma
 import os
 import pathlib
@@ -12,11 +13,31 @@ import sys
 
 here = pathlib.Path(__file__).resolve().parent
 top = here.parent.parent
+LINUX = "x86_64-unknown-linux-gnu"
 
 
 def compiler_hosts():
     version = subprocess.check_output(["rustc", "-vV"], cwd=top, text=True)
     return [line[6:] for line in version.splitlines() if line.startswith("host: ")]
+
+
+def linux_default(config):
+    # Cargo merges the configuration hierarchy, includes and command-line overrides.
+    # Only a leaf lookup merges the environment. Otherwise query the build table,
+    # adding an unrelated setting just for this query so an absent target is valid.
+    key = "build.target" if "CARGO_BUILD_TARGET" in os.environ else "build"
+    command = ["cargo", "-Z", "unstable-options", "--config", "build.jobs=1",
+               *config, "config", "get", key, "--format=json"]
+    try:
+        output = subprocess.check_output(command, cwd=top, stderr=subprocess.DEVNULL)
+        settings = json.loads(output)["build"]
+    except (OSError, subprocess.CalledProcessError, ValueError, TypeError, KeyError):
+        return False
+    if not isinstance(settings, dict):
+        return False
+    if "target" not in settings:
+        return key == "build" and "jobs" in settings
+    return settings["target"] in (LINUX, [LINUX])
 
 
 def archive_name(args):
@@ -25,21 +46,23 @@ def archive_name(args):
     if sys.platform not in ("win32", "linux"):
         return shared
     targets = []
+    config = []
     for pos, arg in enumerate(args):
         if arg == "--target" and pos + 1 < len(args):
             targets.append(args[pos + 1])
         elif arg.startswith("--target="):
             targets.append(arg.split("=", 1)[1])
-    # A Cargo config override may supply its own targets. An explicit --target wins.
-    if sys.platform == "linux" and not targets and any(a == "--config" or a.startswith("--config=") for a in args):
-        return shared
-    if not targets and os.environ.get("CARGO_BUILD_TARGET"):
-        targets.append(os.environ["CARGO_BUILD_TARGET"])
+        elif arg == "--config" and pos + 1 < len(args):
+            config.append("--config=" + args[pos + 1])
+        elif arg.startswith("--config="):
+            config.append(arg)
     if sys.platform == "win32":
+        if not targets and os.environ.get("CARGO_BUILD_TARGET"):
+            targets.append(os.environ["CARGO_BUILD_TARGET"])
         return "windows.profdata.xz" if (targets or compiler_hosts()) == ["x86_64-pc-windows-msvc"] else shared
 
-    native = ["x86_64-unknown-linux-gnu"]
-    if (not targets or targets == native) and compiler_hosts() == native:
+    matching = targets == [LINUX] if targets else linux_default(config)
+    if matching and compiler_hosts() == [LINUX]:
         return "linux.profdata.xz"
     return shared
 
