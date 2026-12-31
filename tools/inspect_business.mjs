@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { createServer } from "node:http";
@@ -152,6 +152,7 @@ async function measure(lap,label) {
     const args=label==="C"?[flag,"--user-data-dir="+join(temp,"chrome"),"--no-first-run","--no-default-browser-check","about:blank"]:["--mcp","--show"];
     const proc=spawn(roots[label],args,{detached:true,stdio:["pipe","pipe","pipe"],
         env:{...process.env,XDG_CONFIG_HOME:join(temp,"config"),XDG_CACHE_HOME:join(temp,"cache")}});
+    const closed=once(proc,"close");
     let error="";
     proc.stderr.on("data",s=>{error=(error+s.toString()).slice(-4000);});
     let session;
@@ -192,15 +193,23 @@ async function measure(lap,label) {
                     await session.call("Profiler.disable");
                 }
                 visits.push({host,lap,label,page,mode,count,ms,readMs,addMs,samples,key});
+                await appendFile(join(out,"observations.jsonl"),JSON.stringify(visits.at(-1))+"\n");
                 console.log(key,ms,readMs,addMs,samples);
             }
         }
     } catch(e) {
-        console.error(label,"browser stderr",error);
+        if(proc.exitCode!==null||proc.signalCode!==null) await closed;
+        console.error(label,"browser exit",proc.exitCode,proc.signalCode,"stderr",error);
         throw e;
     } finally {
         if(session?.socket) session.socket.close();
-        try {process.kill(-proc.pid,"SIGTERM");} catch(e){if(e.code!=="ESRCH")throw e;}
+        if(label!=="C") proc.stdin.end();
+        else if(proc.exitCode===null && proc.signalCode===null) proc.kill("SIGTERM");
+        const finished=await Promise.race([closed.then(()=>true),delay(4000,false,{ref:false})]);
+        if(!finished){
+            try {process.kill(-proc.pid,"SIGKILL");} catch(e){if(e.code!=="ESRCH")throw e;}
+            await closed;
+        }
     }
 }
 try {
