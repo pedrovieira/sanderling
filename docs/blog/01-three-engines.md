@@ -30,7 +30,7 @@ We started from [j8](https://github.com/0x00-Community/j8), an open source engin
 
 Then we changed a great deal of it:
 
-- how large scripts are read, on several processor cores at once (part 2)
+- how large scripts are read, on several processor cores at once ([part 2](02-from-text-to-running-code.md))
 - how busy functions become machine code, with [Cranelift](https://cranelift.dev/) doing the last step (part 3)
 - how memory is cleaned up while Servo holds on to the same objects (part 4)
 
@@ -58,4 +58,4 @@ Against [Boa](https://github.com/boa-dev/boa), another JavaScript engine in Rust
 
 So this is not a series about how we won. It is about how the pieces work, and what we learned while building them.
 
-**Next:** From text to running code (coming soon)
+**Next:** [From text to running code](02-from-text-to-running-code.md)

@@ -3,7 +3,7 @@
 Seven posts on how the engines in Sanderling work: what we built, what we took from others, which ideas failed, and where we are still slow. They are for people who like to know how browsers work. You need no Rust to follow them. A new one comes out each day.
 
 1. [Three engines, and what is ours in them](01-three-engines.md)
-2. From text to running code (coming soon)
+2. [From text to running code](02-from-text-to-running-code.md)
 3. A compiler that never has to back out (coming soon)
 4. Moving objects under a running browser (coming soon)
 5. WebGL without OpenGL (coming soon)
