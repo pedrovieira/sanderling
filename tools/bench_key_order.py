@@ -1,4 +1,4 @@
-"""Hosted-only gate and assigned timing block for speedometer-key-order.yml."""
+"""Hosted-only gate and assigned timing block for key-order and --count studies."""
 from contextlib import redirect_stdout
 import json
 import os
@@ -12,11 +12,9 @@ import tempfile
 import threading
 import time
 
-import key_order_study as cfg
-from key_order_study import STUDY
 import review_combined_calls as base
 from review_combined_calls import check, parse
-from review_key_order import digest, receipt, verify_behavior, verify_inputs
+from review_key_order import COUNT, STUDY, cfg, digest, receipt, verify_behavior, verify_inputs
 
 OUT = Path("results")
 PROOF = OUT / "proof"
@@ -72,6 +70,8 @@ def build(k):
 
 def prepare():
     PROOF.mkdir(parents=True)
+    if COUNT:
+        cfg.collect_prior(api, PROOF)
     for exe in APPS.values():
         exe.parent.mkdir(parents=True)
     builds = {k: build(k) for k in STUDY.keys if k != "R"}
@@ -207,4 +207,4 @@ def main(block):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    main(*(sys.argv[2:] if COUNT else sys.argv[1:]))

@@ -1,4 +1,4 @@
-"""Review ZIPs offline in order: behavior, 0..5, pricing, pricing-2, pricing-3,
+"""Review ZIPs offline in order: behavior, 0..5 (0..3 with --count first), pricing, pricing-2, pricing-3,
 reports, reports-2, reports-3, followed by a new output directory.
 """
 import argparse
@@ -10,12 +10,19 @@ import math
 from pathlib import Path
 import re
 from statistics import mean, stdev
+import sys
 from types import SimpleNamespace
 
-import key_order_study as cfg
-from key_order_study import BLOCKS, STUDY
 import review_combined_calls as base
 from review_combined_calls import check, parse
+
+COUNT = sys.argv[1:2] == ["--count"]
+if COUNT:
+    import key_count_study as cfg
+else:
+    import key_order_study as cfg
+BLOCKS, STUDY = cfg.BLOCKS, cfg.STUDY
+JS_CASES = 21 + len(cfg.CASES)
 
 
 def digest(b):
@@ -25,6 +32,8 @@ def digest(b):
 def verify_inputs(files):
     proof = {n[6:]: b for n, b in files.items() if n.startswith("proof/")}
     hashes = base.manifest(proof, STUDY.keys)
+    if COUNT:
+        cfg.verify_prior(proof)
     for name, lock in (("inputs.sha256", cfg.LOCK), ("H-inputs.sha256", cfg.HEAD_LOCK)):
         check(proof[name].decode().split() == [lock, "Cargo.lock", cfg.PROFILE, "packaging/profile/often.profdata.xz"],
               f"Wrong input manifest {name}")
@@ -48,7 +57,7 @@ def verify_behavior(files, hashes):
     head = {n.removeprefix("head/"): b for n, b in files.items() if not n.startswith("targeted/")}
     base.check_behavior(head, hashes, SimpleNamespace(same_base="H", targeted="H"))
     cases = parse(files["cases.json"])
-    check(len(cases) == 23 and len({x[0] for x in cases}) == 23, "Wrong JS case set")
+    check(len(cases) == len({x[0] for x in cases}) == JS_CASES, "Wrong JS case set")
     check(files["chrome/version.txt"].startswith(b"Google Chrome ") and
           re.fullmatch(rb"[a-f0-9]{64}  /opt/google/chrome/chrome\n", files["chrome/binary.sha256"]),
           "Missing Chrome semantic reference")
@@ -103,23 +112,30 @@ def page_effects(pages):
 def report(scores, effects, pages, gate, jobs):
     vals = {(v["candidate"], v["reference"], v["group"], v["field"]): v for v in effects}
     check(len(vals) == len(effects), "Multiple overall estimates for the same comparison")
-    text = ["# Linux Speedometer 3.1, PR 9 promotion and property enumeration", "",
+    title = "interpreter key counting" if COUNT else "PR 9 promotion and property enumeration"
+    text = [f"# Linux Speedometer 3.1, {title}", "",
             f"Verified {len(scores)} sessions, {len(scores)*580:,} actions and "
             f"{sum(map(len, pages.values())):,} navigation answers. "
-            f"All {STUDY.hosts} builds passed the 23 JS cases. Geometry and frames matched within "
-            f"{STUDY.same_base}. H passed independently on Preview 22. Headless Chrome checked the two key "
+            f"All {STUDY.hosts} builds passed the {JS_CASES} JS cases. Geometry and frames matched within "
+            f"{STUDY.same_base}. H passed independently on Preview 22. Headless Chrome checked the "
+            f"{'three' if COUNT else 'two'} key "
             "fixtures separately and contributes no scores.", "",
             " · ".join(f"{k} = {cfg.EXTRA[k][0] if k in cfg.EXTRA else base.LABELS[k]}" for k in STUDY.keys), "",
-            "B vs I isolates the key-order fix on the release-based PR. Q vs C tests the same fix "
+            (f"K vs B isolates interpreter key counting. K vs R measures the full change from Preview 25. "
+             f"K vs H includes upstream changes since Preview 22. The [Q/B checks]"
+             f"(https://github.com/{cfg.REPO}/actions/runs/{cfg.ORDER_RUN}) and [unscored diagnostic]"
+             f"(https://github.com/{cfg.REPO}/actions/runs/{cfg.HIT_RUN}) passed before measurement. " if COUNT else
+             "B vs I isolates the key-order fix on the release-based PR. Q vs C tests the same fix "
             "on the experimental parent. B vs H compares the proposed update with the original PR head "
-            "and includes upstream changes since Preview 22. B vs R compares it with the published release. "
+            "and includes upstream changes since Preview 22. B vs R compares it with the published release. ") +
             "Higher scores and shorter page times are faster.", "",
             "| Build | Mean score |", "| --- | ---: |"]
     for k in STUDY.keys:
         text.append(f"| {k} | {mean(v['score'] for (_, b), v in scores.items() if b == k):.5f} |")
     text += ["", "| Pair | Score | 95% interval | Wins | Pricing load | First call | Warm calls | Report load | Metrics |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    primary = [("B", "I"), ("Q", "C"), ("B", "H"), ("B", "R")]
+    primary = ([("K", "B"), ("K", "R"), ("K", "H")] if COUNT else
+               [("B", "I"), ("Q", "C"), ("B", "H"), ("B", "R")])
     for a, b in [p for p in primary if p in STUDY.pairs] + [p for p in STUDY.pairs if p not in primary]:
         full = vals[a, b, "Speedometer", "score"]
         nav = [f"{vals[a,b,p,f]['change_pct']:+.2f}%" for p, f in (
@@ -128,7 +144,8 @@ def report(scores, effects, pages, gate, jobs):
         text.append(f"| {a} vs {b} | {full['change_pct']:+.2f}% | {full['low_pct']:+.2f}% to "
                     f"{full['high_pct']:+.2f}% | {full['wins']}/{len(STUDY.orders)} | " + " | ".join(nav) + " |")
     text += ["", f"Each of {STUDY.hosts} independent scoring jobs ran its assigned order and reverse. "
-             "Score intervals use the six host means. Wins count score rounds. Suite and phase comparisons "
+             f"Score intervals use the {'four' if COUNT else 'six'} host means. Wins count score rounds. "
+             "Suite and phase comparisons "
              "are exploratory. All page estimates above combine three jobs per page.", "",
              "## Navigation times across hosts", "",
              "Each pricing job ran 30 reversed pairs, each reports job 20. We paired the two builds within each "
@@ -151,7 +168,8 @@ def report(scores, effects, pages, gate, jobs):
     text += ["", "`pages.csv` identifies each observation by job and round. `page-host-effects.csv` reports "
              "within-job intervals from the reversed pairs. In `effects.csv`, page wins count faster jobs "
              "out of three and page intervals use those three independent job means. "
-             "The initial build list rotates by zero, two and four places before the same seeded shuffle."]
+             f"The initial build list rotates by zero, {'one and two' if COUNT else 'two and four'} places "
+             "before the same seeded shuffle."]
     repeats = sorted({r["hostname"] for r in jobs if r["repeated_hostname"]})
     if repeats:
         text += ["", "GitHub can reuse hostnames. The repeated names were " + ", ".join(repeats)
@@ -165,7 +183,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("archives", type=Path, nargs=1+len(BLOCKS))
     ap.add_argument("output", type=Path)
-    args = ap.parse_args()
+    args = ap.parse_args(sys.argv[2:] if COUNT else None)
     check(not args.output.exists(), "Use a new output directory")
     scores, suites, pages, seen, jobs = {}, {}, {}, {}, []
     for block, path in zip(["behavior", *BLOCKS], args.archives, strict=True):
@@ -198,8 +216,9 @@ def main():
     size = len(STUDY.orders) * STUDY.hosts
     check(len(scores) == size and len(suites) == 20 and all(len(x) == size for x in suites.values()),
           "Incomplete score set")
-    check(set(pages) == set(cfg.PAGE_JOBS) and sum(map(len, pages.values())) == 1800,
-          "Expected 1,080 pricing and 720 report navigations")
+    expected = sum(cfg.PAGES[page][0] * len(STUDY.keys) for page, _, _ in cfg.PAGE_JOBS.values())
+    check(set(pages) == set(cfg.PAGE_JOBS) and sum(map(len, pages.values())) == expected,
+          f"Expected {expected:,} fresh navigations")
     effects = list(base.comparisons(scores, suites, {}, STUDY))
     overall, within = page_effects(pages)
     effects.extend(overall)

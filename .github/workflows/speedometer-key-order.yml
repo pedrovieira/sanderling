@@ -3,12 +3,8 @@ on:
   push:
     branches: [bench/speedometer-windows]
     paths:
-      - .github/workflows/speedometer-key-order.yml
       - tools/key_order_study.py
-      - tools/bench_key_order.py
-      - tools/review_key_order.py
-      - tests/j8-keys-length.js
-      - tests/j8-numeric-names.js
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
