@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - require exact behavior against Preview 27 before measuring PR 9
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-pr9-preview27-reference.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-pr9-preview27-reference
