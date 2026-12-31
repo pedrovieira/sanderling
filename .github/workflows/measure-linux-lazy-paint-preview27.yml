@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Measure lazy painted bounds against the exact Preview 27 parent
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-lazy-paint-preview27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-lazy-paint-preview27
