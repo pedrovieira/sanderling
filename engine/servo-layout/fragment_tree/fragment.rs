@@ -3,8 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::ops::Range;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Weak};
 
 use app_units::Au;
 use atomic_refcell::AtomicRef;
@@ -24,13 +24,49 @@ use style::properties::ComputedValues;
 use style_traits::CSSPixel;
 use webrender_api::{FontInstanceKey, ImageKey};
 
-use super::{BaseFragment, BoxFragment, HoistedSharedFragment, PositioningFragment, Tag};
+use super::{
+    BaseFragment, BoxFragment, BoxStyleFlags, HoistedSharedFragment, PositioningFragment, Tag,
+};
 use crate::SharedStyle;
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::FragmentStatus;
 use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect};
 use crate::layout_impl::LayoutThread;
+
+/// Sanderling: a `PhysicalPoint<Au>` with shared interior mutability via relaxed atomics,
+/// mirroring [`crate::geom::SyncPhysicalRectAu`] while storing only the 8-byte origin.
+#[derive(Default, MallocSizeOf)]
+pub(crate) struct SyncPhysicalPointAu {
+    x: AtomicI32,
+    y: AtomicI32,
+}
+
+impl SyncPhysicalPointAu {
+    #[inline]
+    pub(crate) fn get(&self) -> PhysicalPoint<Au> {
+        PhysicalPoint::new(
+            Au(self.x.load(Ordering::Relaxed)),
+            Au(self.y.load(Ordering::Relaxed)),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, point: PhysicalPoint<Au>) {
+        self.x.store(point.x.0, Ordering::Relaxed);
+        self.y.store(point.y.0, Ordering::Relaxed);
+    }
+}
+
+/// Sanderling: weak parent back-pointer on [`BoxFragment`] and [`PositioningFragment`]
+/// enabling O(depth) lazy calculation of cumulative parent content origins on demand.
+#[derive(Clone, Default, MallocSizeOf)]
+pub(crate) enum FragmentParent {
+    #[default]
+    None,
+    Box(Weak<BoxFragment>),
+    Positioning(Weak<PositioningFragment>),
+}
 
 #[derive(Clone, MallocSizeOf)]
 pub(crate) enum Fragment {
@@ -84,14 +120,14 @@ impl<T> WithLogicalRect<T> {
     }
 }
 
-#[derive(Clone, MallocSizeOf)]
+#[derive(Clone, Copy, Eq, MallocSizeOf, PartialEq)]
 pub(crate) struct CollapsedBlockMargins {
     pub collapsed_through: bool,
     pub start: CollapsedMargin,
     pub end: CollapsedMargin,
 }
 
-#[derive(Clone, Copy, Debug, MallocSizeOf)]
+#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq)]
 pub(crate) struct CollapsedMargin {
     max_positive: Au,
     min_negative: Au,
@@ -103,6 +139,17 @@ pub(crate) struct LayoutRootFragment {
 }
 
 impl LayoutRootFragment {
+    /// Sanderling: wrap an in-flow [`BoxFragment`] in a [`LayoutRootFragment`] so it can be
+    /// speculatively re-laid out and swapped in-place without rebuilding ancestor fragments.
+    pub(crate) fn new_in_flow(box_fragment: Arc<BoxFragment>) -> Self {
+        Self {
+            fragment: ArcRefCell::new(HoistedSharedFragment {
+                fragment: Some(Fragment::Box(box_fragment)),
+                original_static_position_rect: Default::default(),
+            }),
+        }
+    }
+
     pub(crate) fn inner(&self) -> AtomicRef<'_, Fragment> {
         AtomicRef::map(self.fragment.borrow(), |fragment| {
             fragment
@@ -193,6 +240,42 @@ impl Fragment {
         })
     }
 
+    /// Sanderling: whether this fragment variant participates in weak parent back-pointers
+    /// for lazy cumulative parent content origin resolution.
+    #[inline]
+    pub(crate) fn needs_parent_link(&self) -> bool {
+        matches!(
+            self,
+            Fragment::LayoutRoot(..) |
+                Fragment::Box(..) |
+                Fragment::Float(..) |
+                Fragment::Positioning(..)
+        )
+    }
+
+    /// Sanderling: wire the weak parent link on child fragments that participate in
+    /// cumulative parent content origin resolution. Ignores placeholders because hoisted
+    /// abspos boxes live in their containing block's `children` (or `root_fragments`).
+    pub(crate) fn set_parent(&self, parent: &FragmentParent) {
+        match self {
+            Fragment::LayoutRoot(layout_root_fragment) => {
+                layout_root_fragment
+                    .inner_box_fragment()
+                    .set_parent(parent.clone());
+            },
+            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
+                box_fragment.set_parent(parent.clone());
+            },
+            Fragment::Positioning(positioning_fragment) => {
+                positioning_fragment.set_parent(parent.clone());
+            },
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
+            Fragment::Text(..) |
+            Fragment::Image(..) |
+            Fragment::IFrame(..) => {},
+        }
+    }
+
     pub fn tag(&self) -> Option<Tag> {
         self.base().and_then(|base| base.tag)
     }
@@ -246,7 +329,7 @@ impl Fragment {
                 layout_root.inner().scrollable_overflow_for_parent()
             },
             Fragment::Box(fragment) | Fragment::Float(fragment) => {
-                fragment.with_style().scrollable_overflow_for_parent()
+                fragment.scrollable_overflow_for_parent()
             },
             Fragment::Positioning(fragment) => fragment.scrollable_overflow_for_parent(),
             Fragment::Text(fragment) => fragment.scrollable_overflow_for_parent(),
@@ -277,16 +360,27 @@ impl Fragment {
             // TODO: This should consider the box in pre-relative-adjusted position state.
             Fragment::Box(fragment) | Fragment::Float(fragment)
                 if !fragment
-                    .style()
-                    .get_box()
-                    .position
-                    .is_absolutely_positioned() =>
+                    .ensure_style_flags()
+                    .intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS) =>
             {
                 Some(fragment.margin_rect())
             },
-            // Layout roots and absolutely positioned elements do not affect scrollable overflow
-            // for parents.
-            Fragment::Box(..) | Fragment::Float(..) | Fragment::LayoutRoot(..) => None,
+            Fragment::LayoutRoot(layout_root) => {
+                // Sanderling: in-flow layout roots contribute to their parent's scrollable
+                // overflow padding just like `Fragment::Box`, while abspos/fixed layout roots
+                // do not.
+                let inner = layout_root.inner_box_fragment();
+                if !inner
+                    .ensure_style_flags()
+                    .intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS)
+                {
+                    Some(inner.margin_rect())
+                } else {
+                    None
+                }
+            },
+            // Absolutely positioned elements do not affect scrollable overflow for parents.
+            Fragment::Box(..) | Fragment::Float(..) => None,
             // TODO: This rectangle does not include extra size from overflowing inline items. As
             // this measurement is concerned with the actual fragments, it's quite likely that this
             // rectangle should include that.
@@ -333,14 +427,16 @@ impl Fragment {
         let Some(fragment) = self.retrieve_box_fragment() else {
             return Rect::zero();
         };
-        let fragment = fragment.with_style();
 
         // https://drafts.csswg.org/cssom-view/#dom-element-clienttop
         // " If the element has no associated CSS layout box or if the
         //   CSS layout box is inline, return zero." For this check we
         // also explicitly ignore the list item portion of the display
         // style.
-        if fragment.is_inline_box() {
+        if fragment
+            .ensure_style_flags()
+            .contains(BoxStyleFlags::IS_INLINE_BOX)
+        {
             return Rect::zero();
         }
 
@@ -377,52 +473,37 @@ impl Fragment {
         }
     }
 
-    /// Fill the same translations used during stacking context construction.
-    /// A layout root wraps its inner fragment without introducing an offset.
-    pub(crate) fn assign_parent_origins(&self, parent: PhysicalPoint<Au>) {
-        let (base, children) = match self {
-            Fragment::LayoutRoot(root) => return root.inner().assign_parent_origins(parent),
-            Fragment::Box(fragment) | Fragment::Float(fragment) => {
-                fragment.set_cumulative_content_origin(parent);
-                (&fragment.base, &fragment.children)
-            },
-            Fragment::Positioning(fragment) => {
-                fragment.set_cumulative_content_origin(parent);
-                (&fragment.base, &fragment.children)
-            },
-            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
-            Fragment::Text(..) |
-            Fragment::Image(..) |
-            Fragment::IFrame(..) => return,
-        };
-        if !children.is_empty() {
-            let origin = base.rect_origin() + parent.to_vector();
-            for child in children {
-                child.assign_parent_origins(origin);
-            }
-        }
-    }
-
     pub(crate) fn repair_style(&self, new_style: &ServoArc<ComputedValues>) {
         if let Some(base) = self.base() {
             base.set_status(FragmentStatus::StyleChanged);
         }
 
-        let inner_box_fragment;
-        let shared_style = match self {
+        // Sanderling: BoxFragment and PositioningFragment store their style inline, and
+        // BoxFragment also maintains lazily cached style flags that must be invalidated.
+        match self {
             Fragment::LayoutRoot(fragment) => {
-                inner_box_fragment = fragment.inner_box_fragment();
-                &inner_box_fragment.style
+                let inner_box_fragment = fragment.inner_box_fragment();
+                *inner_box_fragment.style.borrow_mut() = new_style.clone();
+                inner_box_fragment.invalidate_style_flags();
             },
-            Fragment::Box(fragment) => &fragment.style,
-            Fragment::Text(fragment) => &fragment.run_data.inline_styles.style,
-            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) => return,
-            Fragment::Positioning(fragment) => &fragment.style,
-            Fragment::Image(fragment) => &fragment.style,
-            Fragment::IFrame(fragment) => &fragment.style,
-            Fragment::Float(fragment) => &fragment.style,
-        };
-        *shared_style.borrow_mut() = new_style.clone();
+            Fragment::Box(fragment) | Fragment::Float(fragment) => {
+                *fragment.style.borrow_mut() = new_style.clone();
+                fragment.invalidate_style_flags();
+            },
+            Fragment::Text(fragment) => {
+                *fragment.run_data.inline_styles.style.borrow_mut() = new_style.clone();
+            },
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) => {},
+            Fragment::Positioning(fragment) => {
+                *fragment.style.borrow_mut() = new_style.clone();
+            },
+            Fragment::Image(fragment) => {
+                *fragment.style.borrow_mut() = new_style.clone();
+            },
+            Fragment::IFrame(fragment) => {
+                *fragment.style.borrow_mut() = new_style.clone();
+            },
+        }
     }
 
     pub(crate) fn retrieve_box_fragment(&self) -> Option<RefOrAtomicRef<'_, Arc<BoxFragment>>> {
@@ -681,16 +762,12 @@ impl CollapsedMargin {
     }
 }
 
-/// A token which ensures the calculation and assignment of cumulative containing
-/// blocks to fragments in the fragment tree. This is used because these cumulative
-/// containing block offsets are set during stacking context tree construction, but
-/// some queries might need them beforehand. If the query is executed before stacking
-/// context tree construction, a quick traversal is performed to calculate them for
-/// the purpose of the query.
+/// A token which ensures the calculation of cumulative containing block origins for
+/// fragments in the fragment tree. Stacking context tree construction pre-warms them,
+/// and layout queries resolve them lazily in O(depth) memoized by `layout_generation`.
 pub(crate) enum CumulativeContentRectCalculation<'a> {
-    /// This token variant is for the purpose of a layout query. In this case, if stacking
-    /// context tree construction has not yet taken place, a cumulative containing block
-    /// calculation traversal will be performed.
+    /// This token variant is for the purpose of a layout query. Cumulative parent origins
+    /// are resolved lazily on demand in O(depth) using `layout_thread.layout_generation()`.
     Lazy { layout_thread: &'a LayoutThread },
     /// This token variant is used when the code can guarantee that stacking context
     /// tree construction has already taken place.
@@ -698,15 +775,6 @@ pub(crate) enum CumulativeContentRectCalculation<'a> {
     /// Note: Using this before stacking context tree construction can lead
     /// to incorrect layout or layout query results!
     AlreadyDoneWithStackingContextTree,
-}
-
-impl CumulativeContentRectCalculation<'_> {
-    pub(crate) fn ensure(&self) {
-        match self {
-            Self::Lazy { layout_thread } => layout_thread.ensure_containing_block_calculation(),
-            Self::AlreadyDoneWithStackingContextTree => {},
-        }
-    }
 }
 
 impl<'a> From<&'a LayoutThread> for CumulativeContentRectCalculation<'a> {

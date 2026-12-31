@@ -95,11 +95,6 @@ impl BaseFragment {
     }
 
     #[inline]
-    pub(crate) fn rect_origin(&self) -> PhysicalPoint<Au> {
-        self.rect.origin()
-    }
-
-    #[inline]
     pub(crate) fn set_rect(&self, new_rect: PhysicalRect<Au>) {
         self.rect.set(new_rect);
     }
