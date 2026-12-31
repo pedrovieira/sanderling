@@ -68,7 +68,7 @@ pub struct StyleBloom<E: TElement> {
     filter: AtomicRefMut<'static, BloomFilter>,
 
     /// The stack of elements that this bloom filter contains, along with the
-    /// number of hashes pushed for each element.
+    /// starting offset in `pushed_hashes` for each element.
     elements: SmallVec<[PushedElement<E>; 16]>,
 
     /// Stack of hashes that have been pushed onto this filter.
@@ -89,15 +89,16 @@ struct PushedElement<E: TElement> {
     /// The element that was pushed.
     element: SendElement<E>,
 
-    /// The number of hashes pushed for the element.
-    num_hashes: usize,
+    /// First index owned by this ancestor, including when no hashes were needed.
+    pushed_hashes_start: usize,
 }
 
 impl<E: TElement> PushedElement<E> {
-    fn new(el: E, num_hashes: usize) -> Self {
+    #[inline]
+    fn new(el: E, pushed_hashes_start: usize) -> Self {
         PushedElement {
             element: unsafe { SendElement::new(el) },
-            num_hashes,
+            pushed_hashes_start,
         }
     }
 }
@@ -112,13 +113,31 @@ pub fn is_attr_name_excluded_from_filter(name: &LocalName) -> bool {
 }
 
 /// Gather all relevant hash for fast-reject filters from an element.
-pub fn each_relevant_element_hash<E, F>(element: E, mut f: F)
+#[inline]
+pub fn each_relevant_element_hash<E, F>(element: E, f: F)
 where
     E: TElement,
     F: FnMut(u32),
 {
-    f(element.local_name().get_hash32());
-    f(element.namespace().get_hash32());
+    each_relevant_element_hash_deduped(element, None, f);
+}
+
+/// A parent remains on the stack until all its descendants have been removed.
+/// Adjacent equal local names or namespaces can share its filter entry.
+#[inline]
+fn each_relevant_element_hash_deduped<E, F>(element: E, prev_element: Option<E>, mut f: F)
+where
+    E: TElement,
+    F: FnMut(u32),
+{
+    let local_name = element.local_name();
+    if !prev_element.is_some_and(|p| p.local_name() == local_name) {
+        f(local_name.get_hash32());
+    }
+    let namespace = element.namespace();
+    if !prev_element.is_some_and(|p| p.namespace() == namespace) {
+        f(namespace.get_hash32());
+    }
 
     if let Some(id) = element.id() {
         f(id.get_hash32());
@@ -170,12 +189,14 @@ impl<E: TElement> StyleBloom<E> {
     }
 
     /// Return the bloom filter used properly by the `selectors` crate.
+    #[inline]
     pub fn filter(&self) -> &BloomFilter {
         &self.filter
     }
 
     /// Push an element to the bloom filter, knowing that it's a child of the
     /// last element parent.
+    #[inline]
     pub fn push(&mut self, element: E) {
         if cfg!(debug_assertions) && self.elements.is_empty() {
             assert!(element.traversal_parent().is_none());
@@ -185,43 +206,58 @@ impl<E: TElement> StyleBloom<E> {
 
     /// Same as `push`, but without asserting, in order to use it from
     /// `rebuild`.
+    #[inline]
     fn push_internal(&mut self, element: E) {
-        let mut count = 0;
-        each_relevant_element_hash(element, |hash| {
-            count += 1;
+        let start = self.pushed_hashes.len();
+        let prev = self.elements.last().map(|p| *p.element);
+        each_relevant_element_hash_deduped(element, prev, |hash| {
             self.filter.insert_hash(hash);
             self.pushed_hashes.push(hash);
         });
-        self.elements.push(PushedElement::new(element, count));
+        self.elements.push(PushedElement::new(element, start));
     }
 
-    /// Pop the last element in the bloom filter and return it.
+    /// Remove the suffix of ancestors and its contiguous range of hashes in one pass.
     #[inline]
-    fn pop(&mut self) -> Option<E> {
-        let PushedElement {
-            element,
-            num_hashes,
-        } = self.elements.pop()?;
-        let popped_element = *element;
+    fn truncate_to(&mut self, target_elements_len: usize) {
+        debug_assert!(target_elements_len < self.elements.len());
+        let target_hash_len = self.elements[target_elements_len].pushed_hashes_start;
 
-        // Verify that the pushed hashes match the ones we'd get from the element.
-        let mut expected_hashes = vec![];
         if cfg!(debug_assertions) {
-            each_relevant_element_hash(popped_element, |hash| expected_hashes.push(hash));
+            let mut end = self.pushed_hashes.len();
+            for idx in (target_elements_len..self.elements.len()).rev() {
+                let pushed = &self.elements[idx];
+                let start = pushed.pushed_hashes_start;
+                let prev = if idx > 0 {
+                    Some(*self.elements[idx - 1].element)
+                } else {
+                    None
+                };
+                let mut expected_hashes = Vec::new();
+                each_relevant_element_hash_deduped(*pushed.element, prev, |hash| {
+                    expected_hashes.push(hash);
+                });
+                debug_assert_eq!(&self.pushed_hashes[start..end], &expected_hashes[..]);
+                end = start;
+            }
+            debug_assert_eq!(end, target_hash_len);
         }
 
-        for _ in 0..num_hashes {
-            let hash = self.pushed_hashes.pop().unwrap();
-            debug_assert_eq!(expected_hashes.pop().unwrap(), hash);
-            self.filter.remove_hash(hash);
+        if target_elements_len == 0 && self.pushed_hashes.len() > MEMSET_CLEAR_THRESHOLD {
+            self.filter.clear();
+        } else {
+            for &hash in &self.pushed_hashes[target_hash_len..] {
+                self.filter.remove_hash(hash);
+            }
         }
-
-        Some(popped_element)
+        self.pushed_hashes.truncate(target_hash_len);
+        self.elements.truncate(target_elements_len);
     }
 
     /// Returns the DOM depth of elements that can be correctly
     /// matched against the bloom filter (that is, the number of
     /// elements in our list).
+    #[inline]
     pub fn matching_depth(&self) -> usize {
         self.elements.len()
     }
@@ -234,9 +270,10 @@ impl<E: TElement> StyleBloom<E> {
             self.filter.clear();
             self.pushed_hashes.clear();
         } else {
-            for hash in self.pushed_hashes.drain(..) {
+            for &hash in &self.pushed_hashes {
                 self.filter.remove_hash(hash);
             }
+            self.pushed_hashes.clear();
             debug_assert!(self.filter.is_zeroed());
         }
     }
@@ -324,21 +361,31 @@ impl<E: TElement> StyleBloom<E> {
         );
         debug_assert!(!self.elements.is_empty(), "How! We should've just rebuilt!");
 
+        let cur_len = self.elements.len();
+        // Descending one level only requires pushing the new parent.
+        if element_depth == cur_len + 1
+            && traversal_parent.traversal_parent() == Some(*self.elements[cur_len - 1].element)
+        {
+            self.push_internal(traversal_parent);
+            debug_assert_eq!(self.elements.len(), element_depth);
+            return;
+        }
+
+        // Moving between cousins at the same depth replaces just the top entry.
+        if element_depth == cur_len
+            && cur_len >= 2
+            && traversal_parent.traversal_parent() == Some(*self.elements[cur_len - 2].element)
+        {
+            self.truncate_to(cur_len - 1);
+            self.push_internal(traversal_parent);
+            debug_assert_eq!(self.elements.len(), element_depth);
+            return;
+        }
+
         // Now the fun begins: We have the depth of the dom and the depth of the
         // last element inserted in the filter, let's try to find a common
-        // parent.
-        //
-        // The current depth, that is, the depth of the last element inserted in
-        // the bloom filter, is the number of elements _minus one_, that is: if
-        // there's one element, it must be the root -> depth zero.
-        let mut current_depth = self.elements.len() - 1;
-
-        // If the filter represents an element too deep in the dom, we need to
-        // pop ancestors.
-        while current_depth > element_depth - 1 {
-            self.pop().expect("Emilio is bad at math");
-            current_depth -= 1;
-        }
+        // parent without mutating the filter until we know the exact truncation point.
+        let mut target_len = cur_len.min(element_depth);
 
         // Now let's try to find a common parent in the bloom filter chain,
         // starting with traversal_parent.
@@ -351,16 +398,14 @@ impl<E: TElement> StyleBloom<E> {
 
         // If the bloom filter still doesn't have enough elements, the common
         // parent is up in the dom.
-        while common_parent_depth > current_depth {
-            // TODO(emilio): Seems like we could insert parents here, then
-            // reverse the slice.
+        while common_parent_depth > target_len - 1 {
             parents_to_insert.push(common_parent);
             common_parent = common_parent.traversal_parent().expect("We were lied to");
             common_parent_depth -= 1;
         }
 
         // Now the two depths are the same.
-        debug_assert_eq!(common_parent_depth, current_depth);
+        debug_assert_eq!(common_parent_depth, target_len - 1);
 
         // Happy case: The parents match, we only need to push the ancestors
         // we've collected and we'll never enter in this loop.
@@ -374,20 +419,27 @@ impl<E: TElement> StyleBloom<E> {
         //
         // Thus it's possible with Gecko that we do not find any common
         // ancestor.
-        while *(self.elements.last().unwrap().element) != common_parent {
+        while *(self.elements[target_len - 1].element) != common_parent {
             parents_to_insert.push(common_parent);
-            self.pop().unwrap();
+            target_len -= 1;
             common_parent = match common_parent.traversal_parent() {
-                Some(parent) => parent,
+                Some(parent) => {
+                    debug_assert!(target_len > 0);
+                    parent
+                },
                 None => {
-                    debug_assert!(self.elements.is_empty());
+                    debug_assert_eq!(target_len, 0);
                     if cfg!(feature = "gecko") {
                         break;
                     } else {
                         panic!("should have found a common ancestor");
                     }
                 },
-            }
+            };
+        }
+
+        if target_len < self.elements.len() {
+            self.truncate_to(target_len);
         }
 
         // Now the parents match, so insert the stack of elements we have been
@@ -408,6 +460,7 @@ pub(crate) trait AtomExt {
 
 #[cfg(feature = "servo")]
 impl<Static: string_cache::StaticAtomSet> AtomExt for string_cache::Atom<Static> {
+    #[inline]
     fn get_hash32(&self) -> u32 {
         let hash64 = self.get_hash();
         (hash64 >> 32) as u32 ^ (hash64 as u32)
@@ -416,6 +469,7 @@ impl<Static: string_cache::StaticAtomSet> AtomExt for string_cache::Atom<Static>
 
 #[cfg(feature = "gecko")]
 impl AtomExt for crate::Atom {
+    #[inline]
     fn get_hash32(&self) -> u32 {
         self.get_hash()
     }
@@ -423,6 +477,7 @@ impl AtomExt for crate::Atom {
 
 #[cfg(feature = "gecko")]
 impl AtomExt for crate::WeakAtom {
+    #[inline]
     fn get_hash32(&self) -> u32 {
         self.get_hash()
     }

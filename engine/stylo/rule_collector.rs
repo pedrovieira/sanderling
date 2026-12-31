@@ -361,15 +361,16 @@ where
             }
 
             // Collect rules from :host::part() and such
-            let hash_target = collector.rule_hash_target;
-            if !hash_target.has_part_attr() {
-                return;
-            }
-
+            // Sanderling: Check part_rules before scanning element attributes for `part`.
             let part_rules = match cascade_data.part_rules(collector.pseudo_elements) {
                 Some(p) => p,
                 None => return,
             };
+
+            let hash_target = collector.rule_hash_target;
+            if !hash_target.has_part_attr() {
+                return;
+            }
 
             hash_target.each_part(|part| {
                 if let Some(part_rules) = part_rules.get(&part.0) {
