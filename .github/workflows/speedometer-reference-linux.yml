@@ -62,8 +62,26 @@ jobs:
           printf '%s\n' "$ImageVersion" > results/image.txt
           google-chrome --version | tee results/chrome.txt
           chromedriver --version | tee results/driver.txt
+      - name: Set up the hosted graphical desktop
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y openbox libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          dpkg-query -W openbox libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
       - name: Run every suite in a fresh visible browser
-        run: xvfb-run -a -s '-screen 0 1600x1120x24' python3 -u harness/tools/bench_reference_linux.py
+        run: |
+          xvfb-run -a -s '-screen 0 1600x1120x24' bash -eu -c '
+            openbox > results/desktop.log 2>&1 &
+            manager=$!
+            trap "kill $manager || true" EXIT
+            for i in {1..100}; do
+              xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break
+              sleep .1
+            done
+            xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id"
+            python3 -u harness/tools/bench_reference_linux.py
+          '
       - uses: actions/upload-artifact@v4
         if: always()
         with:

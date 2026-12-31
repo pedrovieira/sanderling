@@ -75,6 +75,11 @@ class Reference(Browser):
             raise RuntimeError(path + " " + err.read(1200).decode("utf8", errors="replace")) from err
 
     def evaluate(self, script):
+        if sys.platform == "linux" and script == 'document.querySelector(".start-tests-button").click(); true':
+            # Give the visible page the same focus as a user pressing Start.
+            element = self.send("POST", "/element", {"using": "css selector", "value": ".start-tests-button"})
+            self.send("POST", "/element/" + element["element-6066-11e4-a52e-4f735466cecf"] + "/click", {})
+            return True
         if not script.startswith("document.querySelector("):
             script = "return (" + script + ");"
         return self.send("POST", "/execute/sync", {"script": script, "args": []})
@@ -168,6 +173,8 @@ def reference(name, out, desktop, viewport):
                     try:
                         rows,info=browser.measure(f"http://127.0.0.1:{server.server_port}/",out,compact=viewport == (850, 650))
                     except ValueError:
+                        import base64
+                        (out / "failed.png").write_bytes(base64.b64decode(browser.call("screenshot")["data"]))
                         print("Failed viewport check", browser.evaluate(
                             "[document.visibilityState,document.hasFocus(),innerWidth,innerHeight,location.hash]"))
                         raise
