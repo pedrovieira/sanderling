@@ -27,6 +27,20 @@ PR_CONTROLS = {
 }
 
 
+PREVIEW25_LOCK = "3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e"
+RELEASE_INPUTS = {
+    "0ec50c8dbf697ed7217f7ac93bbfc2d237360130": {
+        "lock": "4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715",
+        "resources": {
+            "lists/easylist.txt": "5e7ce5b85bbead7c716f55c8ee1f56df58ad1c09c936efbd9ebc399dfa216552",
+            "lists/easyprivacy.txt": "32dcf24e22c96b641ce7a18702334dd826151389bdc9f473cadc6e123985db58",
+            "lists/README.txt": "49212ab986a2b4add8e0d14086d079a2dced69ca5b49f25efd24fc312fb9c6bb",
+            "extensions/README.txt": "0a41613dbe48be6743218abd7189464657b809bcdf85568eaa8bc79a8393cfc2",
+        },
+    },
+}
+
+
 def digest(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
@@ -48,6 +62,7 @@ def stage_binaries(spec, apps):
     hashes = {}
     for label, exe in apps.items():
         exe.parent.mkdir(parents=True)
+        release_inputs = {}
         binary = stock
         if label != "R":
             data = spec["builds"][label]
@@ -66,14 +81,17 @@ def stage_binaries(spec, apps):
                 shutil.copyfile(src / name, OUT / f"{label}-{name}")
             check("09a4ad6b65feb4e363c5625faf96a1e53db026b5" in (src / "rust.txt").read_text(),
                   f"Compiler revision differs for {label}")
+            release_inputs = RELEASE_INPUTS.get(data["revision"], {})
             check((src / "inputs.sha256").read_text().splitlines()[0].split() ==
-                  ["3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e", "Cargo.lock"],
+                  [release_inputs.get("lock", PREVIEW25_LOCK), "Cargo.lock"],
                   f"Dependency lock differs for {label}")
         shutil.copyfile(binary, exe)
         exe.chmod(0o755)
         for item in ("lists", "extensions"):
             if (stock.parent / item).is_dir():
                 shutil.copytree(stock.parent / item, exe.parent / item)
+        for relative, expected in release_inputs.get("resources", {}).items():
+            check(digest(exe.parent / relative) == expected, f"Resource mismatch for {label}: {relative}")
         hashes[label] = digest(exe)
     check(len(set(hashes.values())) == len(hashes), "Duplicate executable in cohort")
     save(Path("engines") / "hashes.json", hashes)

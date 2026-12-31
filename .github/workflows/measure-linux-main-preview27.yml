@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - benchmark newly merged Preview 27 main against the release and PR controls
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-main-preview27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-main-preview27
