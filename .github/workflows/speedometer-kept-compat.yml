@@ -1,0 +1,29 @@
+name: Speedometer 3.1 - verify J8 cached code across processes and file formats
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-kept-compat.yml, tools/check_kept_compat.py]
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Round-trip trusted records, check disk bytes and detect an older IPC marker
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results
+          python3 -u tools/check_kept_compat.py | tee results/compatibility.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-kept-compat25
+          path: results/
+          retention-days: 7
