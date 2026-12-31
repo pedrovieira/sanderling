@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - compare contiguous slice and splice copies against Preview 25 on Linux
+name: Speedometer 3.1 - compare compact origins and a dedicated layout traversal against Preview 25 on Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -44,28 +44,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52919251303
-          name: linux-slice25
-          path: slice
+          run-id: 52920664573
+          name: linux-origins25
+          path: origins
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52919251303
-          name: linux-splice25
-          path: splice
+          run-id: 52920664573
+          name: linux-traversal25
+          path: traversal
       - name: Verify sources, matching toolchains and identical release resources
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p results engines/{R,J,P,F}
-          test "$(cat slice/revision.txt)" = ab2b69e1b9d2c16f84b4316c6bf6f4d077cee6a1
-          test "$(cat splice/revision.txt)" = a4f638565d32a76205f3c1f80404454c05b3cfaf
-          echo '861bdd81162f98c6b5ee0689b8f336f727e7fcc484b6efc0df341bd7dbadccc5  slice/sanderling' | sha256sum -c -
-          echo '7edfd63eef280736361d1b638a4d3f3b90790118d1a845fb4421c55dca252a2b  splice/sanderling' | sha256sum -c -
+          test "$(cat origins/revision.txt)" = e1ab1da2677df94ca589c177f08db004f6577163
+          test "$(cat traversal/revision.txt)" = bcb27c15adc7790ab41f73fdeae8f90d94e0e165
+          echo '82c34f016ca086844498b3e53fb2fd9aa657a18b20a5893fce33ee20abd5f173  origins/sanderling' | sha256sum -c -
+          echo 'e720c8412f6ebe9915b89c68dcaa8dcdca80706b40e3f6ec49b7aabb2448e455  traversal/sanderling' | sha256sum -c -
           for slot in P F; do
-            source=slice
-            if [[ "$slot" == F ]]; then source=splice; fi
+            source=origins
+            if [[ "$slot" == F ]]; then source=traversal; fi
             cmp "$source/rust.txt" archive/rust.txt
             cmp "$source/inputs.sha256" archive/inputs.sha256
             (cd "$source" && head -1 builds.sha256 | sha256sum -c -)
@@ -105,7 +105,7 @@ jobs:
       - name: Check JS, DOM and repeated calls to hot functions on all four builds
         if: matrix.block != 'pages'
         timeout-minutes: 18
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --arrays
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --geometry
       - name: Compare bitmap and inline SVG geometry, hit targets and complete frames
         if: matrix.block != 'pages'
         timeout-minutes: 8
@@ -120,7 +120,7 @@ jobs:
       - name: Run the full benchmark with a fresh visible browser for every session
         if: matrix.block != 'pages'
         timeout-minutes: 146
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --arrays
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --geometry
       - name: Check cold pricing, warmed calls and reports in fresh processes
         if: matrix.block == 'pages'
         shell: bash
@@ -139,7 +139,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-arrays25-${{ matrix.block }}
+          name: speedometer-linux-geometry25-${{ matrix.block }}
           path: results/
           retention-days: 7
           if-no-files-found: warn

@@ -68,6 +68,17 @@ def check(label, build, reference, url):
                 if value != expected:
                     raise ValueError(f"{label} {name} returned {value!r}")
             browser.call("open", url=url)
+            geometry_case = (tests / "geometry-mutations.js").read_text(encoding="utf8")
+            measured = json.loads(browser.evaluate(geometry_case))
+            if len(measured["rows"]) != 59:
+                raise ValueError(f"{label} did not finish all geometry mutations")
+            snapshot = json.dumps(measured, separators=(",", ":")).encode("utf8")
+            path = Path("results") / f"{label}-geometry.json"
+            path.write_bytes(snapshot)
+            print(label, "geometry", len(measured["rows"]), hashlib.sha256(snapshot).hexdigest(), flush=True)
+            if label != reference and path.with_name(f"{reference}-geometry.json").read_bytes() != snapshot:
+                raise ValueError(f"{label} geometry changed after mutation")
+            browser.call("open", url=url)
             state = json.loads(browser.evaluate(
                 (tests / "dom-parser-roots.js").read_text(encoding="utf-8-sig")
             ))
@@ -123,8 +134,8 @@ def verify_apps(builds):
 
 
 if __name__ == "__main__":
-    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"]):
-        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF", "--dispatch": "RJPF", "--host": "RJPF", "--arrays": "RJPF"}[sys.argv[1]]
+    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"], ["--geometry"]):
+        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF", "--dispatch": "RJPF", "--host": "RJPF", "--arrays": "RJPF", "--geometry": "RJPF"}[sys.argv[1]]
         verify_apps({k: Path("engines")/k/"sanderling" for k in keys})
     elif sys.platform == "win32":
         verify_apps(applications())
