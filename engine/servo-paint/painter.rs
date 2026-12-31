@@ -234,6 +234,11 @@ pub(crate) struct Painter {
 
     /// A counter used to generate new property binding keys for [`WebView`]s.
     property_binding_key_counter: Cell<u64>,
+
+    /// Sanderling: deferred `SendDisplayList` transaction held across messages in a single
+    /// `Paint::handle_messages` batch so `SendDisplayList` + `UpdateEpoch` + `GenerateFrame`
+    /// coalesce into one WebRender transaction.
+    pending_display_list_transaction: Option<Transaction>,
 }
 
 impl Drop for Painter {
@@ -425,6 +430,7 @@ impl Painter {
                 (*timer_refresh_driver).clone(),
             ),
             property_binding_key_counter: Default::default(),
+            pending_display_list_transaction: None,
         };
         painter.assert_gl_framebuffer_complete();
         painter.clear_background();
@@ -961,7 +967,22 @@ impl Painter {
             .collect()
     }
 
+    /// Sanderling: flushes any deferred `SendDisplayList` transaction that was not coalesced
+    /// with a subsequent `GenerateFrame` in the same message batch.
+    pub(crate) fn flush_pending_display_list_transaction(&mut self) {
+        if let Some(mut pending) = self.pending_display_list_transaction.take() {
+            // Sanderling: otherwise WebRender takes the values from before.
+            self.add_dynamic_properties_to_transaction(&mut pending);
+            self.send_transaction_now(pending);
+        }
+    }
+
     pub(crate) fn send_transaction(&mut self, transaction: Transaction) {
+        self.flush_pending_display_list_transaction();
+        self.send_transaction_now(transaction);
+    }
+
+    fn send_transaction_now(&mut self, transaction: Transaction) {
         let _ = self.rendering_context.make_current();
         self.webrender_api
             .send_transaction(self.webrender_document, transaction);
@@ -1476,7 +1497,13 @@ impl Painter {
             &self.web_content_animator,
         );
 
-        let mut transaction = Transaction::new();
+        // Sanderling: reuse any deferred display list transaction from this message batch and
+        // hold it until `generate_frame_for_script` (or end of `Paint::handle_messages`) so
+        // `SendDisplayList` + `UpdateEpoch` + `GenerateFrame` submit one WebRender transaction.
+        let mut transaction = self
+            .pending_display_list_transaction
+            .take()
+            .unwrap_or_else(Transaction::new);
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
         let is_new_page = webview_renderer.let_go_of_held_page(&mut transaction);
         if is_new_page ||
@@ -1504,9 +1531,7 @@ impl Painter {
         }
 
         self.update_transaction_with_all_scroll_offsets(&mut transaction);
-        // Sanderling: otherwise WebRender takes the values from before.
-        self.add_dynamic_properties_to_transaction(&mut transaction);
-        self.send_transaction(transaction);
+        self.pending_display_list_transaction = Some(transaction);
     }
 
     /// Sanderling: shows a new page in place of the one before as soon as it is complete.
@@ -1535,11 +1560,17 @@ impl Painter {
             return;
         }
 
-        let mut transaction = Transaction::new();
+        // Sanderling: coalesce any deferred `SendDisplayList` into this transaction so
+        // `SendDisplayList` + `UpdateEpoch` + `GenerateFrame` need only one `make_current()`
+        // and one `SceneBuilder` dispatch.
+        let mut transaction = self
+            .pending_display_list_transaction
+            .take()
+            .unwrap_or_else(Transaction::new);
         // Sanderling: a new opacity can be the reason for this frame.
         self.add_dynamic_properties_to_transaction(&mut transaction);
         self.generate_frame(&mut transaction, RenderReasons::SCENE);
-        self.send_transaction(transaction);
+        self.send_transaction_now(transaction);
 
         self.frame_delayer.frame_was_generated();
         let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
@@ -1604,7 +1635,19 @@ impl Painter {
     }
 
     pub(crate) fn update_images(&mut self, updates: SmallVec<[ImageUpdate; 1]>) {
-        let mut txn = Transaction::new();
+        // Sanderling: coalesce non-destructive image updates (e.g. canvas bitmap uploads) with
+        // any deferred `SendDisplayList` in the same batch; keep `DeleteImage` ordered after any
+        // prior display list by flushing first via `send_transaction`.
+        let has_delete = updates
+            .iter()
+            .any(|update| matches!(update, ImageUpdate::DeleteImage(_)));
+        let (mut txn, coalesced_display_list) = if has_delete {
+            (Transaction::new(), false)
+        } else if let Some(pending) = self.pending_display_list_transaction.take() {
+            (pending, true)
+        } else {
+            (Transaction::new(), false)
+        };
         let mut redraw = false;
         for update in updates {
             match update {
@@ -1650,6 +1693,11 @@ impl Painter {
                 },
                 ImageUpdate::Redraw => redraw = true,
             }
+        }
+
+        if coalesced_display_list {
+            // Sanderling: otherwise WebRender takes the values from before.
+            self.add_dynamic_properties_to_transaction(&mut txn);
         }
 
         if self.frame_delayer.needs_new_frame() {

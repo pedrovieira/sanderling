@@ -275,6 +275,28 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             return; // Paint nothing if gradient size is zero.
         }
 
+        // Sanderling: dispatch single full circles through the backend circle fast path.
+        if matches!(fill_rule, FillRule::Nonzero) &&
+            let Some((center, radius)) = path.simple_circle()
+        {
+            self.maybe_bound_shape_with_pattern(
+                style,
+                composition_options,
+                &path.bounding_box(),
+                transform,
+                |self_, style| {
+                    self_.draw_target.fill_circle(
+                        center,
+                        radius,
+                        style,
+                        composition_options,
+                        transform,
+                    )
+                },
+            );
+            return;
+        }
+
         self.maybe_bound_shape_with_pattern(
             style,
             composition_options,
@@ -299,6 +321,27 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
     ) {
         if style.is_zero_size_gradient() {
             return; // Paint nothing if gradient size is zero.
+        }
+
+        // Sanderling: dispatch single full circles through the backend circle fast path.
+        if let Some((center, radius)) = path.simple_circle() {
+            self.maybe_bound_shape_with_pattern(
+                style,
+                composition_options,
+                &path.bounding_box(),
+                transform,
+                |self_, style| {
+                    self_.draw_target.stroke_circle(
+                        center,
+                        radius,
+                        style,
+                        line_options,
+                        composition_options,
+                        transform,
+                    );
+                },
+            );
+            return;
         }
 
         self.maybe_bound_shape_with_pattern(

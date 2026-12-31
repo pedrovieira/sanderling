@@ -86,6 +86,26 @@ pub(crate) trait GenericDrawTarget {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     );
+    /// Added for Sanderling: fast path for filling a single full circle.
+    fn fill_circle(
+        &mut self,
+        center: Point2D<f32>,
+        radius: f32,
+        style: FillOrStrokeStyle,
+        composition_options: CompositionOptions,
+        transform: Transform2D<f64>,
+    ) {
+        let mut path = Path::new();
+        let _ = path.arc(
+            center.x as f64,
+            center.y as f64,
+            radius as f64,
+            0.0,
+            std::f64::consts::TAU,
+            false,
+        );
+        self.fill(&path, FillRule::Nonzero, style, composition_options, transform);
+    }
     fn get_size(&self) -> Size2D<i32>;
     fn pop_clip(&mut self);
     fn push_clip(&mut self, path: &Path, fill_rule: FillRule, transform: Transform2D<f64>);
@@ -114,6 +134,27 @@ pub(crate) trait GenericDrawTarget {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     );
+    /// Added for Sanderling: fast path for stroking a single full circle.
+    fn stroke_circle(
+        &mut self,
+        center: Point2D<f32>,
+        radius: f32,
+        style: FillOrStrokeStyle,
+        line_options: LineOptions,
+        composition_options: CompositionOptions,
+        transform: Transform2D<f64>,
+    ) {
+        let mut path = Path::new();
+        let _ = path.arc(
+            center.x as f64,
+            center.y as f64,
+            radius as f64,
+            0.0,
+            std::f64::consts::TAU,
+            false,
+        );
+        self.stroke(&path, style, line_options, composition_options, transform);
+    }
     /// Added for Sanderling: puts a picture straight into the target, if drawing it means no more
     /// than that. Returns false if it has to be drawn.
     fn copy_snapshot(

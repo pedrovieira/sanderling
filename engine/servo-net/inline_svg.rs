@@ -29,7 +29,7 @@ use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use resvg::tiny_skia::{IntSize, PixmapMut, Transform};
 use resvg::usvg;
 use rustc_hash::{FxHashMap, FxHasher};
-use servo_base::generic_channel::{GenericSharedMemory, use_ipc};
+use servo_base::generic_channel::{GenericSharedMemory, GenericSharedMemoryPool, use_ipc};
 use servo_base::id::{PainterId, WebViewId};
 use smallvec::SmallVec;
 use uuid::Uuid;
@@ -56,6 +56,12 @@ const MAX_PIXMAP_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Sanderling: flush queued `DeleteImage` IPCs once this many accumulate so GPU memory stays
 /// bounded when a page removes `<svg>` elements without updating any others.
 const MAX_PENDING_DELETES: usize = 256;
+/// Sanderling: pool shared-memory upload buffers for inline SVGs at or above this byte size so
+/// large chart SVGs reuse mapped OS memory across frames and remounts without small icon SVGs
+/// evicting large buffers or serializing parallel `resvg::render` calls.
+const MIN_POOLED_SVG_BYTES: usize = 16 * 1024;
+const MAX_POOLED_SVG_SIZES: usize = 8;
+const MAX_POOLS_PER_SIZE: usize = 2;
 
 /// WebRender counts the keys that it gives out from 1 up. These start where it never gets, which
 /// saves asking for them. Other processes would start at the same number, so they have to ask, see
@@ -76,6 +82,8 @@ pub(crate) struct InlineSvgs {
     tree_cache: Mutex<TreeCache>,
     /// Sanderling: content-hashed cache of rendered pixmaps shared across `<svg>` elements.
     pixmap_cache: Mutex<PixmapCache>,
+    /// Sanderling: per-byte-length upload buffer pools checked out unlocked during `resvg::render`.
+    upload_pools: Mutex<FxHashMap<usize, Vec<GenericSharedMemoryPool>>>,
     /// Sanderling: `DeleteImage` updates queued by [`Self::remove`] and flushed in batches.
     pending_deletes: Mutex<Vec<ImageUpdate>>,
 }
@@ -361,6 +369,7 @@ impl InlineSvgs {
             pictures,
             tree_cache: Default::default(),
             pixmap_cache: Default::default(),
+            upload_pools: Default::default(),
             pending_deletes: Default::default(),
         }
     }
@@ -563,6 +572,7 @@ impl InlineSvgs {
         let svgs = std::mem::take(&mut *self.svgs.lock());
         self.tree_cache.lock().clear();
         self.pixmap_cache.lock().clear();
+        self.upload_pools.lock().clear();
         // Sanderling: batch queued and remaining image deletions into one IPC transaction.
         let mut updates = self.take_pending_deletes();
         for svg in svgs.values() {
@@ -620,7 +630,7 @@ impl InlineSvgs {
         SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let tree = self.resolve_tree(svg, svg_box)?;
-            render(&tree, fit, svg_box, old)
+            self.render(&tree, fit, svg_box, old)
         }));
         SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
         let Ok(result) = result else {
@@ -732,6 +742,79 @@ impl InlineSvgs {
         }
         tree
     }
+
+    fn render(
+        &self,
+        tree: &usvg::Tree,
+        fit: SvgFit,
+        svg_box: InlineSvgBox,
+        old: Option<(InlineSvgBox, InlineSvgImage)>,
+    ) -> Option<(DeviceIntRect, GenericSharedMemory)> {
+        let size = visible_size(svg_box);
+        if size.is_empty() {
+            return None;
+        }
+        let transform = transform(tree, fit, svg_box);
+        let mut area = DeviceIntRect::from_size(size);
+        if svg_box.overflows {
+            let limits = area.inflate(MAX_OVERFLOW, MAX_OVERFLOW);
+            let drawn = tree
+                .root()
+                .abs_layer_bounding_box()
+                .and_then(|bounds| bounds.transform(transform));
+            if let Some(drawn) = drawn {
+                let drawn = DeviceIntRect::new(
+                    DeviceIntPoint::new(drawn.left().floor() as i32, drawn.top().floor() as i32),
+                    DeviceIntPoint::new(drawn.right().ceil() as i32, drawn.bottom().ceil() as i32),
+                );
+                let previous = old
+                    .filter(|(old_box, _)| *old_box == svg_box)
+                    .map(|(_, image)| image.area);
+                if previous.is_some_and(|previous| previous.contains_box(&drawn)) {
+                    area = previous.unwrap();
+                } else if !area.contains_box(&drawn) {
+                    let spare = drawn.inflate(SPARE, SPARE);
+                    area = area.union(&spare).union(&previous.unwrap_or(area));
+                    area = area.intersection_unchecked(&limits);
+                }
+            }
+        }
+        let size = IntSize::from_wh(area.width() as u32, area.height() as u32)?;
+        let transform = transform.post_translate(-area.min.x as f32, -area.min.y as f32);
+        let length = size.width() as usize * size.height() as usize * 4;
+        let pixels = if length >= MIN_POOLED_SVG_BYTES {
+            // Sanderling: check out a per-size pool so parallel `resvg::render` calls run
+            // unlocked, and zero the buffer because reused shared memory holds prior pixels.
+            let mut pool = {
+                let mut pools = self.upload_pools.lock();
+                pools.get_mut(&length).and_then(Vec::pop).unwrap_or_default()
+            };
+            let pixels = match pool.filled::<std::convert::Infallible>(length, |pixels| {
+                pixels.fill(0);
+                let pixmap = PixmapMut::from_bytes(pixels, size.width(), size.height());
+                resvg::render(tree, transform, &mut pixmap.expect("The length is right"));
+                Ok(())
+            }) {
+                Ok(pixels) => pixels,
+                Err(never) => match never {},
+            };
+            let mut pools = self.upload_pools.lock();
+            if !pools.contains_key(&length) && pools.len() >= MAX_POOLED_SVG_SIZES {
+                pools.clear();
+            }
+            let list = pools.entry(length).or_default();
+            if list.len() < MAX_POOLS_PER_SIZE {
+                list.push(pool);
+            }
+            pixels
+        } else {
+            GenericSharedMemory::filled(length, |pixels| {
+                let pixmap = PixmapMut::from_bytes(pixels, size.width(), size.height());
+                resvg::render(tree, transform, &mut pixmap.expect("The length is right"));
+            })
+        };
+        Some((area, pixels))
+    }
 }
 
 fn take_delete_image(svg: &mut InlineSvg) -> Option<ImageUpdate> {
@@ -772,49 +855,4 @@ fn transform(tree: &usvg::Tree, fit: SvgFit, svg_box: InlineSvgBox) -> Transform
 
 fn visible_size(svg_box: InlineSvgBox) -> DeviceIntSize {
     svg_box.size.min(DeviceIntSize::new(MAX_SIZE, MAX_SIZE))
-}
-
-fn render(
-    tree: &usvg::Tree,
-    fit: SvgFit,
-    svg_box: InlineSvgBox,
-    old: Option<(InlineSvgBox, InlineSvgImage)>,
-) -> Option<(DeviceIntRect, GenericSharedMemory)> {
-    let size = visible_size(svg_box);
-    if size.is_empty() {
-        return None;
-    }
-    let transform = transform(tree, fit, svg_box);
-    let mut area = DeviceIntRect::from_size(size);
-    if svg_box.overflows {
-        let limits = area.inflate(MAX_OVERFLOW, MAX_OVERFLOW);
-        let drawn = tree
-            .root()
-            .abs_layer_bounding_box()
-            .and_then(|bounds| bounds.transform(transform));
-        if let Some(drawn) = drawn {
-            let drawn = DeviceIntRect::new(
-                DeviceIntPoint::new(drawn.left().floor() as i32, drawn.top().floor() as i32),
-                DeviceIntPoint::new(drawn.right().ceil() as i32, drawn.bottom().ceil() as i32),
-            );
-            let previous = old
-                .filter(|(old_box, _)| *old_box == svg_box)
-                .map(|(_, image)| image.area);
-            if previous.is_some_and(|previous| previous.contains_box(&drawn)) {
-                area = previous.unwrap();
-            } else if !area.contains_box(&drawn) {
-                let spare = drawn.inflate(SPARE, SPARE);
-                area = area.union(&spare).union(&previous.unwrap_or(area));
-                area = area.intersection_unchecked(&limits);
-            }
-        }
-    }
-    let size = IntSize::from_wh(area.width() as u32, area.height() as u32)?;
-    let transform = transform.post_translate(-area.min.x as f32, -area.min.y as f32);
-    let length = size.width() as usize * size.height() as usize * 4;
-    let pixels = GenericSharedMemory::filled(length, |pixels| {
-        let pixmap = PixmapMut::from_bytes(pixels, size.width(), size.height());
-        resvg::render(tree, transform, &mut pixmap.expect("The length is right"));
-    });
-    Some((area, pixels))
 }

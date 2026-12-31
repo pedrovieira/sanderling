@@ -240,6 +240,302 @@ impl VelloCPUDrawTarget {
         let viewport: Rect<f64> = Rect::from_size(self.size().cast());
         transformed_rect.contains_rect(&viewport)
     }
+
+    /// Sanderling: directly stamps an analytically anti-aliased solid filled disk or stroked
+    /// circle ring onto `self.pixmap` (staying in `State::Rendered`), bypassing `vello_cpu` scene
+    /// construction, `kurbo::stroke`, and tile binning for consecutive small circles.
+    /// Supports both unclipped canvases and axis-aligned rectangular clips (e.g. Chart.js).
+    fn try_stamp_circle(
+        &mut self,
+        center: Point2D<f32>,
+        radius: f32,
+        stroke_width: Option<f64>,
+        style: &FillOrStrokeStyle,
+        composition_options: CompositionOptions,
+        transform: Transform2D<f64>,
+    ) -> bool {
+        if composition_options.composition_operation !=
+            CompositionOrBlending::Composition(CompositionStyle::SourceOver)
+        {
+            return false;
+        }
+        let FillOrStrokeStyle::Color(absolute_color) = *style else {
+            return false;
+        };
+        if transform.m12 != 0.0 ||
+            transform.m21 != 0.0 ||
+            transform.m11 <= 0.0 ||
+            (transform.m11 - transform.m22).abs() >= 1e-4
+        {
+            return false;
+        }
+
+        let (width, height) = (self.ctx.width() as usize, self.ctx.height() as usize);
+        if width == 0 || height == 0 {
+            return true;
+        }
+
+        // Sanderling: intersect any active axis-aligned rectangular clips in pixel space.
+        let clip_rect = if self.clips.is_empty() {
+            (0.0_f64, 0.0_f64, width as f64, height as f64)
+        } else {
+            let Some(rect) = clips_as_axis_aligned_rect(&self.clips, width as f64, height as f64)
+            else {
+                return false;
+            };
+            if rect.0 >= rect.2 || rect.1 >= rect.3 {
+                return true;
+            }
+            rect
+        };
+
+        let scale = transform.m11;
+        let cx = center.x as f64 * transform.m11 + transform.m31;
+        let cy = center.y as f64 * transform.m22 + transform.m32;
+        let r_px = radius as f64 * scale;
+        if !(cx.is_finite() && cy.is_finite() && r_px.is_finite()) || !(0.5..=16.0).contains(&r_px)
+        {
+            return false;
+        }
+
+        let lw_px = match stroke_width {
+            Some(width) => {
+                let lw = width * scale;
+                if !lw.is_finite() || lw < 0.0 || lw > 6.0 {
+                    return false;
+                }
+                if lw == 0.0 {
+                    return true;
+                }
+                Some(lw)
+            },
+            None => None,
+        };
+
+        let srgb = absolute_color.into_srgb_legacy();
+        if !(srgb.components.0.is_finite() &&
+            srgb.components.1.is_finite() &&
+            srgb.components.2.is_finite() &&
+            srgb.alpha.is_finite())
+        {
+            return false;
+        }
+        let sr = srgb.components.0.clamp(0.0, 1.0);
+        let sg = srgb.components.1.clamp(0.0, 1.0);
+        let sb = srgb.components.2.clamp(0.0, 1.0);
+        let sa = (srgb.alpha * composition_options.alpha as f32).clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            return true;
+        }
+
+        let r_out = match lw_px {
+            Some(lw) => r_px + 0.5 * lw,
+            None => r_px,
+        };
+        let r_bound = r_out + 0.5;
+        let (clip_x0, clip_y0, clip_x1, clip_y1) = clip_rect;
+        if cx + r_bound <= clip_x0 ||
+            cx - r_bound >= clip_x1 ||
+            cy + r_bound <= clip_y0 ||
+            cy - r_bound >= clip_y1
+        {
+            return true;
+        }
+        // If the circle straddles a non-integer clip edge, fall back to vello_cpu for exact
+        // sub-pixel clip AA; circles strictly inside or touching only integer edges stamp directly.
+        if (cx - r_bound < clip_x0 && (clip_x0 - clip_x0.round()).abs() > 1e-4) ||
+            (cx + r_bound > clip_x1 && (clip_x1 - clip_x1.round()).abs() > 1e-4) ||
+            (cy - r_bound < clip_y0 && (clip_y0 - clip_y0.round()).abs() > 1e-4) ||
+            (cy + r_bound > clip_y1 && (clip_y1 - clip_y1.round()).abs() > 1e-4)
+        {
+            return false;
+        }
+        let x0 = ((cx - r_bound - 0.5).floor() as i64).max(clip_x0.round() as i64).max(0);
+        let y0 = ((cy - r_bound - 0.5).floor() as i64).max(clip_y0.round() as i64).max(0);
+        let x1 = ((cx + r_bound - 0.5).ceil() as i64)
+            .min(clip_x1.round() as i64 - 1)
+            .min(width as i64 - 1);
+        let y1 = ((cy + r_bound - 0.5).ceil() as i64)
+            .min(clip_y1.round() as i64 - 1)
+            .min(height as i64 - 1);
+        if x1 < x0 || y1 < y0 {
+            return true;
+        }
+        let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+
+        // Flush any pending `ctx` draws once; consecutive circles stay in `State::Rendered`.
+        self.flush_to_pixmap();
+        self.is_blank = false;
+        self.dirty_since_upload = true;
+        self.pixmap.set_may_have_transparency(true);
+
+        let stride = width * 4;
+        let data = self.pixmap.data_as_u8_slice_mut();
+        let is_opaque = (sa * 255.0 + 0.5) as u32 >= 255;
+        let opaque_rgba = [
+            (sr * 255.0 + 0.5) as u8,
+            (sg * 255.0 + 0.5) as u8,
+            (sb * 255.0 + 0.5) as u8,
+            255,
+        ];
+
+        match lw_px {
+            None => {
+                let r_outer = r_px as f32 + 0.5;
+                let r_outer_sq = r_outer * r_outer;
+                let r_inner = (r_px as f32 - 0.5).max(0.0);
+                let r_inner_sq = r_inner * r_inner;
+                for py in y0..=y1 {
+                    let dy = (py as f64 + 0.5 - cy) as f32;
+                    let dy_sq = dy * dy;
+                    let row = &mut data[py * stride..(py + 1) * stride];
+                    for px in x0..=x1 {
+                        let dx = (px as f64 + 0.5 - cx) as f32;
+                        let dist_sq = dx * dx + dy_sq;
+                        if dist_sq >= r_outer_sq {
+                            continue;
+                        }
+                        let pixel = &mut row[px * 4..px * 4 + 4];
+                        if dist_sq <= r_inner_sq {
+                            if is_opaque {
+                                pixel.copy_from_slice(&opaque_rgba);
+                            } else {
+                                blend_premul_source_over(pixel, sr, sg, sb, sa);
+                            }
+                        } else {
+                            let cov = (r_outer - dist_sq.sqrt()).clamp(0.0, 1.0);
+                            if cov > 0.0 {
+                                blend_premul_source_over(pixel, sr, sg, sb, sa * cov);
+                            }
+                        }
+                    }
+                }
+            },
+            Some(lw) => {
+                let r_outer_bound = (r_px + 0.5 * lw) as f32 + 0.5;
+                let r_outer_bound_sq = r_outer_bound * r_outer_bound;
+                let r_in = (r_px - 0.5 * lw) as f32;
+                let has_hole = r_in > 0.5;
+                let r_hole = (r_in - 0.5).max(0.0);
+                let r_hole_sq = r_hole * r_hole;
+                for py in y0..=y1 {
+                    let dy = (py as f64 + 0.5 - cy) as f32;
+                    let dy_sq = dy * dy;
+                    let row = &mut data[py * stride..(py + 1) * stride];
+                    for px in x0..=x1 {
+                        let dx = (px as f64 + 0.5 - cx) as f32;
+                        let dist_sq = dx * dx + dy_sq;
+                        if dist_sq >= r_outer_bound_sq || (has_hole && dist_sq <= r_hole_sq) {
+                            continue;
+                        }
+                        let dist = dist_sq.sqrt();
+                        let cov_out = (r_outer_bound - dist).clamp(0.0, 1.0);
+                        let cov_in = if r_in > 0.0 {
+                            (r_in + 0.5 - dist).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let cov = (cov_out - cov_in).max(0.0);
+                        if cov > 0.0 {
+                            let pixel = &mut row[px * 4..px * 4 + 4];
+                            if is_opaque && cov >= 1.0 {
+                                pixel.copy_from_slice(&opaque_rgba);
+                            } else {
+                                blend_premul_source_over(pixel, sr, sg, sb, sa * cov);
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        true
+    }
+}
+
+/// Sanderling: if every active clip is an axis-aligned rectangle under an axis-aligned
+/// transform, returns their intersection with `[0, width] x [0, height]` in pixel coordinates.
+fn clips_as_axis_aligned_rect(
+    clips: &[(Path, peniko::Fill, kurbo::Affine)],
+    width: f64,
+    height: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let mut x0 = 0.0_f64;
+    let mut y0 = 0.0_f64;
+    let mut x1 = width;
+    let mut y1 = height;
+    for (path, _, affine) in clips {
+        let c = affine.as_coeffs();
+        if c[1] != 0.0 || c[2] != 0.0 {
+            return None;
+        }
+        let elems = path.0.elements();
+        let (p0, p1, p2, p3) = match elems {
+            [
+                kurbo::PathEl::MoveTo(p0),
+                kurbo::PathEl::LineTo(p1),
+                kurbo::PathEl::LineTo(p2),
+                kurbo::PathEl::LineTo(p3),
+                kurbo::PathEl::ClosePath,
+            ] |
+            [
+                kurbo::PathEl::MoveTo(p0),
+                kurbo::PathEl::LineTo(p1),
+                kurbo::PathEl::LineTo(p2),
+                kurbo::PathEl::LineTo(p3),
+                kurbo::PathEl::ClosePath,
+                kurbo::PathEl::MoveTo(_),
+            ] => (*p0, *p1, *p2, *p3),
+            _ => return None,
+        };
+        let is_rect = (p0.y == p1.y && p1.x == p2.x && p2.y == p3.y && p3.x == p0.x) ||
+            (p0.x == p1.x && p1.y == p2.y && p2.x == p3.x && p3.y == p0.y);
+        if !is_rect {
+            return None;
+        }
+        let rx0 = p0.x.min(p2.x);
+        let ry0 = p0.y.min(p2.y);
+        let rx1 = p0.x.max(p2.x);
+        let ry1 = p0.y.max(p2.y);
+        let tx0 = rx0 * c[0] + c[4];
+        let tx1 = rx1 * c[0] + c[4];
+        let ty0 = ry0 * c[3] + c[5];
+        let ty1 = ry1 * c[3] + c[5];
+        x0 = x0.max(tx0.min(tx1));
+        y0 = y0.max(ty0.min(ty1));
+        x1 = x1.min(tx0.max(tx1));
+        y1 = y1.min(ty0.max(ty1));
+    }
+    Some((x0, y0, x1, y1))
+}
+
+#[inline]
+fn div255(x: u32) -> u32 {
+    (x + 128 + ((x + 128) >> 8)) >> 8
+}
+
+/// Sanderling: premultiplied RGBA8 `SourceOver` blend matching `vello_cpu::Pixmap`.
+#[inline]
+fn blend_premul_source_over(pixel: &mut [u8], sr: f32, sg: f32, sb: f32, alpha: f32) {
+    let a_f = alpha * 255.0;
+    let src_a = (a_f + 0.5) as u32;
+    if src_a == 0 {
+        return;
+    }
+    if src_a >= 255 {
+        pixel[0] = (sr * 255.0 + 0.5) as u8;
+        pixel[1] = (sg * 255.0 + 0.5) as u8;
+        pixel[2] = (sb * 255.0 + 0.5) as u8;
+        pixel[3] = 255;
+        return;
+    }
+    let src_r = ((sr * a_f + 0.5) as u32).min(src_a);
+    let src_g = ((sg * a_f + 0.5) as u32).min(src_a);
+    let src_b = ((sb * a_f + 0.5) as u32).min(src_a);
+    let inv_a = 255 - src_a;
+    pixel[0] = (src_r + div255(pixel[0] as u32 * inv_a)).min(255) as u8;
+    pixel[1] = (src_g + div255(pixel[1] as u32 * inv_a)).min(255) as u8;
+    pixel[2] = (src_b + div255(pixel[2] as u32 * inv_a)).min(255) as u8;
+    pixel[3] = (src_a + div255(pixel[3] as u32 * inv_a)).min(255) as u8;
 }
 
 fn worker_thread_count(size: &Size2D<u16>) -> u16 {
@@ -590,6 +886,35 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         })
     }
 
+    fn fill_circle(
+        &mut self,
+        center: Point2D<f32>,
+        radius: f32,
+        style: FillOrStrokeStyle,
+        composition_options: CompositionOptions,
+        transform: Transform2D<f64>,
+    ) {
+        if self.try_stamp_circle(
+            center,
+            radius,
+            None,
+            &style,
+            composition_options,
+            transform,
+        ) {
+            return;
+        }
+        self.ensure_drawing(composition_options.composition_operation);
+        let circle_path =
+            kurbo::Circle::new((center.x as f64, center.y as f64), radius as f64).to_path(0.1);
+        self.with_composition(composition_options.composition_operation, |self_| {
+            self_.ctx.set_transform(transform.cast().into());
+            self_.ctx.set_fill_rule(peniko::Fill::NonZero);
+            self_.ctx.set_paint(paint(style, composition_options.alpha));
+            self_.ctx.fill_path(&circle_path);
+        });
+    }
+
     fn get_size(&self) -> Size2D<i32> {
         self.size().cast()
     }
@@ -698,6 +1023,38 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             self_.ctx.set_stroke(line_options.convert());
             self_.ctx.stroke_rect(&rect.cast().into());
         })
+    }
+
+    fn stroke_circle(
+        &mut self,
+        center: Point2D<f32>,
+        radius: f32,
+        style: FillOrStrokeStyle,
+        line_options: LineOptions,
+        composition_options: CompositionOptions,
+        transform: Transform2D<f64>,
+    ) {
+        if line_options.dash.is_empty() &&
+            self.try_stamp_circle(
+                center,
+                radius,
+                Some(line_options.width),
+                &style,
+                composition_options,
+                transform,
+            )
+        {
+            return;
+        }
+        self.ensure_drawing(composition_options.composition_operation);
+        let circle_path =
+            kurbo::Circle::new((center.x as f64, center.y as f64), radius as f64).to_path(0.1);
+        self.with_composition(composition_options.composition_operation, |self_| {
+            self_.ctx.set_transform(transform.cast().into());
+            self_.ctx.set_paint(paint(style, composition_options.alpha));
+            self_.ctx.set_stroke(line_options.convert());
+            self_.ctx.stroke_path(&circle_path);
+        });
     }
 
     fn image_descriptor_and_serializable_data(
