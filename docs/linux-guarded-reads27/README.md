@@ -1,0 +1,9 @@
+# Guarding own data properties in shared J8 code
+
+J8 can store one extra fact in a property cache it already maintains. For a direct read from a plain object, the generated code checks the receiver's shape and the full cached slot. Together those checks establish that the field still contains plain data. Other receivers and descriptors take the existing fallback. This change uses the shape-guard approach described in [V8's fast properties](https://v8.dev/blog/fast-properties). [Sanderling implementation and regression fixtures](https://github.com/sanderlingbrowser/sanderling/commit/93504c0422a164781e94bbc0ab24260437c03978)
+
+Against the Preview 27 PR integration that supplied its other code, the candidate gained **0.52%** on Speedometer 3.1 (95% interval −0.13% to +1.18%). It won eight of ten paired rounds. Pricing load took 0.30% longer [−2.25%, +2.92%], warmed calls took 1.28% less time [−7.05%, +4.84%], and report aggregation took 0.26% less [−4.09%, +3.72%]. These data do not establish a gain from shipping the cache change. [Full comparisons](effects.csv)
+
+Against stock Preview 27, the whole candidate scored 1.56% higher [+1.01%, +2.12%]. Against the existing Preview 25 PR binary it scored 1.72% lower [−3.17%, −0.25%]. Those comparisons include the differences between the parent builds. [Baseline integration measurements](../linux-main-preview27/README.md)
+
+Five score workers ran each browser twice in opposite orders. Three pricing workers and three aggregation workers exercised 1,500 fresh navigations. All 29,000 official Speedometer actions replayed, and the within-release gates matched all 22 archived outputs for each candidate. The primary interval uses the five independent score workers. Timing tests ran on GitHub-hosted Linux. [Repository tests](https://github.com/sanderlingbrowser/sanderling/actions/runs/53019135572) · [Benchmark and raw artifacts](https://github.com/sanderlingbrowser/sanderling/actions/runs/53019849460)
