@@ -39,6 +39,7 @@ where
     ///
     /// # Safety
     /// It must not outlive its associated `RootCollection`.
+    #[inline]
     pub unsafe fn new(value: T) -> Self {
         unsafe fn add_to_root_list(object: *const dyn JSTraceable) -> *const RootCollection {
             assert_in_script();
@@ -112,6 +113,7 @@ where
 {
     type Target = <T as Deref>::Target;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         assert_in_script();
         &self.value
@@ -122,6 +124,7 @@ impl<T> Drop for Root<T>
 where
     T: StableTraceObject,
 {
+    #[inline]
     fn drop(&mut self) {
         unsafe {
             (*self.root_list).unroot(self.value.stable_trace_object());
@@ -288,12 +291,22 @@ where
     ///
     /// # Safety
     /// obj must point to a valid, non-null JS object.
+    #[inline]
     pub unsafe fn reflect_with(self, obj: *mut JSObject) -> DomRoot<T> {
         let ptr = self.as_ptr();
-        drop(self);
-        let root = DomRoot::from_ref(unsafe { &*ptr });
-        unsafe { root.init_reflector::<T>(obj) };
-        root
+        let root_list = self.root_list;
+        let old_trace = self.value.stable_trace_object();
+        // SAFETY: `self` remains rooted while initializing the reflector.
+        unsafe { (&*ptr).init_reflector::<T>(obj) };
+        let new_trace: *const dyn JSTraceable = unsafe { (&*ptr).reflector() };
+        // Sanderling: replace the `MaybeUnreflectedDom` stack-root entry in-place instead of
+        // popping and re-pushing via a TLS `STACK_ROOTS` lookup.
+        unsafe { (*root_list).replace_root(old_trace, new_trace) };
+        mem::forget(self);
+        Root {
+            value: Dom::from_ref(unsafe { &*ptr }),
+            root_list,
+        }
     }
 }
 
@@ -325,6 +338,7 @@ impl<T: Castable> DomRoot<T> {
 
 impl<T: DomObject> DomRoot<T> {
     /// Generate a new root from a reference
+    #[inline]
     pub fn from_ref(unrooted: &T) -> DomRoot<T> {
         unsafe { DomRoot::new(Dom::from_ref(unrooted)) }
     }
@@ -410,18 +424,68 @@ impl RootCollection {
     }
 
     /// Starts tracking a trace object.
+    #[inline]
     unsafe fn root(&self, object: *const dyn JSTraceable) {
         assert_in_script();
         unsafe { (*self.roots.get()).push(object) };
     }
 
+    /// Sanderling: replaces an existing tracked trace object in-place (LIFO fast path).
+    #[inline]
+    unsafe fn replace_root(
+        &self,
+        old_object: *const dyn JSTraceable,
+        new_object: *const dyn JSTraceable,
+    ) {
+        assert_in_script();
+        let roots = unsafe { &mut *self.roots.get() };
+        if let Some(last) = roots.last_mut() {
+            if ptr::addr_eq(*last as *const (), old_object as *const ()) {
+                *last = new_object;
+                return;
+            }
+        }
+        Self::replace_root_slow(roots, old_object, new_object);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn replace_root_slow(
+        roots: &mut [*const dyn JSTraceable],
+        old_object: *const dyn JSTraceable,
+        new_object: *const dyn JSTraceable,
+    ) {
+        match roots
+            .iter()
+            .rposition(|r| ptr::addr_eq(*r as *const (), old_object as *const ()))
+        {
+            Some(idx) => roots[idx] = new_object,
+            None => panic!("Can't replace a root that was never rooted!"),
+        }
+    }
+
     /// Stops tracking a trace object, asserting if it isn't found.
+    #[inline]
     unsafe fn unroot(&self, object: *const dyn JSTraceable) {
         assert_in_script();
         let roots = unsafe { &mut *self.roots.get() };
+        // Sanderling: `DomRoot` lifetimes are overwhelmingly LIFO; check the top entry before scanning.
+        if let Some(&last) = roots.last() {
+            if ptr::addr_eq(last as *const (), object as *const ()) {
+                // SAFETY: `roots` is non-empty because `roots.last()` returned `Some`.
+                unsafe { roots.set_len(roots.len() - 1) };
+                return;
+            }
+        }
+        Self::unroot_slow(roots, object);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unroot_slow(roots: &mut Vec<*const dyn JSTraceable>, object: *const dyn JSTraceable) {
         match roots
             .iter()
-            .rposition(|r| std::ptr::addr_eq(*r as *const (), object as *const ()))
+            .rposition(|r| ptr::addr_eq(*r as *const (), object as *const ()))
         {
             Some(idx) => {
                 // Partial inlining of `Vec::swap_remove` to avoid having to read and return the value since

@@ -132,7 +132,12 @@ impl AsRef<str> for AtomTypes {
     }
 }
 
-const INLINE_CAP: usize = 23;
+// Sanderling: 30 bytes fits inside the existing 32-byte `DOMStringType` enum layout
+// (1B tag + 1B len + 30B buffer = 32B) with zero size overhead over 23B.
+const INLINE_CAP: usize = 30;
+// Sanderling: copy medium ASCII `JSString`s directly into a single Rust `String` instead of
+// two heap boxes (`Heap::boxed` + `RootedTraceableBox`) plus GC rooter registration.
+const COPY_ASCII_MAX: usize = 4096;
 
 #[derive(Zeroize)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -476,6 +481,7 @@ impl DOMString {
     /// If the string can be encoded in latin1, just take the reference
     /// to the JSString. Otherwise do the conversion to utf8 now.
     /// <https://webidl.spec.whatwg.org/#js-DOMString>
+    #[inline]
     pub fn from_js_string(
         cx: &mut JSContext,
         value: HandleValue,
@@ -490,6 +496,21 @@ impl DOMString {
         // Step 3: Return the IDL DOMString value that represents the same sequence of
         // code units as the one the JavaScript String value x represents.
         // Note: this implementation does not preserve the same sequence of code units.
+        // Sanderling: fast path when `value` is already a JS string (already rooted via
+        // `HandleValue`), skipping `rooted!` registration and `ToString`.
+        let raw = value.get();
+        if raw.is_string() {
+            return unsafe { DOMString::from_raw_js_string(cx, raw.to_string()) };
+        }
+        Self::from_js_value_slow(cx, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_js_value_slow(
+        cx: &mut JSContext,
+        value: HandleValue,
+    ) -> Result<DOMString, DOMStringErrorType> {
         rooted!(&in(cx) let string_ptr = unsafe { js::rust::ToString(cx, value) });
         unsafe { DOMString::from_raw_js_string(cx, *string_ptr) }
     }
@@ -507,24 +528,22 @@ impl DOMString {
     ) -> Result<DOMString, DOMStringErrorType> {
         if string_ptr.is_null() {
             debug!("ToString failed");
-            Err(DOMStringErrorType::JSConversionError)
-        } else {
-            let latin1 = unsafe { js::jsapi::JS_DeprecatedStringHasLatin1Chars(string_ptr) };
-            let inner = if latin1 {
-                // Sanderling: short ASCII JS strings are copied inline to avoid two heap
-                // allocations (`Heap::boxed` + `RootedTraceableBox`) and GC root registration.
-                let mut length = 0;
-                let chars = unsafe {
-                    js::rust::wrappers2::JS_GetLatin1StringCharsAndLength(
-                        cx,
-                        string_ptr,
-                        &mut length,
-                    )
-                };
-                if length == 0 {
-                    return Ok(DOMString::from_static(""));
-                }
-                if !chars.is_null() && length <= INLINE_CAP {
+            return Err(DOMStringErrorType::JSConversionError);
+        }
+        let latin1 = unsafe { js::jsapi::JS_DeprecatedStringHasLatin1Chars(string_ptr) };
+        if latin1 {
+            // Sanderling: short ASCII JS strings are copied inline to avoid heap allocations
+            // and GC root registration; medium ASCII strings copy into a single Rust `String`
+            // to avoid two heap boxes (`Heap::boxed` + `RootedTraceableBox`) + GC rooter.
+            let mut length = 0;
+            let chars = unsafe {
+                js::rust::wrappers2::JS_GetLatin1StringCharsAndLength(cx, string_ptr, &mut length)
+            };
+            if length == 0 {
+                return Ok(DOMString::from_static(""));
+            }
+            if !chars.is_null() {
+                if length <= INLINE_CAP {
                     let bytes = unsafe { slice::from_raw_parts(chars, length) };
                     if bytes.is_ascii() {
                         let mut buf = [0u8; INLINE_CAP];
@@ -536,16 +555,25 @@ impl DOMString {
                             }),
                         ))));
                     }
+                } else if length <= COPY_ASCII_MAX {
+                    let bytes = unsafe { slice::from_raw_parts(chars, length) };
+                    if bytes.is_ascii() {
+                        // SAFETY: `bytes.is_ascii()` guarantees valid UTF-8.
+                        let s = unsafe { String::from_utf8_unchecked(bytes.to_vec()) };
+                        return Ok(DOMString(DOMStringInner::Unrooted(TracedDOMString(
+                            RefCell::new(DOMStringType::Rust(s)),
+                        ))));
+                    }
                 }
-                let h = Heap::boxed(string_ptr);
-                DOMStringType::JSString(h)
-            } else {
-                // We need to convert the string anyway as it is not just latin1
-                DOMStringType::Rust(unsafe {
-                    jsstr_to_string(cx, NonNull::new(string_ptr).unwrap())
-                })
-            };
-            Ok(TracedDOMString(RefCell::new(inner)).root())
+            }
+            let h = Heap::boxed(string_ptr);
+            Ok(TracedDOMString(RefCell::new(DOMStringType::JSString(h))).root())
+        } else {
+            // We need to convert the string anyway as it is not just latin1.
+            let s = unsafe { jsstr_to_string(cx, NonNull::new(string_ptr).unwrap()) };
+            Ok(DOMString(DOMStringInner::Unrooted(TracedDOMString(
+                RefCell::new(DOMStringType::Rust(s)),
+            ))))
         }
     }
 
@@ -1147,13 +1175,24 @@ impl Extend<char> for TracedDOMString {
     }
 }
 
+#[inline]
+fn str_to_jsval_fast(s: &str, cx: &mut JSContext, mut rval: MutableHandleValue) {
+    // Sanderling: avoid `Utf8Chars` + `from_utf8_lossy` for empty DOM strings.
+    if s.is_empty() {
+        let jsstr = unsafe { js::rust::wrappers2::JS_GetEmptyString(cx) };
+        unsafe { rval.set(StringValue(&*jsstr)) };
+    } else {
+        s.to_jsval(cx, rval);
+    }
+}
+
 impl ToJSValConvertible for TracedDOMString {
     fn to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {
         let val = self.0.borrow();
         match *val {
-            DOMStringType::Rust(ref s) => s.to_jsval(cx, rval),
+            DOMStringType::Rust(ref s) => str_to_jsval_fast(s, cx, rval),
             DOMStringType::Inline { len, ref buf } => {
-                // SAFETY: Inline always stores valid UTF-8.
+                // SAFETY: Inline always stores valid UTF-8 and is non-empty.
                 unsafe { str::from_utf8_unchecked(&buf[..len as usize]) }.to_jsval(cx, rval);
             },
             DOMStringType::JSString(ref rooted_traceable_box) => unsafe {
@@ -1170,8 +1209,8 @@ impl ToJSValConvertible for TracedDOMString {
                     .expect("Error in constructin test string")
                     .to_jsval(cx, rval);
             },
-            DOMStringType::RustStatic(s) => s.to_jsval(cx, rval),
-            DOMStringType::Atom(ref atom) => atom.as_ref().to_jsval(cx, rval),
+            DOMStringType::RustStatic(s) => str_to_jsval_fast(s, cx, rval),
+            DOMStringType::Atom(ref atom) => str_to_jsval_fast(atom.as_ref(), cx, rval),
         };
     }
 }
