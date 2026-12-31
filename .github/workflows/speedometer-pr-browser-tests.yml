@@ -1,8 +1,6 @@
 name: Verify the packaged PR browser on a Linux graphics host
 on:
-  push:
-    branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-pr-browser-tests.yml]
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
@@ -78,12 +76,14 @@ jobs:
           assert set(tests) == set(expected), tests
           failed = []
           for name, exe in sorted(tests.items()):
-              result = subprocess.run([exe, "--test-threads=1"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1100)
+              with Path("receipt", name + ".stderr.log").open("wb") as errors:
+                  result = subprocess.run([exe, "--test-threads=1"], stdout=subprocess.PIPE, stderr=errors, timeout=1100)
               Path("receipt", name + ".log").write_bytes(result.stdout)
               passed = re.findall(rb"^test (\w+) \.\.\. ok$", result.stdout, re.M)
               receipt[name] = [s.decode() for s in passed]
               print(name, len(passed), "passed of", expected[name], flush=True)
-              if result.returncode or len(passed) != expected[name]:
+              summary = f"test result: ok. {expected[name]} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+              if result.returncode or len(passed) != expected[name] or summary.encode() not in result.stdout:
                   print(result.stdout[-6000:].decode(errors="replace"), flush=True)
                   failed.append(name)
           Path("receipt/tests.json").write_text(json.dumps(receipt, indent=2) + "\n")
