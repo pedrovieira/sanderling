@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build unchanged public PR 9 head on its original browser base Linux
+name: Speedometer 3.1 - build guarded calls in shared machine code on Preview 25 Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: publicpr9
-            revision: e1de3a4ff8606faebd056083de5b9434bb12655f
+          - label: portablecalls25
+            revision: 66b876e86339bd0698edd9c191e66dc3234b14f6
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
