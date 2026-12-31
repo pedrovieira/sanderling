@@ -120,6 +120,58 @@ class Reference(Browser):
         self.check_focus()
 
 
+    def check_focus(self):
+        if not getattr(self, "window_history", None):
+            return super().check_focus()
+        state = self.evaluate(
+            '[document.visibilityState, document.hasFocus(), innerWidth, innerHeight, devicePixelRatio,'
+            ' location.hash, window.benchmarkClient?._measuredValuesList?.length]'
+        )
+        require(state[0] == "visible" and state[2:5] == self.viewport, "Reference visibility or size changed")
+        if not state[1]:
+            require(state[5:] == ["#summary", 10], "Reference document lost focus during the test")
+        self.window_history()
+
+
+@contextlib.contextmanager
+def watch_desktop(browser, out):
+    """Record every active-window transition, including while the benchmark owns focus in an iframe."""
+    if sys.platform != "linux":
+        yield
+        return
+    prop = ["xprop", "-root", "_NET_ACTIVE_WINDOW"]
+    initial = subprocess.check_output(prop, text=True).strip()
+    window = initial.split()[-1]
+    require(window.startswith("0x") and int(window, 16), "Reference window is inactive")
+    detail = subprocess.check_output(["xprop", "-id", window, "WM_CLASS", "_NET_WM_PID"], text=True)
+    pid = int(detail.splitlines()[-1].split()[-1])
+    require("google-chrome" in detail.lower() and
+            Path(f"/proc/{pid}/exe").resolve() == Path("/opt/google/chrome/chrome").resolve(),
+            "Active window does not belong to the measured Chrome process")
+    (out / "window.txt").write_text(detail)
+    log = out / "active-window.txt"
+    with log.open("w") as stream, subprocess.Popen(
+        ["stdbuf", "-oL", "xprop", "-root", "-spy", "_NET_ACTIVE_WINDOW"], stdout=stream
+    ) as monitor:
+        def verify_window():
+            lines = log.read_text().splitlines()
+            require(monitor.poll() is None and bool(lines) and all(line.strip() == initial for line in lines),
+                    "Native active window changed")
+        try:
+            for _ in range(100):
+                if log.stat().st_size:
+                    break
+                time.sleep(.03)
+            verify_window()
+            browser.window_history = verify_window
+            yield
+            verify_window()
+        finally:
+            browser.window_history = None
+            monitor.terminate()
+            monitor.wait(timeout=5)
+
+
 @contextlib.contextmanager
 def session(name, out, desktop, viewport):
     location, binary = {"chrome": ("CHROMEWEBDRIVER","chromedriver.exe"),
@@ -169,7 +221,7 @@ def reference(name, out, desktop, viewport):
         with Server(("127.0.0.1",0), lambda *args: Page(*args,directory=root)) as server:
             threading.Thread(target=server.serve_forever,daemon=True).start()
             try:
-                with session(name, out, desktop, viewport) as browser:
+                with session(name, out, desktop, viewport) as browser, watch_desktop(browser, out):
                     try:
                         rows,info=browser.measure(f"http://127.0.0.1:{server.server_port}/",out,compact=viewport == (850, 650))
                     except ValueError:
