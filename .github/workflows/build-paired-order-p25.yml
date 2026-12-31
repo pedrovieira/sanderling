@@ -1,0 +1,156 @@
+name: Speedometer - link identical native objects in default and trained order
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-paired-order-p25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc814c5513e34ce88f1eb15756bf1b88374352f0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Wait for the exact training run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo '{"builds":{"T":{"run":53008858413,"artifact":"temporal-order-preview25"}}}' > "$RUNNER_TEMP/training-build.json"
+          python3 harness/tools/wait_release_build.py "$RUNNER_TEMP/training-build.json" complete
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53008858413
+          name: temporal-order-preview25
+          path: training
+      - name: Run one compiler invocation and verify a repeatable control link
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = bc814c5513e34ce88f1eb15756bf1b88374352f0
+          mkdir output ordinary
+          (cd training && sha256sum -c orders.sha256)
+          export PAIR_ROOT="$PWD"
+          chmod +x harness/tools/link_same_objects.py
+          python3 -B packaging/profile/test_build.py
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("packaging/profile/wrapper.rs")
+          text = p.read_text()
+          marker = "    let list = list.map(|list| {"
+          assert text.count(marker) == 1
+          addition = '''
+              if name == "sanderling" && args.windows(2).any(|p| p[0] == "--crate-type" && p[1] == "bin") {
+                  let linker = std::path::PathBuf::from(var_os("PAIR_ROOT").unwrap()).join("harness/tools/link_same_objects.py");
+                  args.push(format!("-Clinker={}", linker.display()).into());
+              }
+          '''
+          p.write_text(text.replace(marker, addition + marker))
+          PY
+          git rev-parse HEAD > output/revision.txt
+          rustc -vV | tee output/rust.txt | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz packaging/profile/linux.profdata.xz > output/inputs.sha256
+          grep -qx '3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1  packaging/profile/linux.profdata.xz' output/inputs.sha256
+          grep -qx '3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e  Cargo.lock' output/inputs.sha256
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling | tee output/profile-build.log
+          grep -qx 'Using linux.profdata.xz' output/profile-build.log
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/linux.profdata.xz)
+          git restore -- packaging/profile/wrapper.rs
+          stripper=$(command -v llvm-strip || command -v strip)
+          "$stripper" --strip-all -o ordinary/sanderling pair-evidence/ordinary.unstripped
+          "$stripper" --strip-all -o output/sanderling target/preview/sanderling
+          cp output/{revision.txt,rust.txt,inputs.sha256} ordinary/
+          for label in ordinary output; do
+            (cd "$label" && sha256sum sanderling > builds.sha256)
+            cp pair-evidence/{pair.json,ordering.json} "$label"/
+          done
+          for label in ordinary ordered; do
+            if [ "$label" = "ordinary" ]; then image=pair-evidence/ordinary.unstripped; else image=target/preview/sanderling; fi
+            nm -n -S --defined-only --no-demangle "$image" | gzip -n > "pair-evidence/$label.nm.gz"
+            readelf -WS "$image" > "pair-evidence/$label.sections"
+          done
+          sha256sum -c output/inputs.sha256
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-paired-control-p25
+          path: ordinary/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-paired-order-p25
+          path: |
+            output/sanderling
+            output/*.json
+            output/*.txt
+            output/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-pair-placement-evidence
+          path: |
+            pair-evidence/*.json
+            pair-evidence/*.gz
+            pair-evidence/*.sections
+            pair-evidence/link.order
+          if-no-files-found: error
+          retention-days: 14
+      - name: Run the compiler and executor unit suites
+        run: cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
+      - name: Load preview resources and run the repository browser integration tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 3 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | sha256sum -c -
+          mkdir stock
+          tar -xJf "$name" -C stock
+          export RUSTC_WRAPPER="$PWD/target/profile/wrapper"
+          export PROFILE_USE="$PWD/target/profile/often.profdata"
+          cargo test --profile preview --locked --test agent --test line_clamp --test root_container --no-run --message-format=json > "$RUNNER_TEMP/test-builds.jsonl"
+          install -m 755 output/sanderling target/preview/sanderling
+          mapfile -t found < <(find stock -type f -name sanderling)
+          test "${#found[@]}" = 1
+          assets=$(dirname "${found[0]}")
+          cp -a "$assets/lists" target/preview/
+          if [ -d "$assets/extensions" ]; then cp -a "$assets/extensions" target/preview/; fi
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          records = [json.loads(s) for s in (Path(os.environ['RUNNER_TEMP']) / 'test-builds.jsonl').read_text().splitlines()]
+          tests = {r['target']['name']: r['executable'] for r in records if r.get('executable') and r['target']['kind'] == ['test']}
+          assert set(tests) == {'agent','line_clamp','root_container'}, tests
+          for name, exe in tests.items():
+              run = subprocess.run([exe, '--test-threads=1'], capture_output=True, timeout=1200)
+              Path('output', name + '.log').write_bytes(run.stdout + run.stderr)
+              found = re.findall(rb'test result: ok. ([1-9][0-9]*) passed; 0 failed;', run.stdout)
+              if run.returncode or len(found) != 1:
+                  print((run.stdout + run.stderr)[-8000:].decode(errors='replace'))
+                  raise SystemExit(name + ' failed')
+              print(name, found[0].decode(), 'passed', flush=True)
+          PY
+          cmp output/sanderling target/preview/sanderling
+          sha256sum -c output/inputs.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-paired-order-p25-test-logs
+          path: output/*.log
+          retention-days: 7
