@@ -3669,6 +3669,8 @@ impl CacheLayout {
     pub const BARE: i64 = ic::EMPTY as i64;
     /// The property's place, and that nothing else is to be done: see [`Self::place`].
     pub const PROPERTY_SLOT: usize = ic::Ic::SLOT_OFFSET;
+    /// Set in addition to [`Self::place`] on a plain object's own data read in a leaf store or inline.
+    pub const OWN_DATA: u64 = ic::Ic::OWN_DATA;
 
     /// What is at [`Self::PROPERTY_SLOT`] if the last property was found so many prototypes above an object, or a string if `text`, and is
     /// only to be read or written.

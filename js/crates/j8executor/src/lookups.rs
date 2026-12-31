@@ -485,7 +485,7 @@ impl Lookups {
         }
         let found = Ic::follow(o, &lookup);
         if found.is_some() {
-            ic.adopt(&lookup);
+            ic.adopt(o.get(), &lookup);
             if o.is_plain() {
                 self.keep_near(o, &lookup, name);
             }

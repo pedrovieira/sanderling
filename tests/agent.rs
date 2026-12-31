@@ -312,6 +312,18 @@ fn javascript_property_and_call_feedback() {
 }
 
 #[test]
+fn cached_own_reads_follow_shape_and_descriptor_changes() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-cached-reads.js");
+    for _ in 0..2 {
+        let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+        has(&answer, &["cached reads ok"]);
+    }
+}
+
+#[test]
 fn small_loop_calls_follow_changed_targets() {
     let site = serve(None);
     let mut agent = Agent::start();

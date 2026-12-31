@@ -3263,8 +3263,9 @@ impl<'a> Script<'a> {
     }
 
     /// Where the property that the instruction found the last time is in the object of register `x` or a prototype of
-    /// it, or goes to `other`.
-    fn property(&mut self, x: usize, other: Block) -> Option<Value> {
+    /// it, or goes to `other`. For an `own_data` read, also require the cache to establish
+    /// that the receiver is plain and that all objects of its shape have data here.
+    fn property(&mut self, x: usize, other: Block, own_data: bool) -> Option<Value> {
         // The place is one that the code has in it, if there was one.
         let (above, slot, bare, text) = match self.source.hint(self.pc) {
             Hint::Found { above, slot, bare } => (above, Some(slot), bare, false),
@@ -3317,14 +3318,19 @@ impl<'a> Script<'a> {
         let caches = self.caches();
         let place = self.load(I64, caches, at + CacheLayout::PROPERTY_SLOT);
         // Whatever is in the cache then, there is a shape.
-        let full = CacheLayout::place(slot.unwrap_or(0), above, text).cast_signed();
+        let full = CacheLayout::place(slot.unwrap_or(0), above, text);
         let index = match slot {
             Some(_) => {
-                let same = self.b.ins().icmp_imm_s(IntCC::Equal, place, full);
+                let want = if own_data { full | CacheLayout::OWN_DATA } else { full };
+                let same = self.b.ins().icmp_imm_s(IntCC::Equal, place, want.cast_signed());
                 self.need(same, other);
                 None
             }
-            None => Some(self.b.ins().bxor_imm_s(place, full)),
+            None => {
+                // A load without a slot hint still checks the class, store and value below.
+                let place = self.b.ins().band_imm_s(place, (!CacheLayout::OWN_DATA).cast_signed());
+                Some(self.b.ins().bxor_imm_s(place, full.cast_signed()))
+            }
         };
         let shape = self.load(I64, object, Layout::OBJECT_SHAPE);
         let want = self.load(I64, caches, at + CacheLayout::PROPERTY_SHAPE);
@@ -3337,6 +3343,10 @@ impl<'a> Script<'a> {
         } else {
             let same = self.b.ins().icmp(IntCC::Equal, shape, want);
             self.need(same, other);
+        }
+        if own_data {
+            // The complete packed place and the current receiver's shape both matched.
+            return self.place_in(object, slot? as usize, true, other);
         }
         if !self.seen(x).plain {
             self.class(object, Layout::OBJECT_PLAIN_BIT, other);
@@ -3728,9 +3738,11 @@ impl<'a> Script<'a> {
 
     /// The data property that [`Self::property`] is about.
     fn property_word(&mut self, x: usize, other: Block) -> Option<Value> {
-        let at = self.property(x, other)?;
+        let own_data = CacheLayout::OWN_DATA != 0 && self.source.shapes(self.pc).is_none()
+            && matches!(self.source.hint(self.pc), Hint::Found { above: 0, bare: false, slot } if (slot as usize) < Layout::INLINE_PROPS + Layout::PROPERTY_CELLS);
+        let at = self.property(x, other, own_data)?;
         let word = self.load(I64, at, 0);
-        if self.raw {
+        if self.raw || own_data {
             return Some(word);
         }
         if !self.is_data() {
@@ -6322,7 +6334,7 @@ impl<'a> Script<'a> {
         if Layout::PLAIN_WRITES
             && matches!(self.source.hint(self.pc), Hint::Found { above: 0, .. })
             && self.source.shapes(self.pc).is_some_and(|shapes| shapes.data)
-            && let Some(at) = self.property(x, ask)
+            && let Some(at) = self.property(x, ask, false)
         {
             self.store(word, at, 0);
             self.forget_globals();
@@ -6395,7 +6407,7 @@ impl<'a> Script<'a> {
         }
         let own = !matches!(self.source.hint(self.pc), Hint::Found { above: 1.., .. });
         let before = self.state();
-        let place = if own && Layout::PLAIN_WRITES { self.property(x, ask) } else { None };
+        let place = if own && Layout::PLAIN_WRITES { self.property(x, ask, false) } else { None };
         let Some(at) = place else {
             self.b.ins().jump(ask, &[]);
             self.b.switch_to_block(ask);
@@ -6410,7 +6422,7 @@ impl<'a> Script<'a> {
 
     /// Writes `word` to the object's own property that [`Self::property`] is about.
     fn write_named(&mut self, x: usize, word: Value, other: Block) -> Option<()> {
-        let at = self.property(x, other)?;
+        let at = self.property(x, other, false)?;
         self.write(word, at, other);
         Some(())
     }

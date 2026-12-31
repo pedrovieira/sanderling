@@ -68,8 +68,8 @@ pub struct Ic {
     depth: Cell<u8>,
     adds: Cell<Adds>,
     string_kind: Cell<u8>,
-    /// Whether `shape` is one.
-    full: Cell<bool>,
+    /// Bit zero says that `shape` is set. See [`Ic::OWN_DATA`] for bit one.
+    full: Cell<u8>,
     /// Most instructions only ever find properties of the object itself, or never run.
     far: OnceCell<Kept<Far>>,
 }
@@ -325,6 +325,9 @@ impl Ic {
     pub const SHAPE_OFFSET: usize = core::mem::offset_of!(Self, shape);
     pub const SLOT_OFFSET: usize = core::mem::offset_of!(Self, slot);
 
+    /// In the packed place, a plain receiver's own data slot in the object or a leaf store.
+    pub const OWN_DATA: u64 = if cfg!(all(target_endian = "little", target_pointer_width = "64")) { Self::place(0, 0, false) << 1 } else { 0 };
+
     /// The number at `slot` if the last property was found so many prototypes above an object, or a string if `text`, and is only read or written.
     pub const fn place(slot: u32, above: u8, text: bool) -> u64 {
         const fn at(field: usize, value: u8) -> u64 {
@@ -342,7 +345,25 @@ impl Ic {
 
     fn set_shape(&self, shape: usize) {
         self.shape.set(shape);
-        self.full.set(shape != 0);
+        self.full.set(u8::from(shape != 0));
+    }
+
+    /// Keep the same facts as [`Self::shapes`] for the primary read cache. Code shared
+    /// across loads can check them together with the slot, without keeping this shape.
+    fn note_own_data(&self, receiver: &Object<'_>) {
+        if Self::OWN_DATA == 0 || self.depth.get() != 0 || self.shape.get() <= DICT || receiver.props().shape_id() != Some(self.shape.get()) {
+            return;
+        }
+        let Some(handle) = receiver.props().shape() else { return };
+        let shape = handle.get().get();
+        let slot = self.slot.get() as usize;
+        if slot < shape.len()
+            && shape.len() <= j8framework::Layout::INLINE_PROPS + j8framework::Layout::PROPERTY_CELLS
+            && shape.is_of_plain()
+            && Self::always_data(shape, slot)
+        {
+            self.full.set(3);
+        }
     }
 
     /// See [`Far`].
@@ -659,6 +680,7 @@ impl Ic {
     pub fn fill_primitive<'scope>(&self, mc: &Mutation<'scope>, proto: JsObject<'scope>, name: &str) {
         self.fill_get(mc, proto, name);
         if self.shape.get() != 0 {
+            self.full.set(1);
             self.string_kind.set(STRING_PROTO);
         }
     }
@@ -1006,7 +1028,7 @@ impl Ic {
 
     /// Fills the cache with what another instruction found, unless it holds something already: then the objects have many shapes.
     #[inline]
-    pub fn adopt(&self, found: &Lookup) {
+    pub fn adopt(&self, receiver: &Object<'_>, found: &Lookup) {
         self.meets_known(found.shape);
         if found.kind == Kind::Accessor {
             let far = self.far();
@@ -1026,6 +1048,7 @@ impl Ic {
         self.slot.set(found.slot);
         self.depth.set(found.depth);
         self.set_shape(found.shape);
+        self.note_own_data(receiver);
     }
 
     /// The object with the property that `found` is about in `o`, which has its shape, or the last of its prototypes if there is none.
@@ -1132,6 +1155,8 @@ impl Ic {
             };
             self.far().reads.set(get.map_or(Reads::Nothing, reads));
             self.set_shape(0);
+        } else if depth == 0 {
+            self.note_own_data(holder);
         }
     }
 
@@ -1718,5 +1743,72 @@ impl CallIc {
 
     pub fn count(&self) -> u32 {
         self.1.get()
+    }
+}
+
+#[cfg(all(test, target_endian = "little", target_pointer_width = "64"))]
+mod tests {
+    use super::{Ic, Slot, Value};
+    use j8framework::{CreateParams, Isolate, ObjectBrand, ObjectData, Property};
+    use j8platform::DefaultPlatform;
+
+    #[test]
+    fn own_data_requires_the_current_plain_shape_and_writable_slot() {
+        let platform = DefaultPlatform::from(core::num::NonZeroUsize::MIN);
+        let mut isolate = Isolate::new(&platform, CreateParams::default());
+        let (held, ic) = isolate.scope(|mc| {
+            let row = ObjectData::ordinary(mc, None, 0);
+            for name in ["name", "prototype", "a", "b", "key"] {
+                row.get().define(mc, name, Property::data(Value::Number(4.0)));
+            }
+            let ic = Ic::default();
+            for name in ["name", "prototype"] {
+                ic.fill_get(mc, row, name);
+                assert_eq!(ic.full.get(), 1);
+            }
+            ic.fill_get(mc, row, "key");
+            assert_eq!(ic.full.get(), 3);
+            assert_eq!(Ic::place(4, 0, false) | Ic::OWN_DATA, u64::from_le_bytes([4, 0, 0, 0, 0, 0, 0, 3]));
+            let fresh = Ic::default();
+            fresh.adopt(row.get(), &ic.lookup(1).expect("own property"));
+            assert_eq!(fresh.full.get(), 3);
+            // The stashed receiver keeps the shape of this standalone cache alive.
+            (mc.stash::<ObjectBrand>(row), fresh)
+        });
+        isolate.collect();
+        isolate.scope(|mc| {
+            let row = mc.fetch(&held);
+            assert_eq!(row.get().props().shape_id(), Some(ic.shape.get()));
+            assert!(ic.get(row).is_some());
+            let data = Property::data(Value::Number(5.0));
+            row.get().widen();
+            row.get().define(mc, "key", Property { writable: false, ..data });
+            assert!(ic.get(row).is_none());
+            ic.fill_get(mc, row, "key");
+            assert_eq!(ic.full.get(), 1);
+            row.get().define(mc, "key", Property { writable: false, slot: Slot::Accessor { get: None, set: None }, ..data });
+            ic.fill_get(mc, row, "key");
+            assert_eq!(ic.full.get(), 0);
+            row.get().define(mc, "key", data);
+            ic.fill_get(mc, row, "key");
+            // Rewriting attributes on a wide object makes a private, unrooted shape.
+            assert_eq!(ic.full.get(), 1);
+            let row = ObjectData::ordinary(mc, None, 0);
+            row.get().define(mc, "key", data);
+            ic.fill_get(mc, row, "key");
+            assert_eq!(ic.full.get(), 3);
+            ic.fill_primitive(mc, row, "key");
+            assert_eq!(ic.full.get(), 1);
+            let child = ObjectData::ordinary(mc, Some(row), 0);
+            ic.fill_get(mc, child, "key");
+            assert_eq!(ic.depth.get(), 1);
+            assert_eq!(ic.full.get(), 1);
+            row.get().define(mc, "key", Property { writable: false, ..data });
+            assert!(row.get().props().is_dict());
+            ic.fill_get(mc, row, "key");
+            assert_eq!(ic.full.get(), 0);
+            ic.reset();
+            assert_eq!(ic.full.get(), 0);
+        });
     }
 }
