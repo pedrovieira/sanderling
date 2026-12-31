@@ -139,6 +139,17 @@ pub(crate) struct LayoutRootFragment {
 }
 
 impl LayoutRootFragment {
+    /// Sanderling: wrap an in-flow [`BoxFragment`] in a [`LayoutRootFragment`] so it can be
+    /// speculatively re-laid out and swapped in-place without rebuilding ancestor fragments.
+    pub(crate) fn new_in_flow(box_fragment: Arc<BoxFragment>) -> Self {
+        Self {
+            fragment: ArcRefCell::new(HoistedSharedFragment {
+                fragment: Some(Fragment::Box(box_fragment)),
+                original_static_position_rect: Default::default(),
+            }),
+        }
+    }
+
     pub(crate) fn inner(&self) -> AtomicRef<'_, Fragment> {
         AtomicRef::map(self.fragment.borrow(), |fragment| {
             fragment
@@ -339,9 +350,22 @@ impl Fragment {
             {
                 Some(fragment.margin_rect())
             },
-            // Layout roots and absolutely positioned elements do not affect scrollable overflow
-            // for parents.
-            Fragment::Box(..) | Fragment::Float(..) | Fragment::LayoutRoot(..) => None,
+            Fragment::LayoutRoot(layout_root) => {
+                // Sanderling: in-flow layout roots contribute to their parent's scrollable
+                // overflow padding just like `Fragment::Box`, while abspos/fixed layout roots
+                // do not.
+                let inner = layout_root.inner_box_fragment();
+                if !inner
+                    .ensure_style_flags()
+                    .intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS)
+                {
+                    Some(inner.margin_rect())
+                } else {
+                    None
+                }
+            },
+            // Absolutely positioned elements do not affect scrollable overflow for parents.
+            Fragment::Box(..) | Fragment::Float(..) => None,
             // TODO: This rectangle does not include extra size from overflowing inline items. As
             // this measurement is concerned with the actual fragments, it's quite likely that this
             // rectangle should include that.

@@ -104,6 +104,7 @@ use crate::disposal::{collect_unused_rules, dispose};
 use crate::dom::NodeExt;
 use crate::fades::{Fades, FadingFragment, Names};
 use crate::fragment_tree::Fragment;
+use crate::layout_box_base::LayoutBoxBase;
 use crate::moves::{self, Move, MovingNodes};
 use crate::numbering::{CurrentNumbering, Numbering};
 use crate::query::{
@@ -1905,8 +1906,18 @@ impl LayoutThread {
             // been only partially laid out. As the next step is to do a full `FragmentTree`
             // layout, we need to ensure that none of the partial layout results corrupt
             // the upcoming full layout.
+            layout_context.iframe_sizes.lock().clear();
             for layout_root in layout_roots {
                 layout_root.handle_failed_layout_root_layout();
+                // Sanderling: also clear layout and inline-content-size caches on all DOM
+                // ancestors (in case a prior `TryRebuild` left `parent_box` unwired) so the
+                // fallback full layout cannot read stale ancestor caches.
+                let mut ancestor = unsafe { layout_root.node().dangerous_flat_tree_parent() };
+                while let Some(parent_node) = ancestor {
+                    parent_node
+                        .with_layout_box_base_including_pseudos(LayoutBoxBase::forget_layout);
+                    ancestor = unsafe { parent_node.dangerous_flat_tree_parent() };
+                }
             }
         }
 

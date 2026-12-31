@@ -726,9 +726,21 @@ impl Fragment {
                     parent_info,
                 );
             },
-            Fragment::LayoutRoot(..) => {
-                // These fragments are processed at their originating
-                // `Fragment::AbsoluteOrFixedPositionedPlaceholder` position.
+            Fragment::LayoutRoot(layout_root) => {
+                // Sanderling: out-of-flow layout roots are processed at their originating
+                // `Fragment::AbsoluteOrFixedPositionedPlaceholder` position; in-flow layout roots
+                // are processed here just like `Fragment::Box`.
+                let inner = layout_root.inner_box_fragment().clone();
+                let sf = inner.ensure_style_flags();
+                if !sf.intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS) {
+                    inner.build_stacking_context_tree_with_flags(
+                        sf,
+                        stacking_context_tree,
+                        containing_block_info,
+                        stacking_context,
+                        parent_info,
+                    );
+                }
             },
             Fragment::AbsoluteOrFixedPositionedPlaceholder(fragment) => {
                 let shared_fragment = fragment.borrow();

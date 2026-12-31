@@ -568,13 +568,34 @@ impl<'a> ElementDamageSet<'a> {
             BoxDamageAction::TryRebuild => {
                 discard_any_descendant_layout_roots(layout_roots);
 
+                // Sanderling: if this node is a valid `LayoutRoot` whose own outer style/box did
+                // not change (only its children/contents need rebuilding), rebuild its internal
+                // box tree while preserving its `Fragment::LayoutRoot` handle and collect it as a
+                // `LayoutRoot` instead of propagating `Relayout` to the entire page.
+                let layout_root_for_rebuild = if !self.from_parent.contains(LayoutDamage::Relayout) &&
+                    let Ok(layout_root) = LayoutRoot::try_from(self.node) &&
+                    layout_root.can_collect_with_element_damage(self.on_element)
+                {
+                    layout_root.prepare_for_in_place_rebuild()
+                } else {
+                    None
+                };
+
                 if self
                     .node
                     .rebuild_box_tree_from_independent_formatting_context(layout_context)
                 {
-                    // In this case, we have rebuilt the box tree from this point and we do not
-                    // have to propagate rebuild box tree damage up the tree any further.
-                    LayoutDamage::Relayout | LayoutDamage::RecomputeInlineContentSizes
+                    if let Some((layout_root, saved_fragment)) = layout_root_for_rebuild {
+                        layout_root.restore_after_in_place_rebuild(saved_fragment);
+                        layout_roots.push(layout_root);
+                        LayoutDamage::RecalculateOverflow |
+                            LayoutDamage::DescendantCollectedAsLayoutRoot |
+                            LayoutDamage::RecomputeInlineContentSizes
+                    } else {
+                        // In this case, we have rebuilt the box tree from this point and we do not
+                        // have to propagate rebuild box tree damage up the tree any further.
+                        LayoutDamage::Relayout | LayoutDamage::RecomputeInlineContentSizes
+                    }
                 } else {
                     // A descendant needs to be rebuilt, but couldn't be rebuilt here,
                     // because this node was an not a rebuild-compatible independent
@@ -631,6 +652,10 @@ impl<'a> ElementDamageSet<'a> {
                 // and should never be a collected layout root.
                 debug_assert!(!self.from_parent.contains(LayoutDamage::Relayout));
 
+                // Sanderling: snapshot the previously cached inline content size before
+                // `invalidate_caches` clears it so in-flow layout roots can verify it unchanged.
+                layout_root.snapshot_inline_content_size();
+
                 // This removes any dirty layout roots from descendants and then adds this
                 // node as a dirty layout root. As this node itself as a dirty layout
                 // root, it subsumes all dirty descendant layout roots.
@@ -639,6 +664,7 @@ impl<'a> ElementDamageSet<'a> {
 
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     base.invalidate_caches(&self);
+                    base.clear_scrollable_overflow_all_on_fragments();
                     base.mark_fragments_as_descendants_changed();
                 });
                 LayoutDamage::RecalculateOverflow |
@@ -655,6 +681,9 @@ impl<'a> ElementDamageSet<'a> {
                 let mut inline_size_depends_on_content = false;
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     inline_size_depends_on_content |= base.invalidate_caches(&self);
+                    // Sanderling: clear ancestor scrollable overflow so in-place layout root
+                    // updates recompute parent scrollable overflow on demand.
+                    base.clear_scrollable_overflow_all_on_fragments();
                     base.mark_fragments_as_descendants_changed();
                 });
                 self.adjust_inline_content_size_damage(
@@ -704,7 +733,8 @@ impl<'a> ElementDamageSet<'a> {
 
         if element_and_children_damage.contains(LayoutDamage::Relayout) &&
             !self.from_parent.contains(LayoutDamage::Relayout) &&
-            let Ok(layout_root) = LayoutRoot::try_from(self.node)
+            let Ok(layout_root) = LayoutRoot::try_from(self.node) &&
+            layout_root.can_collect_with_element_damage(self.on_element)
         {
             return BoxDamageAction::CollectLayoutRoot(layout_root);
         }

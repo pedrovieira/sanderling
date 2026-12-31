@@ -692,11 +692,18 @@ impl<'a, 's, Handler: PaintTraversalHandler> PaintTraversal<'a, 's, Handler> {
         for child in &box_fragment.children {
             match child {
                 Fragment::LayoutRoot(layout_root_fragment) => {
-                    self.traverse_stacking_container(
-                        &state.without_text_decorations(),
-                        &layout_root_fragment.inner_box_fragment(),
-                        true, /* is_block_level */
-                    );
+                    // Sanderling: match `Fragment::Box` by skipping stacking contexts/containers
+                    // (which are painted by their own stacking context entry).
+                    let box_fragment = layout_root_fragment.inner_box_fragment();
+                    if !box_fragment.ensure_style_flags().intersects(
+                        BoxStyleFlags::ESTABLISHES_SC | BoxStyleFlags::IS_STACKING_CONTAINER,
+                    ) {
+                        self.traverse_stacking_container(
+                            &state.without_text_decorations(),
+                            &box_fragment,
+                            true, /* is_block_level */
+                        );
+                    }
                 },
                 Fragment::Image(image_fragment) => {
                     let containing_block =

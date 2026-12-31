@@ -4,7 +4,6 @@
 
 use std::cell::{Cell, LazyCell};
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use app_units::Au;
 use atomic_refcell::AtomicRef;
@@ -13,6 +12,7 @@ use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
     IntoParallelRefMutIterator, ParallelDrainRange, ParallelIterator,
 };
+use servo_arc::Arc as ServoArc;
 use style::Zero;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::{LogicalAxis, WritingMode};
@@ -36,13 +36,14 @@ use crate::dom::WeakLayoutBox;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
     BoxFragment, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect, FragmentChildren,
-    FragmentFlags, PhysicalBoxSides, SpecificLayoutInfo,
+    FragmentFlags, LayoutRootFragment, PhysicalBoxSides, SpecificLayoutInfo,
 };
 use crate::geom::{AuOrAuto, LogicalRect, LogicalSides, LogicalVec2};
 use crate::layout_box_base::{
     BlockSizeDependence, IndependentFormattingContextLayoutResult,
     record_last_layout_block_size_dependence,
 };
+use crate::layout_root::{InFlowBlockSizePolicy, InFlowLayoutRootInputs, LayoutRootInputs};
 use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
     relative_adjustement,
@@ -59,6 +60,7 @@ struct FlexContext<'a> {
     config: FlexContainerConfig,
     layout_context: &'a LayoutContext<'a>,
     containing_block: &'a ContainingBlock<'a>, // For items
+    container_style: &'a ServoArc<ComputedValues>,
     container_inner_size_constraint: FlexRelativeVec2<SizeConstraint>,
 }
 
@@ -144,6 +146,13 @@ struct FlexItemLayoutResult {
 
     // The specific layout info that this flex item had.
     specific_layout_info: Option<SpecificLayoutInfo>,
+
+    /// Sanderling: exact raw baselines, block-size policy, and content size from
+    /// `IndependentFormattingContext::layout` for wrapping this flex item as an in-flow
+    /// `Fragment::LayoutRoot`.
+    raw_baselines: Baselines,
+    layout_block_size_policy: InFlowBlockSizePolicy,
+    old_content_size: LogicalVec2<Au>,
 }
 
 /// A data structure to hold all of the information about a flex item that has been placed
@@ -380,16 +389,48 @@ impl FlexLineItem<'_> {
                 .layout_collected_children(flex_context.layout_context, &mut fragment);
         }
 
+        // Sanderling: wrap eligible in-flow flex items as `Fragment::LayoutRoot` so inner
+        // mutations can re-lay out in place and skip the parent flex container when outputs match.
+        let ifc = &self.item.box_.independent_formatting_context;
+        let is_in_flow_layout_root = self.layout_result.positioning_context.is_empty() &&
+            ifc.can_be_in_flow_layout_root();
+        let containing_block_for_children_size = self.layout_result.containing_block_size;
+        let block_size_policy = self.layout_result.layout_block_size_policy;
+        let old_content_size = self.layout_result.old_content_size;
+        let old_baselines = self.layout_result.raw_baselines;
+        let old_depends_on_block_constraints = self.layout_result.depends_on_block_constraints;
+        *ifc.layout_root_layout_inputs.borrow_mut() = is_in_flow_layout_root.then(|| {
+            Box::new(LayoutRootInputs::InFlow(InFlowLayoutRootInputs {
+                containing_block_for_children_size,
+                containing_block_size: containing_block.size.clone(),
+                containing_block_style: Some(flex_context.container_style.clone()),
+                preferred_aspect_ratio: self.item.preferred_aspect_ratio,
+                block_size_policy,
+                establishes_cb_for_abs: style
+                    .establishes_containing_block_for_absolute_descendants(flags),
+                establishes_cb_for_all: style
+                    .establishes_containing_block_for_all_descendants(flags),
+                establishes_scroll_container: style.establishes_scroll_container(flags),
+                writing_mode: style.writing_mode,
+                store_baselines_on_fragment: false,
+                old_content_size,
+                old_baselines,
+                old_depends_on_block_constraints,
+                old_cached_inline_content_size: None,
+            }))
+        });
+
         if style.get_box().position == Position::Relative {
             content_rect.start_corner += relative_adjustement(style, containing_block);
         }
 
-        let fragment = Fragment::Box(fragment.into_arc());
-        self.item
-            .box_
-            .independent_formatting_context
-            .base
-            .set_fragment(fragment.clone());
+        let box_fragment = fragment.into_arc();
+        let fragment = if is_in_flow_layout_root {
+            Fragment::LayoutRoot(LayoutRootFragment::new_in_flow(box_fragment))
+        } else {
+            Fragment::Box(box_fragment)
+        };
+        ifc.base.set_fragment(fragment.clone());
         (
             FragmentAndLogicalRect::new(fragment, content_rect),
             self.layout_result.positioning_context,
@@ -744,6 +785,7 @@ impl FlexContainer {
             config: self.config.clone(),
             layout_context,
             containing_block,
+            container_style: &self.style,
             // https://drafts.csswg.org/css-flexbox/#definite-sizes
             container_inner_size_constraint: self.config.flex_axis.vec2_to_flex_relative(
                 LogicalVec2 {
@@ -2192,22 +2234,29 @@ impl FlexItem<'_> {
             style: item_style,
         };
 
-        let lazy_block_size = if !cross_axis_is_item_block_axis {
-            used_main_size.into()
-        } else if let Some(cross_size) = used_cross_size_override {
-            cross_size.into()
-        } else {
-            let stretch_size = containing_block.block_stretch_size(self.pbm_auto_is_zero.cross);
-            LazySize::new(
-                &self.content_cross_sizes,
-                LogicalAxis::Block,
-                Size::FitContent,
-                Au::zero,
-                stretch_size,
-                is_table,
-                compute_ratio_dependent_block_size(self.preferred_aspect_ratio, inline_size),
-            )
-        };
+        let (lazy_block_size, stretch_size_for_block, ratio_dependent_block_size) =
+            if !cross_axis_is_item_block_axis {
+                (used_main_size.into(), None, None)
+            } else if let Some(cross_size) = used_cross_size_override {
+                (cross_size.into(), None, None)
+            } else {
+                let stretch_size = containing_block.block_stretch_size(self.pbm_auto_is_zero.cross);
+                let ratio_dependent_block_size =
+                    compute_ratio_dependent_block_size(self.preferred_aspect_ratio, inline_size);
+                (
+                    LazySize::new(
+                        &self.content_cross_sizes,
+                        LogicalAxis::Block,
+                        Size::FitContent,
+                        Au::zero,
+                        stretch_size,
+                        is_table,
+                        ratio_dependent_block_size,
+                    ),
+                    stretch_size,
+                    ratio_dependent_block_size,
+                )
+            };
 
         let layout = independent_formatting_context.layout(
             flex_context.layout_context,
@@ -2230,6 +2279,67 @@ impl FlexItem<'_> {
             lazy_block_size.resolve(|| content_block_size)
         } else {
             inline_size
+        };
+
+        let resolved_block_size = if cross_axis_is_item_block_axis {
+            hypothetical_cross_size
+        } else {
+            used_main_size
+        };
+        let is_intrinsic_lp = |size: &Size<LengthPercentage>| {
+            matches!(
+                size,
+                Size::MinContent | Size::MaxContent | Size::FitContent | Size::FitContentFunction(_)
+            )
+        };
+        let is_intrinsic_au = |size: Size<Au>| {
+            matches!(
+                size,
+                Size::MinContent | Size::MaxContent | Size::FitContent | Size::FitContentFunction(_)
+            )
+        };
+        let layout_block_size_policy = if !cross_axis_is_item_block_axis {
+            let min_block = item_style.min_box_size(item_style.writing_mode).block;
+            let max_block = item_style.max_box_size(item_style.writing_mode).block;
+            let min_block_is_extrinsic = !is_intrinsic_lp(&min_block) &&
+                (!min_block.is_initial() ||
+                    item_style.establishes_scroll_container(self.box_.base_fragment_info().flags));
+            if self.flex_base_size_is_definite &&
+                min_block_is_extrinsic &&
+                !is_intrinsic_lp(&max_block) &&
+                !is_table
+            {
+                InFlowBlockSizePolicy::ExtrinsicFixed(used_main_size)
+            } else {
+                InFlowBlockSizePolicy::StretchedFixed {
+                    fixed: used_main_size,
+                    old_content_block_size: content_block_size,
+                }
+            }
+        } else if let Some(cross_size) = used_cross_size_override {
+            InFlowBlockSizePolicy::StretchedFixed {
+                fixed: cross_size,
+                old_content_block_size: content_block_size,
+            }
+        } else {
+            let block_size_is_extrinsic =
+                matches!(self.content_cross_sizes.preferred, Size::Numeric(_)) &&
+                    !is_intrinsic_au(self.content_cross_sizes.min) &&
+                    !is_intrinsic_au(self.content_cross_sizes.max) &&
+                    ratio_dependent_block_size.is_none() &&
+                    !is_table;
+            InFlowBlockSizePolicy::Deferred {
+                sizes: self.content_cross_sizes.clone(),
+                automatic_size: Size::FitContent,
+                stretch_size: stretch_size_for_block,
+                ratio_dependent_block_size,
+                old_content_block_size: content_block_size,
+                must_match_raw_content_block_size: !block_size_is_extrinsic,
+            }
+        };
+        let old_content_size = LogicalVec2 {
+            inline: inline_size,
+            block: resolved_block_size,
         };
 
         let item_inline_axis_is_horizontal = item_style.writing_mode.is_horizontal();
@@ -2278,6 +2388,9 @@ impl FlexItem<'_> {
             containing_block_size: item_as_containing_block.size,
             depends_on_block_constraints,
             specific_layout_info,
+            raw_baselines: content_box_baselines,
+            layout_block_size_policy,
+            old_content_size,
         }
     }
 

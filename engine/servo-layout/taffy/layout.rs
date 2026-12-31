@@ -36,7 +36,7 @@ use crate::dom::WeakLayoutBox;
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
     BoxFragment, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect, FragmentChildren,
-    FragmentFlags, PhysicalBoxSides, SpecificLayoutInfo,
+    FragmentFlags, LayoutRootFragment, PhysicalBoxSides, SpecificLayoutInfo,
 };
 use crate::geom::{
     LogicalRect, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize, PhysicalVec,
@@ -45,14 +45,15 @@ use crate::layout_box_base::{
     BlockSizeDependence, IndependentFormattingContextLayoutResult, LayoutBoxBase,
     record_last_layout_block_size_dependence,
 };
+use crate::layout_root::{InFlowBlockSizePolicy, InFlowLayoutRootInputs, LayoutRootInputs};
 use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
 };
 use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
-    SizeConstraint, compute_ratio_dependent_block_size,
+    SizeConstraint, Sizes, compute_ratio_dependent_block_size,
 };
-use crate::style_ext::{Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
+use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
 
 const DUMMY_NODE_ID: taffy::NodeId = taffy::NodeId::new(u64::MAX);
 
@@ -143,6 +144,13 @@ pub(super) struct TaffyContainerContext<'a> {
 
     /// Sanderling: whether each child's `PerformLayout` result depended on block constraints.
     child_depends_on_block_constraints: Vec<bool>,
+
+    /// Sanderling: whether Taffy measured intrinsic vertical `ComputeSize` for each child.
+    child_measured_intrinsic_block_size: Vec<bool>,
+
+    /// Sanderling: `PerformLayout` inputs and outputs captured for each in-flow grid item so
+    /// eligible items can be wrapped as in-flow `Fragment::LayoutRoot`s.
+    child_in_flow_layout_records: Vec<Option<TaffyChildInFlowLayoutRecord>>,
 
     look_ahead: LookAhead,
 
@@ -261,6 +269,13 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
             )
             .output;
         }
+        if inputs.run_mode == RunMode::ComputeSize &&
+            inputs.axis == RequestedAxis::Vertical &&
+            inputs.known_dimensions.height.is_none() &&
+            let Some(measured) = self.child_measured_intrinsic_block_size.get_mut(index)
+        {
+            *measured = true;
+        }
         if let Some(size) = self.look_ahead.reuse_measurement(index, inputs) {
             return taffy::LayoutOutput::from_outer_size(size);
         }
@@ -268,6 +283,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
             output,
             specific_layout_info,
             depends_on_block_constraints,
+            in_flow_layout_record,
         } = match self.look_ahead.take(index, &inputs) {
             Some(layout) => layout,
             None => {
@@ -287,6 +303,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
             self.look_ahead.finished[index] = true;
             self.child_specific_layout_infos[index] = specific_layout_info;
             self.child_depends_on_block_constraints[index] = depends_on_block_constraints;
+            if let Some(slot) = self.child_in_flow_layout_records.get_mut(index) {
+                *slot = in_flow_layout_record;
+            }
             if let Some(slot) = self.look_ahead.measured.get_mut(index) {
                 *slot = None;
             }
@@ -307,11 +326,26 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
     }
 }
 
+/// Sanderling: inputs and outputs captured during `RunMode::PerformLayout` for an in-flow
+/// grid item so `TaffyContainer::layout` can wrap it as an in-flow `Fragment::LayoutRoot`.
+struct TaffyChildInFlowLayoutRecord {
+    containing_block_for_children_size: ContainingBlockSize,
+    preferred_aspect_ratio: Option<AspectRatio>,
+    lazy_block_size_fixed: Option<Au>,
+    block_sizes: Sizes,
+    ratio_dependent_block_size: Option<Au>,
+    old_content_size: LogicalVec2<Au>,
+    old_content_block_size: Au,
+    old_baselines: Baselines,
+    old_depends_on_block_constraints: bool,
+}
+
 /// What laying out one child gives.
 struct ChildLayout {
     output: taffy::LayoutOutput,
     specific_layout_info: Option<SpecificLayoutInfo>,
     depends_on_block_constraints: bool,
+    in_flow_layout_record: Option<TaffyChildInFlowLayoutRecord>,
 }
 
 /// Sanderling: Lays out children in parallel before Taffy asks for them.
@@ -504,6 +538,7 @@ fn compute_child_layout(
 ) -> ChildLayout {
     let mut specific_layout_info = None;
     let mut depends_on_block_constraints = false;
+    let mut in_flow_layout_record = None;
     let output = with_independent_formatting_context(
         &mut child.taffy_level_box,
         |independent_context| -> taffy::LayoutOutput {
@@ -582,7 +617,12 @@ fn compute_child_layout(
                 });
             }
 
-            let lazy_block_size = match content_box_known_dimensions.height {
+            let ratio_dependent_block_size = compute_ratio_dependent_block_size(
+                preferred_aspect_ratio,
+                Au::from_f32_px(inline_size),
+            );
+            let lazy_block_size_fixed = content_box_known_dimensions.height.map(Au::from_f32_px);
+            let lazy_block_size = match lazy_block_size_fixed {
                 None => LazySize::new(
                     &content_box_sizes.block,
                     LogicalAxis::Block,
@@ -590,12 +630,9 @@ fn compute_child_layout(
                     Au::zero,
                     None,
                     independent_context.layout_style().is_table(),
-                    compute_ratio_dependent_block_size(
-                        preferred_aspect_ratio,
-                        Au::from_f32_px(inline_size),
-                    ),
+                    ratio_dependent_block_size,
                 ),
-                Some(height) => Au::from_f32_px(height).into(),
+                Some(height) => height.into(),
             };
 
             if inputs.run_mode == RunMode::ComputeSize {
@@ -647,9 +684,25 @@ fn compute_child_layout(
             specific_layout_info = layout.specific_layout_info;
             depends_on_block_constraints = layout.depends_on_block_constraints;
 
-            let block_size = lazy_block_size
-                .resolve(|| layout.content_block_size)
-                .to_f32_px();
+            let resolved_inline_size = Au::from_f32_px(inline_size);
+            let resolved_block_size = lazy_block_size.resolve(|| layout.content_block_size);
+            drop(lazy_block_size);
+            let block_size = resolved_block_size.to_f32_px();
+
+            in_flow_layout_record = Some(TaffyChildInFlowLayoutRecord {
+                containing_block_for_children_size: content_box_size_override.size,
+                preferred_aspect_ratio,
+                lazy_block_size_fixed,
+                block_sizes: content_box_sizes.block,
+                ratio_dependent_block_size,
+                old_content_size: LogicalVec2 {
+                    inline: resolved_inline_size,
+                    block: resolved_block_size,
+                },
+                old_content_block_size: layout.content_block_size,
+                old_baselines: layout.baselines,
+                old_depends_on_block_constraints: layout.depends_on_block_constraints,
+            });
 
             let computed_size = taffy::Size {
                 width: inline_size + pb_sum.inline,
@@ -676,6 +729,7 @@ fn compute_child_layout(
         output,
         specific_layout_info,
         depends_on_block_constraints,
+        in_flow_layout_record,
     }
 }
 
@@ -803,6 +857,10 @@ impl TaffyContainerContext<'_> {
             self.look_ahead =
                 LookAhead::new(self.layout_context, self.source_child_nodes.len());
             self.child_depends_on_block_constraints.fill(false);
+            self.child_measured_intrinsic_block_size.fill(false);
+            for slot in &mut self.child_in_flow_layout_records {
+                *slot = None;
+            }
         }
     }
 
@@ -918,6 +976,8 @@ impl TaffyContainer {
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
             child_depends_on_block_constraints: vec![false; self.children.len()],
+            child_measured_intrinsic_block_size: Vec::new(),
+            child_in_flow_layout_records: Vec::new(),
             look_ahead: LookAhead::new(layout_context, self.children.len()),
             purpose,
             inherited_tracks: self.inherited_tracks(),
@@ -1008,6 +1068,8 @@ impl ComputeInlineContentSizes for TaffyContainer {
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
             child_depends_on_block_constraints: vec![false; self.children.len()],
+            child_measured_intrinsic_block_size: Vec::new(),
+            child_in_flow_layout_records: Vec::new(),
             look_ahead: LookAhead::new(layout_context, self.children.len()),
             purpose: Purpose::Layout,
             inherited_tracks: self.inherited_tracks(),
@@ -1072,6 +1134,8 @@ impl TaffyContainer {
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
             child_depends_on_block_constraints: vec![false; self.children.len()],
+            child_measured_intrinsic_block_size: vec![false; self.children.len()],
+            child_in_flow_layout_records: (0..self.children.len()).map(|_| None).collect(),
             look_ahead: LookAhead::new(layout_context, self.children.len()),
             purpose: Purpose::Layout,
             inherited_tracks: self.inherited_tracks(),
@@ -1207,8 +1271,11 @@ impl TaffyContainer {
 
                 let child_specific_layout_info: Option<SpecificLayoutInfo> =
                     std::mem::take(&mut container_ctx.child_specific_layout_infos[child_id]);
-                let child_subgridded_height = child.subgridded_axes().height;
+                let child_subgridded_axes = child.subgridded_axes();
+                let child_subgridded_height = child_subgridded_axes.height;
+                let child_is_subgrid = child_subgridded_axes.width || child_subgridded_axes.height;
 
+                let child = &mut *child;
                 let fragment_and_rect = match &mut child.taffy_level_box {
                     TaffyItemBoxInner::InFlowBox(independent_box) => {
                         let child_style = independent_box.style();
@@ -1250,6 +1317,78 @@ impl TaffyContainer {
                             &mut box_fragment,
                         );
 
+                        // Sanderling: wrap eligible non-subgrid in-flow grid items as
+                        // `Fragment::LayoutRoot` so inner mutations can re-lay out in place
+                        // without laying out sibling grid items when outputs match.
+                        let child_in_flow_record =
+                            container_ctx.child_in_flow_layout_records[child_id].take();
+                        let is_in_flow_layout_root = container_ctx.inherited_tracks.is_none() &&
+                            !child_is_subgrid &&
+                            child.positioning_context.is_empty() &&
+                            independent_box.can_be_in_flow_layout_root() &&
+                            child_in_flow_record.is_some();
+
+                        let flags = box_fragment.base.flags;
+                        let (
+                            establishes_cb_for_abs,
+                            establishes_cb_for_all,
+                            establishes_scroll_container,
+                            writing_mode,
+                        ) = {
+                            let child_style = independent_box.style();
+                            (
+                                child_style
+                                    .establishes_containing_block_for_absolute_descendants(flags),
+                                child_style
+                                    .establishes_containing_block_for_all_descendants(flags),
+                                child_style.establishes_scroll_container(flags),
+                                child_style.writing_mode,
+                            )
+                        };
+                        *independent_box.layout_root_layout_inputs.borrow_mut() =
+                            if is_in_flow_layout_root && let Some(record) = child_in_flow_record {
+                                let measured_intrinsic_block =
+                                    container_ctx.child_measured_intrinsic_block_size[child_id];
+                                let block_size_policy = match record.lazy_block_size_fixed {
+                                    Some(fixed) if !measured_intrinsic_block => {
+                                        InFlowBlockSizePolicy::ExtrinsicFixed(fixed)
+                                    },
+                                    Some(fixed) => InFlowBlockSizePolicy::StretchedFixed {
+                                        fixed,
+                                        old_content_block_size: record.old_content_block_size,
+                                    },
+                                    None => InFlowBlockSizePolicy::Deferred {
+                                        sizes: record.block_sizes,
+                                        automatic_size: Size::FitContent,
+                                        stretch_size: None,
+                                        ratio_dependent_block_size: record
+                                            .ratio_dependent_block_size,
+                                        old_content_block_size: record.old_content_block_size,
+                                        must_match_raw_content_block_size: true,
+                                    },
+                                };
+                                Some(Box::new(LayoutRootInputs::InFlow(InFlowLayoutRootInputs {
+                                    containing_block_for_children_size: record
+                                        .containing_block_for_children_size,
+                                    containing_block_size: content_box_size_override.size.clone(),
+                                    containing_block_style: Some(self.style.clone()),
+                                    preferred_aspect_ratio: record.preferred_aspect_ratio,
+                                    block_size_policy,
+                                    establishes_cb_for_abs,
+                                    establishes_cb_for_all,
+                                    establishes_scroll_container,
+                                    writing_mode,
+                                    store_baselines_on_fragment: true,
+                                    old_content_size: record.old_content_size,
+                                    old_baselines: record.old_baselines,
+                                    old_depends_on_block_constraints: record
+                                        .old_depends_on_block_constraints,
+                                    old_cached_inline_content_size: None,
+                                })))
+                            } else {
+                                None
+                            };
+
                         let logical_content_rect = LogicalRect::from_physical(
                             content_rect,
                             container_style.writing_mode,
@@ -1266,10 +1405,13 @@ impl TaffyContainer {
                             .positioning_context
                             .append(std::mem::take(&mut child.positioning_context));
 
-                        FragmentAndLogicalRect::new(
-                            Fragment::Box(box_fragment.into_arc()),
-                            logical_content_rect,
-                        )
+                        let box_fragment = box_fragment.into_arc();
+                        let fragment = if is_in_flow_layout_root {
+                            Fragment::LayoutRoot(LayoutRootFragment::new_in_flow(box_fragment))
+                        } else {
+                            Fragment::Box(box_fragment)
+                        };
+                        FragmentAndLogicalRect::new(fragment, logical_content_rect)
                     },
                     TaffyItemBoxInner::OutOfFlowAbsolutelyPositionedBox(abs_pos_box) => {
                         has_abspos_children = true;

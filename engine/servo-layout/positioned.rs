@@ -35,6 +35,7 @@ use crate::geom::{
     PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+use crate::layout_root::LayoutRootInputs;
 use crate::sizing::{
     ContentSizes, LazySize, Size, SizeConstraint, Sizes, TransferredInlineSize,
     compute_ratio_dependent_block_size,
@@ -639,14 +640,14 @@ impl HoistedAbsolutelyPositionedBox {
         *independent_formatting_context
             .layout_root_layout_inputs
             .borrow_mut() = is_layout_root.then(|| {
-            Box::new(LayoutRootLayoutInputs {
+            Box::new(LayoutRootInputs::AbsPos(LayoutRootLayoutInputs {
                 fully_adjusted_static_position_rect,
                 resolved_alignment: self.resolved_alignment,
                 containing_block_size: containing_block.size,
                 containing_block_style: containing_block.style.clone(),
                 containing_block_origin,
                 original_parent_writing_mode: self.original_parent_writing_mode,
-            })
+            }))
         });
 
         fragment
@@ -1322,6 +1323,10 @@ impl LayoutRootLayoutInputs {
         context: &IndependentFormattingContext,
         shared_fragment: &ArcRefCell<HoistedSharedFragment>,
     ) -> Result<(), ()> {
+        let style = context.style();
+        if style.in_top_layer() || !style.get_box().position.is_absolutely_positioned() {
+            return Err(());
+        }
         let containing_block = DefiniteContainingBlock {
             size: self.containing_block_size,
             style: &self.containing_block_style,
