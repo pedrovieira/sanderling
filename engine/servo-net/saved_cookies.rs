@@ -66,6 +66,9 @@ fn read(folder: &Path) -> Option<CookieStorage> {
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Some sites change a cookie with every request, and that must not wear out the disk.
 const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// Sanderling: wait before writing the startup new-session cleanup to disk so encrypting and
+/// fsyncing the cookie jar does not contend with the initial page load.
+const INITIAL_SAVE_DELAY: Duration = Duration::from_secs(10);
 
 /// Saves the cookies soon after they have changed, as the browser may not get to close properly.
 /// Ends with the state.
@@ -74,13 +77,21 @@ pub(crate) fn keep_saved(state: Weak<HttpState>, folder: PathBuf) {
         .name("Saved cookies".into())
         .spawn(move || {
             let mut saved = 0;
-            // Those left out would come back after a crash.
-            if IS_NEW_SESSION.load(Ordering::Relaxed)
-                && let Some(state) = state.upgrade()
-            {
-                save(&state.cookie_jar, &folder);
-            }
             let mut saved_at: Option<Instant> = None;
+            // Those left out would come back after a crash.
+            // Sanderling: delay the startup cleanup re-save so it runs after initial page load;
+            // in-memory session cookies are already cleared in `load`, and clean shutdown saves
+            // synchronously.
+            if IS_NEW_SESSION.load(Ordering::Relaxed) {
+                thread::sleep(INITIAL_SAVE_DELAY);
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                let changes = state.cookie_jar.read().changes();
+                save(&state.cookie_jar, &folder);
+                saved = changes;
+                saved_at = Some(Instant::now());
+            }
             loop {
                 thread::sleep(LOOK_EVERY);
                 let Some(state) = state.upgrade() else {

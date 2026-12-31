@@ -512,6 +512,13 @@ pub struct ScriptThread {
     /// The bytes in the JavaScript heap when the timer was set.
     heap_at_timer: Cell<u32>,
 
+    /// Sanderling: total GC count seen via [`Self::note_collection`], so [`Self::tidy_up_after_load`]
+    /// still detects busy scripts when an automatic collection lowers `JSGC_BYTES`.
+    collection_count: Cell<u64>,
+
+    /// Sanderling: [`Self::collection_count`] when the current tidy-up timer was armed.
+    collections_at_timer: Cell<u64>,
+
     /// How often tidying up was put off since the last time, as scripts were busy.
     times_put_off: Cell<u8>,
     /// Whether the tidying up that a timer is set for is the second look after an earlier one.
@@ -1293,6 +1300,8 @@ impl ScriptThread {
                     needs_tidy_up: Default::default(),
                     tidied_heap: Default::default(),
                     heap_at_timer: Default::default(),
+                    collection_count: Default::default(),
+                    collections_at_timer: Default::default(),
                     times_put_off: Default::default(),
                     is_second_look: Default::default(),
                     has_room: Default::default(),
@@ -1401,6 +1410,10 @@ impl ScriptThread {
     /// to the system a moment after the page has loaded, when the thread is likely idle.
     pub(crate) fn schedule_tidy_up_after_load(&self) {
         self.is_settling.set(true);
+        // Sanderling: reset the busy baseline even if an older tidy-up timer (e.g. a second-look
+        // timer armed with `u32::MAX`) was already pending, so settling gets a fresh check window.
+        self.heap_at_timer.set(0);
+        self.collections_at_timer.set(self.collection_count.get());
         // Many pages only start to build themselves then. With nothing to compare with, this looks
         // at least twice, and waits for longer if scripts are still busy.
         self.schedule_tidy_up(0, Duration::from_secs(1));
@@ -1410,7 +1423,9 @@ impl ScriptThread {
     /// use then, so collections would find little garbage and only hold up the page. The memory is
     /// tidied up afterwards in any case.
     fn leave_room_while_loading(&self, cx: &mut JSContext) {
-        const ROOM: u32 = 96 << 20;
+        // Sanderling: raise loading/settling headroom from 96 MiB to 128 MiB so heavy SPAs like
+        // Gmail avoid mid-load stop-the-world GC cascades; post-load idle shrinking still runs.
+        const ROOM: u32 = 128 << 20;
 
         let needs_room = self.is_settling.get() || self.is_loading_a_page();
         if self.has_room.replace(needs_room) != needs_room {
@@ -1426,6 +1441,7 @@ impl ScriptThread {
             return;
         }
         self.heap_at_timer.set(heap);
+        self.collections_at_timer.set(self.collection_count.get());
         let needs_tidy_up = self.needs_tidy_up.clone();
         self.schedule_timer(TimerEventRequest {
             callback: Box::new(move || needs_tidy_up.store(true, Ordering::Relaxed)),
@@ -1560,7 +1576,17 @@ impl ScriptThread {
             // Scripts have hardly run since the last time, and no frame has gone away.
             return;
         }
-        let is_busy = heap > self.heap_at_timer.get().saturating_add(BUSY);
+        // Sanderling: treat heap growth, a large drop, or an automatic GC running since the timer
+        // was armed as busy — otherwise an automatic J8 GC lowering `JSGC_BYTES` fools
+        // `tidy_up_after_load` into running `collect_garbage()` mid-load. Respect the `u32::MAX`
+        // sentinel (used by deferred / second-look timers) and `MOST_PUT_OFF` cap so `is_settling`
+        // always terminates once scripts settle.
+        let heap_at_timer = self.heap_at_timer.get();
+        let collected_since_timer = self.collection_count.get() != self.collections_at_timer.get();
+        let is_busy = heap_at_timer != u32::MAX &&
+            (heap > heap_at_timer.saturating_add(BUSY) ||
+                collected_since_timer ||
+                heap_at_timer.saturating_sub(heap) > BUSY);
         if is_busy && self.times_put_off.get() < MOST_PUT_OFF {
             self.times_put_off.set(self.times_put_off.get() + 1);
             self.schedule_tidy_up(heap, SOON);
@@ -1621,7 +1647,10 @@ impl ScriptThread {
         self.memory_after_collection.set(lowest);
         // When the memory really is in use, the next collection has to wait for more growth.
         let is_animating = self.is_animating();
-        let allowed = if self.is_loading_a_page() {
+        // Sanderling: keep loading headroom while `is_settling` is true (matching
+        // `leave_room_while_loading`), so SPAs finishing their initial HTML shell do not plunge
+        // from 256 MiB to 64 MiB and trigger a mid-load `collect_garbage()` cascade.
+        let allowed = if self.is_loading_a_page() || self.is_settling.get() {
             GROWTH_WHILE_LOADING
         } else if self.would_collecting_stop_a_game() {
             // The engine itself collects in time what scripts make for each frame.
@@ -1667,7 +1696,11 @@ impl ScriptThread {
         let now = Instant::now();
         let is_animating = self.is_animating();
         let is_best_moment = has_closed_page && !is_animating;
-        if !is_best_moment && next.is_some_and(|next| now < next) || self.is_loading_a_page() {
+        // Sanderling: do not cut settling headroom in half with an idle collection while a page
+        // is still settling after initial load (unless a closed page makes this `is_best_moment`).
+        if !is_best_moment && (self.is_settling.get() || next.is_some_and(|next| now < next)) ||
+            self.is_loading_a_page()
+        {
             return None;
         }
         // One that took long may have cleaned up after a large frame. So look again after a while.
@@ -1702,6 +1735,9 @@ impl ScriptThread {
     /// Added for Sanderling: to be called whenever the JavaScript engine looks for garbage.
     pub(crate) fn note_collection(&self) {
         self.has_collected.set(true);
+        // Sanderling: bump a monotonic GC counter so `tidy_up_after_load` notices automatic GCs.
+        self.collection_count
+            .set(self.collection_count.get().wrapping_add(1));
     }
 
     /// Added for Sanderling: to be called when a page is left for another one, which waits for a

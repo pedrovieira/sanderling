@@ -659,6 +659,9 @@ pub(crate) struct Document {
     delayed_tasks: DomRefCell<VecDeque<Box<dyn NonSendTaskBox>>>,
     /// <https://html.spec.whatwg.org/multipage/#completely-loaded>
     completely_loaded: Cell<bool>,
+    /// Sanderling: whether `UserScriptRunAt::DocumentIdle` user scripts have already run for this
+    /// document.
+    document_idle_scripts_ran: Cell<bool>,
     /// Set of shadow roots connected to the document tree.
     shadow_roots: DomRefCell<FxHashSet<Dom<ShadowRoot>>>,
     /// Whether any of the shadow roots need the stylesheets flushed.
@@ -3237,6 +3240,21 @@ impl Document {
                 page_show_event.set_trusted(true);
                 page_show_event.fire(cx, window.upcast());
 
+                // Sanderling: run lightweight `DocumentIdle` user scripts right after `load`/`pageshow`
+                // (before `LoadStatus::Complete`) when no scripts are pending so pages and embedders
+                // observe them on load; defer heavy bundles (> 32 KiB, e.g. multi-MB extensions) or
+                // busy documents until post-load idle so they never block SPA hydration.
+                const HEAVY_DOCUMENT_IDLE_BYTES: usize = 32 * 1024;
+                let idle_bytes = window.matching_script_bytes(UserScriptRunAt::DocumentIdle);
+                let run_idle_now = idle_bytes > 0 &&
+                    idle_bytes <= HEAVY_DOCUMENT_IDLE_BYTES &&
+                    !document.has_pending_parsing_blocking_script() &&
+                    document.deferred_scripts.is_empty() &&
+                    document.has_finished_all_asap_scripts();
+                if run_idle_now {
+                    document.run_document_idle_user_scripts(cx);
+                }
+
                 // Step 9.12. Completely finish loading the Document.
                 document.completely_finish_loading();
 
@@ -3247,6 +3265,12 @@ impl Document {
                     // The user was there last, and not at the fragment.
                 } else if let Some(fragment) = document.url().fragment() {
                     document.scroll_to_the_fragment(cx, fragment);
+                }
+
+                // Sanderling: schedule deferred `UserScriptRunAt::DocumentIdle` user scripts once
+                // the document settles after `load`.
+                if !run_idle_now {
+                    document.schedule_document_idle_after_load();
                 }
             }));
 
@@ -3272,6 +3296,119 @@ impl Document {
 
     pub(crate) fn completely_loaded(&self) -> bool {
         self.completely_loaded.get()
+    }
+
+    /// Sanderling: runs `UserScriptRunAt::DocumentIdle` user scripts at most once while the
+    /// document is still fully active and its window is alive.
+    pub(crate) fn run_document_idle_user_scripts(&self, cx: &mut JSContext) {
+        if self.document_idle_scripts_ran.get() ||
+            !self.is_fully_active() ||
+            !self.window.is_alive() ||
+            self.window_detached()
+        {
+            return;
+        }
+        self.document_idle_scripts_ran.set(true);
+        let window = DomRoot::from_ref(self.window());
+        window.run_user_scripts(cx, UserScriptRunAt::DocumentIdle);
+    }
+
+    /// Sanderling: schedules a fallback timer from `DOMContentLoaded` so `DocumentIdle` user
+    /// scripts still run even if a slow subresource delays `window.onload`.
+    fn schedule_document_idle_fallback(&self) {
+        /// Maximum time after `DOMContentLoaded` before `DocumentIdle` scripts run anyway.
+        const DOCUMENT_IDLE_FALLBACK_MS: i64 = 3500;
+
+        if self.document_idle_scripts_ran.get() ||
+            !self.is_fully_active() ||
+            !self.window.is_alive() ||
+            self.window_detached() ||
+            !self.window.has_scripts_to_run(UserScriptRunAt::DocumentIdle)
+        {
+            return;
+        }
+        self.window.as_global_scope().run_steps_after_a_timeout(
+            DOMString::from_static("sanderling-document-idle-fallback"),
+            DOCUMENT_IDLE_FALLBACK_MS,
+            move |cx, global| {
+                if let Some(window) = global.downcast::<Window>() {
+                    window.Document().run_document_idle_user_scripts(cx);
+                }
+            },
+        );
+    }
+
+    /// Sanderling: schedules `DocumentIdle` user scripts shortly after `load`, yielding briefly
+    /// while post-load scripts/restyles/fetches settle up to a bounded cap.
+    fn schedule_document_idle_after_load(&self) {
+        /// Fast-path delay after `load` on quiet documents.
+        const DOCUMENT_IDLE_INITIAL_DELAY_MS: i64 = 50;
+        self.schedule_document_idle_poll(DOCUMENT_IDLE_INITIAL_DELAY_MS, 0);
+    }
+
+    fn schedule_document_idle_poll(&self, delay_ms: i64, elapsed_ms: i64) {
+        /// Re-check interval while post-load scripts/fetches/restyles are active.
+        const DOCUMENT_IDLE_POLL_INTERVAL_MS: i64 = 100;
+        /// Hard upper bound after `load` so persistent connections cannot delay idle forever.
+        const DOCUMENT_IDLE_POST_LOAD_CAP_MS: i64 = 1500;
+
+        if self.document_idle_scripts_ran.get() ||
+            !self.is_fully_active() ||
+            !self.window.is_alive() ||
+            self.window_detached() ||
+            !self.window.has_scripts_to_run(UserScriptRunAt::DocumentIdle)
+        {
+            return;
+        }
+        // Sanderling: distinct ordering identifier per poll step avoids colliding with
+        // `OneshotTimers`'s head-removal after completion when rescheduling from inside the callback.
+        let ordering_id = DOMString::from(format!("sanderling-document-idle-poll-{elapsed_ms}"));
+        let next_elapsed_ms = elapsed_ms + delay_ms;
+        self.window.as_global_scope().run_steps_after_a_timeout(
+            ordering_id,
+            delay_ms,
+            move |cx, global| {
+                let Some(window) = global.downcast::<Window>() else {
+                    return;
+                };
+                let document = window.Document();
+                if document.document_idle_scripts_ran.get() ||
+                    !document.is_fully_active() ||
+                    !window.is_alive() ||
+                    document.window_detached()
+                {
+                    return;
+                }
+                if next_elapsed_ms < DOCUMENT_IDLE_POST_LOAD_CAP_MS &&
+                    document.is_busy_for_document_idle(DOCUMENT_IDLE_POST_LOAD_CAP_MS as u64)
+                {
+                    document.schedule_document_idle_poll(
+                        DOCUMENT_IDLE_POLL_INTERVAL_MS,
+                        next_elapsed_ms,
+                    );
+                } else {
+                    document.run_document_idle_user_scripts(cx);
+                }
+            },
+        );
+    }
+
+    /// Sanderling: whether post-load activity (dynamic loads, scripts, restyles, or recent
+    /// non-persistent fetches) suggests yielding before running `DocumentIdle` user scripts.
+    fn is_busy_for_document_idle(&self, max_fetch_age_ms: u64) -> bool {
+        if self.loader().is_blocked() ||
+            self.has_pending_parsing_blocking_script() ||
+            !self.deferred_scripts.is_empty() ||
+            !self.has_finished_all_asap_scripts() ||
+            self.needs_restyle_any()
+        {
+            return true;
+        }
+        let (_, running) = net_traits::count_awaited_fetches(
+            self.webview_id(),
+            Duration::from_millis(max_fetch_age_ms),
+        );
+        running > 0
     }
 
     pub(crate) fn start_the_end_loading_phase(&self) {
@@ -3472,10 +3609,12 @@ impl Document {
                 // Step 6.2. Fire an event named DOMContentLoaded at the Document object, with its bubbles attribute initialized to true.
                 document.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("DOMContentLoaded"));
                 document.return_to_scroll_position(cx, false);
-                // Sanderling: content scripts for `document_end`, then those for `document_idle`.
+                // Sanderling: run `document_end` synchronously and defer `document_idle` until
+                // after `load` (or a fallback timeout) so heavy content scripts do not block page
+                // load inside `DOMContentLoaded`.
                 let window = DomRoot::from_ref(document.window());
                 window.run_user_scripts(cx, UserScriptRunAt::DocumentEnd);
-                window.run_user_scripts(cx, UserScriptRunAt::DocumentIdle);
+                document.schedule_document_idle_fallback();
                 // Step 6.3. Set the Document's load timing info's DOM content loaded event end time to
                 // the current high resolution time given the Document's relevant global object.
                 update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_end);
@@ -5209,6 +5348,7 @@ impl Document {
             navigation_timing: Default::default(),
             resource_fetch_timing: RefCell::new(None),
             completely_loaded: Cell::new(false),
+            document_idle_scripts_ran: Cell::new(false),
             script_and_layout_blockers: Cell::new(0),
             delayed_tasks: Default::default(),
             shadow_roots: Default::default(),

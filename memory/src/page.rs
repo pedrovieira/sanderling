@@ -11,7 +11,9 @@ use crate::{sizes, spare, system};
 /// How much to divide into blocks at once. Memory beyond has not been touched yet.
 const STEP: usize = 4 << 10;
 /// How much to make usable at once, on systems where that is a call.
-const COMMIT_STEP: usize = 16 << 10;
+// Sanderling: match Windows's 64 KiB allocation granularity (and `SLICE`) instead of 16 KiB so
+// small-block pages commit in a single `VirtualAlloc(MEM_COMMIT)` syscall instead of four.
+const COMMIT_STEP: usize = 64 << 10;
 /// More blocks than any page has.
 const MOST_BLOCKS: usize = SLICE / 8;
 
@@ -488,18 +490,25 @@ impl Page {
     /// there is nothing to take, or the system has no more memory.
     pub fn take_pieces(&self) -> bool {
         let (size, piece) = (self.block_size(), self.piece());
+        let divided = self.divided.load(Relaxed) as usize;
+        // Sanderling: coalesce contiguous given-back pieces into a single `system::commit`
+        // syscall (matching `give_pieces`), capped at `COMMIT_STEP` (or enough to span any single
+        // block) so medium 512 KiB pages do not fault in the whole page for one allocation.
+        let max_count = (COMMIT_STEP / piece).max(size.div_ceil(piece) + 1);
         while self.given.get() != 0 {
-            let i = self.given.get().trailing_zeros() as usize;
-            // SAFETY: it is in the page, and nobody uses it.
-            if !unsafe { system::commit(REGION.start(self).add(i * piece), piece) } {
+            let old_given = self.given.get();
+            let first = old_given.trailing_zeros() as usize;
+            let count = ((old_given >> first).trailing_ones() as usize).min(max_count);
+            // SAFETY: the contiguous run lies inside the page, and nobody uses those pieces.
+            if !unsafe { system::commit(REGION.start(self).add(first * piece), count * piece) } {
                 return false;
             }
-            let given = self.given.get() & !(1 << i);
+            let mask = (u64::MAX >> (64 - count)) << first;
+            let given = old_given & !mask;
             self.given.set(given);
-            let divided = self.divided.load(Relaxed) as usize;
-            let end = (((i + 1) * piece - 1) / size + 1).min(divided);
+            let end = (((first + count) * piece - 1) / size + 1).min(divided);
             let mut next = self.free.get();
-            for block in (i * piece / size..end).rev() {
+            for block in (first * piece / size..end).rev() {
                 if !self.reaches_into(block, given) {
                     next = self.link(block, next);
                 }

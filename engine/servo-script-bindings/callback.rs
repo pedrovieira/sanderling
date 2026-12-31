@@ -414,7 +414,9 @@ pub(crate) fn call_setup<D: DomTypes, T: HasCallbackHolder<D = D>, R>(
 
     // Step 8-9: Prepare to run script with relevant settings (and optional stored callback settings).
     run_a_script_and_callback::<D, R>(cx, global, incumbent, move |cx| {
-        let same_realm = unsafe { is_current_global(cx, global.reflector().get_jsobject().get()) };
+        // Sanderling: check `callback_obj`'s own realm, not `global`'s reflector — an isolated
+        // world callback shares the page's `GlobalScope` but lives in a separate realm.
+        let same_realm = unsafe { is_same_realm_non_global(cx, callback_obj) };
         let old_realm = if same_realm {
             None
         } else {

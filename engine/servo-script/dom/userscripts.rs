@@ -160,9 +160,15 @@ fn compile_scripts_for(
     inherited: &InheritedAddresses,
     is_top_level: bool,
 ) {
+    // Sanderling: skip eager compilation of `DocumentIdle` scripts during process startup,
+    // `SetUserContents`, and page parse start; they compile lazily via `SharedScript::of`
+    // when `DocumentIdle` actually fires after the page finishes loading.
     let scripts = scripts
         .iter()
-        .filter(|script| script.applies_to(url, inherited, is_top_level))
+        .filter(|script| {
+            script.run_at() != UserScriptRunAt::DocumentIdle &&
+                script.applies_to(url, inherited, is_top_level)
+        })
         .flat_map(|script| {
             let prelude = script
                 .world()
@@ -175,11 +181,29 @@ fn compile_scripts_for(
 }
 
 impl Window {
-    fn has_scripts_to_run(&self, run_at: UserScriptRunAt) -> bool {
+    pub(crate) fn has_scripts_to_run(&self, run_at: UserScriptRunAt) -> bool {
         !self.user_script_stages_run().borrow().contains(&run_at) &&
             self.userscripts()
                 .iter()
                 .any(|script| script.run_at() == run_at)
+    }
+
+    /// Sanderling: total source bytes of matching user scripts for `run_at` on this window.
+    pub(crate) fn matching_script_bytes(&self, run_at: UserScriptRunAt) -> usize {
+        if !self.has_scripts_to_run(run_at) {
+            return 0;
+        }
+        let url = self.Document().url();
+        let is_top_level = self.is_top_level();
+        let inherited = self.inherited_addresses();
+        self.userscripts()
+            .iter()
+            .filter(|script| {
+                script.run_at() == run_at &&
+                    script.applies_to(url.as_url(), &inherited, is_top_level)
+            })
+            .map(|script| script.shared_script().len())
+            .sum()
     }
 
     /// Runs the scripts for this moment in the life of the page. Does nothing the second time.

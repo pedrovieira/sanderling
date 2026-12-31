@@ -104,8 +104,8 @@ use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUs
 use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, describe, fetch, main_fetch};
 use crate::hsts::HstsList;
 use crate::http_cache::{
-    CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
-    invalidate_cached_resources, is_early_page, refresh,
+    CacheKey, HttpCache, ValidationStatus, construct_response, invalidate_cached_resources,
+    is_early_page, refresh,
 };
 use crate::page_order::wait_for_more_important_files;
 use crate::proxy::{self, Server};
@@ -426,9 +426,21 @@ fn set_request_cookies(
     cookie_jar: &RwLock<CookieStorage>,
     context: &CookieContext,
 ) {
-    let mut cookie_jar = cookie_jar.write();
-    cookie_jar.remove_expired_cookies_for_url(url);
-    if let Some(cookie_list) = cookie_jar.cookies_for_url(url, CookieSource::HTTP, context) &&
+    // Sanderling: try a shared read lock first so concurrent requests do not serialize on
+    // `cookie_jar.write()` unless this domain has expired cookies to evict.
+    let cookie_list = {
+        let jar = cookie_jar.read();
+        jar.cookies_for_url_readonly(url, CookieSource::HTTP, context)
+    };
+    let cookie_list = match cookie_list {
+        Some(cookie_list) => cookie_list,
+        None => {
+            let mut cookie_jar = cookie_jar.write();
+            cookie_jar.remove_expired_cookies_for_url(url);
+            cookie_jar.cookies_for_url(url, CookieSource::HTTP, context)
+        },
+    };
+    if let Some(cookie_list) = cookie_list &&
         let Ok(cookie_list_header_value) = HeaderValue::from_bytes(cookie_list.as_bytes())
     {
         headers.insert(header::COOKIE, cookie_list_header_value);
@@ -1991,8 +2003,9 @@ async fn http_network_or_cache_fetch_once(
     };
 
     let should_wait = {
-        // Enter critical section on cache entry.
-        let mut cache_guard = block_for_cache_ready(
+        // Sanderling: inspect cache under a shared read lock; only take a write guard below if
+        // we actually miss and need to mutate/insert after the network fetch.
+        block_for_cache_ready(
             context,
             http_request,
             done_chan,
@@ -2013,7 +2026,6 @@ async fn http_network_or_cache_fetch_once(
 
             // Step 10.2 Let forwardResponse be the result of running HTTP-network fetch given httpFetchParams,
             // includeCredentials, and isNewConnectionFetch.
-            drop(cache_guard);
             // Added for Sanderling.
             wait_for_more_important_files(http_request).await;
 
@@ -2023,7 +2035,7 @@ async fn http_network_or_cache_fetch_once(
 
             let http_request = &mut http_fetch_params.request;
             let request_key = CacheKey::new(http_request);
-            cache_guard = context
+            let mut cache_guard = context
                 .state
                 .http_cache
                 .get_or_guard(request_key.clone())
@@ -2231,97 +2243,88 @@ async fn http_network_or_cache_fetch_once(
 /// Note that this is a different workflow from the one involving `wait_for_cached_response`.
 /// That one happens when a fetch gets a cache hit, and the resource is pending completion from the network.
 #[servo_tracing::instrument(skip_all)]
-async fn block_for_cache_ready<'a>(
-    context: &'a FetchContext,
+async fn block_for_cache_ready(
+    context: &FetchContext,
     http_request: &mut Request,
     done_chan: &mut DoneChannel,
     revalidating_flag: &mut bool,
     response: &mut Option<Response>,
-) -> CachedResourcesOrGuard<'a> {
+) {
     let entry_key = CacheKey::new(http_request);
-    let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
+    let Some(cached_resources) = context.state.http_cache.get_read(entry_key).await else {
+        *done_chan = None;
+        return;
+    };
 
-    match guard_result {
-        CachedResourcesOrGuard::Guard(_) => {
-            *done_chan = None;
-        },
-        CachedResourcesOrGuard::Value(ref cached_resources) => {
-            // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
-            // HTTP cache partition, given httpRequest.
-            // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
-            //              possibly needing validation, as per the "Constructing Responses from Caches"
-            //              chapter of HTTP Caching, if any.
-            let stored_response = construct_response(http_request, done_chan, cached_resources);
-            // Step 8.25.2 If storedResponse is non-null, then:
-            if let Some(response_from_cache) = stored_response {
-                let validation_status = &response_from_cache.validation_status;
-                let revalidation_guard = &response_from_cache.revalidation_guard;
+    // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
+    // HTTP cache partition, given httpRequest.
+    // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
+    //              possibly needing validation, as per the "Constructing Responses from Caches"
+    //              chapter of HTTP Caching, if any.
+    let stored_response = construct_response(http_request, done_chan, &cached_resources);
+    // Step 8.25.2 If storedResponse is non-null, then:
+    if let Some(response_from_cache) = stored_response {
+        let validation_status = &response_from_cache.validation_status;
+        let revalidation_guard = &response_from_cache.revalidation_guard;
 
-                // Substep 1, 2, 3, 4
-                let (cached_response, needs_synchronous_revalidation) =
-                    match (http_request.cache_mode, &http_request.mode) {
-                        (CacheMode::ForceCache, _) => (Some(response_from_cache.response), false),
-                        (CacheMode::OnlyIfCached, &RequestMode::SameOrigin) => {
-                            (Some(response_from_cache.response), false)
-                        },
-                        (CacheMode::OnlyIfCached, _) |
-                        (CacheMode::NoStore, _) |
-                        (CacheMode::Reload, _) => (None, false),
-                        (_, _) => (
-                            Some(response_from_cache.response),
-                            *validation_status ==
-                                (ValidationStatus::Stale {
-                                    revalidate_in_background: false,
-                                }),
-                        ),
-                    };
-
-                if needs_synchronous_revalidation {
-                    *revalidating_flag = true;
-                    let response_headers = &cached_response
-                        .as_ref()
-                        .expect("needs_synchronous_revalidation implies a cached response")
-                        .headers;
-                    // Substep 5
-                    if let Some(http_date) = response_headers.typed_get::<LastModified>() {
-                        let http_date: SystemTime = http_date.into();
-                        http_request
-                            .headers
-                            .typed_insert(IfModifiedSince::from(http_date));
-                    }
-                    if let Some(entity_tag) = response_headers.get(header::ETAG) {
-                        http_request
-                            .headers
-                            .insert(header::IF_NONE_MATCH, entity_tag.clone());
-                    }
-                } else {
-                    // Substep 6
-                    // If it's a stale-while-revalidate response, also refresh it in the background.
-                    let revalidate_in_background = *validation_status ==
+        // Substep 1, 2, 3, 4
+        let (cached_response, needs_synchronous_revalidation) =
+            match (http_request.cache_mode, &http_request.mode) {
+                (CacheMode::ForceCache, _) => (Some(response_from_cache.response), false),
+                (CacheMode::OnlyIfCached, &RequestMode::SameOrigin) => {
+                    (Some(response_from_cache.response), false)
+                },
+                (CacheMode::OnlyIfCached, _) |
+                (CacheMode::NoStore, _) |
+                (CacheMode::Reload, _) => (None, false),
+                (_, _) => (
+                    Some(response_from_cache.response),
+                    *validation_status ==
                         (ValidationStatus::Stale {
-                            revalidate_in_background: true,
-                        });
-                    if revalidate_in_background && cached_response.is_some() {
-                        spawn_stale_while_revalidate(
-                            context,
-                            http_request,
-                            revalidation_guard.clone(),
-                        );
-                    }
-                    *response = cached_response;
-                    if let Some(response) = response {
-                        response.cache_state = CacheState::Local;
-                    }
-                }
-                if response.is_none() {
-                    // Ensure the done chan is not set if we're not using the cached response,
-                    // as the cache might have set it to Some if it constructed a pending response.
-                    *done_chan = None;
-                }
+                            revalidate_in_background: false,
+                        }),
+                ),
+            };
+
+        if needs_synchronous_revalidation {
+            *revalidating_flag = true;
+            let response_headers = &cached_response
+                .as_ref()
+                .expect("needs_synchronous_revalidation implies a cached response")
+                .headers;
+            // Substep 5
+            if let Some(http_date) = response_headers.typed_get::<LastModified>() {
+                let http_date: SystemTime = http_date.into();
+                http_request
+                    .headers
+                    .typed_insert(IfModifiedSince::from(http_date));
             }
-        },
+            if let Some(entity_tag) = response_headers.get(header::ETAG) {
+                http_request
+                    .headers
+                    .insert(header::IF_NONE_MATCH, entity_tag.clone());
+            }
+        } else {
+            // Substep 6
+            // If it's a stale-while-revalidate response, also refresh it in the background.
+            let revalidate_in_background = *validation_status ==
+                (ValidationStatus::Stale {
+                    revalidate_in_background: true,
+                });
+            if revalidate_in_background && cached_response.is_some() {
+                spawn_stale_while_revalidate(context, http_request, revalidation_guard.clone());
+            }
+            *response = cached_response;
+            if let Some(response) = response {
+                response.cache_state = CacheState::Local;
+            }
+        }
+        if response.is_none() {
+            // Ensure the done chan is not set if we're not using the cached response,
+            // as the cache might have set it to Some if it constructed a pending response.
+            *done_chan = None;
+        }
     }
-    guard_result
 }
 
 /// The cached (stale) response has already been returned to the caller; here we
@@ -2961,7 +2964,12 @@ async fn http_network_fetch(
                     _ => vec![],
                 };
                 // This allocation may be retained by the http-cache.
-                completed_body.shrink_to_fit();
+                // Sanderling: avoid reallocating and copying multi-megabyte bodies when excess
+                // capacity is small.
+                let spare = completed_body.capacity() - completed_body.len();
+                if spare >= 64 * 1024 && spare > completed_body.len() / 4 {
+                    completed_body.shrink_to_fit();
+                }
                 // If devtools is disabled avoid cloning, since the result would
                 // be unused anyway.
                 #[cfg(feature = "devtools")]

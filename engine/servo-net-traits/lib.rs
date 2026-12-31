@@ -811,6 +811,8 @@ pub enum FetchChannels {
     /// Added for Sanderling: the mouse is over a link to this page, since then. It is up to the
     /// network side whether to fetch the page, and when.
     Hover(CrossProcessInstant),
+    /// Sanderling: warm up DNS/TCP/TLS for `<link rel="preconnect">`.
+    Preconnect,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

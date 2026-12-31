@@ -221,7 +221,10 @@ type LimitHook<'heap> = Box<dyn Fn() + Send + Sync + 'heap>;
 const NO_LIMIT: usize = usize::MAX;
 
 /// So many bytes in blocks that are partly used are worth another collection to [`Heap::shrink`].
-const MUCH_FREE: usize = 4 << 20;
+// Sanderling: under `whole`, raise the second full-GC slack floor from 4 MiB to 16 MiB so
+// post-load shrinking does not pay two consecutive stop-the-world passes when only a few MiB
+// remain uncompacted.
+const MUCH_FREE: usize = if cfg!(feature = "whole") { 16 << 20 } else { 4 << 20 };
 
 /// [`Heap::set_collect_threshold`] unset: the growth policy of [`Heap::collect_if_needed`] decides.
 const AUTO_THRESHOLD: usize = usize::MAX;
@@ -852,6 +855,11 @@ impl<'heap> Heap<'heap> {
         let live = self.sweeper.live();
         let before = core::mem::replace(&mut self.settled, live);
         self.ordered = self.ordered.min(live);
+        // Sanderling: skip full-heap reordering compaction while the embedder has requested
+        // loading/settling headroom via `set_least_collect_threshold`; the page is still building.
+        if *self.least_threshold.get_mut() > 0 {
+            return false;
+        }
         let due = self.orders && ORDER_LIVE.contains(&live) && live <= before + before / 8 && live > self.ordered + self.ordered / 4;
         if due {
             self.ordered = live;
@@ -1375,7 +1383,11 @@ impl<'heap> Heap<'heap> {
         // Blocks are picked for evacuation by what the last sweep found alive in them. When much died since, each may be left with a few objects, and there may be
         // no other collection for long. Another costs little then.
         let (held, live) = (self.pages.held() * BLOCK, self.sweeper.live());
-        if !has_words && held.saturating_sub(live) > live.max(MUCH_FREE) {
+        let free = held.saturating_sub(live);
+        // Sanderling: still run the second compaction pass if a tiny heap is severely fragmented
+        // (>4x overhead with >4 MiB wasted, e.g. after dropping nearly all objects in a heap).
+        let severe = cfg!(feature = "whole") && free > 4 << 20 && held > live.saturating_mul(4);
+        if !has_words && (free > live.max(MUCH_FREE) || severe) {
             self.collect();
         }
         *self.shrinking.get_mut() = false;
