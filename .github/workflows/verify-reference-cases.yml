@@ -1,0 +1,39 @@
+name: Check new JS fixtures on the released browser and PR before scoring
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/verify-reference-cases.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  existing-browser:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            pages
+            metrics
+          persist-credentials: false
+      - name: Run the new fixtures against both established executables
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_release_variants.py harness/tools/controls-p25.json prepare
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: existing-cursor-reflector-checks
+          path: results/
+          retention-days: 7
