@@ -42,7 +42,7 @@ jobs:
       - name: Check debugger and instruction cursor with tail calls enabled and disabled
         run: |
           for tail in 1 0; do
-            J8_TAIL_CALLS="$tail" cargo test --manifest-path js/Cargo.toml --release -p j8executor --features j8framework/whole,hashbrown/default-hasher --test cursor
+            J8_TAIL_CALLS="$tail" cargo test --manifest-path js/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --test cursor -- --test-threads=1
           done
       - name: Load preview resources and run the repository browser integration tests
         run: |
