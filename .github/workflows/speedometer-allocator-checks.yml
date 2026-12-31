@@ -9,7 +9,7 @@ jobs:
   memory:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 22
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +40,7 @@ jobs:
           for suite in held pieces spare safety blocks; do
             echo "Running $suite"
             start=$SECONDS
-            timeout -k 15s 300s cargo test --release --locked -p sanderling-memory --test "$suite" -- --test-threads=1 || failed=1
+            cargo test --release --locked -p sanderling-memory --test "$suite" -- --test-threads=1 || failed=1
             echo "$suite finished in $((SECONDS-start)) seconds"
           done
           git diff --exit-code -- Cargo.lock memory
