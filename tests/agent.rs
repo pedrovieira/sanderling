@@ -285,6 +285,9 @@ fn javascript_property_and_call_feedback() {
     let script = include_str!("j8-fast-paths.js");
     let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
     has(&answer, &["[98800,4701,2000,12000]"]);
+    let names = include_str!("j8-numeric-names.js");
+    let answer = agent.call("evaluate", json!({ "script": names })).unwrap();
+    has(&answer, &["numeric names ok"]);
 }
 
 #[test]
