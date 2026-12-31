@@ -1,0 +1,6 @@
+host,archive,sha256,cpu,image
+0,linux-six34-0.zip,cf55e516984a402d45cd376d5281aac0d849fb4f0ff78563897e61d62507ebe3,INTEL(R) XEON(R) PLATINUM 8573C,20261129.29.1
+1,linux-six34-1.zip,73de7231dcb39882d81cea726ecc1d9886ed3f7b8af2752cd7309aa37ebe0950,AMD EPYC 9V74 80-Core Processor,20261129.29.1
+2,linux-six34-2.zip,68c235f7202c0e514e2d1ba266901376245e135c2f4a16ae3f18f0bde22abf5b,AMD EPYC 9V74 80-Core Processor,20261129.29.1
+pages,linux-six34-pages.zip,d788789cce789ad0d2e864abe673be3e378b1f1ed08eabedfaeb6067165bdb8d,AMD EPYC 7763 64-Core Processor,20261129.29.1
+behavior,linux-six34-behavior.zip,dfb42895ff151bd210adeec6a3688732f0fd55f548f55c91fd6715ec178edc0e,AMD EPYC 9V45 96-Core Processor,20261129.29.1

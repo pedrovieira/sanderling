@@ -1,6 +1,6 @@
 """Verify the two Linux reference artifacts from run 52933415861 offline.
 
-python work/compare_reference34.py first.zip second.zip [output_directory]
+python tools/review_linux_reference.py first.zip second.zip [output_directory]
 The inputs are the original linux-chrome-preview25-{first,second} archives.
 """
 import argparse
