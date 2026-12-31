@@ -1,5 +1,11 @@
 name: Speedometer 3.1 - unscored native call and border query coverage
 on:
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Recompile the instrumented browser from the pinned sources
+        type: boolean
+        default: true
   push:
     branches: [bench/speedometer-windows]
     paths: [.github/workflows/speedometer-candidate-coverage.yml, tools/trace_candidate_calls.py]
@@ -9,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.rebuild
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -91,6 +97,7 @@ jobs:
 
   coverage:
     needs: build
+    if: always() && github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false && (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
@@ -112,7 +119,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.build.outputs.package }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.build.result == 'success' && github.run_id || 52934515351 }}
+          name: ${{ needs.build.outputs.package || 'linux-diagnostic-only25-1' }}
           path: package
       - uses: actions/download-artifact@v4
         if: matrix.gate == 'fixture'
@@ -127,6 +136,9 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p results engines/D release25
           (cd package && sha256sum -c builds.sha256)
+          if [[ '${{ needs.build.result }}' == skipped ]]; then
+            echo '02485f2f86d86f8a9ad26c5aa137b52632d714a6dc106dfab1a8f757b5ce9c39  package/sanderling' | sha256sum -c -
+          fi
           cp package/*.txt package/*.sha256 package/*.patch results/
           cp harness/tools/trace_{targeted,candidate_calls}.py results/
           install -m 755 package/sanderling engines/D/sanderling

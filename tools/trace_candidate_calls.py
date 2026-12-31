@@ -54,8 +54,13 @@ def native(messages):
 
 def fixture():
     out = Path("results/targeted-coverage")
-    require(b"NATIVE34 " not in (out / "J/browser.log").read_bytes(), "Instrumented control")
-    calls = native((out / "D/browser.log").read_bytes())
+    # The fixture sets SANDERLING_PAGE_ERRORS, so content-process stderr is in page.log.
+    def output(label):
+        folder = out / label
+        return b"\n".join(p.read_bytes() for p in (folder / "browser.log", folder / "page.log") if p.exists())
+
+    require(b"NATIVE34 " not in output("J"), "Instrumented control")
+    calls = native(output("D"))
     (out / "native.json").write_text(json.dumps(calls, indent=2))
 
 
