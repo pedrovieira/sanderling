@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - measure PR 9 on freshly merged Preview 27 main
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-pr9-preview27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-pr9-preview27

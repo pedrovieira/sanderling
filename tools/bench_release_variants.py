@@ -28,16 +28,18 @@ PR_CONTROLS = {
 
 
 PREVIEW25_LOCK = "3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e"
-RELEASE_INPUTS = {
-    "0ec50c8dbf697ed7217f7ac93bbfc2d237360130": {
-        "lock": "4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715",
-        "resources": {
-            "lists/easylist.txt": "5e7ce5b85bbead7c716f55c8ee1f56df58ad1c09c936efbd9ebc399dfa216552",
-            "lists/easyprivacy.txt": "32dcf24e22c96b641ce7a18702334dd826151389bdc9f473cadc6e123985db58",
-            "lists/README.txt": "49212ab986a2b4add8e0d14086d079a2dced69ca5b49f25efd24fc312fb9c6bb",
-            "extensions/README.txt": "0a41613dbe48be6743218abd7189464657b809bcdf85568eaa8bc79a8393cfc2",
-        },
+PREVIEW27_INPUTS = {
+    "lock": "4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715",
+    "resources": {
+        "lists/easylist.txt": "5e7ce5b85bbead7c716f55c8ee1f56df58ad1c09c936efbd9ebc399dfa216552",
+        "lists/easyprivacy.txt": "32dcf24e22c96b641ce7a18702334dd826151389bdc9f473cadc6e123985db58",
+        "lists/README.txt": "49212ab986a2b4add8e0d14086d079a2dced69ca5b49f25efd24fc312fb9c6bb",
+        "extensions/README.txt": "0a41613dbe48be6743218abd7189464657b809bcdf85568eaa8bc79a8393cfc2",
     },
+}
+RELEASE_INPUTS = {
+    "0ec50c8dbf697ed7217f7ac93bbfc2d237360130": PREVIEW27_INPUTS,
+    "8453966391d52a7aafa4d0ebf46041f6ee1e96cd": PREVIEW27_INPUTS,
 }
 
 
