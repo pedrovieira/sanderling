@@ -1,5 +1,7 @@
 # PR 9 on final Preview 27
 
+The [published Linux package](release.md) and final-main rebuild have different executable and code-section hashes. The release comparison measures both.
+
 [Integration dd8edb8](https://github.com/sanderlingbrowser/sanderling/commit/dd8edb8c20e4f30c2d035167d7db294645b5600c) has [final main 106361c](https://github.com/sanderlingbrowser/sanderling/commit/106361c387ee038aa06339f42010da6879d7ff9a) and [PR 9 at 5ad3064](https://github.com/sanderlingbrowser/sanderling/commit/5ad306456edb9e5407ea2d3be5456102018d737c) as parents. The [delta against main](https://github.com/sanderlingbrowser/sanderling/compare/106361c387ee038aa06339f42010da6879d7ff9a...dd8edb8c20e4f30c2d035167d7db294645b5600c) contains 16 paths, 1,491 inserted lines and 60 removed lines. The full binary diff outside `engine/` matches that of the previous 0ec50c8 → 8453966 integration byte for byte. All files under `engine/` are identical to final upstream. The production JavaScript delta is limited to the interpreter, machine and key-order implementation. The original Linux profile and its selector, test fixtures, documentation and benchmark helpers accompany it.
 
 ## Why the upstream layout implementation stays

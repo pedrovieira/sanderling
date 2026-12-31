@@ -1,0 +1,17 @@
+{
+  ".note.gnu.build-id": {
+    "size": 36,
+    "vma": 796,
+    "sha256": "3e78decbc1b9b8459e0618adfc52ac4eab351e9e5afe74784adc09ff7efe45d4"
+  },
+  ".rodata": {
+    "size": 24392776,
+    "vma": 6461440,
+    "sha256": "dccb03518ac5da98dcc404265849f6b0b8665975817733630bc691b7f9bc09e2"
+  },
+  ".text": {
+    "size": 105259301,
+    "vma": 43429280,
+    "sha256": "3fe2736d558e92ab915b08e6b92453830dff544b0a2055cf450b5ff414a8602c"
+  }
+}
