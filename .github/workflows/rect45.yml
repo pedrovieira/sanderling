@@ -1,0 +1,42 @@
+name: Check Preview 25 rectangle and point snapping
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/rect45.yml, tools/rect45.py]
+permissions:
+  contents: read
+jobs:
+  snap:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 917018f13ad091d392bc3feb6d37a32346d9e33c
+          fetch-depth: 2
+          path: source
+          persist-credentials: false
+      - name: Check original failures and corrected passes
+        run: |
+          set -euo pipefail
+          mkdir results
+          git -C harness rev-parse HEAD > results/harness-revision.txt
+          cp harness/tools/rect45.py results/
+          sha256sum source/Cargo.lock source/rust-toolchain.toml > results/inputs.sha256
+          (cd source && rustc -vV && cargo --version) | tee results/toolchain.txt
+          python3 harness/tools/rect45.py source results 2>&1 | tee results/driver.log
+          sha256sum -c results/inputs.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-rect45
+          path: results
+          if-no-files-found: error
