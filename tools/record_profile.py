@@ -188,8 +188,8 @@ def collect(server, exe, group):
 
 
 if __name__ == "__main__":
-    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or sys.platform != "win32":
-        sys.exit("Run in the Windows training job.")
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or sys.platform not in ("linux", "win32"):
+        sys.exit("Run in the hosted Linux or Windows training job.")
     with HTTPServer(("127.0.0.1", 0), LocalPage) as server:
         pages = Path(__file__).resolve().parents[1] / "pages"
         server.pages = {"/"+k: (pages/(k+".html")).read_bytes() for k in ("app", "article")}
