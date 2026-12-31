@@ -1,0 +1,118 @@
+name: Observe actual display payload bytes and send costs on W
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-display-bytes.yml
+      - tools/trace_display44.py
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  observe:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      CARGO_INCREMENTAL: "0"
+      J8_TAIL_CALLS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - name: Pin the geometry fixtures, official browser driver and diagnostic sources
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p results/tools engines/W engines/D release25
+          git -C harness rev-parse HEAD > results/harness.txt
+          git -C benchmark rev-parse HEAD > results/benchmark.txt
+          grep -qx 1386415be8fef2f6b6bbdbe1828872471c5d802a results/benchmark.txt
+          test "$(git -C harness rev-parse HEAD:tools/bench_targeted.py)" = 629873d638ed2bc054449086b4c74cc039d9280e
+          test "$(git -C harness rev-parse HEAD:tools/bench_speedometer.py)" = 424bb3d2f378081c6d9af50e5645cf143a23526e
+          test "$(git -C harness rev-parse HEAD:tools/trace_linux.py)" = 5617618f0b98556800953a494b031650f6c30828
+          test "$(git -C harness rev-parse HEAD:tools/trace_keys39.py)" = 257d3904e209503fcff0dcf17a79eb47f37dbe18
+          test "$(git -C harness rev-parse HEAD:tools/bench_jit.py)" = 0b38064d9c9b975fd34044a4b3fa6745dfb720d8
+          test "$(git -C harness rev-parse HEAD:tools/review_display39.py)" = 8d78a73fc60b96fdec15e2a12e65716a667526f0
+          test "$(git -C harness rev-parse HEAD:tools/review_combined_calls.py)" = fddc4eaef6a3e2d6fd5d0f5bb00375d3dff1608c
+          cp harness/tools/{trace_display44,review_display39,trace_keys39,trace_linux,bench_speedometer,bench_targeted,bench_jit,review_combined_calls}.py results/tools/
+          cp source/tests/geometry-mutations.js results/
+          cd source
+          git rev-parse HEAD > ../results/revision.txt
+          rustc -vV > ../results/rust.txt
+          grep -qx 'commit-hash: 09a4ad6b65feb4e363c5625faf96a1e53db026b5' ../results/rust.txt
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz > ../results/inputs.sha256
+          grep -qx '3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e  Cargo.lock' ../results/inputs.sha256
+          grep -qx '5d1f39039891eed60e5808f94e8c748a3fa11eb7ae25f6c620c2d86178a6da63  packaging/profile/often.profdata.xz' ../results/inputs.sha256
+          python3 -B ../results/tools/trace_display44.py instrument
+          git diff --check
+          git diff > ../results/instrumentation.patch
+          test "$(git diff --name-only | wc -l)" = 5
+      - name: Verify the exact W control for the geometry comparison
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 52958987957 -R sanderlingbrowser/sanderling -n linux-prconfirmed25 -D control
+          cmp results/revision.txt control/revision.txt
+          cmp results/rust.txt control/rust.txt
+          cmp results/inputs.sha256 control/inputs.sha256
+          echo "a7205d81debfd2a96c7b0b5b8265705b32691c3393979b09f82a7f417dc0348c  control/sanderling" | sha256sum -c -
+          install -m 755 control/sanderling engines/W/
+      - name: Build the disposable W probe once
+        run: |
+          set -euo pipefail
+          cd source
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          sha256sum -c ../results/inputs.sha256
+          git diff | cmp - ../results/instrumentation.patch
+          install -m 755 target/preview/sanderling ../engines/D/
+      - name: Install verified Preview 25 resources
+        run: |
+          set -euo pipefail
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 3 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | tee results/releases.txt | sha256sum -c -
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          assets=$(dirname "${apps[0]}")
+          for app in engines/D engines/W; do
+            cp -a "$assets/lists" "$app/"
+            if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "$app/"; fi
+          done
+          sha256sum engines/{D,W}/sanderling > results/executables.txt
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Check 59 mutations, three complete geometry frames and one unscored official session
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          sha256sum -c results/executables.txt
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u results/tools/trace_display44.py run
+          sha256sum -c results/executables.txt
+          (cd results && find . -type f ! -name evidence.sha256 -print0 | sort -z | xargs -0 sha256sum > evidence.sha256)
+          python3 results/tools/trace_display44.py review results results/analysis
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-display-bytes-W
+          path: results/
+          retention-days: 7
+          if-no-files-found: error
