@@ -1,0 +1,21 @@
+{
+  "description": "Threaded interpreter vs Preview 25 and PR 9",
+  "builds": {
+    "W": {
+      "run": 52958987957,
+      "artifact": "linux-prconfirmed25",
+      "revision": "45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81"
+    },
+    "T": {
+      "run": 52969828986,
+      "artifact": "linux-interpreter25",
+      "revision": "bc8b9e67c1233f4c06f8af1f5202dfb245ba0492"
+    }
+  },
+  "cases": [
+    [
+      "j8-cursor.js",
+      "cursor ok"
+    ]
+  ]
+}
