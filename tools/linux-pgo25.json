@@ -1,0 +1,20 @@
+{
+  "description": "Native Linux profiles vs Preview 25 and PR 9",
+  "builds": {
+    "W": {
+      "run": 52958987957,
+      "artifact": "linux-prconfirmed25",
+      "revision": "45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81"
+    },
+    "F": {
+      "run": 52969167892,
+      "artifact": "linux-native-fresh",
+      "revision": "45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81"
+    },
+    "B": {
+      "run": 52969167892,
+      "artifact": "linux-native-blended",
+      "revision": "45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81"
+    }
+  }
+}
