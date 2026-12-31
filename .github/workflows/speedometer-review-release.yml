@@ -5,6 +5,10 @@ on:
     paths:
       - .github/workflows/speedometer-review-release.yml
       - tools/review_release.py
+      - tools/review_rotations.py
+      - docs/linux-arrays2*
+      - docs/linux-geometry2*
+      - docs/linux-runtime2*
       - docs/release-2*.md
       - docs/windows-tier2*
       - docs/linux-tier2*

@@ -244,7 +244,18 @@ def check(stem, run, keys, rounds):
     hashes = WINDOWS if windows else LINUX
     labels = LABELS
     page_counts = (("pricing", 40), ("reports", 24))
-    if stem == "linux-host25":
+    split = stem == "linux-arrays25"
+    if split:
+        hashes = {
+            "R": RELEASE25["linux-tier25"]["R"],
+            "J": RELEASE25["linux-tier25"]["S"],
+            "P": "861bdd81162f98c6b5ee0689b8f336f727e7fcc484b6efc0df341bd7dbadccc5",
+            "F": "7edfd63eef280736361d1b638a4d3f3b90790118d1a845fb4421c55dca252a2b",
+        }
+        labels = {"R": "Preview 25", "J": "Depth and size", "P": "Slice", "F": "Slice and splice"}
+        page_counts = (("pricing", 60), ("reports", 36))
+        names = {k: k for k in keys}
+    elif stem == "linux-host25":
         hashes = {
             "R": RELEASE25["linux-tier25"]["R"],
             "J": RELEASE25["linux-tier25"]["S"],
@@ -334,6 +345,11 @@ def check(stem, run, keys, rounds):
         require(report.count(line) == 1, f"Check {stem} against {line}")
         return line
 
+    if split:
+        from review_rotations import check_rotations
+        check_rotations(verify, rows, orders, scores, early, late, labels, timings,
+                        compare, read_rows(stem + "-suites", run))
+        return
     verify("Median", "", *(f"{statistics.median(scores[k]):.5f}" for k in keys))
     print(f"\n## {stem}\n")
     print("| Comparison | Score | 95% | Wins | First two | Last eight |")
@@ -378,3 +394,8 @@ if __name__ == "__main__":
         summary = (DOCS / "release-25.md").read_text(encoding="utf8").splitlines()
         for line in report_remainder25():
             require(summary.count(line) == 1, f"Check report time against {line}")
+        check("linux-arrays25", 52921605757, "RJPF", 8)
+        from review_rotations import LINUX_RUNS, combined_linux
+        for row in combined_linux(read_rows, LINUX_RUNS):
+            require(summary.count(row) == 1, f"Check Linux timing against {row}")
+            print(row)

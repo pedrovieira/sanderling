@@ -1,0 +1,95 @@
+"""Recompute the split-host benchmark tables from session and suite records."""
+from itertools import pairwise
+import math
+import statistics
+
+
+def check_rotations(verify, sessions, orders, scores, early, late, labels, timings, compare, suites):
+    keys = tuple(labels)
+    pairs = ("JR", "PR", "FR", "PJ", "FJ", "FP")
+    blocks = (("Host 1", slice(0, 4)), ("Host 2", slice(4, 8)))
+    for host, span in blocks:
+        for col in zip(*orders[span]):
+            if set(col) != set(keys):
+                raise ValueError(f"Unbalanced positions on {host}")
+        if len({p for order in orders[span] for p in pairwise(order)}) != 12:
+            raise ValueError(f"Unbalanced order on {host}")
+        verify(host + " median", "", *(f"{statistics.median(scores[k][span]):.5f}" for k in keys))
+
+    for i, order in enumerate(orders):
+        verify(str(i+1), order, *(f"{scores[k][i]:.5f}" for k in keys))
+    for a, b in pairs:
+        pair = labels[a] + " vs " + labels[b]
+        for host, span in (*blocks, ("Combined", slice(0, 8))):
+            parts = [compare(v[a][span], v[b][span])[0] for v in (early, late)]
+            verify(host, pair, *compare(scores[a][span], scores[b][span]), *parts)
+        for name, group in timings.items():
+            verify(pair, name, *compare(group[a], group[b], times=True))
+
+    times = {}
+    for row in suites:
+        key = row["key"], int(row["round"])
+        times.setdefault(key, {})[row["suite"]] = float(row["geomean_ms"])
+    if len(suites) != 640 or len(times) != 32:
+        raise ValueError("Missing suite sessions")
+    names = times[keys[0], 1].keys()
+    for row in sessions:
+        group = times[row["key"], int(row["round"])]
+        if len(group) != 20 or group.keys() != names or not all(x > 0 and math.isfinite(x) for x in group.values()):
+            raise ValueError("Unexpected suite durations")
+        score = statistics.geometric_mean(float(row[f"iteration_{i}"]) for i in range(1, 11))
+        if not math.isclose(score, 1000 / statistics.geometric_mean(group.values())):
+            raise ValueError("Suite totals changed")
+    for name in names:
+        changes = []
+        for a, b in pairs:
+            ratios = [times[a, i][name] / times[b, i][name] for i in range(1, 9)]
+            changes.append(f"{statistics.geometric_mean(ratios)-1:+.2%}")
+        verify(name, *changes)
+    print("Verified 32 sessions on two hosts, all suite times and 384 additional page checks.")
+
+
+def combined_linux(read_rows, runs):
+    """Each benchmark VM contributes one average paired log ratio."""
+    groups = {}
+    def add(metric, rounds, key):
+        changes = [math.log(pair[key] / pair["R"]) for pair in rounds.values()]
+        groups.setdefault(metric, []).append(changes)
+
+    fields = (("pricing", "load_ms", "Pricing load"), ("pricing", "calls", "Cold pricing call"),
+              ("pricing", "repeated", "Warmed calls"), ("reports", "load_ms", "Report load"),
+              ("reports", "metrics", "Aggregation"))
+    for stem, run, key, block_size in runs:
+        if block_size:
+            by_host = {}
+            for row in read_rows(stem, run):
+                number = int(row["round"]) - 1
+                host = by_host.setdefault(number // block_size, {})
+                host.setdefault(number, {})[row["key"]] = float(row["score"])
+            for host in by_host.values():
+                add("Speedometer 3.1", host, key)
+        rows = read_rows(stem + "-pages", run)
+        for page, field, name in fields:
+            rounds = {}
+            for row in rows:
+                if row["page"] == page:
+                    rounds.setdefault(row["round"], {})[row["build"]] = float(row[field])
+            add(name, rounds, key)
+    for metric, blocks in groups.items():
+        n = len(blocks)
+        critical = {3: 4.302653, 4: 3.182446, 5: 2.776445, 6: 2.570582, 7: 2.446912, 8: 2.364624}[n]
+        logs = [statistics.mean(block) for block in blocks]
+        mean = statistics.mean(logs)
+        margin = statistics.stdev(logs) * critical / math.sqrt(n)
+        interval = f"{math.expm1(mean-margin):+.2%} to {math.expm1(mean+margin):+.2%}"
+        sign = 1 if metric == "Speedometer 3.1" else -1
+        wins = sum(sign * x > 0 for block in blocks for x in block)
+        yield f"| {metric} | {n} | {math.expm1(mean):+.2%} | {interval} | {wins}/{sum(map(len, blocks))} |"
+
+
+LINUX_RUNS = [
+    ("linux-tier25", 52904423298, "S", 8),
+    ("linux-repeat25", 52912062640, "S", 0),
+    ("linux-host25", 52913706467, "J", 8),
+    ("linux-arrays25", 52921605757, "J", 4),
+]

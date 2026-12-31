@@ -4,7 +4,29 @@ The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/
 
 The first Linux VM took 3.51% longer to load the report page with that build. Timing the aggregation inside the page gave a much smaller difference of −0.66%. A [second Linux VM](linux-repeat25.md) did not reproduce the slowdown. Its report load time fell by 0.88% with a 95% interval from −3.01% to +1.31%. I kept the scheduling changes on the benchmark branch while the discrepancy remains unresolved.
 
-## Scored sessions
+## Additional Linux comparisons
+
+Every scoring VM ran the published browser and the same depth and size executable. Each trial used two VMs for four rounds each and a third VM for page timings. Each VM contributed a mean paired log ratio. The intervals below use variation among VMs, giving them equal weight even when the round counts differ. Wins count individual rounds. Positive scores and negative times favor the scheduling build.
+
+| Depth and size vs release | VMs | Change | Approx. 95% interval | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Speedometer 3.1 | 4 | +1.60% | -0.18% to +3.42% | 20/24 |
+| Pricing load | 4 | -3.78% | -5.03% to -2.53% | 224/300 |
+| Cold pricing call | 4 | +0.05% | -2.21% to +2.36% | 152/300 |
+| Warmed calls | 4 | -14.71% | -19.64% to -9.47% | 273/300 |
+| Report load | 4 | +0.79% | -2.19% to +3.87% | 87/180 |
+| Aggregation | 4 | +0.35% | -2.60% to +3.39% | 96/180 |
+
+The additional trials all start with the scheduling build. Their score changes below use that build as the control.
+
+| Experiment | Score vs control | Approx. 95% interval | Wins |
+| --- | ---: | ---: | ---: |
+| [Slice](linux-arrays25.md) | +0.02% | -2.04% to +2.12% | 4/8 |
+| [Slice and splice](linux-arrays25.md) | +0.45% | -2.01% to +2.97% | 5/8 |
+
+The [host-call study](linux-host25.md) and these trials share release inputs with the original comparisons. Across Windows and Linux, all 128 sessions supplied 74,240 timed actions. The separate page checks cover 2,304 navigations. The tables below describe the original comparisons unless indicated otherwise.
+
+## Initial scored sessions
 
 | Host | Build | Median | Change vs release | Approx. 95% interval | Wins |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -32,7 +54,7 @@ Each value is the change in elapsed time for depth and size against Preview 25. 
 | [Linux replication](linux-repeat25.md) | −4.02% | −1.25% | −12.25% | −0.88% | −0.21% |
 | [Linux host calls](linux-host25.md) | −3.90% | −0.30% | −17.84% | +0.72% | −0.86% |
 
-Each job except the replication ran 60 pricing rounds and 36 report rounds. The replication ran 120 and 72 rounds, respectively, including each permutation of the four builds five times for pricing and three times for reports. Timing intervals use pairs of rounds with reversed order. All 1,920 navigations returned the expected values. These navigations do not enter the Speedometer score.
+Each job except the replication ran 60 pricing rounds and 36 report rounds. The replication ran 120 and 72 rounds, respectively, including each permutation of the four builds five times for pricing and three times for reports. Timing intervals use pairs of rounds with reversed order. All 1,920 navigations in this table returned the expected values. These navigations do not enter the Speedometer score.
 
 ### Where report time changed
 
@@ -88,5 +110,5 @@ Each cell compares the depth and size build with its indicated baseline. Lower t
 - [Release verification](https://github.com/sanderlingbrowser/sanderling/actions/runs/52901647185) checked the [tag](https://github.com/sanderlingbrowser/sanderling/tree/6889cf77503a0725d4bed18a0093929ae17cbb46), archive sizes and SHA-256 digests against GitHub’s release metadata. Each scored job also checked the packaged executable. The candidates used the release filter lists and extension resources.
 - Each [Windows](https://github.com/sanderlingbrowser/sanderling/actions/runs/52901647167) and [Linux](https://github.com/sanderlingbrowser/sanderling/actions/runs/52901647382) build passed 41 enabled Rust tests with two ignored. The browser fixtures include JS calls, property reads, DOM, repeated navigation, fragment geometry, images and hit targets. The Linux JPEG comparisons may hide small pixel differences.
 - [Windows](https://github.com/sanderlingbrowser/sanderling/actions/runs/52904855680) used an AMD EPYC 9V45 at 850 × 650. [Linux](https://github.com/sanderlingbrowser/sanderling/actions/runs/52904423298) used an AMD EPYC 9V74 at 1280 × 900. Each session opened a fresh visible browser with software graphics at scale 1. Compare each build with its control on the same VM.
-- The two initial jobs and the host-call comparison each ran eight balanced rounds of four browsers. All 96 sessions completed the [unmodified Speedometer 3.1 release](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a) with 20 suites, ten iterations and 580 actions per session. Recalculating every iteration from 55,680 actions reproduced all reported scores. Percentage changes use the geometric mean of paired ratios. The approximate 95% intervals use the t distribution on log ratios.
+- The two initial jobs and the host-call comparison each ran eight balanced rounds of four browsers. All 96 sessions in those jobs completed the [unmodified Speedometer 3.1 release](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a) with 20 suites, ten iterations and 580 actions per session. Recalculating every iteration from 55,680 actions reproduced all reported scores. Percentage changes use the geometric mean of paired ratios. The approximate 95% intervals use the t distribution on log ratios.
 - Run `python tools/review_release.py --preview 25` to check the detailed comparison tables and per-suite results from the CSV files. The [Preview 24 report](https://github.com/sanderlingbrowser/sanderling/blob/93482c0527c90827c341df9db91823ea1f3b96ac/docs/release-24.md) uses other browser builds and VMs.
