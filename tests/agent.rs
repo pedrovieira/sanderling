@@ -332,6 +332,16 @@ fn geometry_reads_follow_ancestor_mutations() {
 }
 
 #[test]
+fn threaded_branches_resume_at_the_right_instruction() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-cursor.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["cursor ok"]);
+}
+
+#[test]
 fn branches_calls_and_exception_continuations() {
     let site = serve(None);
     let mut agent = Agent::start();

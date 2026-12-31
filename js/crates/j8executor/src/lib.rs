@@ -2719,7 +2719,14 @@ impl Executor<'_> {
                 core.budget.tick -= 1;
                 let Some(h) = prepared.handlers.get(at).map(|h| h.get().handler()) else { unreachable!("one handler per instruction") };
                 let (f, window) = st.place();
-                match h(&mut core, st, prepared, w, f, window, given)? {
+                #[cfg(tail_calls)]
+                let outcome = {
+                    let cursor = interp::Cursor { at, tick: core.budget.tick };
+                    h(&mut core, st, prepared, w, f, window, given, cursor)
+                };
+                #[cfg(not(tail_calls))]
+                let outcome = h(&mut core, st, prepared, w, f, window, given);
+                match outcome? {
                     Flow::Next if core.a.mc.generation() == generation => {}
                     Flow::Next | Flow::Frame | Flow::Turn => break,
                     Flow::Pause => return Ok(None),

@@ -1029,15 +1029,8 @@ impl Executor<'_> {
     /// nothing done, in all others. As with [`Self::step_op`] the operation is a constant in each copy.
     #[expect(clippy::inline_always, reason = "one copy per instruction is the point: OP is a constant in each")]
     #[inline(always)]
-    fn step_short<'scope, const OP: u16>(a: &Scope<'scope, '_>, f: &mut Frame, regs: &Window<'scope>, prepared: &ExecutionData, w: Insn) -> bool {
-        let insn = f.insn;
+    fn step_short<'scope, const OP: u16>(a: &Scope<'scope, '_>, insn: usize, next: &mut usize, regs: &Window<'scope>, prepared: &ExecutionData, w: Insn) -> bool {
         let (x, y) = (w.a(), w.b());
-        let branch = |f: &mut Frame, take: bool| {
-            if take {
-                // Before the first instruction is where there is none, as after the last.
-                f.pc = insn.wrapping_add_signed(w.off().into());
-            }
-        };
         let numbers = |regs: &Window<'scope>| Some((regs.get(x).as_number()?, regs.get(y).as_number()?));
         let with_imm = |regs: &Window<'scope>| Some((regs.get(x).as_number()?, f64::from(w.b().cast_signed())));
         // What the operations on bits take a number for: the last bits of it, if it is whole and not too large.
@@ -1161,7 +1154,10 @@ impl Executor<'_> {
                     _ => None,
                 };
                 let Some(take) = take else { return false };
-                branch(f, take);
+                if take {
+                    // Before the first instruction is where there is none, as after the last.
+                    *next = insn.wrapping_add_signed(w.off().into());
+                }
                 return true;
             }
         };
@@ -1661,28 +1657,53 @@ pub(crate) type Handler = for<'c, 'p, 'scope, 'x, 'b> extern "rust-preserve-none
     core::ptr::NonNull<Frame>,
     Window<'scope>,
     &[Insn],
+    Cursor,
 ) -> Result<Flow<'scope>, Error>;
 #[cfg(not(tail_calls))]
 pub(crate) type Handler =
     for<'c, 'p, 'scope, 'x, 'b> fn(&mut Core<'c, 'p, 'scope, 'x, 'b>, &mut State<'scope>, &ExecutionData, Insn, core::ptr::NonNull<Frame>, Window<'scope>, &[Insn]) -> Result<Flow<'scope>, Error>;
 
-/// Jumps to the handler of the next instruction of the running frame `f`, unless there is none.
+/// The running instruction and the budget after charging it. Successful
+/// step_short handlers can pass these straight to the next handler since they
+/// never inspect the frame, poll or run script. Publish them before leaving
+/// that path, including when the debugger requests a single step.
+#[cfg(tail_calls)]
+#[derive(Clone, Copy)]
+pub(crate) struct Cursor {
+    pub(crate) at: usize,
+    pub(crate) tick: isize,
+}
+
+#[cfg(tail_calls)]
+macro_rules! publish {
+    ($core:ident, $f:ident, $cursor:ident, $next:expr) => {{
+        // SAFETY: this is still the running frame returned by State::place or
+        // State::place_near. No handler has opened or left a frame since dispatch.
+        let frame = unsafe { &mut *$f.as_ptr() };
+        frame.insn = $cursor.at;
+        frame.pc = $next;
+        $core.budget.tick = $cursor.tick;
+    }};
+}
+
+/// Dispatch after the frame or budget may have changed, or straight from step_short.
 #[cfg(tail_calls)]
 macro_rules! next_in {
     ($core:ident, $st:ident, $prepared:ident, $f:ident, $window:ident, $insns:ident) => {
         // SAFETY: it is the running frame, which nobody else looks at now.
-        let frame = unsafe { &mut *$f.as_ptr() };
-        let at = frame.pc;
+        let at = unsafe { $f.as_ref() }.pc;
+        next_in!($core, $st, $prepared, $f, $window, $insns, at, $core.budget.tick);
+    };
+    ($core:ident, $st:ident, $prepared:ident, $f:ident, $window:ident, $insns:ident, $at:expr, $tick:expr) => {
+        let at = $at;
         // With a debugger there are none: see `Executor::run`.
         if let Some(&w) = $insns.get(at) {
             debug_assert!(at < $prepared.handlers.len(), "one handler per instruction");
             debug_assert!($st.place() == ($f, $window), "the running frame");
             // SAFETY: `ExecutionData::new` makes one handler for each instruction of the code, and neither list ever changes its length.
             let h = unsafe { $prepared.handlers.get_unchecked(at) }.get().handler();
-            frame.insn = at;
-            frame.pc = at + 1;
-            $core.budget.tick -= 1;
-            tail!(h($core, $st, $prepared, w, $f, $window, $insns));
+            let cursor = Cursor { at, tick: $tick - 1 };
+            tail!(h($core, $st, $prepared, w, $f, $window, $insns, cursor));
         }
     };
 }
@@ -1748,7 +1769,10 @@ fn handler['c, 'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool](
     f: core::ptr::NonNull<Frame>,
     _: Window<'scope>,
     insns: &[Insn],
+    #[cfg(tail_calls)] cursor: Cursor,
 ) -> Result<Flow<'scope>, Error> {
+    #[cfg(tail_calls)]
+    publish!(core, f, cursor, cursor.at + 1);
     // SAFETY: a frame's code lives as long as the frame, or until a collection.
     let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
     let flow = core.exe.step_op::<OP, RECORD>(core.a, st, loaded, prepared, w, core.budget)?;
@@ -1769,7 +1793,11 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
     mut f: core::ptr::NonNull<Frame>,
     window: Window<'scope>,
     insns: &[Insn],
+    cursor: Cursor,
 ) -> Result<Flow<'scope>, Error> {
+    if const { turns(OP) || OP == Op::JumpLoop.code() || OP == Op::LoopInc.code() } {
+        publish!(core, f, cursor, cursor.at + 1);
+    }
     if const { turns(OP) } {
         if core.exe.runs_on(core.budget) {
             // SAFETY: it is the running frame, which nobody else looks at before it is done.
@@ -1790,13 +1818,13 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
                 }
                 if native.quick.is_some() {
                     window.set(w.b(), callee.unwrap_or_default());
-                    tail!(quick_call::<OP>(core, st, prepared, w, f, window, insns));
+                    tail!(quick_call::<OP>(core, st, prepared, w, f, window, insns, cursor));
                 }
                 if native.forward == j8framework::Forward::No && native.twin.is_none() {
                     if const { OP == Op::CallNamed.code() } {
                         window.set(w.b(), callee.unwrap_or_default());
                     }
-                    tail!(native_call::<OP>(core, st, prepared, w, f, window, insns));
+                    tail!(native_call::<OP>(core, st, prepared, w, f, window, insns, cursor));
                 }
             } else {
                 let done = match const { Executor::op_of(OP) } {
@@ -1846,15 +1874,19 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
                 return Ok(Flow::Next);
             }
         }
-    // SAFETY: as above.
-    } else if Executor::step_short::<OP>(core.a, unsafe { f.as_mut() }, &window, prepared, w) {
-        next_in!(core, st, prepared, f, window, insns);
-        return Ok(Flow::Next);
+    } else {
+        let mut next = cursor.at + 1;
+        if Executor::step_short::<OP>(core.a, cursor.at, &mut next, &window, prepared, w) {
+            next_in!(core, st, prepared, f, window, insns, next, cursor.tick);
+            // End of code, invalid target or a debugger requesting single steps.
+            publish!(core, f, cursor, next);
+            return Ok(Flow::Next);
+        }
     }
     if const { Executor::is_light(Executor::op_of(OP)) } {
-        tail!(light::<OP>(core, st, prepared, w, f, window, insns));
+        tail!(light::<OP>(core, st, prepared, w, f, window, insns, cursor));
     }
-    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
+    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns, cursor))
 }
 }
 
@@ -1870,9 +1902,10 @@ fn light['c, 'p, 'scope, 'x, 'b, const OP: u16](
     f: core::ptr::NonNull<Frame>,
     window: Window<'scope>,
     insns: &[Insn],
+    cursor: Cursor,
 ) -> Result<Flow<'scope>, Error> {
-    // SAFETY: it is the running frame, which nobody else looks at now.
-    if let Some(v) = core.exe.step_light::<OP>(core.a, unsafe { f.as_ref() }.insn, &window, prepared, w) {
+    publish!(core, f, cursor, cursor.at + 1);
+    if let Some(v) = core.exe.step_light::<OP>(core.a, cursor.at, &window, prepared, w) {
         window.set(w.d(), v);
         // As in `handler`: a text may make a collection due.
         if const { OP == Op::Add.code() } && core.budget.poll_soon() {
@@ -1883,7 +1916,7 @@ fn light['c, 'p, 'scope, 'x, 'b, const OP: u16](
         }
         return Ok(Flow::Next);
     }
-    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
+    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns, cursor))
 }
 }
 
@@ -1900,6 +1933,7 @@ fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
     f: core::ptr::NonNull<Frame>,
     window: Window<'scope>,
     insns: &[Insn],
+    cursor: Cursor,
 ) -> Result<Flow<'scope>, Error> {
     let (callee, this) = (window.get(w.b()), window.get(w.b() + 1));
     if let Some(native) = callee.as_object().filter(|&o| !core.a.is_elsewhere(o)).and_then(|o| o.get().fast_native())
@@ -1916,7 +1950,7 @@ fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
         next_in!(core, st, prepared, f, window, insns);
         return Ok(Flow::Next);
     }
-    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
+    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns, cursor))
 }
 }
 
@@ -1933,6 +1967,7 @@ fn native_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
     f: core::ptr::NonNull<Frame>,
     window: Window<'scope>,
     insns: &[Insn],
+    cursor: Cursor,
 ) -> Result<Flow<'scope>, Error> {
     let (callee, this) = (window.get(w.b()), window.get(w.b() + 1));
     if let Some(o) = callee.as_object().filter(|&o| !core.a.is_elsewhere(o))
@@ -1952,7 +1987,7 @@ fn native_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
         go_on!({ false }, { false }, flow, core, st, prepared, insns);
         return Ok(flow);
     }
-    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
+    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns, cursor))
 }
 }
 
@@ -1976,7 +2011,9 @@ const fn unrecorded<const OP: u16>() -> Handler {
 threaded! {
 /// The first instruction of an entry of the function's machine code: runs that instead of the instruction.
 #[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
-pub(crate) fn into_machine['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, _: Insn, f: core::ptr::NonNull<Frame>, _: Window<'scope>, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
+pub(crate) fn into_machine['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, _: Insn, f: core::ptr::NonNull<Frame>, _: Window<'scope>, insns: &[Insn], #[cfg(tail_calls)] cursor: Cursor) -> Result<Flow<'scope>, Error> {
+    #[cfg(tail_calls)]
+    publish!(core, f, cursor, cursor.at + 1);
     // SAFETY: as in `handler`.
     let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
     let flow = core.exe.run_machine(core.a, st, loaded, prepared, core.budget, &mut core.machine)?;
@@ -1988,12 +2025,16 @@ pub(crate) fn into_machine['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scop
 
 threaded! {
 /// An instruction that has not run since the function began to be watched: from now on it has.
-pub(crate) fn first_run['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, f: core::ptr::NonNull<Frame>, window: Window<'scope>, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
+pub(crate) fn first_run['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, f: core::ptr::NonNull<Frame>, window: Window<'scope>, insns: &[Insn], #[cfg(tail_calls)] cursor: Cursor) -> Result<Flow<'scope>, Error> {
     let own = HandlerIndex::of(w, prepared.records.get());
-    prepared.handlers[st.f().insn].set(own);
+    #[cfg(tail_calls)]
+    let at = cursor.at;
+    #[cfg(not(tail_calls))]
+    let at = st.f().insn;
+    prepared.handlers[at].set(own);
     let handler = own.handler();
     #[cfg(tail_calls)]
-    tail!(handler(core, st, prepared, w, f, window, insns));
+    tail!(handler(core, st, prepared, w, f, window, insns, cursor));
     #[cfg(not(tail_calls))]
     handler(core, st, prepared, w, f, window, insns)
 }
@@ -2002,7 +2043,10 @@ pub(crate) fn first_run['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 
 threaded! {
 /// An instruction the interpreter does not run: an invalid code, or an operation only compiled code has.
 #[cold]
-fn unsupported['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, _: &mut State<'scope>, _: &ExecutionData, w: Insn, _: core::ptr::NonNull<Frame>, _: Window<'scope>, _: &[Insn]) -> Result<Flow<'scope>, Error> {
+#[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop sets the frame position"))]
+fn unsupported['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, _: &mut State<'scope>, _: &ExecutionData, w: Insn, f: core::ptr::NonNull<Frame>, _: Window<'scope>, _: &[Insn], #[cfg(tail_calls)] cursor: Cursor) -> Result<Flow<'scope>, Error> {
+    #[cfg(tail_calls)]
+    publish!(core, f, cursor, cursor.at + 1);
     Err(match w.op() {
         Some(op) => core.a.throw(ErrorKind::Syntax, &alloc::format!("{} is not supported by the interpreter", op.spec().mnemonic())),
         None => core.a.throw(ErrorKind::Syntax, "an invalid instruction"),
