@@ -74,7 +74,7 @@ use crate::dom::document::{
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::domstringlist::DOMStringList;
-use crate::dom::element::create::create_element;
+use crate::dom::element::create::{create_element, create_native_html_element};
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::document_metadata::processingoptions::{
@@ -424,6 +424,9 @@ impl ServoParser {
     ) {
         let mut attributes = html.attributes.into_iter();
         let mut parent = DomRoot::from_ref(target);
+        // Sanderling: maintain an explicit parent stack instead of calling `GetParentNode()` on
+        // every `Step::Close`.
+        let mut parents: Vec<DomRoot<Node>> = Vec::new();
         // Sanderling: for detached fragment parsing (`innerHTML`), link freshly created built-in
         // HTML nodes directly without per-node script blockers, duplicate-attr scans, custom
         // element lookups, or ancestor walks.
@@ -439,15 +442,18 @@ impl ServoParser {
                         name,
                         attributes: range,
                     } => {
-                        let element = Element::create(
+                        // Sanderling: `simple_html` only emits built-in HTML tags without `is`, so
+                        // bypass custom element registry lookup and call `create_native_html_element`
+                        // directly.
+                        let element = create_native_html_element(
                             cx,
-                            QualName::new(None, ns!(html), LocalName::from(name)),
+                            QualName::new(None, ns!(html), name),
                             None,
                             document,
                             ElementCreator::ParserCreated(1),
-                            CustomElementCreationMode::Asynchronous,
                             None,
                         );
+                        element.set_initial_custom_element_state_to_uncustomized();
                         if !range.is_empty() {
                             element.attrs().reserve_exact(range.len());
                             for (attr_name, value) in attributes.by_ref().take(range.len()) {
@@ -463,6 +469,7 @@ impl ServoParser {
                         }
                         let node = DomRoot::upcast::<Node>(element);
                         parent.append_detached_parser_child(cx, &node);
+                        parents.push(parent);
                         parent = node;
                     },
                     simple_html::Step::Text(text) => {
@@ -471,7 +478,7 @@ impl ServoParser {
                     },
                     simple_html::Step::Close => {
                         let closed = parent;
-                        parent = closed.GetParentNode().expect("Closes match opens");
+                        parent = parents.pop().expect("Closes match opens");
                         if let Some(parent_elem) = parent.downcast::<Element>() &&
                             let Some(child_elem) = closed.downcast::<Element>()
                         {
@@ -503,7 +510,7 @@ impl ServoParser {
                         .collect();
                     let element = create_element_for_token(
                         cx,
-                        QualName::new(None, ns!(html), LocalName::from(name)),
+                        QualName::new(None, ns!(html), name),
                         attributes,
                         document,
                         ElementCreator::ParserCreated(1),
@@ -513,6 +520,7 @@ impl ServoParser {
                     );
                     let element = DomRoot::upcast::<Node>(element);
                     Node::insert(cx, &element, &parent, None, SuppressObserver::Unsuppressed);
+                    parents.push(parent);
                     parent = element;
                 },
                 simple_html::Step::Text(text) => {
@@ -526,7 +534,7 @@ impl ServoParser {
                     );
                 },
                 simple_html::Step::Close => {
-                    parent = parent.GetParentNode().expect("Closes match opens");
+                    parent = parents.pop().expect("Closes match opens");
                 },
             }
         }

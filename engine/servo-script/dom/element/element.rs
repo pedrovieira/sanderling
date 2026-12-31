@@ -139,6 +139,7 @@ use crate::dom::domrectlist::DOMRectList;
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::{
     AttrName, AttrRef, AttrValueRef, AttributeEntry, AttributeStorage, ContentAttributeData,
+    RemovedAttribute,
 };
 use crate::dom::element::create::create_element;
 use crate::dom::eventtarget::EventTarget;
@@ -2344,23 +2345,23 @@ impl Element {
         namespace: Namespace,
         prefix: Option<Prefix>,
     ) {
-        // Build ContentAttributeData on the stack. We keep the original on the
-        // stack for the AttrRef (used by handle_attribute_changes / attribute_mutated),
-        // and push a clone into the RefCell. This avoids holding a RefCell borrow
-        // while attribute_mutated callbacks run (they may call get_attribute() etc.).
+        // Sanderling: move `value` directly into `self.attrs` and pass `AttrRef::Stored` so
+        // callbacks borrow `self.attrs` only on demand with zero `AttrValue::clone()`.
+        let identifier = AttrName::new(local_name, name, namespace, prefix);
         let data = ContentAttributeData {
-            identifier: AttrName::new(local_name, name, namespace, prefix),
+            identifier: identifier.clone(),
             value,
         };
-        let attr_ref = AttrRef::Raw(&data);
-        self.will_mutate_attr(cx.no_gc(), attr_ref);
-        // Step 1: Append to attribute list (push clone, keep original on stack).
-        self.attrs.push_raw(ContentAttributeData {
-            identifier: data.identifier.clone(),
-            value: data.value.clone(),
-        });
-        // Step 4: Handle attribute changes using stack-local AttrRef.
-        self.handle_attribute_changes(cx, attr_ref, None, Some(&*attr_ref.value()));
+        self.will_mutate_attr(cx.no_gc(), AttrRef::Raw(&data));
+        // Step 1: Append to attribute list.
+        let index = self.attrs.push_raw(data);
+        // Step 4: Handle attribute changes.
+        let attr_ref = AttrRef::Stored {
+            storage: &self.attrs,
+            identifier: &identifier,
+            index,
+        };
+        self.handle_attribute_changes(cx, attr_ref, None, NewAttrValue::Current);
     }
 
     /// <https://dom.spec.whatwg.org/#handle-attribute-changes>
@@ -2369,9 +2370,10 @@ impl Element {
         cx: &mut JSContext,
         attr: AttrRef<'_>,
         old_value: Option<&AttrValue>,
-        new_value: Option<&AttrValue>,
+        new_value: NewAttrValue<'_>,
     ) {
-        if new_value.is_some() {
+        let has_new_value = !matches!(new_value, NewAttrValue::Removed);
+        if has_new_value {
             let mut bits = subtree_filter_bits(attr.local_name());
             // Stylo looks for the lowercase name in HTML elements, also for the sake of the SVG
             // elements below them, where the case of a name matters.
@@ -2404,19 +2406,39 @@ impl Element {
         });
         MutationObserver::queue_a_mutation_record(cx, &self.node, mutation);
 
-        // Avoid double borrow
-        let has_new_value = new_value.is_some();
-
         // Step 2. If element is custom, then enqueue a custom element callback reaction with element,
         // callback name "attributeChangedCallback", and « attribute’s local name, oldValue, newValue, attribute’s namespace ».
         if self.is_custom() {
-            let reaction = CallbackReaction::AttributeChanged(
-                attr.local_name().clone(),
-                old_value,
-                new_value,
-                attr.namespace().clone(),
-            );
-            ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
+            match new_value {
+                NewAttrValue::Removed => {
+                    let reaction = CallbackReaction::AttributeChanged(
+                        attr.local_name().clone(),
+                        old_value,
+                        None,
+                        attr.namespace().clone(),
+                    );
+                    ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
+                },
+                NewAttrValue::Current => {
+                    let current = attr.value();
+                    let reaction = CallbackReaction::AttributeChanged(
+                        attr.local_name().clone(),
+                        old_value,
+                        Some(&*current),
+                        attr.namespace().clone(),
+                    );
+                    ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
+                },
+                NewAttrValue::Explicit(value) => {
+                    let reaction = CallbackReaction::AttributeChanged(
+                        attr.local_name().clone(),
+                        old_value,
+                        Some(value),
+                        attr.namespace().clone(),
+                    );
+                    ScriptThread::enqueue_callback_reaction(cx, self, reaction, None);
+                },
+            }
         }
 
         // Step 3. Run the attribute change steps with element, attribute’s local name, oldValue, newValue, and attribute’s namespace.
@@ -2432,18 +2454,12 @@ impl Element {
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-change>
     pub(crate) fn change_attribute(&self, cx: &mut JSContext, attr: &Attr, mut value: AttrValue) {
-        // Step 1. Let oldValue be attribute’s value.
-        //
-        // Clone to avoid double borrow
-        let old_value = &attr.value().clone();
-        // Step 2. Set attribute’s value to value.
+        // Step 1-2. Notify before mutating, then swap `value` in so `value` holds `old_value`
+        // without cloning either the old or new `AttrValue`.
         self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
         attr.swap_value(&mut value);
         // Step 3. Handle attribute changes for attribute with attribute’s element, oldValue, and value.
-        //
-        // Clone: attribute change steps can mutates this attribute again in beforetoggle handler.
-        let new_value = attr.value().clone();
-        self.handle_attribute_changes(cx, AttrRef::Dom(attr), Some(old_value), Some(&new_value));
+        self.handle_attribute_changes(cx, AttrRef::Dom(attr), Some(&value), NewAttrValue::Current);
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-append>
@@ -2460,9 +2476,7 @@ impl Element {
         self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(attr));
         self.attrs.push_dom(attr);
         // Step 4. Handle attribute changes for attribute with element, null, and attribute’s value.
-        //
-        // Put on a separate line to avoid double borrow
-        self.handle_attribute_changes(cx, AttrRef::Dom(attr), None, Some(&*attr.value()));
+        self.handle_attribute_changes(cx, AttrRef::Dom(attr), None, NewAttrValue::Current);
     }
 
     pub(crate) fn with_attribute<R, F>(
@@ -2565,24 +2579,22 @@ impl Element {
         }
         self.subtree_filter.set(self.subtree_filter.get() | bits);
 
-        let needs_callback = is_relevant_attribute(&ns!(), &local_name);
-        let name = local_name.clone();
+        // Sanderling: push `data` directly into `self.attrs` without cloning `AttrValue` upfront;
+        // `AttrRef::Stored` borrows `self.attrs` only when callbacks inspect `.value()`.
+        let identifier = AttrName::Unqualified(local_name);
         let data = ContentAttributeData {
-            identifier: AttrName::new(local_name, name, ns!(), None),
+            identifier: identifier.clone(),
             value,
         };
-        if needs_callback {
-            let attr_ref = AttrRef::Raw(&data);
-            self.note_for_hiding(cx.no_gc(), attr_ref);
-            self.attrs.push_raw(ContentAttributeData {
-                identifier: data.identifier.clone(),
-                value: data.value.clone(),
-            });
-            vtable_for(self.upcast()).attribute_mutated(cx, attr_ref, AttributeMutation::Set(None));
-        } else {
-            self.note_for_hiding(cx.no_gc(), AttrRef::Raw(&data));
-            self.attrs.push_raw(data);
-        }
+        let index = self.attrs.push_raw(data);
+        let attr_ref = AttrRef::Stored {
+            storage: &self.attrs,
+            identifier: &identifier,
+            index,
+        };
+        self.note_for_hiding(cx.no_gc(), attr_ref);
+        // `simple_html` only emits attributes in the null namespace, which are always relevant.
+        vtable_for(self.upcast()).attribute_mutated(cx, attr_ref, AttributeMutation::Set(None));
     }
 
     pub(crate) fn set_attribute_from_parser(
@@ -2657,7 +2669,7 @@ impl Element {
         &self,
         cx: &mut JSContext,
         local_name: LocalName,
-        value: AttrValue,
+        mut value: AttrValue,
         name: LocalName,
         namespace: Namespace,
         prefix: Option<Prefix>,
@@ -2667,19 +2679,55 @@ impl Element {
     {
         // Step 1. Let attribute be the result of getting an attribute given namespace, localName, and element.
         // First check if a matching attribute exists (works for both Raw and Dom).
-        let found_idx = self.attrs.borrow().iter().position(find);
-        if let Some(idx) = found_idx {
-            let attr = self.attrs.ensure_dom(cx, idx, self);
-            // Step 3. Change attribute to value.
-            self.will_mutate_attr(cx.no_gc(), AttrRef::Dom(&attr));
-            self.change_attribute(cx, &attr, value);
-        } else {
-            // Step 2. If attribute is null, create an attribute whose namespace is namespace,
-            // namespace prefix is prefix, local name is localName, value is value,
-            // and node document is element’s node document,
-            // then append this attribute to element, and then return.
-            self.push_new_attribute(cx, local_name, value, name, namespace, prefix);
+        enum Match {
+            Dom(DomRoot<Attr>),
+            Raw(usize),
+            NotFound,
+        }
+        let matched = {
+            let attrs = self.attrs.borrow();
+            match attrs.iter().position(find) {
+                Some(idx) => {
+                    let attr_ref = attrs.get(idx).unwrap();
+                    match attr_ref {
+                        AttrRef::Dom(attr) => Match::Dom(DomRoot::from_ref(attr)),
+                        AttrRef::Raw(_) => {
+                            // Sanderling: notify before mutating while the old value is still in
+                            // storage (`will_mutate_attr` only borrows `self.attrs` immutably).
+                            self.will_mutate_attr(cx.no_gc(), attr_ref);
+                            Match::Raw(idx)
+                        },
+                        AttrRef::Stored { .. } => unreachable!(),
+                    }
+                },
+                None => Match::NotFound,
+            }
         };
+        match matched {
+            Match::Dom(attr) => {
+                // Step 3. Change attribute to value.
+                // Sanderling: `change_attribute` already calls `will_mutate_attr`.
+                self.change_attribute(cx, &attr, value);
+            },
+            Match::Raw(idx) => {
+                // Sanderling: update raw attribute in place without materializing a GC `Attr`
+                // node or cloning either the old or new `AttrValue`.
+                let identifier = self.attrs.swap_raw_value(idx, &mut value);
+                let attr_ref = AttrRef::Stored {
+                    storage: &self.attrs,
+                    identifier: &identifier,
+                    index: idx,
+                };
+                self.handle_attribute_changes(cx, attr_ref, Some(&value), NewAttrValue::Current);
+            },
+            Match::NotFound => {
+                // Step 2. If attribute is null, create an attribute whose namespace is namespace,
+                // namespace prefix is prefix, local name is localName, value is value,
+                // and node document is element’s node document,
+                // then append this attribute to element, and then return.
+                self.push_new_attribute(cx, local_name, value, name, namespace, prefix);
+            },
+        }
     }
 
     pub(crate) fn parse_attribute(
@@ -2706,12 +2754,27 @@ impl Element {
         })
     }
 
+    pub(crate) fn remove_attribute_no_return(
+        &self,
+        cx: &mut JSContext,
+        namespace: &Namespace,
+        local_name: &LocalName,
+    ) {
+        self.remove_first_matching_attribute_no_return(cx, |attr| {
+            attr.namespace() == namespace && attr.local_name() == local_name
+        });
+    }
+
     pub(crate) fn remove_attribute_by_name(
         &self,
         cx: &mut JSContext,
         name: &LocalName,
     ) -> Option<DomRoot<Attr>> {
         self.remove_first_matching_attribute(cx, |attr| attr.name() == name)
+    }
+
+    pub(crate) fn remove_attribute_by_name_no_return(&self, cx: &mut JSContext, name: &LocalName) {
+        self.remove_first_matching_attribute_no_return(cx, |attr| attr.name() == name);
     }
 
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-remove>
@@ -2733,10 +2796,59 @@ impl Element {
             // Step 3. Set attribute’s element to null.
             attr.set_owner(cx, None);
             // Step 4. Handle attribute changes for attribute with element, attribute’s value, and null.
-            self.handle_attribute_changes(cx, AttrRef::Dom(&attr), Some(&attr.value()), None);
+            self.handle_attribute_changes(
+                cx,
+                AttrRef::Dom(&attr),
+                Some(&attr.value()),
+                NewAttrValue::Removed,
+            );
 
             attr
         })
+    }
+
+    /// Sanderling: remove the first matching attribute without materializing a GC `Attr` node
+    /// when the caller does not need the removed `Attr` returned.
+    /// <https://dom.spec.whatwg.org/#concept-element-attributes-remove>
+    fn remove_first_matching_attribute_no_return<F>(&self, cx: &mut JSContext, find: F)
+    where
+        F: Fn(AttrRef<'_>) -> bool,
+    {
+        let idx = {
+            let attrs = self.attrs.borrow();
+            let Some(idx) = attrs.iter().position(find) else {
+                return;
+            };
+            // Notify before mutating while the attribute is still in storage.
+            // `will_mutate_attr` only borrows `self.attrs` immutably (for snapshotting).
+            self.will_mutate_attr(cx.no_gc(), attrs.get(idx).unwrap());
+            idx
+        };
+
+        // Step 2. Remove attribute from element’s attribute list.
+        match self.attrs.remove_rooted(idx) {
+            RemovedAttribute::Raw(data) => {
+                // Step 4. Handle attribute changes using stack-owned raw data (zero Attr allocation).
+                let attr_ref = AttrRef::Raw(&data);
+                self.handle_attribute_changes(
+                    cx,
+                    attr_ref,
+                    Some(&data.value),
+                    NewAttrValue::Removed,
+                );
+            },
+            RemovedAttribute::Dom(attr) => {
+                // Step 3. Set attribute’s element to null.
+                attr.set_owner(cx, None);
+                // Step 4. Handle attribute changes for attribute with element, attribute’s value, and null.
+                self.handle_attribute_changes(
+                    cx,
+                    AttrRef::Dom(&attr),
+                    Some(&attr.value()),
+                    NewAttrValue::Removed,
+                );
+            },
+        }
     }
 
     pub(crate) fn has_class(&self, name: &Atom, case_sensitivity: CaseSensitivity) -> bool {
@@ -2890,11 +3002,12 @@ impl Element {
             // Step 5. Set oldAttribute’s element to null.
             old_attr.set_owner(cx, None);
             // Step 6. Handle attribute changes for oldAttribute with element, oldAttribute’s value, and newAttribute’s value.
+            let verified_attr_value = AttrValue::String(verified_value.into());
             self.handle_attribute_changes(
                 cx,
                 AttrRef::Dom(attr),
                 Some(&old_attr.value()),
-                Some(&AttrValue::String(verified_value.into())),
+                NewAttrValue::Explicit(&verified_attr_value),
             );
 
             Some(old_attr)
@@ -3430,7 +3543,7 @@ impl Element {
                 .remove(attr);
 
             // Step 1.2. Run this's delete the content attribute.
-            self.remove_attribute(cx, &ns!(), attr);
+            self.remove_attribute_no_return(cx, &ns!(), attr);
 
             // Step 1.3. Return.
             return;
@@ -3630,7 +3743,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             Some(()) => match force {
                 // Step 5.
                 None | Some(false) => {
-                    self.remove_attribute_by_name(cx, &name);
+                    self.remove_attribute_by_name_no_return(cx, &name);
                     Ok(false)
                 },
                 // Step 6.
@@ -3740,7 +3853,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://dom.spec.whatwg.org/#dom-element-removeattribute>
     fn RemoveAttribute(&self, cx: &mut JSContext, name: DOMString) {
         let name = self.parsed_name(name);
-        self.remove_attribute_by_name(cx, &name);
+        self.remove_attribute_by_name_no_return(cx, &name);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattributens>
@@ -3752,7 +3865,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     ) {
         let namespace = namespace_from_domstring(namespace);
         let local_name = LocalName::from(local_name);
-        self.remove_attribute(cx, &namespace, &local_name);
+        self.remove_attribute_no_return(cx, &namespace, &local_name);
     }
 
     /// <https://dom.spec.whatwg.org/#dom-element-removeattributenode>
@@ -4500,8 +4613,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        let window = self.owner_window();
-        HTMLCollection::children(cx, &window, self.upcast())
+        self.upcast::<Node>().children_collection(cx)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
@@ -4585,8 +4697,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     fn Matches(&self, selectors: DOMString) -> Fallible<bool> {
         let document = self.owner_document();
-        let url = document.url();
-        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        let Some(selectors) =
+            parse_a_selector_with(&selectors.str(), || UrlExtraData(document.url().get_arc()))
         else {
             return Err(Error::Syntax(
                 format!("'{selectors}' is not a valid selector").into(),
@@ -4616,8 +4728,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     fn Closest(&self, selectors: DOMString) -> Fallible<Option<DomRoot<Element>>> {
         let document = self.owner_document();
-        let url = document.url();
-        let Some(selectors) = parse_a_selector(&selectors.str(), &UrlExtraData(url.get_arc()))
+        let Some(selectors) =
+            parse_a_selector_with(&selectors.str(), || UrlExtraData(document.url().get_arc()))
         else {
             return Err(Error::Syntax(Some("Invalid selector".into())));
         };
@@ -6447,6 +6559,14 @@ thread_local! {
         RefCell::new(LruCache::with_hasher(TAG_NAME_CACHE_CAPACITY, FxBuildHasher));
 }
 
+/// Sanderling: describes the new value passed to `Element::handle_attribute_changes` without
+/// borrowing `Attr` or `AttributeStorage` across re-entrant `attribute_mutated` callbacks.
+enum NewAttrValue<'a> {
+    Removed,
+    Current,
+    Explicit(&'a AttrValue),
+}
+
 /// The maximum number of selector lists in [`SELECTOR_CACHE`].
 const SELECTOR_CACHE_CAPACITY: usize = 128;
 
@@ -6455,8 +6575,32 @@ thread_local! {
     ///
     /// Parsing selectors only depends on their text, so the selector lists are shared
     /// by every document of the script thread.
-    static SELECTOR_CACHE: RefCell<LruCache<String, SelectorList<SelectorImpl>, FxBuildHasher>> =
+    static SELECTOR_CACHE: RefCell<LruCache<String, Rc<SelectorList<SelectorImpl>>, FxBuildHasher>> =
         RefCell::new(LruCache::with_hasher(SELECTOR_CACHE_CAPACITY, FxBuildHasher));
+}
+
+/// Sanderling: zero-clone cached selector parser with lazy `UrlExtraData` construction so
+/// `document.url().get_arc()` is only cloned on a cache miss.
+///
+/// <https://drafts.csswg.org/selectors-4/#parse-a-selector>, for the DOM APIs that take a
+/// selectors string. Returns `None` if `selectors` is not a valid selector list.
+pub(crate) fn parse_a_selector_with(
+    selectors: &str,
+    url_data: impl FnOnce() -> UrlExtraData,
+) -> Option<Rc<SelectorList<SelectorImpl>>> {
+    SELECTOR_CACHE.with(|cache| {
+        if let Some(selector_list) = cache.borrow_mut().get(selectors) {
+            return Some(selector_list.clone());
+        }
+        let url_data = url_data();
+        let selector_list = Rc::new(
+            SelectorParser::parse_author_origin_no_namespace(selectors, &url_data).ok()?,
+        );
+        cache
+            .borrow_mut()
+            .insert(selectors.to_owned(), selector_list.clone());
+        Some(selector_list)
+    })
 }
 
 /// <https://drafts.csswg.org/selectors-4/#parse-a-selector>, for the DOM APIs that take a
@@ -6464,18 +6608,8 @@ thread_local! {
 pub(crate) fn parse_a_selector(
     selectors: &str,
     url_data: &UrlExtraData,
-) -> Option<SelectorList<SelectorImpl>> {
-    SELECTOR_CACHE.with(|cache| {
-        if let Some(selector_list) = cache.borrow_mut().get(selectors).cloned() {
-            return Some(selector_list);
-        }
-        let selector_list =
-            SelectorParser::parse_author_origin_no_namespace(selectors, url_data).ok()?;
-        cache
-            .borrow_mut()
-            .insert(selectors.to_owned(), selector_list.clone());
-        Some(selector_list)
-    })
+) -> Option<Rc<SelectorList<SelectorImpl>>> {
+    parse_a_selector_with(selectors, || url_data.clone())
 }
 
 /// <https://html.spec.whatwg.org/multipage/#cors-settings-attribute>
@@ -6500,7 +6634,7 @@ pub(crate) fn set_cross_origin_attribute(
     match value {
         Some(val) => element.set_string_attribute(cx, &local_name!("crossorigin"), val),
         None => {
-            element.remove_attribute(cx, &ns!(), &local_name!("crossorigin"));
+            element.remove_attribute_no_return(cx, &ns!(), &local_name!("crossorigin"));
         },
     }
 }
