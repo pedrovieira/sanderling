@@ -1,0 +1,5 @@
+phase,layout_since_full,visits,lists,build_ns,send_ns,new,style,descendants,clean,text,clean_text
+async,changed,dirty,20,1624328,1431489,4440,0,0,0,860,0
+async,changed,mixed,979,651333919,662385732,1349845,890,2122,1620144,1551274,584884
+async,same,clean,9,429392,659304,0,0,0,351,54,54
+sync,changed,mixed,10,81653284,78224816,419570,30,0,500,395520,120
