@@ -123,10 +123,27 @@ impl LayoutContext<'_> {
     }
 
     pub(crate) fn should_parallelize_layout(&self, jobs: impl Iterator<Item = usize>) -> bool {
-        self.allow_parallel_layout &&
-            jobs.filter(|job| *job >= self.parallelism_job_size_minimum)
-                .count() >=
-                self.parallelism_job_count_minimum
+        if !self.allow_parallel_layout {
+            return false;
+        }
+        // Sanderling: parallelize either when enough individual jobs meet the size minimum, or
+        // when there are many smaller siblings whose combined work meets the same total budget
+        // (such as hundreds of paragraphs or small flex/grid cards).
+        let mut qualifying_count = 0usize;
+        let mut total_jobs = 0usize;
+        let mut total_size = 0usize;
+        for job in jobs {
+            if job >= self.parallelism_job_size_minimum {
+                qualifying_count += 1;
+            }
+            total_jobs += 1;
+            total_size = total_size.saturating_add(job);
+        }
+        qualifying_count >= self.parallelism_job_count_minimum ||
+            (total_jobs >= self.parallelism_job_count_minimum.saturating_mul(2) &&
+                total_size >=
+                    self.parallelism_job_count_minimum
+                        .saturating_mul(self.parallelism_job_size_minimum))
     }
 
     /// Sanderling: run `f` inside the layout Rayon thread pool if we are not already on a pool

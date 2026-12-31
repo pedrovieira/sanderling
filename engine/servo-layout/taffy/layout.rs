@@ -8,10 +8,14 @@ use std::sync::Arc;
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use style::logical_geometry::LogicalAxis;
+use style::logical_geometry::{LogicalAxis, WritingMode};
 use style::properties::ComputedValues;
-use style::values::computed::CSSPixelLength;
 use style::values::computed::length_percentage::CalcLengthPercentage;
+use style::values::computed::{CSSPixelLength, LengthPercentage};
+use style::values::generics::grid::{RepeatCount, TrackBreadth, TrackListValue, TrackSize};
+use style::values::generics::length::GenericLengthPercentageOrNormal;
+use style::values::generics::position::PreferredRatio;
+use style::values::specified::GenericGridTemplateComponent;
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayInside;
 use style::{Atom, Zero};
@@ -37,7 +41,10 @@ use crate::fragment_tree::{
 use crate::geom::{
     LogicalRect, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize, PhysicalVec,
 };
-use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+use crate::layout_box_base::{
+    BlockSizeDependence, IndependentFormattingContextLayoutResult, LayoutBoxBase,
+    record_last_layout_block_size_dependence,
+};
 use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
 };
@@ -45,7 +52,7 @@ use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
     SizeConstraint, compute_ratio_dependent_block_size,
 };
-use crate::style_ext::{Clamp, ContentBoxSizesAndPBM, LayoutStyle};
+use crate::style_ext::{Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
 
 const DUMMY_NODE_ID: taffy::NodeId = taffy::NodeId::new(u64::MAX);
 
@@ -79,6 +86,47 @@ fn with_independent_formatting_context<T>(
     }
 }
 
+/// Sanderling: whether a grid track breadth depends on the container's block size.
+fn track_breadth_depends_on_block_size(breadth: &TrackBreadth<LengthPercentage>) -> bool {
+    match breadth {
+        TrackBreadth::Breadth(lp) => lp.has_percentage(),
+        TrackBreadth::Flex(_) => true,
+        TrackBreadth::Auto | TrackBreadth::MinContent | TrackBreadth::MaxContent => false,
+    }
+}
+
+/// Sanderling: whether a grid track size depends on the container's block size.
+fn track_size_depends_on_block_size(track_size: &TrackSize<LengthPercentage>) -> bool {
+    match track_size {
+        TrackSize::Breadth(breadth) => track_breadth_depends_on_block_size(breadth),
+        TrackSize::Minmax(min, max) => {
+            track_breadth_depends_on_block_size(min) || track_breadth_depends_on_block_size(max)
+        },
+        TrackSize::FitContent(limit) => track_breadth_depends_on_block_size(limit),
+    }
+}
+
+/// Sanderling: whether a block-axis CSS size depends on the containing block's block size.
+fn size_depends_on_block_size(size: &Size<LengthPercentage>) -> bool {
+    match size {
+        Size::Stretch | Size::QuirkyStretch => true,
+        Size::Numeric(lp) | Size::FitContentFunction(lp) => lp.has_percentage(),
+        _ => false,
+    }
+}
+
+/// Sanderling: whether a box's own block-axis sizing or relative positioning depends on block
+/// constraints.
+fn style_block_sizing_depends_on_block_constraints(
+    style: &ComputedValues,
+    writing_mode: WritingMode,
+) -> bool {
+    size_depends_on_block_size(&style.box_size(writing_mode).block) ||
+        size_depends_on_block_size(&style.min_box_size(writing_mode).block) ||
+        size_depends_on_block_size(&style.max_box_size(writing_mode).block) ||
+        style.depends_on_block_constraints_due_to_relative_positioning(writing_mode)
+}
+
 /// Layout parameters and intermediate results about a taffy container,
 /// grouped to avoid passing around many parameters
 pub(super) struct TaffyContainerContext<'a> {
@@ -92,6 +140,9 @@ pub(super) struct TaffyContainerContext<'a> {
 
     /// Temporary location for children specific info, which will be moved into child fragments
     child_specific_layout_infos: Vec<Option<SpecificLayoutInfo>>,
+
+    /// Sanderling: whether each child's `PerformLayout` result depended on block constraints.
+    child_depends_on_block_constraints: Vec<bool>,
 
     look_ahead: LookAhead,
 
@@ -201,7 +252,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         if let Some(index) = index.checked_sub(self.source_child_nodes.len()) {
             // This also changes boxes inside of a subgrid that may have been laid out ahead.
             self.look_ahead.discard_full_layouts(|_| true);
-            self.look_ahead.measured = None;
+            self.look_ahead.measured.clear();
             return compute_child_layout(
                 &mut self.items_of_subgrids[index].borrow_mut(),
                 self.layout_context,
@@ -216,6 +267,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         let ChildLayout {
             output,
             specific_layout_info,
+            depends_on_block_constraints,
         } = match self.look_ahead.take(index, &inputs) {
             Some(layout) => layout,
             None => {
@@ -234,13 +286,22 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         if inputs.run_mode == RunMode::PerformLayout {
             self.look_ahead.finished[index] = true;
             self.child_specific_layout_infos[index] = specific_layout_info;
-        } else if self.look_ahead.enabled &&
-            inputs.run_mode == RunMode::ComputeSize &&
+            self.child_depends_on_block_constraints[index] = depends_on_block_constraints;
+            if let Some(slot) = self.look_ahead.measured.get_mut(index) {
+                *slot = None;
+            }
+        } else if inputs.run_mode == RunMode::ComputeSize &&
             inputs.axis == RequestedAxis::Vertical &&
             inputs.available_space.height == AvailableSpace::MinContent
         {
-            let recent = self.look_ahead.measured.get_or_insert_with(|| Box::new([None; RECENT]));
-            recent[index % RECENT] = Some((index, inputs, output.size));
+            // Sanderling: always record vertical MinContent measurements (even for grids with
+            // < 16 items) in a per-child slot so wide grids never evict entries before MaxContent.
+            if self.look_ahead.measured.is_empty() {
+                self.look_ahead
+                    .measured
+                    .resize(self.look_ahead.finished.len(), None);
+            }
+            self.look_ahead.measured[index] = Some((inputs, output.size));
         }
         output
     }
@@ -250,6 +311,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
 struct ChildLayout {
     output: taffy::LayoutOutput,
     specific_layout_info: Option<SpecificLayoutInfo>,
+    depends_on_block_constraints: bool,
 }
 
 /// Sanderling: Lays out children in parallel before Taffy asks for them.
@@ -268,12 +330,12 @@ struct LookAhead {
     /// Children that have had their full layout. They must keep it, so they are left out.
     finished: Vec<bool>,
     enabled: bool,
-    measured: Option<Box<[Option<Measurement>; RECENT]>>,
+    /// Sanderling: per-child vertical MinContent measurements for reuse by MaxContent, lazily
+    /// sized to `finished.len()`.
+    measured: Vec<Option<Measurement>>,
 }
 
-// Keep a small window of measurements within this grid layout only.
-const RECENT: usize = 32;
-type Measurement = (usize, taffy::LayoutInput, taffy::Size<f32>);
+type Measurement = (taffy::LayoutInput, taffy::Size<f32>);
 
 struct Run {
     inputs: taffy::LayoutInput,
@@ -293,7 +355,7 @@ impl LookAhead {
         Self {
             runs: Default::default(),
             oldest_run: 0,
-            measured: None,
+            measured: Vec::new(),
             finished: vec![false; child_count],
             enabled: layout_context.allow_parallel_layout &&
                 child_count >= 2 * Self::FIRST_BATCH_SIZE,
@@ -308,12 +370,21 @@ impl LookAhead {
         index: usize,
         mut inputs: taffy::LayoutInput,
     ) -> Option<taffy::Size<f32>> {
-        let (child, measured, size) = self.measured.as_mut()?[index % RECENT].take()?;
-        if child != index || inputs.available_space.height != AvailableSpace::MaxContent {
+        if inputs.run_mode != RunMode::ComputeSize ||
+            inputs.axis != RequestedAxis::Vertical ||
+            inputs.available_space.height != AvailableSpace::MaxContent
+        {
             return None;
         }
+        let slot = self.measured.get_mut(index)?;
+        let (measured, size) = (*slot)?;
         inputs.available_space.height = AvailableSpace::MinContent;
-        (measured == inputs).then_some(size)
+        if measured == inputs {
+            *slot = None;
+            Some(size)
+        } else {
+            None
+        }
     }
 
     fn run(&mut self, inputs: &taffy::LayoutInput) -> Option<&mut Run> {
@@ -402,11 +473,9 @@ impl TaffyContainerContext<'_> {
         }
         self.look_ahead
             .discard_full_layouts(|index| range.contains(&index));
-        if let Some(recent) = self.look_ahead.measured.as_mut() {
-            for entry in recent.iter_mut() {
-                if entry.is_some_and(|(index, _, _)| range.contains(&index)) {
-                    *entry = None;
-                }
+        if !self.look_ahead.measured.is_empty() {
+            for index in range.clone() {
+                self.look_ahead.measured[index] = None;
             }
         }
 
@@ -434,6 +503,7 @@ fn compute_child_layout(
     inputs: taffy::LayoutInput,
 ) -> ChildLayout {
     let mut specific_layout_info = None;
+    let mut depends_on_block_constraints = false;
     let output = with_independent_formatting_context(
         &mut child.taffy_level_box,
         |independent_context| -> taffy::LayoutOutput {
@@ -575,6 +645,7 @@ fn compute_child_layout(
 
             child.child_fragments = layout.fragments;
             specific_layout_info = layout.specific_layout_info;
+            depends_on_block_constraints = layout.depends_on_block_constraints;
 
             let block_size = lazy_block_size
                 .resolve(|| layout.content_block_size)
@@ -604,6 +675,7 @@ fn compute_child_layout(
     ChildLayout {
         output,
         specific_layout_info,
+        depends_on_block_constraints,
     }
 }
 
@@ -688,7 +760,7 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
     ) {
         if self.purpose.needs(axis) {
             // A subgrid measured before has other tracks now.
-            self.look_ahead.measured = None;
+            self.look_ahead.measured.clear();
             self.set_tracks_of_subgrid(usize::from(child), axis, tracks, area_width);
         }
     }
@@ -730,6 +802,7 @@ impl TaffyContainerContext<'_> {
             }
             self.look_ahead =
                 LookAhead::new(self.layout_context, self.source_child_nodes.len());
+            self.child_depends_on_block_constraints.fill(false);
         }
     }
 
@@ -844,6 +917,7 @@ impl TaffyContainer {
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
+            child_depends_on_block_constraints: vec![false; self.children.len()],
             look_ahead: LookAhead::new(layout_context, self.children.len()),
             purpose,
             inherited_tracks: self.inherited_tracks(),
@@ -933,6 +1007,7 @@ impl ComputeInlineContentSizes for TaffyContainer {
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
+            child_depends_on_block_constraints: vec![false; self.children.len()],
             look_ahead: LookAhead::new(layout_context, self.children.len()),
             purpose: Purpose::Layout,
             inherited_tracks: self.inherited_tracks(),
@@ -996,6 +1071,7 @@ impl TaffyContainer {
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
+            child_depends_on_block_constraints: vec![false; self.children.len()],
             look_ahead: LookAhead::new(layout_context, self.children.len()),
             purpose: Purpose::Layout,
             inherited_tracks: self.inherited_tracks(),
@@ -1063,6 +1139,8 @@ impl TaffyContainer {
 
         // Convert `taffy::Layout` into Servo `Fragment`s
         // with container_ctx.child_specific_layout_infos will also moved to the corresponding `Fragment`s
+        let mut has_abspos_children = false;
+        let mut any_child_depends_on_block_constraints = false;
         let fragments_and_rects = self
             .children
             .iter()
@@ -1129,9 +1207,19 @@ impl TaffyContainer {
 
                 let child_specific_layout_info: Option<SpecificLayoutInfo> =
                     std::mem::take(&mut container_ctx.child_specific_layout_infos[child_id]);
+                let child_subgridded_height = child.subgridded_axes().height;
 
                 let fragment_and_rect = match &mut child.taffy_level_box {
                     TaffyItemBoxInner::InFlowBox(independent_box) => {
+                        let child_style = independent_box.style();
+                        any_child_depends_on_block_constraints |=
+                            container_ctx.child_depends_on_block_constraints[child_id] ||
+                                child_subgridded_height ||
+                                !child_style.writing_mode.is_horizontal() ||
+                                style_block_sizing_depends_on_block_constraints(
+                                    child_style,
+                                    container_style.writing_mode,
+                                );
                         let mut fragment_info = independent_box.base_fragment_info();
                         fragment_info
                             .flags
@@ -1179,11 +1267,12 @@ impl TaffyContainer {
                             .append(std::mem::take(&mut child.positioning_context));
 
                         FragmentAndLogicalRect::new(
-                            Fragment::Box(box_fragment.into()),
+                            Fragment::Box(box_fragment.into_arc()),
                             logical_content_rect,
                         )
                     },
                     TaffyItemBoxInner::OutOfFlowAbsolutelyPositionedBox(abs_pos_box) => {
+                        has_abspos_children = true;
                         fn resolve_alignment(value: AlignFlags, auto: AlignFlags) -> AlignFlags {
                             match value {
                                 AlignFlags::AUTO => auto,
@@ -1260,6 +1349,75 @@ impl TaffyContainer {
             .collect();
         debug_assert!(out_of_flow_candidates.next().is_none());
 
+        // Sanderling: compute accurate block-constraint dependence for CSS Grid containers so
+        // nested grids without `%`/`fr`/auto-repeat rows or block-dependent children can reuse
+        // their cached layout across sizing and final layout passes.
+        let container_pos = container_style.get_position();
+        let container_writing_mode = container_style.writing_mode;
+        let container_has_definite_block_size = content_box_size_override.block_size().is_some();
+        let has_subgrid =
+            container_ctx.inherited_tracks.is_some() || !container_ctx.items_of_subgrids.is_empty();
+        let has_aspect_ratio = !matches!(container_pos.aspect_ratio.ratio, PreferredRatio::None);
+        let container_sizing_depends_on_block_constraints =
+            style_block_sizing_depends_on_block_constraints(
+                container_style,
+                container_writing_mode,
+            );
+        let row_gap_depends_on_block_size = match &container_pos.row_gap {
+            GenericLengthPercentageOrNormal::Normal => false,
+            GenericLengthPercentageOrNormal::LengthPercentage(lp) => lp.0.has_percentage(),
+        };
+        let template_rows_depend_on_block_size = match &container_pos.grid_template_rows {
+            GenericGridTemplateComponent::None => false,
+            GenericGridTemplateComponent::Subgrid(_) => true,
+            GenericGridTemplateComponent::TrackList(list) => list.values.iter().any(|value| {
+                match value {
+                    TrackListValue::TrackSize(size) => track_size_depends_on_block_size(size),
+                    TrackListValue::TrackRepeat(repeat) => {
+                        !matches!(repeat.count, RepeatCount::Number(_)) ||
+                            repeat
+                                .track_sizes
+                                .iter()
+                                .any(track_size_depends_on_block_size)
+                    },
+                }
+            }),
+        };
+        let auto_rows_depend_on_block_size = container_pos
+            .grid_auto_rows
+            .0
+            .iter()
+            .any(track_size_depends_on_block_size);
+        let row_tracks_depend_on_block_size =
+            template_rows_depend_on_block_size || auto_rows_depend_on_block_size;
+
+        let independent_of_block_definiteness = container_writing_mode.is_horizontal() &&
+            !has_subgrid &&
+            !has_aspect_ratio &&
+            !has_abspos_children &&
+            !container_sizing_depends_on_block_constraints &&
+            !row_gap_depends_on_block_size &&
+            !row_tracks_depend_on_block_size &&
+            !any_child_depends_on_block_constraints;
+
+        let align_content_is_start = matches!(
+            container_pos.align_content.primary().value(),
+            AlignFlags::START | AlignFlags::FLEX_START | AlignFlags::LEFT
+        );
+
+        let (depends_on_block_constraints, block_size_dependence) =
+            if independent_of_block_definiteness &&
+                align_content_is_start &&
+                !container_has_definite_block_size
+            {
+                (false, BlockSizeDependence::Full)
+            } else if independent_of_block_definiteness && !container_has_definite_block_size {
+                (true, BlockSizeDependence::FixedSizeOnly)
+            } else {
+                (true, BlockSizeDependence::Full)
+            };
+        record_last_layout_block_size_dependence(&self.style, block_size_dependence);
+
         IndependentFormattingContextLayoutResult {
             fragments: FragmentChildren::Logical(fragments_and_rects),
             content_block_size: container_content_size.block,
@@ -1273,11 +1431,7 @@ impl TaffyContainer {
                 }),
             },
 
-            // TODO: determine this accurately
-            //
-            // "true" is a safe default as it will prevent Servo from performing optimizations based
-            // on the assumption that the node's size does not depend on block constraints.
-            depends_on_block_constraints: true,
+            depends_on_block_constraints,
             specific_layout_info: container_ctx.specific_layout_info,
             collapsible_margins_in_children: CollapsedBlockMargins::zero(),
         }

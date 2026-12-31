@@ -833,6 +833,21 @@ struct UnbreakableSegmentUnderConstruction {
     trailing_removable_white_space: Au,
 }
 
+/// Sanderling: push a [`LineItem`] onto `items`, coalescing consecutive compatible
+/// [`LineItem::TextRun`] entries so a single line emits fewer `TextFragment`s.
+fn push_line_item_coalescing(items: &mut Vec<LineItem>, mut line_item: LineItem) {
+    if let (
+        Some(LineItem::TextRun(prev_inline_box, prev_text)),
+        LineItem::TextRun(next_inline_box, next_text),
+    ) = (items.last_mut(), &mut line_item) &&
+        *prev_inline_box == *next_inline_box &&
+        prev_text.try_merge(next_text)
+    {
+        return;
+    }
+    items.push(line_item);
+}
+
 impl UnbreakableSegmentUnderConstruction {
     fn new() -> Self {
         Self {
@@ -863,7 +878,7 @@ impl UnbreakableSegmentUnderConstruction {
 
     /// Push a single line item to this segment.
     fn push_line_item(&mut self, line_item: LineItem) {
-        self.line_items.push(line_item);
+        push_line_item_coalescing(&mut self.line_items, line_item);
     }
 
     /// Trim whitespace from the beginning of this UnbreakbleSegmentUnderConstruction.
@@ -2228,7 +2243,11 @@ impl InlineFormattingContextLayout<'_> {
             "Committing a segment should not add items to it"
         );
         // Return the emptied buffer to the segment so that its allocation is reused.
-        self.current_line.line_items.append(&mut segment_items);
+        // Sanderling: coalesce consecutive compatible TextRunLineItems across segments on the
+        // same line so each line produces fewer TextFragments and WebRender text items.
+        for item in segment_items.drain(..) {
+            push_line_item_coalescing(&mut self.current_line.line_items, item);
+        }
         self.current_line_segment.line_items = segment_items;
         self.current_line.has_content |= self.current_line_segment.has_content;
 
@@ -2586,7 +2605,13 @@ impl InlineFormattingContext {
             .map(|item| match item {
                 InlineItem::StartInlineBox(..) => 1,
                 InlineItem::EndInlineBox(..) => 0,
-                InlineItem::TextRun(..) => 1,
+                // Sanderling: weight text runs by character length so multi-line paragraphs
+                // reflect their real line-breaking work instead of reporting 1.
+                InlineItem::TextRun(run) => {
+                    let run = run.borrow();
+                    let range = &run.run_data.character_range_in_ifc_text;
+                    1 + usize::from(range.end.saturating_sub(range.start)) / 32
+                },
                 InlineItem::OutOfFlowAbsolutelyPositionedBox(absolutely_positioned_box, _) => {
                     absolutely_positioned_box
                         .borrow()
@@ -3091,7 +3116,7 @@ impl IndependentFormattingContext {
             SegmentContentFlags::Contentful | SegmentContentFlags::IncorporateTrailingWhiteSpace,
         );
 
-        let fragment = Arc::new(fragment);
+        let fragment = fragment.into_arc();
         self.base.set_fragment(Fragment::Box(fragment.clone()));
 
         layout.push_line_item_to_unbreakable_segment(LineItem::Atomic(
