@@ -105,6 +105,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
+use smallvec::SmallVec;
 use style::Zero;
 use style::computed_values::line_break::T as LineBreak;
 use style::computed_values::overflow_wrap::T as OverflowWrap;
@@ -373,13 +374,16 @@ impl InlineItem {
         }
     }
 
+    #[inline]
     pub(crate) fn downgrade(&self) -> WeakInlineItem {
         match self {
-            Self::StartInlineBox(inline_box) => {
-                WeakInlineItem::StartInlineBox(inline_box.downgrade())
+            // Sanderling: `InlineItem::downgrade` is only called by `BoxSlot::set` to pass to
+            // `InlineItem::attached_to_tree`, which is a no-op for `StartInlineBox`,
+            // `EndInlineBox`, and `TextRun`. Returning `WeakInlineItem::Unused` avoids an atomic
+            // weak-count increment and immediate decrement on every inline element in the DOM.
+            Self::StartInlineBox(..) | Self::EndInlineBox(..) | Self::TextRun(..) => {
+                WeakInlineItem::Unused
             },
-            Self::EndInlineBox(inline_box) => WeakInlineItem::EndInlineBox(inline_box.downgrade()),
-            Self::TextRun(text_run) => WeakInlineItem::TextRun(text_run.downgrade()),
             Self::OutOfFlowAbsolutelyPositionedBox(positioned_box, offset_in_text) => {
                 WeakInlineItem::OutOfFlowAbsolutelyPositionedBox(
                     positioned_box.downgrade(),
@@ -399,9 +403,10 @@ impl InlineItem {
 
 #[derive(Clone, Debug, MallocSizeOf)]
 pub(crate) enum WeakInlineItem {
+    /// Sanderling: sentinel returned by `InlineItem::downgrade` for items whose
+    /// `attached_to_tree` ignores the weak parent reference.
+    Unused,
     StartInlineBox(WeakRefCell<InlineBox>),
-    EndInlineBox(WeakRefCell<InlineBox>),
-    TextRun(WeakRefCell<TextRun>),
     OutOfFlowAbsolutelyPositionedBox(
         WeakRefCell<AbsolutelyPositionedBox>,
         Utf8CodeUnits, /* offset_in_text */
@@ -416,11 +421,11 @@ pub(crate) enum WeakInlineItem {
 }
 
 impl WeakInlineItem {
+    #[inline]
     pub(crate) fn upgrade(&self) -> Option<InlineItem> {
         Some(match self {
+            Self::Unused => return None,
             Self::StartInlineBox(inline_box) => InlineItem::StartInlineBox(inline_box.upgrade()?),
-            Self::EndInlineBox(inline_box) => InlineItem::EndInlineBox(inline_box.upgrade()?),
-            Self::TextRun(text_run) => InlineItem::TextRun(text_run.upgrade()?),
             Self::OutOfFlowAbsolutelyPositionedBox(positioned_box, offset_in_text) => {
                 InlineItem::OutOfFlowAbsolutelyPositionedBox(
                     positioned_box.upgrade()?,
@@ -2728,35 +2733,133 @@ impl InlineFormattingContext {
     }
 
     pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
-        let mut parent_box_stack = Vec::new();
-        let current_parent_box = |parent_box_stack: &[WeakLayoutBox]| {
-            parent_box_stack.last().unwrap_or(&layout_box).clone()
-        };
-        for inline_item in &self.inline_items {
-            match inline_item {
+        let len = self.inline_items.len();
+        if len == 0 {
+            return;
+        }
+        // Sanderling: fast path for single-item IFCs (the common text-only case) moves
+        // `layout_box` directly with zero `WeakLayoutBox::clone` / `drop` atomic RMWs.
+        if len == 1 {
+            match &self.inline_items[0] {
                 InlineItem::StartInlineBox(inline_box) => {
-                    inline_box
-                        .borrow_mut()
-                        .base
-                        .parent_box
-                        .replace(current_parent_box(&parent_box_stack));
+                    inline_box.borrow_mut().base.parent_box.replace(layout_box);
+                },
+                InlineItem::EndInlineBox(..) => {},
+                InlineItem::TextRun(text_run) => {
+                    text_run.borrow_mut().parent_box.replace(layout_box);
+                },
+                other => other.with_base_mut(|base| {
+                    base.parent_box.replace(layout_box);
+                }),
+            }
+            return;
+        }
+
+        // Sanderling: use SmallVec to avoid heap allocation for shallow inline-box nesting,
+        // skip `downgrade()` + stack push/pop for empty or single-leaf inline boxes, and move
+        // `WeakLayoutBox` on final items to minimize `WeakLayoutBox::clone` atomics.
+        let mut parent_box_stack: SmallVec<[WeakLayoutBox; 4]> = SmallVec::new();
+        let mut layout_box = Some(layout_box);
+        let take_or_clone_parent = |parent_box_stack: &[WeakLayoutBox],
+                                    layout_box: &mut Option<WeakLayoutBox>,
+                                    ends_items: bool|
+         -> WeakLayoutBox {
+            if let Some(top) = parent_box_stack.last() {
+                top.clone()
+            } else if ends_items {
+                layout_box.take().expect("layout_box only moved at end")
+            } else {
+                layout_box.as_ref().expect("layout_box present").clone()
+            }
+        };
+
+        let mut i = 0;
+        while i < len {
+            match &self.inline_items[i] {
+                InlineItem::StartInlineBox(inline_box) => {
+                    if matches!(self.inline_items.get(i + 1), Some(InlineItem::EndInlineBox(..))) {
+                        let parent = take_or_clone_parent(
+                            &parent_box_stack,
+                            &mut layout_box,
+                            i + 2 == len,
+                        );
+                        inline_box.borrow_mut().base.parent_box.replace(parent);
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(self.inline_items.get(i + 2), Some(InlineItem::EndInlineBox(..))) &&
+                        !matches!(
+                            self.inline_items[i + 1],
+                            InlineItem::StartInlineBox(..) | InlineItem::EndInlineBox(..)
+                        )
+                    {
+                        let parent = take_or_clone_parent(
+                            &parent_box_stack,
+                            &mut layout_box,
+                            i + 3 == len,
+                        );
+                        inline_box.borrow_mut().base.parent_box.replace(parent);
+                        let child_parent = WeakLayoutBox::InlineLevel(
+                            WeakInlineItem::StartInlineBox(inline_box.downgrade()),
+                        );
+                        match &self.inline_items[i + 1] {
+                            InlineItem::TextRun(text_run) => {
+                                text_run.borrow_mut().parent_box.replace(child_parent);
+                            },
+                            other => other.with_base_mut(|base| {
+                                base.parent_box.replace(child_parent);
+                            }),
+                        }
+                        i += 3;
+                        continue;
+                    }
+                    let parent = take_or_clone_parent(&parent_box_stack, &mut layout_box, false);
+                    inline_box.borrow_mut().base.parent_box.replace(parent);
                     parent_box_stack.push(WeakLayoutBox::InlineLevel(
                         WeakInlineItem::StartInlineBox(inline_box.downgrade()),
                     ));
+                    i += 1;
                 },
                 InlineItem::EndInlineBox(..) => {
                     parent_box_stack.pop();
+                    i += 1;
                 },
                 InlineItem::TextRun(text_run) => {
-                    text_run
-                        .borrow_mut()
-                        .parent_box
-                        .replace(current_parent_box(&parent_box_stack));
+                    let parent = if matches!(
+                        self.inline_items.get(i + 1),
+                        Some(InlineItem::EndInlineBox(..))
+                    ) {
+                        if let Some(top) = parent_box_stack.pop() {
+                            i += 1;
+                            top
+                        } else {
+                            take_or_clone_parent(&parent_box_stack, &mut layout_box, i + 1 == len)
+                        }
+                    } else {
+                        take_or_clone_parent(&parent_box_stack, &mut layout_box, i + 1 == len)
+                    };
+                    text_run.borrow_mut().parent_box.replace(parent);
+                    i += 1;
                 },
-                _ => inline_item.with_base_mut(|base| {
-                    base.parent_box
-                        .replace(current_parent_box(&parent_box_stack));
-                }),
+                other => {
+                    let parent = if matches!(
+                        self.inline_items.get(i + 1),
+                        Some(InlineItem::EndInlineBox(..))
+                    ) {
+                        if let Some(top) = parent_box_stack.pop() {
+                            i += 1;
+                            top
+                        } else {
+                            take_or_clone_parent(&parent_box_stack, &mut layout_box, i + 1 == len)
+                        }
+                    } else {
+                        take_or_clone_parent(&parent_box_stack, &mut layout_box, i + 1 == len)
+                    };
+                    other.with_base_mut(|base| {
+                        base.parent_box.replace(parent);
+                    });
+                    i += 1;
+                },
             }
         }
     }

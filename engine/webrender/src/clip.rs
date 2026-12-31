@@ -249,28 +249,27 @@ impl ClipTree {
         
         for clip in clips {
             let key = *clip; // ClipEntry is Copy
-            
-            let node_index = nodes[id.0 as usize]
+
+            // Sanderling: use `entry` with precomputed next id to avoid double hash lookup on insert.
+            let next_id = ClipNodeId(nodes.len() as u32);
+            let mut inserted = false;
+            let node_index = *nodes[id.0 as usize]
                 .children
-                .get(&key)
-                .cloned();
-            
-            let node_index = match node_index {
-                Some(node_index) => node_index,
-                None => {
-                    let node_index = ClipNodeId(nodes.len() as u32);
-                    nodes[id.0 as usize].children.insert(key, node_index);
-                    nodes.push(ClipTreeNode {
-                        handle: key.handle,
-                        spatial_node_index: key.spatial_node_index,
-                        unsnapped_clip_rect: key.clip_rect.into(),
-                        snapped_clip_rect: LayoutRect::zero(),
-                        children: FastHashMap::default(),
-                        parent: id,
-                    });
-                    node_index
-                }
-            };
+                .entry(key)
+                .or_insert_with(|| {
+                    inserted = true;
+                    next_id
+                });
+            if inserted {
+                nodes.push(ClipTreeNode {
+                    handle: key.handle,
+                    spatial_node_index: key.spatial_node_index,
+                    unsnapped_clip_rect: key.clip_rect.into(),
+                    snapped_clip_rect: LayoutRect::zero(),
+                    children: FastHashMap::default(),
+                    parent: id,
+                });
+            }
             id = node_index;
         }
         id
@@ -596,6 +595,7 @@ impl ClipTreeBuilder {
         reset_seen: bool,
         ignore_ancestor_clips: bool,
     ) {
+        let has_clip_chain = matches!(clip_chain_id, Some(id) if id != ClipChainId::INVALID);
         let (mut clip_node_id, mut seen_clips) = {
             let prev = self.clip_stack.last().unwrap();
             let clip_node_id = if ignore_ancestor_clips {
@@ -603,7 +603,14 @@ impl ClipTreeBuilder {
             } else {
                 prev.clip_node_id
             };
-            (clip_node_id, prev.seen_clips.clone())
+            // Sanderling: avoid cloning `prev.seen_clips` only to clear it immediately when
+            // resetting seen clips with no image masks and no clip chain to deduplicate.
+            let seen_clips = if reset_seen && !has_clip_chain && self.image_masks.is_empty() {
+                FastHashSet::default()
+            } else {
+                prev.seen_clips.clone()
+            };
+            (clip_node_id, seen_clips)
         };
 
         if let Some(clip_chain_id) = clip_chain_id {
@@ -625,11 +632,15 @@ impl ClipTreeBuilder {
             }
         }
 
-        if reset_seen {
+        if reset_seen && !seen_clips.is_empty() {
             // Sanderling: the picture of a stacking context that has an image mask always applies
             // it, after filters and blending. What is inside must not get it a second time.
             let image_masks = &self.image_masks;
-            seen_clips.retain(|clip| image_masks.contains(clip));
+            if image_masks.is_empty() {
+                seen_clips.clear();
+            } else {
+                seen_clips.retain(|clip| image_masks.contains(clip));
+            }
         }
 
         self.clip_stack.push(ClipStackEntry {
@@ -706,6 +717,7 @@ impl ClipTreeBuilder {
     }
 
     /// Main entry point to build a path in the clip-tree for a given primitive
+    #[inline]
     pub fn build_clip_set(
         &mut self,
         clip_chain_id: ClipChainId,
@@ -931,6 +943,7 @@ impl ClipTreeBuilder {
     }
 
     /// Build a clip-leaf for a normal primitive
+    #[inline]
     pub fn build_for_prim(
         &mut self,
         clip_node_id: ClipNodeId,
