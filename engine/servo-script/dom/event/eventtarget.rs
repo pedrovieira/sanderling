@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 use deny_public_fields::DenyPublicFields;
 use dom_struct::dom_struct;
 use embedder_traits::blocking_wheel;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::jsapi::{JS_GetFunctionObject, SupportUnscopables};
 use js::jsval::JSVal;
 use js::rust::wrappers2::CompileFunction;
@@ -60,7 +60,7 @@ use crate::dom::bindings::codegen::UnionTypes::{
 use crate::dom::bindings::error::{Error, Fallible, report_pending_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, UnrootedDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::csp::{CspReporting, InlineCheckType};
@@ -371,6 +371,10 @@ impl EventListenerEntry {
         self.removed
     }
 
+    pub(crate) fn passive(&self) -> bool {
+        self.passive
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#getting-the-current-value-of-the-event-handler>
     pub(crate) fn get_compiled_listener(
         &self,
@@ -568,26 +572,31 @@ impl EventTarget {
         }
     }
 
-    /// Sanderling: O(1) fast-reject check for whether this target has at least one active
-    /// listener for `type_` in `phase`, avoiding cloning/rooting `EventListeners` in `invoke`.
-    pub(crate) fn has_listeners_for_phase(&self, type_: &Atom, phase: ListenerPhase) -> bool {
+    /// Sanderling: O(1) fast-reject check + single hash lookup returning cloned listeners only
+    /// when at least one active listener exists for `type_` in `phase`.
+    pub(crate) fn get_listeners_for_phase(
+        &self,
+        type_: &Atom,
+        phase: ListenerPhase,
+    ) -> Option<EventListeners> {
         let bit = match phase {
             ListenerPhase::Capturing => HAS_CAPTURING_LISTENER,
             ListenerPhase::Bubbling => HAS_BUBBLING_LISTENER,
         };
         if (self.listener_phase_mask.get() & bit) == 0 {
-            return false;
+            return None;
         }
         self.handlers
             .borrow()
             .as_ref()
             .and_then(|handlers| handlers.get(type_))
-            .is_some_and(|entries| {
+            .filter(|entries| {
                 entries.iter().any(|entry| {
                     let entry = entry.borrow();
                     !entry.removed() && entry.phase() == phase
                 })
             })
+            .cloned()
     }
 
     pub(crate) fn get_listeners_for(&self, type_: &Atom) -> EventListeners {
@@ -1170,35 +1179,43 @@ impl EventTarget {
     }
 
     /// <https://dom.spec.whatwg.org/#get-the-parent>
-    pub(crate) fn get_the_parent(
+    /// Sanderling: unrooted path-building variant avoiding per-ancestor `DomRoot` push/pop while
+    /// `NoGC` is active in `Event::dispatch_inner`.
+    pub(crate) fn get_the_parent_unrooted<'a>(
         &self,
+        no_gc: &'a NoGC,
         event: &Event,
         event_type: &Atom,
-    ) -> Option<DomRoot<EventTarget>> {
-        if let Some(document) = self.downcast::<Document>() {
-            if *event_type == atom!("load") || !document.has_browsing_context() {
-                return None;
-            } else {
-                return Some(DomRoot::from_ref(document.window().upcast::<EventTarget>()));
-            }
-        }
-
-        if let Some(shadow_root) = self.downcast::<ShadowRoot>() {
-            if event.should_pass_shadow_boundary(shadow_root) {
-                let host = shadow_root.Host();
-                return Some(DomRoot::from_ref(host.upcast::<EventTarget>()));
-            } else {
-                return None;
-            }
-        }
-
+    ) -> Option<UnrootedDom<'a, EventTarget>> {
         if let Some(node) = self.downcast::<Node>() {
+            if let Some(document) = node.downcast::<Document>() {
+                if *event_type == atom!("load") || !document.has_browsing_context() {
+                    return None;
+                } else {
+                    return Some(UnrootedDom::from_ref(
+                        document.window().upcast::<EventTarget>(),
+                        no_gc,
+                    ));
+                }
+            }
+
+            if let Some(shadow_root) = node.downcast::<ShadowRoot>() {
+                if event.should_pass_shadow_boundary(shadow_root) {
+                    return Some(UnrootedDom::upcast(shadow_root.host_unrooted(no_gc)));
+                } else {
+                    return None;
+                }
+            }
+
             // > A node’s get the parent algorithm, given an event, returns the node’s assigned slot,
             // > if node is assigned; otherwise node’s parent.
-            return node.assigned_slot().map(DomRoot::upcast).or_else(|| {
-                node.GetParentNode()
-                    .map(|parent| DomRoot::from_ref(parent.upcast::<EventTarget>()))
-            });
+            return node
+                .assigned_slot_unrooted(no_gc)
+                .map(UnrootedDom::upcast)
+                .or_else(|| {
+                    node.get_parent_node_unrooted(no_gc)
+                        .map(UnrootedDom::upcast)
+                });
         }
 
         // https://w3c.github.io/IndexedDB/#events
@@ -1206,13 +1223,14 @@ impl EventTarget {
         if let Some(request) = self.downcast::<IDBRequest>() {
             return request
                 .transaction()
-                .map(|tx| DomRoot::from_ref(tx.upcast::<EventTarget>()));
+                .map(|tx| UnrootedDom::from_ref(tx.upcast::<EventTarget>(), no_gc));
         }
 
         // The get the parent algorithm for an IDBTransaction returns the transaction's connection.
         if let Some(transaction) = self.downcast::<IDBTransaction>() {
-            return Some(DomRoot::from_ref(
+            return Some(UnrootedDom::from_ref(
                 transaction.get_db().upcast::<EventTarget>(),
+                no_gc,
             ));
         }
 

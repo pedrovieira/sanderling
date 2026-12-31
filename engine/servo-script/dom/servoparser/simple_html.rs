@@ -31,12 +31,17 @@ pub(crate) enum Step<'a> {
     Close,
     /// Create a text node in the current element.
     Text(Cow<'a, str>),
+    /// Sanderling: create a comment node in the current element.
+    Comment(Cow<'a, str>),
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct SimpleHtml<'a> {
     pub(crate) steps: Vec<Step<'a>>,
     pub(crate) attributes: Vec<(&'a str, Cow<'a, str>)>,
+    /// Sanderling: whether the markup contains a `<form>` element (requires checking that the
+    /// fragment context has no inclusive `<form>` ancestor per HTML5 Step 11).
+    pub(crate) has_form: bool,
 }
 
 /// What the "in body" insertion mode does with an element.
@@ -51,6 +56,10 @@ enum Kind {
     Paragraph,
     Heading,
     ListItem,
+    /// `dt` / `dd`: closes an open `dt` or `dd` up to a non-transparent special element, and closes `p`.
+    DescItem,
+    /// `form`: closes an open `p`, special, and may not be nested inside another `form`.
+    Form,
     /// Special, but does not close a `p`. May not be nested.
     Button,
     /// Closes an open link.
@@ -79,7 +88,9 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
         "ins" => (Kind::Phrasing, local_name!("ins")),
         "kbd" => (Kind::Phrasing, local_name!("kbd")),
         "label" => (Kind::Phrasing, local_name!("label")),
+        "legend" => (Kind::Phrasing, local_name!("legend")),
         "mark" => (Kind::Phrasing, local_name!("mark")),
+        "picture" => (Kind::Phrasing, local_name!("picture")),
         "q" => (Kind::Phrasing, local_name!("q")),
         "s" => (Kind::Phrasing, local_name!("s")),
         "samp" => (Kind::Phrasing, local_name!("samp")),
@@ -94,16 +105,25 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
         "article" => (Kind::Block, local_name!("article")),
         "aside" => (Kind::Block, local_name!("aside")),
         "blockquote" => (Kind::Block, local_name!("blockquote")),
+        "details" => (Kind::Block, local_name!("details")),
+        "dl" => (Kind::Block, local_name!("dl")),
+        "fieldset" => (Kind::Block, local_name!("fieldset")),
         "figcaption" => (Kind::Block, local_name!("figcaption")),
         "figure" => (Kind::Block, local_name!("figure")),
         "footer" => (Kind::Block, local_name!("footer")),
         "header" => (Kind::Block, local_name!("header")),
+        "hgroup" => (Kind::Block, local_name!("hgroup")),
         "main" => (Kind::Block, local_name!("main")),
+        "menu" => (Kind::Block, local_name!("menu")),
         "nav" => (Kind::Block, local_name!("nav")),
         "ol" => (Kind::Block, local_name!("ol")),
+        "pre" => (Kind::Block, local_name!("pre")),
+        "search" => (Kind::Block, local_name!("search")),
         "section" => (Kind::Block, local_name!("section")),
+        "summary" => (Kind::Block, local_name!("summary")),
         "ul" => (Kind::Block, local_name!("ul")),
         "address" => (Kind::TransparentBlock, local_name!("address")),
+        "dialog" => (Kind::TransparentBlock, local_name!("dialog")),
         "div" => (Kind::TransparentBlock, local_name!("div")),
         "p" => (Kind::Paragraph, local_name!("p")),
         "h1" => (Kind::Heading, local_name!("h1")),
@@ -113,11 +133,15 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
         "h5" => (Kind::Heading, local_name!("h5")),
         "h6" => (Kind::Heading, local_name!("h6")),
         "li" => (Kind::ListItem, local_name!("li")),
+        "dd" => (Kind::DescItem, local_name!("dd")),
+        "dt" => (Kind::DescItem, local_name!("dt")),
+        "form" => (Kind::Form, local_name!("form")),
         "button" => (Kind::Button, local_name!("button")),
         "a" => (Kind::Link, local_name!("a")),
         "br" => (Kind::Void, local_name!("br")),
         "img" => (Kind::Void, local_name!("img")),
         "input" => (Kind::Void, local_name!("input")),
+        "source" => (Kind::Void, local_name!("source")),
         "wbr" => (Kind::Void, local_name!("wbr")),
         "hr" => (Kind::VoidBlock, local_name!("hr")),
         _ => return None,
@@ -129,11 +153,7 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
 pub(crate) fn is_simple_context(name: &str) -> bool {
     match kind_of(name) {
         Some((kind, _)) => !matches!(kind, Kind::Void | Kind::VoidBlock),
-        None => matches!(
-            name,
-            "body" | "dd" | "details" | "dl" | "dt" | "fieldset" | "form" | "legend" | "pre" |
-                "summary" | "td" | "th"
-        ),
+        None => matches!(name, "body" | "td" | "th"),
     }
 }
 
@@ -147,10 +167,14 @@ pub(crate) fn read(html: &str) -> Option<SimpleHtml<'_>> {
         output: SimpleHtml {
             steps: Vec::with_capacity((html.len() / 12).clamp(2, 4096)),
             attributes: Vec::with_capacity((html.len() / 32).min(1024)),
+            has_form: false,
         },
     };
     while !reader.rest.is_empty() {
-        if let Some(rest) = reader.rest.strip_prefix("</") {
+        if let Some(rest) = reader.rest.strip_prefix("<!--") {
+            reader.rest = rest;
+            reader.comment()?;
+        } else if let Some(rest) = reader.rest.strip_prefix("</") {
             reader.rest = rest;
             reader.end_tag()?;
         } else if let Some(rest) = reader.rest.strip_prefix('<') {
@@ -198,6 +222,27 @@ impl<'a> Reader<'a> {
         self.take_while(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
     }
 
+    /// Sanderling: reads an HTML comment after the leading `<!--`, rejecting abrupt-closing
+    /// comments (`<!-->`, `<!--->`), NUL, `--` (including `--!>` / nested `<!--`), and trailing
+    /// `-`/`!` so edge-case comment states fall back to `html5ever`.
+    fn comment(&mut self) -> Option<()> {
+        if self.rest.starts_with('>') || self.rest.starts_with("->") {
+            return None;
+        }
+        let end = self.rest.find("-->")?;
+        let text = &self.rest[..end];
+        if text.as_bytes().contains(&b'\0') ||
+            text.contains("--") ||
+            text.ends_with(['-', '!'])
+        {
+            return None;
+        }
+        let normalized = normalize_newlines(text);
+        self.rest = &self.rest[end + 3..];
+        self.output.steps.push(Step::Comment(normalized));
+        Some(())
+    }
+
     fn end_tag(&mut self) -> Option<()> {
         let name = self.tag_name();
         self.skip('>')?;
@@ -214,6 +259,9 @@ impl<'a> Reader<'a> {
         let (kind, name) = kind_of(raw_name)?;
         if !self.fits_here(kind) || self.open.len() == MAX_DEPTH {
             return None;
+        }
+        if kind == Kind::Form {
+            self.output.has_form = true;
         }
 
         let first = self.output.attributes.len();
@@ -239,6 +287,17 @@ impl<'a> Reader<'a> {
             self.output.steps.push(Step::Close);
         } else {
             self.open.push((raw_name, kind));
+            // Sanderling: HTML5 "in body" strips one leading LF immediately after `<pre>`.
+            // Bail on leading `&` in case it is a character reference for LF (`&#10;`/`&NewLine;`).
+            if raw_name == "pre" {
+                if self.rest.starts_with("\r\n") {
+                    self.take(2);
+                } else if self.rest.starts_with(['\n', '\r']) {
+                    self.take(1);
+                } else if self.rest.starts_with('&') {
+                    return None;
+                }
+            }
         }
         Some(())
     }
@@ -252,6 +311,7 @@ impl<'a> Reader<'a> {
             Kind::Block | Kind::TransparentBlock | Kind::Paragraph | Kind::VoidBlock => {
                 !is_open(Kind::Paragraph)
             },
+            Kind::Form => !is_open(Kind::Paragraph) && !is_open(Kind::Form),
             Kind::Heading => {
                 !is_open(Kind::Paragraph) &&
                     !matches!(self.open.last(), Some((_, Kind::Heading)))
@@ -273,6 +333,24 @@ impl<'a> Reader<'a> {
                             )
                         })
                         .any(|(_, kind)| *kind == Kind::ListItem)
+            },
+            Kind::DescItem => {
+                !is_open(Kind::Paragraph) &&
+                    !self
+                        .open
+                        .iter()
+                        .rev()
+                        .take_while(|(_, kind)| {
+                            matches!(
+                                kind,
+                                Kind::Phrasing |
+                                    Kind::Link |
+                                    Kind::TransparentBlock |
+                                    Kind::Paragraph |
+                                    Kind::DescItem
+                            )
+                        })
+                        .any(|(_, kind)| *kind == Kind::DescItem)
             },
             Kind::Button => !is_open(Kind::Button),
             Kind::Link => !is_open(Kind::Link),
@@ -329,6 +407,83 @@ fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
 }
 
+/// Sanderling: normalizes CR/CRLF newlines to LF per HTML5 input stream preprocessing without
+/// decoding character references (used for comment data).
+fn normalize_newlines(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&b'\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut segment_start = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&text[segment_start..i]);
+            out.push('\n');
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
+            segment_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[segment_start..]);
+    Cow::Owned(out)
+}
+
+/// Sanderling: decodes a semicolon-terminated numeric or common named HTML5 character reference.
+/// Rejects NUL, Windows-1252 C1 remappings (`0x80..=0x9F`), surrogates, out-of-range code points,
+/// and unrecognized names so `html5ever` handles them.
+fn decode_entity(entity: &str) -> Option<char> {
+    if let Some(num) = entity.strip_prefix('#') {
+        let codepoint = if let Some(hex) = num.strip_prefix(['x', 'X']) {
+            if hex.is_empty() || hex.len() > 7 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            if num.is_empty() || num.len() > 7 || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            u32::from_str_radix(num, 10).ok()?
+        };
+        return match codepoint {
+            0x01..=0x7F | 0xA0..=0xD7FF | 0xE000..=0x10FFFF => char::from_u32(codepoint),
+            _ => None,
+        };
+    }
+    Some(match entity {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{00A0}',
+        "mdash" => '\u{2014}',
+        "ndash" => '\u{2013}',
+        "hellip" => '\u{2026}',
+        "copy" => '\u{00A9}',
+        "reg" => '\u{00AE}',
+        "trade" => '\u{2122}',
+        "lsquo" => '\u{2018}',
+        "rsquo" => '\u{2019}',
+        "ldquo" => '\u{201C}',
+        "rdquo" => '\u{201D}',
+        "bull" => '\u{2022}',
+        "middot" => '\u{00B7}',
+        "times" => '\u{00D7}',
+        "laquo" => '\u{00AB}',
+        "raquo" => '\u{00BB}',
+        "ensp" => '\u{2002}',
+        "emsp" => '\u{2003}',
+        "thinsp" => '\u{2009}',
+        _ => return None,
+    })
+}
+
 /// Replaces the most common character references and normalizes CR/CRLF newlines per HTML5
 /// input stream preprocessing. Gives up on other references and on NUL.
 fn decode(text: &str) -> Option<Cow<'_, str>> {
@@ -338,7 +493,7 @@ fn decode(text: &str) -> Option<Cow<'_, str>> {
     if text.as_bytes().contains(&b'\0') {
         return None;
     }
-    // Sanderling: single-pass CR/CRLF -> LF normalization + common character reference decoding.
+    // Sanderling: single-pass CR/CRLF -> LF normalization + common/numeric character reference decoding.
     let mut decoded = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -357,16 +512,11 @@ fn decode(text: &str) -> Option<Cow<'_, str>> {
             b'&' => {
                 decoded.push_str(&text[segment_start..i]);
                 let rest = &text[i + 1..];
-                let end = rest.find(';')?;
-                let ch = match &rest[..end] {
-                    "amp" => '&',
-                    "lt" => '<',
-                    "gt" => '>',
-                    "quot" => '"',
-                    "apos" | "#39" | "#039" | "#x27" => '\'',
-                    "nbsp" => '\u{a0}',
-                    _ => return None,
-                };
+                // All supported entities have length <= 9 (`#x` + 7 hex digits); search bytes directly
+                // so the bounded slice never splits a multi-byte UTF-8 character.
+                let limit = rest.len().min(10);
+                let end = rest.as_bytes()[..limit].iter().position(|&b| b == b';')?;
+                let ch = decode_entity(&rest[..end])?;
                 decoded.push(ch);
                 i += 1 + end + 1;
                 segment_start = i;

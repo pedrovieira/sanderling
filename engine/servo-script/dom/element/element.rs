@@ -40,6 +40,7 @@ use script_bindings::callback::RootedCallback;
 use script_bindings::cell::{DomRefCell, Ref, RefMut};
 use script_bindings::codegen::GenericBindings::AnimationBinding::AnimationMethods;
 use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::KeyframeEffectMethods;
+use script_bindings::codegen::InheritTypes::TextTypeId;
 use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::DomObject;
@@ -120,11 +121,14 @@ use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, namespace_from_domstring,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
-use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
+use crate::dom::bindings::inheritance::{
+    Castable, CharacterDataTypeId, ElementTypeId, HTMLElementTypeId, NodeTypeId,
+};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::css::styleblock::StyleBlock;
 use crate::dom::customelementregistry::{
@@ -4542,6 +4546,35 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-element-innerhtml>
     fn GetInnerHTML(&self, cx: &mut JSContext) -> Fallible<TrustedHTMLOrNullIsEmptyString> {
+        // Sanderling: fast-path empty elements and single plain-Text children without allocating
+        // a QualName, serializer, or intermediate UTF-8 buffer.
+        if !self.is::<HTMLTemplateElement>() {
+            let node = self.upcast::<Node>();
+            let count = node.children_count();
+            if count == 0 {
+                return Ok(TrustedHTMLOrNullIsEmptyString::NullIsEmptyString(
+                    DOMString::new(),
+                ));
+            }
+            if count == 1 && !self.is_void() {
+                let no_gc = cx.no_gc();
+                if let Some(first_child) = node.get_first_child_unrooted(no_gc) &&
+                    matches!(
+                        first_child.type_id(),
+                        NodeTypeId::CharacterData(CharacterDataTypeId::Text(TextTypeId::Text))
+                    )
+                {
+                    let cdata = first_child.downcast::<CharacterData>().unwrap();
+                    let data = cdata.data();
+                    if !data.contains(['&', '<', '>', '\u{a0}']) {
+                        return Ok(TrustedHTMLOrNullIsEmptyString::NullIsEmptyString(
+                            DOMString::from(data.as_str()),
+                        ));
+                    }
+                }
+            }
+        }
+
         let qname = QualName::new(
             self.prefix().clone(),
             self.namespace().clone(),
@@ -4577,25 +4610,43 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             "Element innerHTML",
         )?;
         // https://github.com/w3c/DOM-Parsing/issues/1
-        let target = if let Some(template) = self.downcast::<HTMLTemplateElement>() {
+        let template_content;
+        let target: &Node = if let Some(template) = self.downcast::<HTMLTemplateElement>() {
             // Step 4: If context is a template element, then set context to
             // the template element's template contents (a DocumentFragment).
-            DomRoot::upcast(template.Content(cx))
+            template_content = template.Content(cx);
+            template_content.upcast()
         } else {
             // Step 2: Let context be this.
-            DomRoot::from_ref(self.upcast())
+            self.upcast()
         };
 
-        // Fast path for when the value is small, doesn't contain any markup and doesn't require
-        // extra work to set innerHTML.
-        if !self.node.has_weird_parser_insertion_mode() &&
-            value.len_utf8_or_latin1() < 100 &&
+        // Sanderling: empty string always parses to an empty fragment, so skip parser and
+        // `DocumentFragment` allocation even for weird insertion mode elements (`table`, `tbody`,
+        // `tr`, `td`, `select`, `template`).
+        if value.is_empty() {
+            if !self.node.has_weird_parser_insertion_mode() {
+                target.set_text_content_for_element(cx, Some(value));
+            } else {
+                Node::replace_all(cx, None, target);
+            }
+            return Ok(());
+        }
+
+        // Sanderling: fast path for plain text without markup, character references, NUL, or CR.
+        // Reuses `set_text_content_for_element` (including in-place unexposed `Text` mutation).
+        let plain_text_ok = !self.node.has_weird_parser_insertion_mode() ||
+            (*self.namespace() == ns!(html) &&
+                matches!(*self.local_name(), local_name!("td") | local_name!("th")));
+        if plain_text_ok &&
+            value.len_utf8_or_latin1() <= 4096 &&
             !value
                 .as_bytes(cx.no_gc())
                 .iter()
                 .any(|c| matches!(*c, b'&' | b'\0' | b'<' | b'\r'))
         {
-            return Node::SetTextContent(&target, cx, Some(value));
+            target.set_text_content_for_element(cx, Some(value));
+            return Ok(());
         }
 
         // Step 3: Let fragment be the result of invoking the fragment parsing algorithm steps
@@ -4603,7 +4654,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         let frag = self.parse_fragment(value, cx)?;
 
         // Step 5: Replace all with fragment within context.
-        Node::replace_all(cx, Some(frag.upcast()), &target);
+        Node::replace_all(cx, Some(frag.upcast()), target);
         Ok(())
     }
 

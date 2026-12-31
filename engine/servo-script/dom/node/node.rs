@@ -344,8 +344,10 @@ impl Node {
         self.children_count.set(self.children_count.get() + 1);
         self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
 
-        let context = BindContext::new(self, IsShadowTree::No);
-        vtable_for(new_child).bind_to_tree(cx, &context);
+        if new_child.is::<Element>() {
+            let context = BindContext::new(self, IsShadowTree::No);
+            vtable_for(new_child).bind_to_tree(cx, &context);
+        }
     }
 
     /// Sanderling: fast path for attaching a freshly cloned detached child into a detached
@@ -392,73 +394,92 @@ impl Node {
         new_child: &Node,
         before: Option<&Node>,
     ) {
-        assert!(new_child.parent_node.get().is_none());
-        assert!(new_child.prev_sibling.get().is_none());
-        assert!(new_child.next_sibling.get().is_none());
-
-        self.add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Children);
-
-        match before {
-            Some(before) => {
-                assert!(before.parent_node.get().as_deref() == Some(self));
-                let prev_sibling = before.GetPreviousSibling();
-                match prev_sibling {
-                    None => {
-                        assert!(self.first_child.get().as_deref() == Some(before));
-                        self.first_child.set(Some(new_child));
-                    },
-                    Some(ref prev_sibling) => {
-                        prev_sibling.next_sibling.set(Some(new_child));
-                        new_child.prev_sibling.set(Some(prev_sibling));
-                    },
-                }
-                before.prev_sibling.set(Some(new_child));
-                new_child.next_sibling.set(Some(before));
-            },
-            None => {
-                match self.last_child.get_unrooted(cx.no_gc()) {
-                    None => self.first_child.set(Some(new_child)),
-                    Some(ref last_child) => {
-                        assert!(last_child.next_sibling.get_unrooted(cx.no_gc()).is_none());
-                        last_child.next_sibling.set(Some(new_child));
-                        new_child.prev_sibling.set(Some(last_child));
-                    },
-                }
-
-                self.last_child.set(Some(new_child));
-            },
-        }
-
-        new_child.parent_node.set(Some(self));
-        note_moved_child(new_child);
-        self.children_count.set(self.children_count.get() + 1);
-        self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
-        if let Some(parent) = self.downcast::<Element>() &&
-            let Some(child) = new_child.downcast::<Element>()
         {
-            parent.add_to_subtree_filter(cx.no_gc(), child.subtree_filter());
+            let no_gc = cx.no_gc();
+            assert!(new_child.parent_node.get_unrooted(no_gc).is_none());
+            assert!(new_child.prev_sibling.get_unrooted(no_gc).is_none());
+            assert!(new_child.next_sibling.get_unrooted(no_gc).is_none());
+
+            self.add_pending_accessibility_damage(no_gc, AccessibilityDamage::Children);
+
+            match before {
+                Some(before) => {
+                    assert!(
+                        before
+                            .parent_node
+                            .get_unrooted(no_gc)
+                            .is_some_and(|parent| &**parent == self)
+                    );
+                    let prev_sibling = before.prev_sibling.get_unrooted(no_gc);
+                    match prev_sibling {
+                        None => {
+                            assert!(
+                                self.first_child
+                                    .get_unrooted(no_gc)
+                                    .is_some_and(|first| &**first == before)
+                            );
+                            self.first_child.set(Some(new_child));
+                        },
+                        Some(ref prev_sibling) => {
+                            prev_sibling.next_sibling.set(Some(new_child));
+                            new_child.prev_sibling.set(Some(prev_sibling));
+                        },
+                    }
+                    before.prev_sibling.set(Some(new_child));
+                    new_child.next_sibling.set(Some(before));
+                },
+                None => {
+                    match self.last_child.get_unrooted(no_gc) {
+                        None => self.first_child.set(Some(new_child)),
+                        Some(ref last_child) => {
+                            assert!(last_child.next_sibling.get_unrooted(no_gc).is_none());
+                            last_child.next_sibling.set(Some(new_child));
+                            new_child.prev_sibling.set(Some(last_child));
+                        },
+                    }
+
+                    self.last_child.set(Some(new_child));
+                },
+            }
+
+            new_child.parent_node.set(Some(self));
+            note_moved_child(new_child);
+            self.children_count.set(self.children_count.get() + 1);
+            self.owner_doc_unrooted(no_gc).bump_dom_tree_version();
+            if let Some(parent) = self.downcast::<Element>() &&
+                let Some(child) = new_child.downcast::<Element>()
+            {
+                parent.add_to_subtree_filter(no_gc, child.subtree_filter());
+            }
         }
 
-        let parent_is_in_a_document_tree = self.is_in_a_document_tree();
-        let parent_in_shadow_tree = self.is_in_a_shadow_tree();
-        let parent_is_connected = self.is_connected();
-        let parent_is_in_ua_widget = self.is_in_ua_widget();
+        // Sanderling: propagate all four inherited tree flags in a single mask update, hoist
+        // `containing_shadow_root`, fast-path leaf nodes (avoiding `traverse_preorder` + `DomRoot`),
+        // and skip virtual `bind_to_tree` for non-`Element` nodes (`Text`/`Comment`).
+        const INHERITED_FLAGS: NodeFlags = NodeFlags::IS_IN_A_DOCUMENT_TREE
+            .union(NodeFlags::IS_IN_SHADOW_TREE)
+            .union(NodeFlags::IS_CONNECTED)
+            .union(NodeFlags::IS_IN_UA_WIDGET);
+        let inherited_flags = self.flags.get() & INHERITED_FLAGS;
+        let parent_is_in_a_document_tree =
+            inherited_flags.contains(NodeFlags::IS_IN_A_DOCUMENT_TREE);
+        let parent_in_shadow_tree = inherited_flags.contains(NodeFlags::IS_IN_SHADOW_TREE);
+        let parent_is_connected = inherited_flags.contains(NodeFlags::IS_CONNECTED);
+        let parent_shadow_root = parent_in_shadow_tree
+            .then(|| self.containing_shadow_root())
+            .flatten();
         let context = LazyCell::new(|| BindContext::new(self, IsShadowTree::No));
 
-        for node in new_child.traverse_preorder(ShadowIncluding::No) {
-            if parent_in_shadow_tree {
-                if let Some(shadow_root) = self.containing_shadow_root() {
-                    node.set_containing_shadow_root(Some(&*shadow_root));
-                }
-                debug_assert!(node.containing_shadow_root().is_some());
+        let apply = |cx: &mut JSContext, node: &Node| {
+            if let Some(ref shadow_root) = parent_shadow_root {
+                node.set_containing_shadow_root(Some(shadow_root));
             }
-            node.set_flag(
-                NodeFlags::IS_IN_A_DOCUMENT_TREE,
-                parent_is_in_a_document_tree,
-            );
-            node.set_flag(NodeFlags::IS_IN_SHADOW_TREE, parent_in_shadow_tree);
-            node.set_flag(NodeFlags::IS_CONNECTED, parent_is_connected);
-            node.set_flag(NodeFlags::IS_IN_UA_WIDGET, parent_is_in_ua_widget);
+            debug_assert!(!parent_in_shadow_tree || node.containing_shadow_root().is_some());
+
+            let mut flags = node.flags.get();
+            flags.remove(INHERITED_FLAGS);
+            flags.insert(inherited_flags);
+            node.flags.set(flags);
 
             // Out-of-document elements never have the descendants flag set.
             debug_assert!(!node.get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS));
@@ -487,7 +508,19 @@ impl Node {
                         }
                     }
                 },
-                MoveOrInsert::Insert => vtable_for(&node).bind_to_tree(cx, &context),
+                MoveOrInsert::Insert => {
+                    if node.is::<Element>() {
+                        vtable_for(node).bind_to_tree(cx, &context);
+                    }
+                },
+            }
+        };
+
+        if new_child.first_child.get_unrooted(cx.no_gc()).is_none() {
+            apply(cx, new_child);
+        } else {
+            for node in new_child.traverse_preorder(ShadowIncluding::No) {
+                apply(cx, &node);
             }
         }
     }
@@ -3542,10 +3575,19 @@ impl Node {
 
         // Script and layout blockers must be added after any early return.
         // `node.owner_doc()` may change during the algorithm.
+        // Sanderling: avoid a second `DomRoot<Document>` and duplicate blocker when `node` and
+        // `parent` belong to the same document (the 99.99% common case).
         let parent_document = parent.owner_document();
-        let from_document = node.owner_document();
+        let same_document = &**node.owner_doc_unrooted(cx.no_gc()) == &*parent_document;
+        let from_document = if same_document {
+            None
+        } else {
+            Some(node.owner_document())
+        };
         parent_document.add_script_and_layout_blocker();
-        from_document.add_script_and_layout_blocker();
+        if let Some(ref from_doc) = from_document {
+            from_doc.add_script_and_layout_blocker();
+        }
 
         // Step 4. If node is a DocumentFragment node:
         if let NodeTypeId::DocumentFragment(fragment_kind) = node.type_id() {
@@ -3553,17 +3595,18 @@ impl Node {
             // O(count) without per-child blockers, flag-reset walks, or `unbind_from_tree`
             // traversals when no live ranges, active selection, node iterators, cross-document
             // move, or `<slot>` descendants can observe individual removals.
+            let from_doc = from_document.as_deref().unwrap_or(&parent_document);
             let mut has_node_iterators = false;
-            from_document
+            from_doc
                 .node_iterators()
                 .for_each(|_| has_node_iterators = true);
             let can_fast_detach = fragment_kind == DocumentFragmentTypeId::DocumentFragment &&
                 !node.is_connected() &&
                 !node.is_in_a_document_tree() &&
                 !node.is_in_a_shadow_tree() &&
-                from_document == parent_document &&
-                from_document.live_ranges().is_empty() &&
-                from_document
+                same_document &&
+                from_doc.live_ranges().is_empty() &&
+                from_doc
                     .selection()
                     .is_none_or(|selection| selection.RangeCount() == 0) &&
                 !has_node_iterators &&
@@ -3574,7 +3617,7 @@ impl Node {
                 node.first_child.set(None);
                 node.last_child.set(None);
                 node.children_count.set(0);
-                from_document.bump_dom_tree_version();
+                from_doc.bump_dom_tree_version();
                 for kid in new_nodes {
                     kid.prev_sibling.set(None);
                     kid.next_sibling.set(None);
@@ -3627,19 +3670,34 @@ impl Node {
 
         let parent_shadow_root = parent.downcast::<Element>().and_then(Element::shadow_root);
         let parent_in_shadow_tree = parent.is_in_a_shadow_tree();
+        let parent_is_connected = parent.is_connected();
         let parent_as_slot = parent.downcast::<HTMLSlotElement>();
-        // Sanderling: precompute once whether `Element::update_nonce_post_connection` can fire,
-        // so we skip queueing `PostConnectionSteps` for nodes that have no post-connection work.
-        let has_header_csp = parent.is_connected() &&
-            parent_document.browsing_context().is_some() &&
-            parent_document
-                .window()
-                .upcast::<GlobalScope>()
-                .call_on_csp_list(|csp_list| {
-                    csp_list.as_ref().is_some_and(|csp_list| {
-                        csp_list.contains_a_header_delivered_content_security_policy()
+        // Sanderling: Step 7.6 for detached non-shadow trees only has work if `parent`'s root is
+        // a `<slot>`. Compute once outside the loop instead of walking ancestors per child.
+        let detached_slot_root: Option<DomRoot<Node>> =
+            if !parent_in_shadow_tree && !parent_is_connected {
+                parent
+                    .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+                    .last()
+                    .filter(|root| root.is::<HTMLSlotElement>())
+                    .map(|root| root.as_rooted())
+            } else {
+                None
+            };
+        // Sanderling: evaluate CSP header check lazily only when an element actually has a `nonce`
+        // attribute, avoiding a CSP borrow/scan on 99.999% of connected DOM insertions.
+        let has_header_csp = LazyCell::new(|| {
+            parent_is_connected &&
+                parent_document.browsing_context().is_some() &&
+                parent_document
+                    .window()
+                    .upcast::<GlobalScope>()
+                    .call_on_csp_list(|csp_list| {
+                        csp_list.as_ref().is_some_and(|csp_list| {
+                            csp_list.contains_a_header_delivered_content_security_policy()
+                        })
                     })
-                });
+        });
 
         // Step 7. For each node in nodes, in tree order:
         for kid in new_nodes {
@@ -3676,23 +3734,34 @@ impl Node {
             }
 
             // Step 7.6 Run assign slottables for a tree with node’s root.
-            // A document root never has slot assignment work. For a detached
-            // tree the root can itself be a slot. Walk without registering a
-            // GC root for every ancestor, as assignment cannot collect.
-            if let Some(root) = kid.containing_shadow_root_unrooted(cx.no_gc()) {
-                root.upcast::<Node>()
-                    .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
-            } else if !kid.is_connected() &&
-                let Some(root) = kid
-                    .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::Yes)
-                    .last()
-            {
+            // A connected light-DOM document root never has slot assignment work.
+            if parent_in_shadow_tree {
+                if let Some(root) = parent.containing_shadow_root_unrooted(cx.no_gc()) {
+                    root.upcast::<Node>()
+                        .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+                }
+            } else if let Some(ref root) = detached_slot_root {
                 root.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
             }
 
             // Step 7.7. For each shadow-including inclusive descendant inclusiveDescendant of node,
             // in shadow-including tree order:
+            // Sanderling: `CharacterData` nodes (`Text`, `Comment`, `ProcessingInstruction`) have
+            // no children, custom-element reactions, or post-connection steps.
+            if kid.is::<CharacterData>() {
+                continue;
+            }
             if !kid.is_connected() {
+                // Sanderling: fast path for leaf disconnected elements without children/shadow root.
+                if kid.first_child.get_unrooted(cx.no_gc()).is_none() &&
+                    let Some(element) = kid.downcast::<Element>() &&
+                    element.shadow_root().is_none()
+                {
+                    if !element.is_custom() {
+                        try_upgrade_element(cx, element);
+                    }
+                    continue;
+                }
                 // Descendants of a detached subtree need only the upgrade
                 // check. Enqueueing upgrades cannot collect, so this walk
                 // does not need a temporary GC root for each descendant.
@@ -3702,6 +3771,52 @@ impl Node {
                     {
                         try_upgrade_element(cx, element);
                     }
+                }
+                continue;
+            }
+            // Sanderling: fast path for a single connected leaf `Element` (no children, no shadow
+            // root), avoiding `traverse_preorder_unrooted` iterator and `custom_reaction_elements`.
+            if kid.first_child.get_unrooted(cx.no_gc()).is_none() &&
+                let Some(element) = kid.downcast::<Element>() &&
+                element.shadow_root().is_none()
+            {
+                let (needs_connected_callback, needs_upgrade, needs_post_connection) = {
+                    let no_gc = cx.no_gc();
+                    if let Some(registry) = element.custom_element_registry() &&
+                        registry.is_scoped()
+                    {
+                        registry.add_scoped_document(&element.owner_document_unrooted(no_gc));
+                    }
+                    let is_custom = element.is_custom();
+                    let needs_upgrade = !is_custom &&
+                        (element.get_is().is_some() || element.local_name().contains('-'));
+                    let needs_post_connection = match kid.type_id() {
+                        NodeTypeId::Element(ElementTypeId::HTMLElement(
+                            HTMLElementTypeId::HTMLIFrameElement |
+                            HTMLElementTypeId::HTMLObjectElement |
+                            HTMLElementTypeId::HTMLScriptElement,
+                        )) => true,
+                        _ => {
+                            element.has_attribute(&html5ever::local_name!("nonce")) &&
+                                *has_header_csp
+                        },
+                    };
+                    (is_custom, needs_upgrade, needs_post_connection)
+                };
+                if needs_post_connection {
+                    static_node_list
+                        .get_or_insert_default()
+                        .push(Dom::from_ref(kid));
+                }
+                if needs_connected_callback {
+                    ScriptThread::custom_element_reaction_stack().enqueue_callback_reaction(
+                        cx,
+                        element,
+                        CallbackReaction::Connected,
+                        None,
+                    );
+                } else if needs_upgrade {
+                    try_upgrade_element(cx, element);
                 }
                 continue;
             }
@@ -3776,10 +3891,10 @@ impl Node {
                             HTMLElementTypeId::HTMLScriptElement,
                         )) => true,
                         NodeTypeId::Element(_) => {
-                            has_header_csp &&
-                                descendant
-                                    .downcast::<Element>()
-                                    .is_some_and(|e| e.has_attribute(&html5ever::local_name!("nonce")))
+                            descendant
+                                .downcast::<Element>()
+                                .is_some_and(|e| e.has_attribute(&html5ever::local_name!("nonce"))) &&
+                                *has_header_csp
                         },
                         _ => false,
                     };
@@ -3853,7 +3968,9 @@ impl Node {
         }
 
         parent_document.remove_script_and_layout_blocker(cx);
-        from_document.remove_script_and_layout_blocker(cx);
+        if let Some(ref from_doc) = from_document {
+            from_doc.remove_script_and_layout_blocker(cx);
+        }
     }
 
     /// If insertion of any of the given nodes happened within an existing visible
@@ -3863,6 +3980,17 @@ impl Node {
         parent: &Node,
         inserted_nodes: &[&Node],
     ) {
+        // Sanderling: when `parent` neither overlaps the document selection nor participates in
+        // shadow slot/host redirection, no child's flat-tree parent can overlap selection.
+        if !parent.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION) &&
+            !parent.is::<ShadowRoot>() &&
+            !parent
+                .downcast::<Element>()
+                .is_some_and(Element::is_shadow_host)
+        {
+            return;
+        }
+
         let Some(selection) = parent.owner_document_unrooted(no_gc).selection() else {
             return;
         };
@@ -4637,7 +4765,23 @@ impl Node {
         serialize_shadow_roots: bool,
         shadow_roots: Vec<DomRoot<ShadowRoot>>,
     ) -> DOMString {
-        let mut writer = vec![];
+        // Sanderling: fast-path empty children-only serialization (e.g. `getHTML()`,
+        // `ShadowRoot.innerHTML`, fragment serialization) without allocating a serializer or Vec.
+        if traversal_scope != html_serialize::TraversalScope::IncludeNode &&
+            !serialize_shadow_roots &&
+            shadow_roots.is_empty() &&
+            self.children_count() == 0 &&
+            !matches!(
+                self.type_id(),
+                NodeTypeId::Element(ElementTypeId::HTMLElement(
+                    HTMLElementTypeId::HTMLTemplateElement
+                ))
+            )
+        {
+            return DOMString::new();
+        }
+
+        let mut writer = Vec::with_capacity(64);
         let mut serializer = HtmlSerializer::new(
             &mut writer,
             html_serialize::SerializeOpts {

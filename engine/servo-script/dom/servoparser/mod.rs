@@ -85,7 +85,7 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::Node;
+use crate::dom::node::{ChildrenMutation, Node};
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performancenavigationtiming::PerformanceNavigationTiming;
@@ -361,6 +361,17 @@ impl ServoParser {
         let Some(html) = simple_html::read(&input) else {
             return false;
         };
+        // Sanderling: HTML5 fragment parsing Step 11 initializes the form element pointer from
+        // the nearest inclusive `<form>` ancestor of `context`, causing inner `<form>` tags to
+        // be ignored. Bail to `html5ever` in that case.
+        if html.has_form &&
+            context
+                .upcast::<Node>()
+                .inclusive_ancestors(ShadowIncluding::No)
+                .any(|node| node.is::<HTMLFormElement>())
+        {
+            return false;
+        }
         Self::append_simple_html(cx, html, document, target, ParsingAlgorithm::Fragment);
         true
     }
@@ -381,7 +392,9 @@ impl ServoParser {
         // before passing to `simple_html::read` (which inserts directly into `<body>`).
         let input = input.trim_ascii_start();
         // What comes before the first element decides where the body starts.
-        if document.has_browsing_context() || !input.starts_with('<') {
+        // Sanderling: leading comments attach to `Document` in HTML5 "initial" mode, not `<body>`.
+        if document.has_browsing_context() || !input.starts_with('<') || input.starts_with("<!--")
+        {
             return false;
         }
         let Some(html) = simple_html::read(input) else {
@@ -500,6 +513,12 @@ impl ServoParser {
                                     "tabindex" => local_name!("tabindex"),
                                     "width" => local_name!("width"),
                                     "height" => local_name!("height"),
+                                    "action" => local_name!("action"),
+                                    "method" => local_name!("method"),
+                                    "open" => local_name!("open"),
+                                    "srcset" => local_name!("srcset"),
+                                    "media" => local_name!("media"),
+                                    "sizes" => local_name!("sizes"),
                                     _ => LocalName::from(attr_name),
                                 };
                                 element.set_attribute_from_simple_parser(
@@ -521,13 +540,27 @@ impl ServoParser {
                         let text = Text::new(cx, DOMString::from(text), document);
                         parent.append_detached_parser_child(cx, text.upcast());
                     },
+                    simple_html::Step::Comment(text) => {
+                        let comment = Comment::new(cx, DOMString::from(text), document, None);
+                        parent.append_detached_parser_child(cx, comment.upcast());
+                    },
                     simple_html::Step::Close => {
                         let closed = parent;
                         parent = parents.pop().expect("Closes match opens");
-                        if let Some(parent_elem) = parent.downcast::<Element>() &&
-                            let Some(child_elem) = closed.downcast::<Element>()
-                        {
-                            parent_elem.merge_child_subtree_filter(child_elem.subtree_filter());
+                        if let Some(child_elem) = closed.downcast::<Element>() {
+                            // Sanderling: `fieldset` tracks `first_legend` and `details` syncs its
+                            // UA shadow tree slots in `children_changed`, which `append_detached_parser_child`
+                            // skips per child. Run it once after all children are attached.
+                            if matches!(
+                                *child_elem.local_name(),
+                                local_name!("fieldset") | local_name!("details")
+                            ) {
+                                vtable_for(&closed)
+                                    .children_changed(cx, &ChildrenMutation::ReplaceAll);
+                            }
+                            if let Some(parent_elem) = parent.downcast::<Element>() {
+                                parent_elem.merge_child_subtree_filter(child_elem.subtree_filter());
+                            }
                         }
                     },
                 }
@@ -573,6 +606,16 @@ impl ServoParser {
                     Node::insert(
                         cx,
                         text.upcast(),
+                        &parent,
+                        None,
+                        SuppressObserver::Unsuppressed,
+                    );
+                },
+                simple_html::Step::Comment(text) => {
+                    let comment = Comment::new(cx, DOMString::from(text), document, None);
+                    Node::insert(
+                        cx,
+                        comment.upcast(),
                         &parent,
                         None,
                         SuppressObserver::Unsuppressed,
