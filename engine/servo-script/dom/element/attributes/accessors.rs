@@ -10,14 +10,17 @@ use servo_arc::Arc as ServoArc;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 
+use crate::dom::attr::is_relevant_attribute;
 use crate::dom::bindings::codegen::UnionTypes::{TrustedHTMLOrString, TrustedScriptURLOrUSVString};
+use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::element::Element;
+use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::storage::{
     AttrName, AttrValueRef, AttributesBorrow, ContentAttributeData,
 };
-use crate::dom::node::NodeTraits;
+use crate::dom::node::virtualmethods::vtable_for;
+use crate::dom::node::{Node, NodeTraits};
 
 static EMPTY_CONTENTATTRIBUTE_DATA: LazyLock<ContentAttributeData> =
     LazyLock::new(|| ContentAttributeData {
@@ -391,6 +394,102 @@ impl Element {
                 attr.name().clone(),
                 attr.namespace().clone(),
                 attr.prefix().cloned(),
+            );
+        }
+    }
+
+    /// Sanderling: fast attribute copy onto a brand-new detached element during `Node::clone`.
+    /// Copies `subtree_filter` bits directly in O(1), skips `will_mutate_attr` and
+    /// `MutationObserver`, updates `id_attribute`/`style_attribute` directly, and skips
+    /// `attribute_mutated` virtual dispatch for inert attributes (`class`, `data-*`, `aria-*`).
+    pub(crate) fn copy_attributes_detached(
+        &self,
+        cx: &mut JSContext,
+        target_element: &Element,
+    ) {
+        debug_assert!(!target_element.upcast::<Node>().is_connected());
+        debug_assert!(!target_element.upcast::<Node>().is_in_a_document_tree());
+        debug_assert!(!target_element.upcast::<Node>().is_in_a_shadow_tree());
+        debug_assert!(!target_element.is_custom());
+
+        // Copy bloom bits directly in O(1) instead of rehashing every attribute and class token.
+        target_element.merge_child_subtree_filter(self.subtree_filter());
+
+        let attrs = self.attrs().borrow();
+        let attribute_count = attrs.len();
+        if attribute_count == 0 {
+            return;
+        }
+        target_element.attrs().reserve_exact(attribute_count);
+
+        let is_track = matches!(
+            target_element.upcast::<Node>().type_id(),
+            NodeTypeId::Element(ElementTypeId::HTMLElement(
+                HTMLElementTypeId::HTMLTrackElement
+            ))
+        );
+
+        for attr in attrs.iter() {
+            let local_name = attr.local_name();
+            let namespace = attr.namespace();
+            let new_value = self.compute_attribute_value_with_style_fast_path(attr);
+            let identifier = AttrName::new(
+                local_name.clone(),
+                attr.name().clone(),
+                namespace.clone(),
+                attr.prefix().cloned(),
+            );
+            let index = target_element.attrs().push_raw(ContentAttributeData {
+                identifier: identifier.clone(),
+                value: new_value,
+            });
+            let attr_ref = AttrRef::Stored {
+                storage: target_element.attrs(),
+                identifier: &identifier,
+                index,
+            };
+            target_element.note_for_hiding(cx.no_gc(), attr_ref);
+
+            if !is_relevant_attribute(namespace, local_name) {
+                continue;
+            }
+
+            if *namespace == ns!() {
+                if *local_name == local_name!("class") ||
+                    local_name.starts_with("data-") ||
+                    local_name.starts_with("aria-")
+                {
+                    continue;
+                }
+                if *local_name == local_name!("id") && !is_track {
+                    let id = {
+                        let val = attr_ref.value();
+                        let atom = val.as_atom();
+                        if *atom != atom!("") {
+                            Some(atom.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    target_element.set_id_attribute_detached(id, cx.no_gc());
+                    continue;
+                }
+                if *local_name == local_name!("style") {
+                    let style_block = match *attr_ref.value() {
+                        AttrValue::Declaration { ref block, .. } => Some(block.clone()),
+                        _ => None,
+                    };
+                    if let Some(block) = style_block {
+                        *target_element.style_attribute().borrow_mut() = Some(block);
+                        continue;
+                    }
+                }
+            }
+
+            vtable_for(target_element.upcast()).attribute_mutated(
+                cx,
+                attr_ref,
+                AttributeMutation::Set(None),
             );
         }
     }

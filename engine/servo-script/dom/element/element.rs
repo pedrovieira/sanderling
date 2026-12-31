@@ -1996,7 +1996,23 @@ impl Element {
         registry: Option<&CustomElementRegistry>,
         no_gc: &NoGC,
     ) {
+        // Sanderling: avoid allocating `ElementRareData` when clearing a registry that is
+        // already unset.
+        if registry.is_none() && self.rare_data().is_none() {
+            return;
+        }
         self.ensure_rare_data(no_gc).custom_element_registry = registry.map(Dom::from_ref);
+    }
+
+    /// Sanderling: directly update cached `id_attribute` on a detached cloned element.
+    pub(crate) fn set_id_attribute_detached(&self, id: Option<Atom>, no_gc: &NoGC) {
+        *self.id_attribute.safe_borrow_mut(no_gc) = id;
+    }
+
+    /// Sanderling: case-sensitive check against this element's cached `id` attribute.
+    #[inline]
+    pub(crate) fn has_id_case_sensitive(&self, id: &Atom) -> bool {
+        self.id_attribute.borrow().as_ref() == Some(id)
     }
 
     pub(crate) fn custom_element_registry(&self) -> Option<DomRoot<CustomElementRegistry>> {
@@ -2682,6 +2698,7 @@ impl Element {
         enum Match {
             Dom(DomRoot<Attr>),
             Raw(usize),
+            NoOp,
             NotFound,
         }
         let matched = {
@@ -2691,11 +2708,39 @@ impl Element {
                     let attr_ref = attrs.get(idx).unwrap();
                     match attr_ref {
                         AttrRef::Dom(attr) => Match::Dom(DomRoot::from_ref(attr)),
-                        AttrRef::Raw(_) => {
-                            // Sanderling: notify before mutating while the old value is still in
-                            // storage (`will_mutate_attr` only borrows `self.attrs` immutably).
-                            self.will_mutate_attr(cx.no_gc(), attr_ref);
-                            Match::Raw(idx)
+                        AttrRef::Raw(existing) => {
+                            let no_gc = cx.no_gc();
+                            // Sanderling: skip `will_mutate_attr`, `Snapshot`, and
+                            // `handle_attribute_changes` when overwriting an existing raw
+                            // attribute with an identical value and no observer/callback/side
+                            // effect can observe the write.
+                            let is_noop = attr_is_safe_for_noop_skip(
+                                existing.namespace(),
+                                existing.local_name(),
+                            ) &&
+                                attr_values_identical(existing.value(), &value) &&
+                                !self.is_custom() &&
+                                !self.owner_window_unrooted(no_gc).get_exists_mut_observer() &&
+                                !self
+                                    .upcast::<Node>()
+                                    .owner_doc_unrooted(no_gc)
+                                    .edit_history()
+                                    .borrow()
+                                    .is_recording() &&
+                                self.rare_data()
+                                    .as_ref()
+                                    .is_none_or(|r| r.explicitly_set_attr_elements.is_empty());
+                            #[cfg(feature = "devtools")]
+                            let is_noop = is_noop &&
+                                !self.owner_window_unrooted(no_gc).live_devtools_updates();
+                            if is_noop {
+                                Match::NoOp
+                            } else {
+                                // Sanderling: notify before mutating while the old value is still in
+                                // storage (`will_mutate_attr` only borrows `self.attrs` immutably).
+                                self.will_mutate_attr(no_gc, attr_ref);
+                                Match::Raw(idx)
+                            }
                         },
                         AttrRef::Stored { .. } => unreachable!(),
                     }
@@ -2704,6 +2749,7 @@ impl Element {
             }
         };
         match matched {
+            Match::NoOp => {},
             Match::Dom(attr) => {
                 // Step 3. Change attribute to value.
                 // Sanderling: `change_attribute` already calls `will_mutate_attr`.
@@ -3774,15 +3820,26 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 3. Let verifiedValue be the result of calling get
         // Trusted Types-compliant attribute value with qualifiedName, null,
         // this, and value. [TRUSTED-TYPES]
-        let value = TrustedTypePolicyFactory::get_trusted_types_compliant_attribute_value(
-            cx,
+        // Sanderling: avoid rooting `self.owner_global()` on 99.9% of `setAttribute` calls
+        // that cannot require Trusted Types validation.
+        let value = if attribute_may_require_trusted_type(
             self.namespace(),
             self.local_name(),
             &name,
             None,
-            value,
-            &self.owner_global(),
-        )?;
+        ) {
+            TrustedTypePolicyFactory::get_trusted_types_compliant_attribute_value(
+                cx,
+                self.namespace(),
+                self.local_name(),
+                &name,
+                None,
+                value,
+                &self.owner_global(),
+            )?
+        } else {
+            value.convert()
+        };
 
         // Step 4. Let attribute be the first attribute in this’s attribute list whose qualified name is qualifiedName, and null otherwise.
         // Step 5. If attribute is null, create an attribute whose local name is qualifiedName, value is verifiedValue, and node document
@@ -3814,15 +3871,25 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             domname::validate_and_extract(namespace, &qualified_name, domname::Context::Element)?;
         // Step 2. Let verifiedValue be the result of calling get
         // Trusted Types-compliant attribute value with localName, namespace, element, and value. [TRUSTED-TYPES]
-        let value = TrustedTypePolicyFactory::get_trusted_types_compliant_attribute_value(
-            cx,
+        // Sanderling: avoid rooting `self.owner_global()` when no Trusted Type sink matches.
+        let value = if attribute_may_require_trusted_type(
             self.namespace(),
             self.local_name(),
             &local_name,
             Some(&namespace),
-            value,
-            &self.owner_global(),
-        )?;
+        ) {
+            TrustedTypePolicyFactory::get_trusted_types_compliant_attribute_value(
+                cx,
+                self.namespace(),
+                self.local_name(),
+                &local_name,
+                Some(&namespace),
+                value,
+                &self.owner_global(),
+            )?
+        } else {
+            value.convert()
+        };
         // Step 3. Set an attribute value for this using localName, verifiedValue, and also prefix and namespace.
         let value = self.parse_attribute(&namespace, &local_name, value);
         self.set_attribute_with_namespace(
@@ -4696,12 +4763,19 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://dom.spec.whatwg.org/#dom-element-matches>
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     fn Matches(&self, selectors: DOMString) -> Fallible<bool> {
+        let selectors_str = selectors.str();
+        // Sanderling: O(1) simple-selector fast path bypassing `SELECTOR_CACHE`,
+        // `with_layout_state`, and Stylo.
+        if let Some(simple) = classify_simple_match_selector(&selectors_str) {
+            return Ok(self.matches_simple_selector(&simple));
+        }
+
         let document = self.owner_document();
         let Some(selectors) =
-            parse_a_selector_with(&selectors.str(), || UrlExtraData(document.url().get_arc()))
+            parse_a_selector_with(&selectors_str, || UrlExtraData(document.url().get_arc()))
         else {
             return Err(Error::Syntax(
-                format!("'{selectors}' is not a valid selector").into(),
+                format!("'{}' is not a valid selector", &*selectors_str).into(),
             ));
         };
 
@@ -4727,9 +4801,26 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     /// <https://dom.spec.whatwg.org/#dom-element-closest>
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     fn Closest(&self, selectors: DOMString) -> Fallible<Option<DomRoot<Element>>> {
+        let selectors_str = selectors.str();
+        // Sanderling: O(1)-per-ancestor simple-selector fast path bypassing `SELECTOR_CACHE`,
+        // `with_layout_state`, and Stylo.
+        if let Some(simple) = classify_simple_match_selector(&selectors_str) {
+            if self.matches_simple_selector(&simple) {
+                return Ok(Some(DomRoot::from_ref(self)));
+            }
+            let mut current = self.upcast::<Node>().GetParentElement();
+            while let Some(el) = current {
+                if el.matches_simple_selector(&simple) {
+                    return Ok(Some(el));
+                }
+                current = el.upcast::<Node>().GetParentElement();
+            }
+            return Ok(None);
+        }
+
         let document = self.owner_document();
         let Some(selectors) =
-            parse_a_selector_with(&selectors.str(), || UrlExtraData(document.url().get_arc()))
+            parse_a_selector_with(&selectors_str, || UrlExtraData(document.url().get_arc()))
         else {
             return Err(Error::Syntax(Some("Invalid selector".into())));
         };
@@ -5964,24 +6055,60 @@ impl VirtualMethods for Element {
         // only the children themselves. What has to be laid out again follows from the new
         // styles. Only elements that Stylo has marked for such a selector get here.
         let flags = self.get_selector_flags();
+        if !flags.intersects(
+            ElementSelectorFlags::HAS_SLOW_SELECTOR |
+                ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS |
+                ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR,
+        ) {
+            return;
+        }
+        let no_gc = cx.no_gc();
+        if !self.is_styled() || !self.upcast::<Node>().is_connected() {
+            return;
+        }
         if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
             // All children of this node need to be restyled when any child changes.
-            self.add_restyle_hint(cx.no_gc(), RestyleHint::RESTYLE_DESCENDANTS);
+            self.add_restyle_hint(no_gc, RestyleHint::RESTYLE_DESCENDANTS);
         } else {
+            let doc = self.node.owner_document_unrooted(no_gc);
             if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) &&
                 let Some(next_child) = mutation.next_child()
             {
-                for child in next_child.inclusively_following_siblings_unrooted(cx.no_gc()) {
-                    if let Some(child) = child.downcast::<Element>() {
-                        child.add_restyle_hint(cx.no_gc(), RestyleHint::restyle_subtree());
+                // Sanderling: avoid O(N^2) rehashing of following siblings on repeated
+                // insertions/removals in the same frame. Skip immediately if `self` is already
+                // marked `RESTYLE_DESCENDANTS`, and escalate once more than 16 styled following
+                // siblings need subtree restyling.
+                let already_restyle_descendants = doc
+                    .ensure_pending_restyle(self)
+                    .hint
+                    .contains(RestyleHint::RESTYLE_DESCENDANTS);
+                if !already_restyle_descendants {
+                    const SIBLING_ESCALATION_THRESHOLD: usize = 16;
+                    let mut marked = 0usize;
+                    for child in next_child.inclusively_following_siblings_unrooted(no_gc) {
+                        if let Some(child) = child.downcast::<Element>() &&
+                            child.is_styled()
+                        {
+                            if marked >= SIBLING_ESCALATION_THRESHOLD {
+                                doc.ensure_pending_restyle(self)
+                                    .hint
+                                    .insert(RestyleHint::RESTYLE_DESCENDANTS);
+                                break;
+                            }
+                            let mut restyle = doc.ensure_pending_restyle(child);
+                            if !restyle.hint.contains(RestyleHint::restyle_subtree()) {
+                                restyle.hint.insert(RestyleHint::restyle_subtree());
+                            }
+                            marked += 1;
+                        }
                     }
                 }
             }
             if flags.intersects(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) &&
-                let Some(child) = mutation.modified_edge_element(cx.no_gc()) &&
+                let Some(child) = mutation.modified_edge_element(no_gc) &&
                 let Some(child) = child.downcast::<Element>()
             {
-                child.add_restyle_hint(cx.no_gc(), RestyleHint::restyle_subtree());
+                child.add_restyle_hint(no_gc, RestyleHint::restyle_subtree());
             }
         }
     }
@@ -6565,6 +6692,244 @@ enum NewAttrValue<'a> {
     Removed,
     Current,
     Explicit(&'a AttrValue),
+}
+
+/// Sanderling: matches `TrustedTypePolicyFactory::get_trusted_type_data_for_attribute` so
+/// `SetAttribute` / `SetAttributeNS` can skip rooting `GlobalScope` when no Trusted Type sink
+/// applies.
+#[inline]
+fn attribute_may_require_trusted_type(
+    element_namespace: &Namespace,
+    element_name: &LocalName,
+    attribute: &str,
+    attribute_namespace: Option<&Namespace>,
+) -> bool {
+    let attribute_namespace = attribute_namespace.filter(|ns| **ns != ns!());
+    if attribute_namespace.is_none() &&
+        matches!(*element_namespace, ns!(html) | ns!(svg) | ns!(mathml)) &&
+        attribute.starts_with("on") &&
+        EventTarget::is_content_event_handler(attribute)
+    {
+        return true;
+    }
+    (*element_namespace == ns!(html) &&
+        ((*element_name == local_name!("iframe") &&
+            attribute_namespace.is_none() &&
+            attribute == "srcdoc") ||
+            (*element_name == local_name!("script") &&
+                attribute_namespace.is_none() &&
+                attribute == "src"))) ||
+        (*element_namespace == ns!(svg) &&
+            *element_name == local_name!("script") &&
+            (attribute_namespace.is_none() || attribute_namespace == Some(&ns!(xlink))) &&
+            attribute == "href")
+}
+
+/// Sanderling: whether setting an existing raw attribute to an identical value can safely skip
+/// `will_mutate_attr`, `Snapshot`, and `handle_attribute_changes`.
+fn attr_is_safe_for_noop_skip(namespace: &Namespace, local_name: &LocalName) -> bool {
+    if *namespace != ns!() {
+        return false;
+    }
+    if local_name.starts_with("on") {
+        return false;
+    }
+    !matches!(
+        *local_name,
+        local_name!("style") |
+            local_name!("value") |
+            local_name!("checked") |
+            local_name!("selected") |
+            local_name!("src") |
+            local_name!("href") |
+            local_name!("srcset") |
+            local_name!("srcdoc") |
+            local_name!("data") |
+            local_name!("poster") |
+            local_name!("nonce") |
+            local_name!("slot") |
+            local_name!("open") |
+            local_name!("popover")
+    )
+}
+
+/// Sanderling: exact equality check between two `AttrValue`s (both parsed representation and
+/// serialized string form) without forcing lazy serialization when both sides are unserialized.
+fn attr_values_identical(existing: &AttrValue, new: &AttrValue) -> bool {
+    match (existing, new) {
+        (AttrValue::String(a), AttrValue::String(b)) => a == b,
+        (AttrValue::Atom(a), AttrValue::Atom(b)) => a == b,
+        (AttrValue::TokenList(sa, ta), AttrValue::TokenList(sb, tb)) => {
+            ta == tb &&
+                match (sa.get(), sb.get()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a == b,
+                    _ => &**existing == &**new,
+                }
+        },
+        (AttrValue::UInt(sa, a), AttrValue::UInt(sb, b)) => {
+            a == b &&
+                match (sa.get(), sb.get()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a == b,
+                    _ => &**existing == &**new,
+                }
+        },
+        (AttrValue::Int(sa, a), AttrValue::Int(sb, b)) => {
+            a == b &&
+                match (sa.get(), sb.get()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a == b,
+                    _ => &**existing == &**new,
+                }
+        },
+        (AttrValue::LengthPercentage(a, _), AttrValue::LengthPercentage(b, _)) => a == b,
+        (AttrValue::Color(a, _), AttrValue::Color(b, _)) => a == b,
+        (AttrValue::Dimension(a, _), AttrValue::Dimension(b, _)) => a == b,
+        (AttrValue::ShadowParts(a, _), AttrValue::ShadowParts(b, _)) => a == b,
+        _ => false,
+    }
+}
+
+/// Sanderling: trim CSS whitespace (U+0020, U+0009, U+000A, U+000C, U+000D).
+#[inline]
+pub(crate) fn trim_css_whitespace(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+}
+
+/// Sanderling: whether `s` is a non-empty, escape-free ASCII CSS `<ident-token>`.
+#[inline]
+pub(crate) fn is_simple_css_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&b0) = bytes.first() else {
+        return false;
+    };
+    let rest = if b0 == b'-' {
+        match bytes.get(1) {
+            Some(&b'-') => &bytes[2..],
+            Some(&b1) if b1.is_ascii_alphabetic() || b1 == b'_' => &bytes[2..],
+            _ => return false,
+        }
+    } else if b0.is_ascii_alphabetic() || b0 == b'_' {
+        &bytes[1..]
+    } else {
+        return false;
+    };
+    rest.iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+
+/// Sanderling: whether `s` is an all-lowercase, escape-free ASCII CSS `<ident-token>`.
+#[inline]
+pub(crate) fn is_simple_lowercase_ident(s: &str) -> bool {
+    is_simple_css_ident(s) && !s.as_bytes().iter().any(|b| b.is_ascii_uppercase())
+}
+
+enum SimpleMatchSelector<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+    TagAndClass(&'a str, &'a str),
+    AttrExists(&'a str),
+    Checked,
+    Disabled,
+}
+
+fn classify_simple_match_selector(s: &str) -> Option<SimpleMatchSelector<'_>> {
+    let s = trim_css_whitespace(s);
+    if let Some(id) = s.strip_prefix('#') {
+        return is_simple_css_ident(id).then_some(SimpleMatchSelector::Id(id));
+    }
+    if let Some(class) = s.strip_prefix('.') {
+        return is_simple_css_ident(class).then_some(SimpleMatchSelector::Class(class));
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let attr = trim_css_whitespace(inner);
+        return is_simple_lowercase_ident(attr).then_some(SimpleMatchSelector::AttrExists(attr));
+    }
+    if s.eq_ignore_ascii_case(":checked") {
+        return Some(SimpleMatchSelector::Checked);
+    }
+    if s.eq_ignore_ascii_case(":disabled") {
+        return Some(SimpleMatchSelector::Disabled);
+    }
+    if let Some((tag, class)) = s.split_once('.') {
+        if is_simple_css_ident(tag) && is_simple_css_ident(class) {
+            return Some(SimpleMatchSelector::TagAndClass(tag, class));
+        }
+        return None;
+    }
+    if is_simple_css_ident(s) {
+        return Some(SimpleMatchSelector::Tag(s));
+    }
+    None
+}
+
+impl Element {
+    fn matches_simple_selector(&self, selector: &SimpleMatchSelector<'_>) -> bool {
+        match *selector {
+            SimpleMatchSelector::Id(id) => {
+                let id_ref = self.id_attribute.borrow();
+                let Some(ref el_id) = *id_ref else {
+                    return false;
+                };
+                if &**el_id == id {
+                    return true;
+                }
+                if !str::eq_ignore_ascii_case(&el_id, id) {
+                    return false;
+                }
+                drop(id_ref);
+                self.owner_document().quirks_mode() == QuirksMode::Quirks
+            },
+            SimpleMatchSelector::Class(class) => self.matches_simple_class(class),
+            SimpleMatchSelector::Tag(tag) => {
+                if self.html_element_in_html_document() {
+                    str::eq_ignore_ascii_case(&self.local_name, tag)
+                } else {
+                    &*self.local_name == tag
+                }
+            },
+            SimpleMatchSelector::TagAndClass(tag, class) => {
+                let tag_matches = if self.html_element_in_html_document() {
+                    str::eq_ignore_ascii_case(&self.local_name, tag)
+                } else {
+                    &*self.local_name == tag
+                };
+                tag_matches && self.matches_simple_class(class)
+            },
+            SimpleMatchSelector::AttrExists(attr) => self
+                .attrs
+                .borrow()
+                .iter()
+                .any(|a| *a.namespace() == ns!() && &**a.local_name() == attr),
+            SimpleMatchSelector::Checked => self.state.get().contains(ElementState::CHECKED),
+            SimpleMatchSelector::Disabled => self.state.get().contains(ElementState::DISABLED),
+        }
+    }
+
+    fn matches_simple_class(&self, class: &str) -> bool {
+        let mut exact_match = false;
+        let mut ascii_ci_match = false;
+        let _ = self.with_tokenlist_attribute(&local_name!("class"), |tokens| {
+            for atom in tokens {
+                if &**atom == class {
+                    exact_match = true;
+                    return;
+                }
+                if str::eq_ignore_ascii_case(&atom, class) {
+                    ascii_ci_match = true;
+                }
+            }
+        });
+        if exact_match {
+            return true;
+        }
+        if !ascii_ci_match {
+            return false;
+        }
+        self.owner_document().quirks_mode() == QuirksMode::Quirks
+    }
 }
 
 /// The maximum number of selector lists in [`SELECTOR_CACHE`].

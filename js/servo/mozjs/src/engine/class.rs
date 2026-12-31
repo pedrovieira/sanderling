@@ -307,6 +307,19 @@ pub(crate) unsafe fn is_shell(obj: *mut root::JSObject) -> bool {
     *obj.cast_const().cast::<usize>() & IS_SHELL != 0
 }
 
+/// Sanderling: whether `obj` already has a JS engine wrapper object (as opposed to an
+/// unexposed `Shell` that script has never observed).
+#[inline]
+pub(crate) unsafe fn object_has_js_wrapper(obj: *mut root::JSObject) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    if obj as usize & 1 != 0 {
+        return true;
+    }
+    !is_shell(obj) || (AnyShell(obj).head() & HAS_OBJECT) != 0
+}
+
 /// The object of the engine's for `obj`, which may be a shell.
 #[inline]
 pub(crate) unsafe fn out_of_shell(obj: *mut root::JSObject) -> *mut root::JSObject {

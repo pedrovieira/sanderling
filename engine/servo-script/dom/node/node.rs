@@ -20,7 +20,7 @@ use embedder_traits::{MouseButton, UntrustedNodeAddress};
 use euclid::default::Size2D;
 use euclid::{Point2D, Rect};
 use html5ever::serialize::HtmlSerializer;
-use html5ever::{Namespace, Prefix, QualName, ns, serialize as html_serialize};
+use html5ever::{LocalName, Namespace, Prefix, QualName, ns, serialize as html_serialize};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use keyboard_types::Modifiers;
@@ -44,6 +44,8 @@ use script_bindings::reflector::{
 use script_bindings::trace::{RootedTraceableBox, TraceableSmallVec};
 use script_traits::{DocumentActivity, MouseButtons};
 use selectors::OpaqueElement;
+use selectors::attr::CaseSensitivity;
+use selectors::matching::ElementSelectorFlags;
 use servo_base::id::PipelineId;
 use smallvec::SmallVec;
 use style::Atom;
@@ -80,6 +82,7 @@ use crate::dom::bindings::domname::namespace_from_domstring;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{
     Castable, CharacterDataTypeId, ElementTypeId, EventTargetTypeId, HTMLElementTypeId, NodeTypeId,
+    SVGElementTypeId, SVGGraphicsElementTypeId,
 };
 use crate::dom::bindings::root::{
     Dom, DomRoot, DomSlice, LayoutDom, MutNullableDom, ToLayout, UnrootedDom,
@@ -91,12 +94,15 @@ use crate::dom::context::{BindContext, IsShadowTree, MoveContext, UnbindContext}
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::{
-    CallbackReaction, CustomElementRegistry, try_upgrade_element,
+    CallbackReaction, CustomElementRegistry, CustomElementState, try_upgrade_element,
 };
 use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
-use crate::dom::element::element::{parse_a_selector_with, subtree_filter_bits};
+use crate::dom::element::element::{
+    is_simple_css_ident, is_simple_lowercase_ident, parse_a_selector_with, subtree_filter_bits,
+    trim_css_whitespace,
+};
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::event::{Event, EventBubbles, EventCancelable, EventFlags};
 use crate::dom::eventtarget::EventTarget;
@@ -337,6 +343,39 @@ impl Node {
 
         let context = BindContext::new(self, IsShadowTree::No);
         vtable_for(new_child).bind_to_tree(cx, &context);
+    }
+
+    /// Sanderling: fast path for attaching a freshly cloned detached child into a detached
+    /// cloned parent during `Node::clone`. Links pointers in O(1), merges `subtree_filter` bits
+    /// directly, and calls `bind_to_tree` on `new_child` only (never re-traversing descendants).
+    fn append_detached_cloned_child(&self, cx: &mut JSContext, new_child: &Node) {
+        debug_assert!(!self.is_connected());
+        debug_assert!(!self.is_in_a_document_tree());
+        debug_assert!(!self.is_in_a_shadow_tree());
+        debug_assert!(new_child.parent_node.get_unrooted(cx.no_gc()).is_none());
+        debug_assert!(new_child.first_child.get_unrooted(cx.no_gc()).is_none());
+
+        match self.last_child.get_unrooted(cx.no_gc()) {
+            None => self.first_child.set(Some(new_child)),
+            Some(ref last_child) => {
+                last_child.next_sibling.set(Some(new_child));
+                new_child.prev_sibling.set(Some(last_child));
+            },
+        }
+        self.last_child.set(Some(new_child));
+        new_child.parent_node.set(Some(self));
+        note_moved_child(new_child);
+        self.children_count.set(self.children_count.get() + 1);
+        if let Some(parent_elem) = self.downcast::<Element>() &&
+            let Some(child_elem) = new_child.downcast::<Element>()
+        {
+            parent_elem.merge_child_subtree_filter(child_elem.subtree_filter());
+        }
+
+        if new_child.is::<Element>() {
+            let context = BindContext::new(self, IsShadowTree::No);
+            vtable_for(new_child).bind_to_tree(cx, &context);
+        }
     }
 
     /// Adds a new child to the end of this node's list of children.
@@ -660,6 +699,42 @@ impl Node {
         self.children_count.set(self.children_count.get() - 1);
 
         Self::complete_remove_subtree(cx, child, &context);
+    }
+
+    /// Sanderling: bulk-removes all children of `self` in tree order under an active
+    /// script/layout blocker when no observers, selections, live ranges, node iterators,
+    /// shadow host slots, or slot descendants apply.
+    fn remove_all_children_bulk(&self, cx: &mut JSContext, document: &Document) {
+        if let Some(element) = self.downcast::<Element>() {
+            element.note_dirty_descendants(cx.no_gc());
+        }
+        self.add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Children);
+
+        let parent_has_relative_search = self.downcast::<Element>().is_some_and(|e| {
+            e.get_selector_flags()
+                .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR)
+        });
+
+        while let Some(child) = self.GetFirstChild() {
+            if parent_has_relative_search {
+                document.invalidate_has_selectors_before_removal(cx.no_gc(), &child);
+            }
+            let next_sibling = child.GetNextSibling();
+            self.first_child.set(next_sibling.as_deref());
+            match next_sibling {
+                None => self.last_child.set(None),
+                Some(ref next) => next.prev_sibling.set(None),
+            }
+
+            let context = UnbindContext::new(self, next_sibling.as_deref());
+            child.prev_sibling.set(None);
+            child.next_sibling.set(None);
+            child.parent_node.set(None);
+            note_moved_child(&child);
+            self.children_count.set(self.children_count.get() - 1);
+
+            Self::complete_remove_subtree(cx, &child, &context);
+        }
     }
 
     /// Sanderling: styles and lists of children depend on where a child is, also when it was moved.
@@ -1821,6 +1896,247 @@ impl Node {
         Ok(())
     }
 
+    /// Sanderling: fast-path `query_selector` for simple `#id`, `.class`, `tag`, and `tag.class`
+    /// selectors without touching `SELECTOR_CACHE`, `with_layout_state`, or Stylo.
+    fn try_query_selector_simple(
+        &self,
+        no_gc: &NoGC,
+        document: &Document,
+        simple: SimpleQuerySelector<'_>,
+    ) -> Option<Option<DomRoot<Element>>> {
+        match simple {
+            SimpleQuerySelector::Id(id) => {
+                if document.quirks_mode() == QuirksMode::Quirks {
+                    return None;
+                }
+                let id_atom = Atom::from(id);
+                if self.is::<Document>() {
+                    return Some(document.id_map().get(no_gc, document.upcast(), &id_atom));
+                }
+                if self.is_in_a_document_tree() {
+                    let elems = document.id_map().get_all(no_gc, document.upcast(), &id_atom);
+                    let found = elems
+                        .iter()
+                        .find(|el| {
+                            el.upcast::<Node>()
+                                .ancestors_unrooted(no_gc)
+                                .any(|anc| std::ptr::eq(&**anc, self))
+                        })
+                        .map(|el| DomRoot::from_ref(&**el));
+                    return Some(found);
+                }
+                if self.is_in_a_shadow_tree() || self.is::<ShadowRoot>() {
+                    return None;
+                }
+                let filter_bits = subtree_filter_bits(&html5ever::local_name!("id"));
+                if self
+                    .downcast::<Element>()
+                    .is_some_and(|el| !el.subtree_may_have(filter_bits))
+                {
+                    return Some(None);
+                }
+                let mut found = None;
+                walk_descendant_elements_filtered(self, no_gc, filter_bits, |el| {
+                    if el.has_id_case_sensitive(&id_atom) {
+                        found = Some(DomRoot::from_ref(el));
+                        return true;
+                    }
+                    false
+                });
+                Some(found)
+            },
+            SimpleQuerySelector::Class(class) => {
+                if document.quirks_mode() == QuirksMode::Quirks {
+                    return None;
+                }
+                let class_atom = Atom::from(class);
+                let filter_bits = subtree_filter_bits(&class_atom);
+                if self
+                    .downcast::<Element>()
+                    .is_some_and(|el| !el.subtree_may_have(filter_bits))
+                {
+                    return Some(None);
+                }
+                let mut found = None;
+                walk_descendant_elements_filtered(self, no_gc, filter_bits, |el| {
+                    if el.has_class(&class_atom, CaseSensitivity::CaseSensitive) {
+                        found = Some(DomRoot::from_ref(el));
+                        return true;
+                    }
+                    false
+                });
+                Some(found)
+            },
+            SimpleQuerySelector::Tag(tag) => {
+                let tag_name = LocalName::from(tag);
+                let filter_bits = subtree_filter_bits(&tag_name);
+                if self
+                    .downcast::<Element>()
+                    .is_some_and(|el| !el.subtree_may_have(filter_bits))
+                {
+                    return Some(None);
+                }
+                let mut found = None;
+                walk_descendant_elements_filtered(self, no_gc, filter_bits, |el| {
+                    if *el.local_name() == tag_name {
+                        found = Some(DomRoot::from_ref(el));
+                        return true;
+                    }
+                    false
+                });
+                Some(found)
+            },
+            SimpleQuerySelector::TagAndClass(tag, class) => {
+                if document.quirks_mode() == QuirksMode::Quirks {
+                    return None;
+                }
+                let tag_name = LocalName::from(tag);
+                let class_atom = Atom::from(class);
+                let filter_bits =
+                    subtree_filter_bits(&tag_name) | subtree_filter_bits(&class_atom);
+                if self
+                    .downcast::<Element>()
+                    .is_some_and(|el| !el.subtree_may_have(filter_bits))
+                {
+                    return Some(None);
+                }
+                let mut found = None;
+                walk_descendant_elements_filtered(self, no_gc, filter_bits, |el| {
+                    if *el.local_name() == tag_name &&
+                        el.has_class(&class_atom, CaseSensitivity::CaseSensitive)
+                    {
+                        found = Some(DomRoot::from_ref(el));
+                        return true;
+                    }
+                    false
+                });
+                Some(found)
+            },
+        }
+    }
+
+    /// Sanderling: fast-path `query_selector_all` for simple `#id`, `.class`, `tag`, and
+    /// `tag.class` selectors without touching `SELECTOR_CACHE`, `with_layout_state`, or Stylo.
+    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    fn try_query_selector_all_simple(
+        &self,
+        no_gc: &NoGC,
+        document: &Document,
+        simple: SimpleQuerySelector<'_>,
+    ) -> Option<Vec<Dom<Node>>> {
+        match simple {
+            SimpleQuerySelector::Id(id) => {
+                if document.quirks_mode() == QuirksMode::Quirks {
+                    return None;
+                }
+                let id_atom = Atom::from(id);
+                if self.is::<Document>() {
+                    let elems = document.id_map().get_all(no_gc, document.upcast(), &id_atom);
+                    let nodes = elems
+                        .iter()
+                        .map(|el| Dom::from_ref(el.upcast::<Node>()))
+                        .collect();
+                    return Some(nodes);
+                }
+                if self.is_in_a_document_tree() {
+                    let elems = document.id_map().get_all(no_gc, document.upcast(), &id_atom);
+                    let nodes = elems
+                        .iter()
+                        .filter(|el| {
+                            el.upcast::<Node>()
+                                .ancestors_unrooted(no_gc)
+                                .any(|anc| std::ptr::eq(&**anc, self))
+                        })
+                        .map(|el| Dom::from_ref(el.upcast::<Node>()))
+                        .collect();
+                    return Some(nodes);
+                }
+                if self.is_in_a_shadow_tree() || self.is::<ShadowRoot>() {
+                    return None;
+                }
+                let filter_bits = subtree_filter_bits(&html5ever::local_name!("id"));
+                if self
+                    .downcast::<Element>()
+                    .is_some_and(|el| !el.subtree_may_have(filter_bits))
+                {
+                    return Some(Vec::new());
+                }
+                let mut nodes = Vec::new();
+                walk_descendant_elements_filtered(self, no_gc, filter_bits, |el| {
+                    if el.has_id_case_sensitive(&id_atom) {
+                        nodes.push(Dom::from_ref(el.upcast::<Node>()));
+                    }
+                    false
+                });
+                Some(nodes)
+            },
+            SimpleQuerySelector::Class(class) => {
+                if document.quirks_mode() == QuirksMode::Quirks {
+                    return None;
+                }
+                let class_atom = Atom::from(class);
+                let filter_bits = subtree_filter_bits(&class_atom);
+                if self
+                    .downcast::<Element>()
+                    .is_some_and(|el| !el.subtree_may_have(filter_bits))
+                {
+                    return Some(Vec::new());
+                }
+                let mut nodes = Vec::new();
+                walk_descendant_elements_filtered(self, no_gc, filter_bits, |el| {
+                    if el.has_class(&class_atom, CaseSensitivity::CaseSensitive) {
+                        nodes.push(Dom::from_ref(el.upcast::<Node>()));
+                    }
+                    false
+                });
+                Some(nodes)
+            },
+            SimpleQuerySelector::Tag(tag) => {
+                let tag_name = LocalName::from(tag);
+                let filter_bits = subtree_filter_bits(&tag_name);
+                if self
+                    .downcast::<Element>()
+                    .is_some_and(|el| !el.subtree_may_have(filter_bits))
+                {
+                    return Some(Vec::new());
+                }
+                let mut nodes = Vec::new();
+                walk_descendant_elements_filtered(self, no_gc, filter_bits, |el| {
+                    if *el.local_name() == tag_name {
+                        nodes.push(Dom::from_ref(el.upcast::<Node>()));
+                    }
+                    false
+                });
+                Some(nodes)
+            },
+            SimpleQuerySelector::TagAndClass(tag, class) => {
+                if document.quirks_mode() == QuirksMode::Quirks {
+                    return None;
+                }
+                let tag_name = LocalName::from(tag);
+                let class_atom = Atom::from(class);
+                let filter_bits =
+                    subtree_filter_bits(&tag_name) | subtree_filter_bits(&class_atom);
+                if self
+                    .downcast::<Element>()
+                    .is_some_and(|el| !el.subtree_may_have(filter_bits))
+                {
+                    return Some(Vec::new());
+                }
+                let mut nodes = Vec::new();
+                walk_descendant_elements_filtered(self, no_gc, filter_bits, |el| {
+                    if *el.local_name() == tag_name &&
+                        el.has_class(&class_atom, CaseSensitivity::CaseSensitive)
+                    {
+                        nodes.push(Dom::from_ref(el.upcast::<Node>()));
+                    }
+                    false
+                });
+                Some(nodes)
+            },
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-parentnode-queryselector>
     #[allow(unsafe_code)]
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
@@ -1833,6 +2149,13 @@ impl Node {
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
         let document = self.owner_doc_unrooted(no_gc);
         let selectors_str = selectors.str();
+        // Sanderling: fast path for simple `#id`, `.class`, `tag`, and `tag.class` selectors.
+        if let Some(simple) = classify_simple_query_selector(&selectors_str) &&
+            let Some(result) = self.try_query_selector_simple(no_gc, &document, simple)
+        {
+            return Ok(result);
+        }
+
         // Sanderling: look up the cached `SelectorList` without cloning it or cloning the document
         // URL on cache hits.
         let Some(selector_list) =
@@ -1881,6 +2204,17 @@ impl Node {
         // > a selectors string selectors against this.
         let document = self.owner_document();
         let selectors_str = selectors.str();
+        // Sanderling: fast path for simple `#id`, `.class`, `tag`, and `tag.class` selectors.
+        let fast_nodes = classify_simple_query_selector(&selectors_str)
+            .and_then(|simple| self.try_query_selector_all_simple(cx.no_gc(), &document, simple));
+        if let Some(nodes) = fast_nodes {
+            return Ok(NodeList::new_simple_list_unrooted(
+                cx,
+                document.window(),
+                nodes,
+            ));
+        }
+
         // Sanderling: look up the cached `SelectorList` without cloning it or cloning the document
         // URL on cache hits.
         let Some(selector_list) =
@@ -3491,6 +3825,48 @@ impl Node {
         let document = parent.owner_document();
         document.add_script_and_layout_blocker();
 
+        let track_mutations = document.window().get_exists_mut_observer() ||
+            document.edit_history().borrow().is_recording();
+
+        if !track_mutations {
+            // Sanderling: bulk fast path when no mutation observer or edit history requires
+            // `removed_nodes`/`added_nodes` snapshots. Keeps a single outer script/layout blocker
+            // and removes existing children without per-child blocker, rooting, or range/slot
+            // overhead whenever safe.
+            if parent.first_child.get_unrooted(cx.no_gc()).is_some() {
+                let can_bulk_remove = !parent.is::<Document>() &&
+                    document.selection().is_none_or(|s| s.RangeCount() == 0) &&
+                    document.live_ranges().is_empty() &&
+                    !parent
+                        .downcast::<Element>()
+                        .is_some_and(Element::is_shadow_host) &&
+                    !(parent.is_in_a_shadow_tree() && parent.is::<HTMLSlotElement>()) &&
+                    !parent.has_slot_descendant(cx.no_gc()) && {
+                    let mut has_node_iterator = false;
+                    document
+                        .node_iterators()
+                        .for_each(|_| has_node_iterator = true);
+                    !has_node_iterator
+                };
+
+                if can_bulk_remove {
+                    parent.remove_all_children_bulk(cx, &document);
+                } else {
+                    while let Some(child) = parent.GetFirstChild() {
+                        Node::remove(cx, &child, parent, SuppressObserver::Suppressed);
+                    }
+                }
+            }
+
+            if let Some(node) = node {
+                Node::insert(cx, node, parent, None, SuppressObserver::Suppressed);
+            }
+
+            vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
+            document.remove_script_and_layout_blocker(cx);
+            return;
+        }
+
         // Step 1. Let removedNodes be parent’s children.
         rooted_vec!(let removed_nodes <- parent.children().map(|child| DomRoot::as_traced(&child)));
 
@@ -3681,9 +4057,37 @@ impl Node {
             Some(doc) => DomRoot::from_ref(doc),
             None => node.owner_doc(),
         };
+        // Sanderling: hold a single script/layout blocker around the entire clone tree and build
+        // detached subtrees top-down in linear O(N) time instead of quadratic per-child
+        // `Node::pre_insert` traversals.
+        document.add_script_and_layout_blocker();
+        let copy = Self::clone_subtree_detached(
+            cx,
+            node,
+            &document,
+            maybe_doc,
+            clone_children,
+            registry.as_deref(),
+            None,
+        );
+        document.remove_script_and_layout_blocker(cx);
+        copy
+    }
 
+    /// Sanderling: linear O(N) recursive helper for `Node::clone` that passes `document: &Document`
+    /// without per-node rooting, fast-paths standard HTML/SVG elements and detached attribute
+    /// copying, and links cloned children directly before recursing so each node runs
+    /// `bind_to_tree` at most once.
+    fn clone_subtree_detached(
+        cx: &mut JSContext,
+        node: &Node,
+        document: &Document,
+        maybe_doc: Option<&Document>,
+        clone_children: CloneChildrenFlag,
+        fallback_registry: Option<&CustomElementRegistry>,
+        detached_parent: Option<&Node>,
+    ) -> DomRoot<Node> {
         // Step 2. / Step 3.
-        // XXXabinader: clone() for each node as trait?
         let copy: DomRoot<Node> = match node.type_id() {
             NodeTypeId::DocumentType => {
                 let doctype = node.downcast::<DocumentType>().unwrap();
@@ -3692,7 +4096,7 @@ impl Node {
                     doctype.Name(),
                     Some(doctype.PublicId()),
                     Some(doctype.SystemId()),
-                    &document,
+                    document,
                 );
                 DomRoot::upcast::<Node>(doctype)
             },
@@ -3700,7 +4104,7 @@ impl Node {
                 let attr = node.downcast::<Attr>().unwrap();
                 let attr = Attr::new(
                     cx,
-                    &document,
+                    document,
                     attr.local_name().clone(),
                     attr.value().clone(),
                     attr.name().clone(),
@@ -3711,97 +4115,145 @@ impl Node {
                 DomRoot::upcast::<Node>(attr)
             },
             NodeTypeId::DocumentFragment(_) => {
-                let doc_fragment = DocumentFragment::new(cx, &document);
+                let doc_fragment = DocumentFragment::new(cx, document);
                 DomRoot::upcast::<Node>(doc_fragment)
+            },
+            NodeTypeId::CharacterData(CharacterDataTypeId::Text(TextTypeId::Text)) => {
+                let cdata = node.downcast::<CharacterData>().unwrap();
+                DomRoot::upcast::<Node>(Text::new(cx, cdata.Data(), document))
             },
             NodeTypeId::CharacterData(_) => {
                 let cdata = node.downcast::<CharacterData>().unwrap();
-                cdata.clone_with_data(cx, cdata.Data(), &document)
+                cdata.clone_with_data(cx, cdata.Data(), document)
             },
             NodeTypeId::Document(_) => {
                 // Step 1. Set copy’s encoding, content type, URL, origin, type, mode,
                 // and allow declarative shadow roots, to those of node.
-                let document = node.downcast::<Document>().unwrap();
-                let is_html_doc = if document.is_html_document() {
+                let doc_node = node.downcast::<Document>().unwrap();
+                let is_html_doc = if doc_node.is_html_document() {
                     IsHTMLDocument::HTMLDocument
                 } else {
                     IsHTMLDocument::NonHTMLDocument
                 };
-                let window = document.window();
-                let loader = DocumentLoader::new(&document.loader());
-                let document = Document::new(
+                let window = doc_node.window();
+                let loader = DocumentLoader::new(&doc_node.loader());
+                let new_doc = Document::new(
                     cx,
                     window,
                     HasBrowsingContext::No,
-                    Some(document.url()),
+                    Some(doc_node.url()),
                     None,
                     // https://github.com/whatwg/dom/issues/378
-                    document.origin().clone(),
+                    doc_node.origin().clone(),
                     is_html_doc,
                     None,
                     None,
                     DocumentActivity::Inactive,
                     loader,
                     None,
-                    document.status_code(),
+                    doc_node.status_code(),
                     false,
-                    document.allow_declarative_shadow_roots(),
-                    Some(document.insecure_requests_policy()),
-                    document.has_trustworthy_ancestor_or_current_origin(),
-                    document.custom_element_reaction_stack(),
-                    document.creation_sandboxing_flag_set(),
-                    document.pipeline_id(),
-                    document.image_cache(),
+                    doc_node.allow_declarative_shadow_roots(),
+                    Some(doc_node.insecure_requests_policy()),
+                    doc_node.has_trustworthy_ancestor_or_current_origin(),
+                    doc_node.custom_element_reaction_stack(),
+                    doc_node.creation_sandboxing_flag_set(),
+                    doc_node.pipeline_id(),
+                    doc_node.image_cache(),
                 );
                 // Step 2. If node’s custom element registry’s is scoped is true,
                 // then set copy’s custom element registry to node’s custom element registry.
                 // TODO
-                DomRoot::upcast::<Node>(document)
+                DomRoot::upcast::<Node>(new_doc)
             },
             // Step 2. If node is an element:
             NodeTypeId::Element(..) => {
                 let element = node.downcast::<Element>().unwrap();
-                // Step 2.1. Let registry be node’s custom element registry.
-                // Step 2.2. If registry is null, then set registry to fallbackRegistry.
-                let registry = element.custom_element_registry().or(registry);
-                // Step 2.3. If registry is a global custom element registry, then
-                // set registry to document’s effective global custom element registry.
-                let registry =
-                    if CustomElementRegistry::is_a_global_element_registry(registry.as_deref()) {
+                let copy_elem = if *element.namespace() == ns!(html) &&
+                    fallback_registry.is_none() &&
+                    !element.local_name().as_bytes().contains(&b'-') &&
+                    element.get_custom_element_state() == CustomElementState::Uncustomized &&
+                    element.get_is().is_none() &&
+                    element.custom_element_registry().is_none()
+                {
+                    let prefix = element.prefix().as_ref().cloned();
+                    let name = QualName {
+                        prefix: prefix.clone(),
+                        ns: ns!(html),
+                        local: element.local_name().clone(),
+                    };
+                    let el = crate::dom::element::create::create_native_html_element(
+                        cx,
+                        name,
+                        prefix,
+                        document,
+                        ElementCreator::ScriptCreated,
+                        None,
+                    );
+                    el.set_initial_custom_element_state_to_uncustomized();
+                    el
+                } else if *element.namespace() == ns!(svg) &&
+                    fallback_registry.is_none() &&
+                    element.custom_element_registry().is_none()
+                {
+                    let prefix = element.prefix().as_ref().cloned();
+                    let name = QualName {
+                        prefix: prefix.clone(),
+                        ns: ns!(svg),
+                        local: element.local_name().clone(),
+                    };
+                    crate::dom::element::create::create_svg_element(
+                        cx,
+                        name,
+                        prefix,
+                        document,
+                        None,
+                        ElementCreator::ScriptCreated,
+                    )
+                } else {
+                    // Step 2.1. Let registry be node’s custom element registry.
+                    // Step 2.2. If registry is null, then set registry to fallbackRegistry.
+                    let registry = element
+                        .custom_element_registry()
+                        .or_else(|| fallback_registry.map(DomRoot::from_ref));
+                    // Step 2.3. If registry is a global custom element registry, then
+                    // set registry to document’s effective global custom element registry.
+                    let registry = if CustomElementRegistry::is_a_global_element_registry(
+                        registry.as_deref(),
+                    ) {
                         document.effective_global_custom_element_registry()
                     } else {
                         registry
                     };
-                // Step 2.4. Set copy to the result of creating an element,
-                // given document, node’s local name, node’s namespace,
-                // node’s namespace prefix, node’s is value, false, and registry.
-                let name = QualName {
-                    prefix: element.prefix().as_ref().map(|p| Prefix::from(&**p)),
-                    ns: element.namespace().clone(),
-                    local: element.local_name().clone(),
+                    // Step 2.4. Set copy to the result of creating an element,
+                    // given document, node’s local name, node’s namespace,
+                    // node’s namespace prefix, node’s is value, false, and registry.
+                    let name = QualName {
+                        prefix: element.prefix().as_ref().cloned(),
+                        ns: element.namespace().clone(),
+                        local: element.local_name().clone(),
+                    };
+                    let el = Element::create(
+                        cx,
+                        name,
+                        element.get_is(),
+                        document,
+                        ElementCreator::ScriptCreated,
+                        CustomElementCreationMode::Asynchronous,
+                        None,
+                    );
+                    // TODO: Move this into `Element::create`
+                    el.set_custom_element_registry(registry.as_deref(), cx.no_gc());
+                    el
                 };
-                let element = Element::create(
-                    cx,
-                    name,
-                    element.get_is(),
-                    &document,
-                    ElementCreator::ScriptCreated,
-                    CustomElementCreationMode::Asynchronous,
-                    None,
-                );
-                // TODO: Move this into `Element::create`
-                element.set_custom_element_registry(registry.as_deref(), cx.no_gc());
-                DomRoot::upcast::<Node>(element)
+                DomRoot::upcast::<Node>(copy_elem)
             },
         };
 
         // Step 4. Set copy’s node document and document to copy, if copy is a document,
         // and set copy’s node document to document otherwise.
-        let document = match copy.downcast::<Document>() {
-            Some(doc) => DomRoot::from_ref(doc),
-            None => DomRoot::from_ref(&*document),
-        };
-        assert!(copy.owner_doc() == document);
+        let target_doc: &Document = copy.downcast::<Document>().unwrap_or(document);
+        debug_assert!(std::ptr::eq(&**copy.owner_doc_unrooted(cx.no_gc()), target_doc));
 
         // TODO: The spec tells us to do this in step 3.
         match node.type_id() {
@@ -3816,7 +4268,7 @@ impl Node {
                 let copy_elem = copy.downcast::<Element>().unwrap();
 
                 // Step 2.5. For each attribute of node’s attribute list:
-                node_elem.copy_all_attributes_to_other_element(cx, copy_elem);
+                node_elem.copy_attributes_detached(cx, copy_elem);
             },
             _ => (),
         }
@@ -3825,12 +4277,60 @@ impl Node {
         // node, document, and the clone children flag if set, as parameters.
         vtable_for(node).cloning_steps(cx, &copy, maybe_doc, clone_children);
 
+        // Link `copy` into its detached parent before cloning `copy`'s children so each node in
+        // the cloned subtree sees its full ancestor chain and runs `bind_to_tree` exactly once.
+        if let Some(parent) = detached_parent {
+            parent.append_detached_cloned_child(cx, &copy);
+        }
+
         // Step 6. If the clone children flag is set, then for each child child of node, in tree order: append the
         // result of cloning child with document and the clone children flag set, to copy.
         if clone_children == CloneChildrenFlag::CloneChildren {
-            for child in node.children() {
-                let child_copy = Node::clone(cx, &child, Some(&document), clone_children, None);
-                let _inserted_node = Node::pre_insert(cx, &child_copy, &copy, None);
+            if !copy.is_in_a_document_tree() && !copy.is_in_a_shadow_tree() {
+                for child in node.children() {
+                    Self::clone_subtree_detached(
+                        cx,
+                        &child,
+                        target_doc,
+                        Some(target_doc),
+                        clone_children,
+                        None,
+                        Some(&copy),
+                    );
+                }
+                // Notify special container elements once after all cloned children are linked.
+                if copy.first_child.get_unrooted(cx.no_gc()).is_some() &&
+                    matches!(
+                        copy.type_id(),
+                        NodeTypeId::Element(ElementTypeId::HTMLElement(
+                            HTMLElementTypeId::HTMLSelectElement |
+                                HTMLElementTypeId::HTMLFieldSetElement |
+                                HTMLElementTypeId::HTMLDetailsElement |
+                                HTMLElementTypeId::HTMLMeterElement |
+                                HTMLElementTypeId::HTMLObjectElement |
+                                HTMLElementTypeId::HTMLOptionElement
+                        )) | NodeTypeId::Element(ElementTypeId::SVGElement(
+                            SVGElementTypeId::SVGGraphicsElement(
+                                SVGGraphicsElementTypeId::SVGSVGElement
+                            )
+                        ))
+                    )
+                {
+                    vtable_for(&copy).children_changed(cx, &ChildrenMutation::ReplaceAll);
+                }
+            } else {
+                for child in node.children() {
+                    let child_copy = Self::clone_subtree_detached(
+                        cx,
+                        &child,
+                        target_doc,
+                        Some(target_doc),
+                        clone_children,
+                        None,
+                        None,
+                    );
+                    let _inserted_node = Node::pre_insert(cx, &child_copy, &copy, None);
+                }
             }
         }
 
@@ -3865,11 +4365,13 @@ impl Node {
                 // Step 7.4 For each child child of node’s shadow root, in tree order: append the result of
                 // cloning child with document and the clone children flag set, to copy’s shadow root.
                 for child in shadow_root.upcast::<Node>().children() {
-                    let child_copy = Node::clone(
+                    let child_copy = Self::clone_subtree_detached(
                         cx,
                         &child,
-                        Some(&document),
+                        target_doc,
+                        Some(target_doc),
                         CloneChildrenFlag::CloneChildren,
+                        None,
                         None,
                     );
 
@@ -3919,6 +4421,95 @@ impl Node {
             NodeTypeId::DocumentFragment(_) | NodeTypeId::Element(..)
         ));
         let value = value.unwrap_or_default();
+
+        // Sanderling: fast paths for `textContent = ...`:
+        // 1. Empty -> Empty no-op on plain elements.
+        // 2. Single unexposed `Text` child -> skip if identical, or mutate in place via `SetData`
+        //    when J8 `Shell::HAS_OBJECT` proves script has never observed the `Text` wrapper.
+        enum FastTextContent {
+            Done,
+            UpdateInPlace(DomRoot<CharacterData>),
+            Fallback,
+        }
+        let fast = {
+            let no_gc = cx.no_gc();
+            let doc = self.owner_doc_unrooted(no_gc);
+            let is_special = matches!(
+                self.type_id(),
+                NodeTypeId::Element(ElementTypeId::HTMLElement(
+                    HTMLElementTypeId::HTMLScriptElement |
+                        HTMLElementTypeId::HTMLStyleElement |
+                        HTMLElementTypeId::HTMLTextAreaElement |
+                        HTMLElementTypeId::HTMLTitleElement |
+                        HTMLElementTypeId::HTMLOptionElement
+                )) | NodeTypeId::Element(ElementTypeId::SVGElement(
+                    SVGElementTypeId::SVGStyleElement
+                ))
+            );
+            let no_observers_or_history = !doc.window().get_exists_mut_observer() &&
+                !doc.edit_history().borrow().is_recording();
+
+            if value.is_empty() &&
+                self.first_child.get_unrooted(no_gc).is_none() &&
+                !is_special &&
+                no_observers_or_history
+            {
+                FastTextContent::Done
+            } else if !value.is_empty() &&
+                self.children_count.get() == 1 &&
+                no_observers_or_history &&
+                doc.live_ranges().is_empty() &&
+                doc.selection().is_none_or(|s| s.RangeCount() == 0) &&
+                !self
+                    .downcast::<Element>()
+                    .is_some_and(Element::is_shadow_host) &&
+                !self.is::<HTMLSlotElement>()
+            {
+                if let Some(first_child) = self.first_child.get_unrooted(no_gc) &&
+                    matches!(
+                        first_child.type_id(),
+                        NodeTypeId::CharacterData(CharacterDataTypeId::Text(TextTypeId::Text))
+                    )
+                {
+                    #[expect(unsafe_code)]
+                    let has_wrapper = unsafe {
+                        js::rust::object_has_js_wrapper(
+                            first_child.reflector().get_jsobject().get(),
+                        )
+                    };
+                    if !has_wrapper {
+                        let mut has_node_iterator = false;
+                        doc.node_iterators().for_each(|_| has_node_iterator = true);
+                        if !has_node_iterator {
+                            let cdata = first_child.downcast::<CharacterData>().unwrap();
+                            if !is_special && cdata.data().as_str() == &*value.str() {
+                                FastTextContent::Done
+                            } else {
+                                FastTextContent::UpdateInPlace(DomRoot::from_ref(cdata))
+                            }
+                        } else {
+                            FastTextContent::Fallback
+                        }
+                    } else {
+                        FastTextContent::Fallback
+                    }
+                } else {
+                    FastTextContent::Fallback
+                }
+            } else {
+                FastTextContent::Fallback
+            }
+        };
+
+        match fast {
+            FastTextContent::Done => return,
+            FastTextContent::UpdateInPlace(cdata) => {
+                cdata.SetData(cx, value);
+                return;
+            },
+            FastTextContent::Fallback => {},
+        }
+
         let node = if value.is_empty() {
             // Step 1. Let node be null.
             None
@@ -5138,4 +5729,75 @@ enum MoveOrInsert {
 /// Whether there may be an id in `selectors`, as `#id` or `[id="id"]`. What is escaped is not looked into.
 fn may_select_by_id(selectors: &str) -> bool {
     selectors.contains(['#', '[', '\\'])
+}
+
+/// Sanderling: simple escape-free ASCII selectors handled directly by `query_selector` and
+/// `query_selector_all` without calling Stylo.
+enum SimpleQuerySelector<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+    TagAndClass(&'a str, &'a str),
+}
+
+fn classify_simple_query_selector(s: &str) -> Option<SimpleQuerySelector<'_>> {
+    let s = trim_css_whitespace(s);
+    if let Some(id) = s.strip_prefix('#') {
+        return is_simple_css_ident(id).then_some(SimpleQuerySelector::Id(id));
+    }
+    if let Some(class) = s.strip_prefix('.') {
+        return is_simple_css_ident(class).then_some(SimpleQuerySelector::Class(class));
+    }
+    if let Some((tag, class)) = s.split_once('.') {
+        if is_simple_lowercase_ident(tag) && is_simple_css_ident(class) {
+            return Some(SimpleQuerySelector::TagAndClass(tag, class));
+        }
+        return None;
+    }
+    if is_simple_lowercase_ident(s) {
+        return Some(SimpleQuerySelector::Tag(s));
+    }
+    None
+}
+
+/// Sanderling: unrooted light-DOM preorder walk over strict descendants of `root`, skipping
+/// any element subtree whose `subtree_filter` lacks `required_bits`. Stops immediately if
+/// `visit` returns `true`.
+fn walk_descendant_elements_filtered<'a>(
+    root: &'a Node,
+    no_gc: &'a NoGC,
+    required_bits: u64,
+    mut visit: impl FnMut(&Element) -> bool,
+) {
+    let mut current = root.first_child.get_unrooted(no_gc);
+    while let Some(node) = current {
+        let descend = if let Some(elem) = node.downcast::<Element>() {
+            if !elem.subtree_may_have(required_bits) {
+                false
+            } else {
+                if visit(elem) {
+                    return;
+                }
+                true
+            }
+        } else {
+            false
+        };
+
+        if descend && let Some(first) = node.first_child.get_unrooted(no_gc) {
+            current = Some(first);
+            continue;
+        }
+
+        let mut cursor = node;
+        current = loop {
+            if let Some(next) = cursor.next_sibling.get_unrooted(no_gc) {
+                break Some(next);
+            }
+            match cursor.parent_node.get_unrooted(no_gc) {
+                Some(parent) if !std::ptr::eq(&**parent, root) => cursor = parent,
+                _ => break None,
+            }
+        };
+    }
 }

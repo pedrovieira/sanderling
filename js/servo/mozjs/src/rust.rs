@@ -995,6 +995,12 @@ pub unsafe fn get_object_class(obj: *mut JSObject) -> *const JSClass {
     crate::engine::object_class(obj)
 }
 
+/// Sanderling: whether `obj` already has a JS wrapper object (as opposed to an unexposed shell).
+#[inline]
+pub unsafe fn object_has_js_wrapper(obj: *mut JSObject) -> bool {
+    crate::engine::object_has_js_wrapper(obj)
+}
+
 #[inline]
 pub unsafe fn get_object_realm(obj: *mut JSObject) -> *mut Realm {
     crate::engine::GetObjectRealmOrNull(obj)
