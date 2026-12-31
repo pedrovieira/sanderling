@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build the interpreter cached key count candidate on Preview 25 Linux
+name: Speedometer 3.1 - verify the clean Preview 25 PR build and browser integration tests
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: keycount25
-            revision: c324edd7a4b4e193425f78b424246d0d495e6e42
+          - label: prconfirmed25
+            revision: 45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -70,3 +70,31 @@ jobs:
       - name: Run the J8 compiler, framework and executor tests
         run: |
           cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
+      - name: Run the PR browser integration tests with the packaged executable
+        run: |
+          set -euo pipefail
+          export RUSTC_WRAPPER="$PWD/target/profile/wrapper"
+          export PROFILE_USE="$PWD/target/profile/often.profdata"
+          cargo test --profile preview --locked --test agent --test line_clamp --test root_container \
+            --no-run --message-format=json > "$RUNNER_TEMP/test-builds.jsonl"
+          install -m 755 output/sanderling target/preview/sanderling
+          cmp output/sanderling target/preview/sanderling
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          tests = {}
+          for line in (Path(os.environ["RUNNER_TEMP"]) / "test-builds.jsonl").read_text().splitlines():
+              row = json.loads(line)
+              if row.get("reason") == "compiler-artifact" and row.get("executable") and row["target"]["kind"] == ["test"]:
+                  tests[row["target"]["name"]] = row["executable"]
+          assert set(tests) == {"agent", "line_clamp", "root_container"}, tests
+          for name, exe in sorted(tests.items()):
+              print("Running", name, flush=True)
+              subprocess.run([exe, "--test-threads=1"], check=True, timeout=1100)
+          PY
+          cmp output/sanderling target/preview/sanderling
+      - name: Compare the clean PR executable with the six-host scored candidate
+        run: |
+          set -euo pipefail
+          sha256sum output/sanderling
+          echo 'ec9928ced47f14ba062fb731c9ad7e96d687079a8803f594258b793a3f9ce075  output/sanderling' | sha256sum -c -
