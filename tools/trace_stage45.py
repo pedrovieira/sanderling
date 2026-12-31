@@ -92,8 +92,14 @@ def instrument():
     edit(machine, "enter: usize, entries: &[u32], sites:", "enter: usize, length45: usize, entries: &[u32], sites:")
     edit(machine, "entries: numbers.into(), sites, memory",
          "entries: numbers.into(), sites, lease45: std::sync::OnceLock::new(), length45, memory")
+    # Heat::end_older retains site metadata after its executable is dropped.
+    # That placeholder owns no executable range and must not issue a lease.
+    after(machine, "let rest = Machine { enter: old.enter, launcher: old.launcher,",
+          " lease45: std::sync::OnceLock::new(), length45: 0,")
     after(machine, "            Some(Some(machine)) => {\n",
-          "                machine.lease45.get_or_init(|| stage45::install(machine.enter.0.get(), machine.length45));\n")
+          "                if machine.length45 != 0 {\n"
+          "                    machine.lease45.get_or_init(|| stage45::install(machine.enter.0.get(), machine.length45));\n"
+          "                }\n")
     edit(compiler, "Machine::new(launcher, at[0], &entries", "Machine::new(launcher, at[0], size, &entries")
     edit(shelf, "memory.base() + function.at, &function.entries",
          "memory.base() + function.at, function.size, &function.entries")
