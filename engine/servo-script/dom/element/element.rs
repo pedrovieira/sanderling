@@ -365,6 +365,13 @@ impl Element {
         }
     }
 
+    /// Sanderling: propagate a child's `subtree_filter` bits directly into `self` without walking
+    /// ancestors (used bottom-up when closing tags in `simple_html`).
+    #[inline]
+    pub(crate) fn merge_child_subtree_filter(&self, bits: u64) {
+        self.subtree_filter.set(self.subtree_filter.get() | bits);
+    }
+
     pub(crate) fn subtree_filter(&self) -> u64 {
         self.subtree_filter.get()
     }
@@ -2537,6 +2544,45 @@ impl Element {
         }
         debug_assert!(id_and_name_must_be_atoms(name, &attr_dom));
         attr_dom
+    }
+
+    /// Sanderling: fast attribute insertion for `simple_html`, which has already verified that
+    /// attribute names are lowercase ASCII, in the null namespace, and non-duplicate.
+    pub(crate) fn set_attribute_from_simple_parser(
+        &self,
+        cx: &mut JSContext,
+        local_name: LocalName,
+        value: DOMString,
+    ) {
+        let value = self.parse_attribute(&ns!(), &local_name, value);
+        let mut bits = subtree_filter_bits(&local_name);
+        if local_name == local_name!("class") &&
+            let AttrValue::TokenList(_, ref classes) = value
+        {
+            for class in classes {
+                bits |= subtree_filter_bits(class);
+            }
+        }
+        self.subtree_filter.set(self.subtree_filter.get() | bits);
+
+        let needs_callback = is_relevant_attribute(&ns!(), &local_name);
+        let name = local_name.clone();
+        let data = ContentAttributeData {
+            identifier: AttrName::new(local_name, name, ns!(), None),
+            value,
+        };
+        if needs_callback {
+            let attr_ref = AttrRef::Raw(&data);
+            self.note_for_hiding(cx.no_gc(), attr_ref);
+            self.attrs.push_raw(ContentAttributeData {
+                identifier: data.identifier.clone(),
+                value: data.value.clone(),
+            });
+            vtable_for(self.upcast()).attribute_mutated(cx, attr_ref, AttributeMutation::Set(None));
+        } else {
+            self.note_for_hiding(cx.no_gc(), AttrRef::Raw(&data));
+            self.attrs.push_raw(data);
+        }
     }
 
     pub(crate) fn set_attribute_from_parser(

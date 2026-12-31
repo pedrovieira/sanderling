@@ -422,9 +422,69 @@ impl ServoParser {
         target: &Node,
         parsing_algorithm: ParsingAlgorithm,
     ) {
-        let reaction_stack = document.custom_element_reaction_stack();
         let mut attributes = html.attributes.into_iter();
         let mut parent = DomRoot::from_ref(target);
+        // Sanderling: for detached fragment parsing (`innerHTML`), link freshly created built-in
+        // HTML nodes directly without per-node script blockers, duplicate-attr scans, custom
+        // element lookups, or ancestor walks.
+        let fast_detached = parsing_algorithm == ParsingAlgorithm::Fragment &&
+            !target.is_connected() &&
+            !target.is_in_a_document_tree() &&
+            !target.is_in_a_shadow_tree();
+        if fast_detached {
+            document.add_script_and_layout_blocker();
+            for step in html.steps {
+                match step {
+                    simple_html::Step::Open {
+                        name,
+                        attributes: range,
+                    } => {
+                        let element = Element::create(
+                            cx,
+                            QualName::new(None, ns!(html), LocalName::from(name)),
+                            None,
+                            document,
+                            ElementCreator::ParserCreated(1),
+                            CustomElementCreationMode::Asynchronous,
+                            None,
+                        );
+                        if !range.is_empty() {
+                            element.attrs().reserve_exact(range.len());
+                            for (attr_name, value) in attributes.by_ref().take(range.len()) {
+                                element.set_attribute_from_simple_parser(
+                                    cx,
+                                    LocalName::from(attr_name),
+                                    DOMString::from(value),
+                                );
+                            }
+                        }
+                        if element.is_resettable() {
+                            element.reset(cx);
+                        }
+                        let node = DomRoot::upcast::<Node>(element);
+                        parent.append_detached_parser_child(cx, &node);
+                        parent = node;
+                    },
+                    simple_html::Step::Text(text) => {
+                        let text = Text::new(cx, DOMString::from(text), document);
+                        parent.append_detached_parser_child(cx, text.upcast());
+                    },
+                    simple_html::Step::Close => {
+                        let closed = parent;
+                        parent = closed.GetParentNode().expect("Closes match opens");
+                        if let Some(parent_elem) = parent.downcast::<Element>() &&
+                            let Some(child_elem) = closed.downcast::<Element>()
+                        {
+                            parent_elem.merge_child_subtree_filter(child_elem.subtree_filter());
+                        }
+                    },
+                }
+            }
+            document.remove_script_and_layout_blocker(cx);
+            return;
+        }
+
+        let reaction_stack = document.custom_element_reaction_stack();
         for step in html.steps {
             match step {
                 simple_html::Step::Open {
@@ -437,7 +497,7 @@ impl ServoParser {
                         .map(|(name, value)| {
                             ElementAttribute::new(
                                 QualName::new(None, ns!(), LocalName::from(name)),
-                                DOMString::from(value.into_owned()),
+                                DOMString::from(value),
                             )
                         })
                         .collect();
@@ -456,7 +516,7 @@ impl ServoParser {
                     parent = element;
                 },
                 simple_html::Step::Text(text) => {
-                    let text = Text::new(cx, DOMString::from(text.into_owned()), document);
+                    let text = Text::new(cx, DOMString::from(text), document);
                     Node::insert(
                         cx,
                         text.upcast(),

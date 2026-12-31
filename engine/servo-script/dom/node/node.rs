@@ -309,6 +309,33 @@ impl Node {
         &self.layout_data
     }
 
+    /// Sanderling: fast path for inserting a freshly created detached child into a detached
+    /// parser fragment (`simple_html`). Avoids per-node script/layout blockers, ancestor walks,
+    /// slot reconciliation, custom element upgrades, and mutation observer checks that cannot
+    /// apply to brand-new detached standard HTML elements.
+    pub(crate) fn append_detached_parser_child(&self, cx: &mut JSContext, new_child: &Node) {
+        debug_assert!(!self.is_connected());
+        debug_assert!(!self.is_in_a_document_tree());
+        debug_assert!(!self.is_in_a_shadow_tree());
+        debug_assert!(new_child.parent_node.get().is_none());
+        debug_assert!(new_child.first_child.get().is_none());
+
+        match self.last_child.get_unrooted(cx.no_gc()) {
+            None => self.first_child.set(Some(new_child)),
+            Some(ref last_child) => {
+                last_child.next_sibling.set(Some(new_child));
+                new_child.prev_sibling.set(Some(last_child));
+            },
+        }
+        self.last_child.set(Some(new_child));
+        new_child.parent_node.set(Some(self));
+        note_moved_child(new_child);
+        self.children_count.set(self.children_count.get() + 1);
+
+        let context = BindContext::new(self, IsShadowTree::No);
+        vtable_for(new_child).bind_to_tree(cx, &context);
+    }
+
     /// Adds a new child to the end of this node's list of children.
     ///
     /// Fails unless `new_child` is disconnected from the tree.
