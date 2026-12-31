@@ -1,4 +1,4 @@
-"""Hosted-only gate and assigned timing block for key-order and --count studies."""
+"""Hosted-only gate and assigned timing block for key-order, --count and --pr studies."""
 from contextlib import redirect_stdout
 import json
 import os
@@ -14,7 +14,7 @@ import time
 
 import review_combined_calls as base
 from review_combined_calls import check, parse
-from review_key_order import COUNT, STUDY, cfg, digest, receipt, verify_behavior, verify_inputs
+from review_key_order import COUNT, PR, STUDY, cfg, digest, receipt, verify_behavior, verify_inputs
 
 OUT = Path("results")
 PROOF = OUT / "proof"
@@ -36,20 +36,26 @@ def api(suffix):
 
 def build(k):
     run, artifact, expected = cfg.BUILDS[k]
+    conclusion = "failure" if PR and k == "W" else "success"
     while True:
         data = api(run)
         check(data["head_sha"] == expected and data["path"] == cfg.WORKFLOW
               and data["id"] == run, f"Unexpected {k} build source")
         print(k, run, data["conclusion"] or data["status"], flush=True)
         if data["status"] == "completed":
-            check(data["conclusion"] == "success", f"Failed build {k}")
+            check(data["conclusion"] == conclusion, f"Unexpected build result for {k}")
             break
         check(data["status"] in {"queued", "in_progress", "waiting", "pending", "requested"}, "Bad run")
         time.sleep(40)
     jobs = api(f"{run}/attempts/{data['run_attempt']}/jobs?per_page=100")["jobs"]
     job, = [j for j in jobs if len(jobs) == 1 or artifact.removeprefix("linux-") in j["name"]]
     step, = [s for s in job["steps"] if s["name"] == cfg.TEST]
-    check(job["conclusion"] == step["conclusion"] == "success", f"Missing {k} Rust tests")
+    check(job["conclusion"] == conclusion and step["conclusion"] == "success", f"Missing {k} Rust tests")
+    row = dict({n: data[n] for n in ("id", "head_sha", "path", "run_attempt", "conclusion")},
+               artifact=artifact, job_id=job["id"], job=job["conclusion"], test=[step["name"], step["conclusion"]])
+    if PR and k == "W":
+        row["steps"] = [[s["name"], s["conclusion"]] for s in job["steps"]]
+        cfg.verify_clean(row)
     dst = Path("packages") / k
     subprocess.run(["gh", "run", "download", str(run), "-R", cfg.REPO, "-n", artifact, "-D", dst], check=True)
     check((dst / "revision.txt").read_text().strip() == base.REVISIONS[k]
@@ -64,8 +70,7 @@ def build(k):
         else:
             shutil.copyfile(dst / name, target)
     shutil.copyfile(dst / "sanderling", APPS[k])
-    return dict({n: data[n] for n in ("id", "head_sha", "path", "run_attempt", "conclusion")},
-                artifact=artifact, job_id=job["id"], job=job["conclusion"], test=[step["name"], step["conclusion"]])
+    return row
 
 
 def prepare():
@@ -207,4 +212,4 @@ def main(block):
 
 
 if __name__ == "__main__":
-    main(*(sys.argv[2:] if COUNT else sys.argv[1:]))
+    main(*(sys.argv[2:] if COUNT or PR else sys.argv[1:]))

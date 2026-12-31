@@ -1,4 +1,4 @@
-"""Review ZIPs offline in order: behavior, 0..5 (0..3 with --count first), pricing, pricing-2, pricing-3,
+"""Review ZIPs offline in order: behavior, 0..5 (0..3 with --count or --pr first), pricing, pricing-2, pricing-3,
 reports, reports-2, reports-3, followed by a new output directory.
 """
 import argparse
@@ -17,7 +17,10 @@ import review_combined_calls as base
 from review_combined_calls import check, parse
 
 COUNT = sys.argv[1:2] == ["--count"]
-if COUNT:
+PR = sys.argv[1:2] == ["--pr"]
+if PR:
+    import pr_study as cfg
+elif COUNT:
     import key_count_study as cfg
 else:
     import key_order_study as cfg
@@ -44,9 +47,12 @@ def verify_inputs(files):
     check(set(gate["builds"]) == set(STUDY.keys) - {"R"}, "Missing build evidence")
     for k, row in gate["builds"].items():
         run, artifact, ci = cfg.BUILDS[k]
+        conclusion = "failure" if PR and k == "W" else "success"
+        if PR and k == "W":
+            cfg.verify_clean(row)
         check((row["id"], row["artifact"], row["head_sha"]) == (run, artifact, ci)
-              and row["path"] == cfg.WORKFLOW and row["run_attempt"] > 0 and row["conclusion"] == "success"
-              and row["job_id"] > 0 and row["job"] == "success" and row["test"] == [cfg.TEST, "success"],
+              and row["path"] == cfg.WORKFLOW and row["run_attempt"] > 0 and row["conclusion"] == conclusion
+              and row["job_id"] > 0 and row["job"] == conclusion and row["test"] == [cfg.TEST, "success"],
               f"Missing pinned successful build and Rust tests for {k}")
     return hashes, gate
 
@@ -112,7 +118,8 @@ def page_effects(pages):
 def report(scores, effects, pages, gate, jobs):
     vals = {(v["candidate"], v["reference"], v["group"], v["field"]): v for v in effects}
     check(len(vals) == len(effects), "Multiple overall estimates for the same comparison")
-    title = "interpreter key counting" if COUNT else "PR 9 promotion and property enumeration"
+    title = ("clean PR build" if PR else
+             "interpreter key counting" if COUNT else "PR 9 promotion and property enumeration")
     text = [f"# Linux Speedometer 3.1, {title}", "",
             f"Verified {len(scores)} sessions, {len(scores)*580:,} actions and "
             f"{sum(map(len, pages.values())):,} navigation answers. "
@@ -121,7 +128,8 @@ def report(scores, effects, pages, gate, jobs):
             f"{'three' if COUNT else 'two'} key "
             "fixtures separately and contributes no scores.", "",
             " · ".join(f"{k} = {cfg.EXTRA[k][0] if k in cfg.EXTRA else base.LABELS[k]}" for k in STUDY.keys), "",
-            (f"K vs B isolates interpreter key counting. K vs R measures the full change from Preview 25. "
+            (cfg.explanation() if PR else
+             f"K vs B isolates interpreter key counting. K vs R measures the full change from Preview 25. "
              f"K vs H includes upstream changes since Preview 22. The [Q/B checks]"
              f"(https://github.com/{cfg.REPO}/actions/runs/{cfg.ORDER_RUN}) and [unscored diagnostic]"
              f"(https://github.com/{cfg.REPO}/actions/runs/{cfg.HIT_RUN}) passed before measurement. " if COUNT else
@@ -134,7 +142,8 @@ def report(scores, effects, pages, gate, jobs):
         text.append(f"| {k} | {mean(v['score'] for (_, b), v in scores.items() if b == k):.5f} |")
     text += ["", "| Pair | Score | 95% interval | Wins | Pricing load | First call | Warm calls | Report load | Metrics |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    primary = ([("K", "B"), ("K", "R"), ("K", "H")] if COUNT else
+    primary = ([("W", "Q"), ("W", "H"), ("W", "R")] if PR else
+               [("K", "B"), ("K", "R"), ("K", "H")] if COUNT else
                [("B", "I"), ("Q", "C"), ("B", "H"), ("B", "R")])
     for a, b in [p for p in primary if p in STUDY.pairs] + [p for p in STUDY.pairs if p not in primary]:
         full = vals[a, b, "Speedometer", "score"]
@@ -144,7 +153,7 @@ def report(scores, effects, pages, gate, jobs):
         text.append(f"| {a} vs {b} | {full['change_pct']:+.2f}% | {full['low_pct']:+.2f}% to "
                     f"{full['high_pct']:+.2f}% | {full['wins']}/{len(STUDY.orders)} | " + " | ".join(nav) + " |")
     text += ["", f"Each of {STUDY.hosts} independent scoring jobs ran its assigned order and reverse. "
-             f"Score intervals use the {'four' if COUNT else 'six'} host means. Wins count score rounds. "
+             f"Score intervals use the {'four' if STUDY.hosts == 4 else 'six'} host means. Wins count score rounds. "
              "Suite and phase comparisons "
              "are exploratory. All page estimates above combine three jobs per page.", "",
              "## Navigation times across hosts", "",
@@ -168,7 +177,7 @@ def report(scores, effects, pages, gate, jobs):
     text += ["", "`pages.csv` identifies each observation by job and round. `page-host-effects.csv` reports "
              "within-job intervals from the reversed pairs. In `effects.csv`, page wins count faster jobs "
              "out of three and page intervals use those three independent job means. "
-             f"The initial build list rotates by zero, {'one and two' if COUNT else 'two and four'} places "
+             f"The initial build list rotates by zero, {'one and two' if STUDY.hosts == 4 else 'two and four'} places "
              "before the same seeded shuffle."]
     repeats = sorted({r["hostname"] for r in jobs if r["repeated_hostname"]})
     if repeats:
@@ -183,7 +192,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("archives", type=Path, nargs=1+len(BLOCKS))
     ap.add_argument("output", type=Path)
-    args = ap.parse_args(sys.argv[2:] if COUNT else None)
+    args = ap.parse_args(sys.argv[2:] if COUNT or PR else None)
     check(not args.output.exists(), "Use a new output directory")
     scores, suites, pages, seen, jobs = {}, {}, {}, {}, []
     for block, path in zip(["behavior", *BLOCKS], args.archives, strict=True):
