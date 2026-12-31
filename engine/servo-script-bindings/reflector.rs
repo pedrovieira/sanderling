@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use js::context::JSContext;
 use js::jsapi::{AddAssociatedMemory, Heap, JSObject, MemoryUse, RemoveAssociatedMemory};
-use js::rust::HandleObject;
+use js::rust::{HandleObject, get_context_realm, get_object_realm};
 use malloc_size_of_derive::MallocSizeOf;
 
 use crate::codegen::PrototypeList;
@@ -244,18 +244,20 @@ pub trait DomGlobalGeneric<D: DomTypes>: DomObject {
     where
         Self: Sized,
     {
-        // SAFETY: We only use this `cx` to enter a realm. That does not
-        // incur a GC and hence is safe to perform. We do not want to
-        // pass a `cx` as parameter to this function, as this used in
-        // loads of places. At the same time, it also isn't necessary in
-        // nearly all cases to enter realm, since we are already in the
-        // correct realm.
-        //
-        // However, there are cases where it is difficult to ensure that
-        // we are in the correct realm. Hence we always enter a realm here
-        // even if that is unnecessary at times.
+        // SAFETY: Reading the realms and entering one cannot trigger GC.
+        // The reflector stays live through self. An adopted node can have
+        // a different owner document, so compare the reflector itself.
         let cx = unsafe { JSContext::get_from_thread() };
         let cx = &mut cx.expect("JS runtime has shut down");
+        let object = self.reflector().get_jsobject().get();
+        assert!(!object.is_null());
+        let already_entered = unsafe {
+            let current = get_context_realm(cx.raw_cx_no_gc());
+            !current.is_null() && current == get_object_realm(object)
+        };
+        if already_entered {
+            return D::GlobalScope::from_reflector(self);
+        }
         let _realm = enter_auto_realm::<D>(cx, self);
         D::GlobalScope::from_reflector(self)
     }

@@ -308,6 +308,9 @@ fn native_calls_follow_receiver_and_realm_changes() {
     let script = include_str!("j8-native-calls.js");
     let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
     has(&answer, &["native calls ok"]);
+    let script = include_str!("dom-reflector-realms.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["reflector realms ok"]);
 }
 
 #[test]
