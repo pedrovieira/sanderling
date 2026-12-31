@@ -30,7 +30,7 @@ jobs:
             metrics
             packaging/profile
           persist-credentials: false
-      - name: Verify source builds, Rust tests, W integration tests and the expected Q digest mismatch
+      - name: Verify source builds, Rust tests and the original W job failure
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -u harness/tools/bench_key_order.py --pr prepare
@@ -45,6 +45,10 @@ jobs:
       - name: Check Chrome key semantics, Sanderling JS, geometry and rendered frames
         id: check
         run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_key_order.py --pr behavior
+      - name: Require the complete W integration rerun with Mesa before measurement
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u harness/tools/bench_key_order.py --pr integration
       - name: Preserve the exact checked binaries for fresh measurement hosts
         id: bundle
         run: |

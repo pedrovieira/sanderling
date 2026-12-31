@@ -100,7 +100,7 @@ def prepare():
     (PROOF / "executables.txt").write_bytes(subprocess.check_output(["sha256sum", *APPS.values()]))
     save(PROOF / "gates.json", dict(keys=STUDY.keys, run=int(os.environ["GITHUB_RUN_ID"]),
          harness=os.environ["GITHUB_SHA"], builds=builds, benchmark=base.UPSTREAM))
-    verify_inputs(files())
+    verify_inputs(files(), pending_integration=PR)
 
 
 def reference():
@@ -195,8 +195,16 @@ def main(block):
     cfg.configure()
     if block == "prepare":
         return prepare()
+    if PR and block == "integration":
+        check((PROOF / "receipt.json").is_file(), "Missing browser checks")
+        cfg.collect_prior(api, PROOF)
+        evidence = files()
+        _, gate = verify_inputs(evidence)
+        check(gate["run"] == int(os.environ["GITHUB_RUN_ID"]) and gate["harness"] == os.environ["GITHUB_SHA"]
+              and parse(evidence["proof/receipt.json"]) == receipt(evidence), "Wrong conformance evidence")
+        return
     check(block in ["behavior", *cfg.BLOCKS], "Unknown block")
-    hashes, gate = verify_inputs(files())
+    hashes, gate = verify_inputs(files(), pending_integration=PR and block == "behavior")
     check(gate["run"] == int(os.environ["GITHUB_RUN_ID"]) and gate["harness"] == os.environ["GITHUB_SHA"]
           and (PROOF / "receipt.json").is_file() == (block != "behavior"), "Wrong gate or study run")
     save(OUT / "job.json", dict(block=block, run=gate["run"], harness=gate["harness"],

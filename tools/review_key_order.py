@@ -32,10 +32,10 @@ def digest(b):
     return sha256(b).hexdigest()
 
 
-def verify_inputs(files):
+def verify_inputs(files, *, pending_integration=False):
     proof = {n[6:]: b for n, b in files.items() if n.startswith("proof/")}
     hashes = base.manifest(proof, STUDY.keys)
-    if COUNT:
+    if COUNT or (PR and not pending_integration):
         cfg.verify_prior(proof)
     for name, lock in (("inputs.sha256", cfg.LOCK), ("H-inputs.sha256", cfg.HEAD_LOCK)):
         check(proof[name].decode().split() == [lock, "Cargo.lock", cfg.PROFILE, "packaging/profile/often.profdata.xz"],
