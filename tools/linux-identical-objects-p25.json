@@ -1,0 +1,45 @@
+{
+  "description": "Compare uninstrumented browser images linked from byte-identical compiler objects",
+  "cycles": 1,
+  "servo_parity": true,
+  "cases": [
+    [
+      "dom-live-ledger.js",
+      "live ledger ok"
+    ],
+    [
+      "dom-parser-style.js",
+      "CSS1Compat / BackCompat 7px unset 5px / CSS1Compat 7px unset 5px"
+    ]
+  ],
+  "builds": {
+    "W": {
+      "run": 52978640310,
+      "artifact": "linux-linux-blended-package25",
+      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+    },
+    "N": {
+      "run": 53011353922,
+      "artifact": "linux-paired-control-p25",
+      "revision": "bc814c5513e34ce88f1eb15756bf1b88374352f0"
+    },
+    "P": {
+      "run": 53011353922,
+      "artifact": "linux-paired-order-p25",
+      "revision": "bc814c5513e34ce88f1eb15756bf1b88374352f0"
+    }
+  },
+  "snapshots": [
+    [
+      "stacking-mutations.js",
+      "stacking mutations ok",
+      18
+    ]
+  ],
+  "extra_references": {
+    "P": [
+      "N"
+    ]
+  }
+}
