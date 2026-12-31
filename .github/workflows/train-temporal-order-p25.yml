@@ -1,0 +1,100 @@
+name: Speedometer - record temporal profiles on four independent local pages
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/train-temporal-order-p25.yml]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_PREVIEW_STRIP: none
+  REVISION: bc814c5513e34ce88f1eb15756bf1b88374352f0
+jobs:
+  train:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc814c5513e34ce88f1eb15756bf1b88374352f0
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            pages
+          persist-credentials: false
+      - name: Verify the compiler and build the instrumented recorder
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          echo '3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e  Cargo.lock' | sha256sum -c -
+          echo '5d1f39039891eed60e5808f94e8c748a3fa11eb7ae25f6c620c2d86178a6da63  packaging/profile/often.profdata.xz' | sha256sum -c -
+          rustc -vV | grep -F '09a4ad6b65feb4e363c5625faf96a1e53db026b5'
+          rustup component add llvm-tools-preview
+          rustc -Cllvm-args=--help-hidden - </dev/null | grep -F -- '--pgo-temporal-instrumentation' > ../flag-check.txt
+          # Only this diagnostic checkout receives timestamps. Published binaries use the ordinary profile.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('packaging/profile/wrapper.rs')
+          src = p.read_text()
+          target = '                flag.push(place);'
+          assert src.count(target) == 1
+          p.write_text(src.replace(target, '                if from == "PROFILE_RECORD" { args.push("-Cllvm-args=-pgo-temporal-instrumentation".into()); }\n' + target))
+          PY
+          export PROFILE_RECORD="$RUNNER_TEMP/raw"
+          mkdir -p "$PROFILE_RECORD" ../evidence
+          python3 packaging/profile/build.py --profile preview --locked --target x86_64-unknown-linux-gnu --bin sanderling
+          git diff --exit-code -- . ':(exclude)packaging/profile/wrapper.rs'
+          echo "profdata=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata" >> "$GITHUB_ENV"
+          rustc -vV > ../evidence/rust.txt
+      - name: Prepare matching resources and software graphics
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 3 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | sha256sum -c -
+          mkdir release recorder
+          tar -xJf "$name" -C release
+          mapfile -t bundled < <(find release -type f -name sanderling)
+          test "${#bundled[@]}" = 1
+          resources=$(dirname "${bundled[0]}")
+          cp -r "$resources/lists" recorder/
+          if [ -d "$resources/extensions" ]; then cp -r "$resources/extensions" recorder/; fi
+          install source/target/x86_64-unknown-linux-gnu/preview/sanderling recorder/sanderling
+          sha256sum recorder/sanderling "$name" harness/pages/{article,app}.html harness/tools/record_profile.py harness/tools/training/{rail,journal}.html > evidence/inputs.sha256
+      - name: Record navigation and interaction with verified results
+        run: |
+          set -euo pipefail
+          for group in article mail app rail journal; do
+            xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/record_profile.py recorder/sanderling "$group" | tee "evidence/$group-training.txt"
+            cp record.log "evidence/$group-browser.log"
+          done
+      - name: Derive a layout with journal held out
+        run: |
+          set -euo pipefail
+          "$profdata" --version | tee evidence/llvm.txt
+          for group in article mail app rail journal; do
+            sha256sum raw/"$group"/*.profraw >> evidence/raw.sha256
+            "$profdata" merge --temporal-profile-max-trace-length=20000 -o "$group.profdata" raw/"$group"/*.profraw
+            "$profdata" order "$group.profdata" -o "evidence/$group.order"
+            test "$(wc -l < "evidence/$group.order")" -ge 100
+          done
+          "$profdata" merge --temporal-profile-max-trace-length=20000 -o engineering.profdata article.profdata mail.profdata app.profdata rail.profdata
+          "$profdata" order engineering.profdata -o evidence/engineering.order
+          test "$(wc -l < evidence/engineering.order)" -ge 100
+          (cd evidence && sha256sum *.order > orders.sha256 && wc -l *.order)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: temporal-order-preview25
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 14

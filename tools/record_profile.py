@@ -148,6 +148,8 @@ def collect(server, exe, group):
         "navigation": ("article", "mail", "app", "mail", "article"),
         "interaction": ("rail", "journal", "rail", "journal"),
     }
+    if group in ("article", "mail", "app", "rail", "journal"):
+        visits[group] = (group,)
     raw = Path("raw", group).resolve()
     raw.mkdir(parents=True)
     env = dict(os.environ, SANDERLING_PROCESSES="0", LLVM_PROFILE_FILE=str(raw/"browser-%p-%m.profraw"))
