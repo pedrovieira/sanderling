@@ -1,0 +1,106 @@
+name: Observe J8 queue choices on C without changing selection
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-queue-work.yml
+      - tools/trace_queue42.py
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      CARGO_INCREMENTAL: "0"
+      J8_TAIL_CALLS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            metrics
+            pages
+            tests
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - name: Pin the original fixture and browser harness and patch disposable C
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p results/{tools,metrics,pages,tests} engines/C release25
+          git -C harness rev-parse HEAD > results/harness.txt
+          git -C benchmark rev-parse HEAD > results/benchmark.txt
+          grep -qx 1386415be8fef2f6b6bbdbe1828872471c5d802a results/benchmark.txt
+          test "$(git -C harness rev-parse HEAD:tools/bench_speedometer.py)" = 424bb3d2f378081c6d9af50e5645cf143a23526e
+          test "$(git -C harness rev-parse HEAD:tools/trace_linux.py)" = 5617618f0b98556800953a494b031650f6c30828
+          test "$(git -C harness rev-parse HEAD:tools/trace_keys39.py)" = 257d3904e209503fcff0dcf17a79eb47f37dbe18
+          test "$(git -C harness rev-parse HEAD:tools/bench_engine.py)" = 91649c922653ffff46215a6c9f1f8c54ef2d85c3
+          test "$(git -C harness rev-parse HEAD:tools/bench_jit.py)" = 0b38064d9c9b975fd34044a4b3fa6745dfb720d8
+          test "$(git -C harness rev-parse HEAD:tools/review_combined_calls.py)" = fddc4eaef6a3e2d6fd5d0f5bb00375d3dff1608c
+          test "$(git -C harness rev-parse HEAD:metrics/counts.js)" = 88572b9d40aaca97764ed8cd33a1f21e7e7609f1
+          cp harness/tools/{trace_queue42,trace_keys39,trace_linux,bench_speedometer,bench_engine,bench_jit,review_combined_calls}.py results/tools/
+          cp harness/metrics/counts.js results/metrics/
+          cp harness/pages/app.html results/pages/
+          cp harness/tests/j8-fast-paths.js results/tests/
+          cd source
+          git rev-parse HEAD > ../results/revision.txt
+          rustc -vV > ../results/rust.txt
+          grep -qx 'commit-hash: 09a4ad6b65feb4e363c5625faf96a1e53db026b5' ../results/rust.txt
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz > ../results/inputs.sha256
+          grep -qx '3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e  Cargo.lock' ../results/inputs.sha256
+          grep -qx '5d1f39039891eed60e5808f94e8c748a3fa11eb7ae25f6c620c2d86178a6da63  packaging/profile/often.profdata.xz' ../results/inputs.sha256
+          python3 -B ../results/tools/trace_queue42.py instrument
+          git diff --check
+          git diff > ../results/instrumentation.patch
+          test "$(git diff --name-only | wc -l)" = 2
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          sha256sum -c ../results/inputs.sha256
+          git diff | cmp - ../results/instrumentation.patch
+          install -m 755 target/preview/sanderling ../engines/C/
+      - name: Install verified Preview 25 resources
+        run: |
+          set -euo pipefail
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 3 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | tee results/releases.txt | sha256sum -c -
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          assets=$(dirname "${apps[0]}")
+          cp -a "$assets/lists" engines/C/
+          if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" engines/C/; fi
+          sha256sum engines/C/sanderling > results/executables.txt
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Capture pricing, reports and one official session without scoring
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          sha256sum -c results/executables.txt
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u results/tools/trace_queue42.py run engines/C/sanderling results
+          sha256sum -c results/executables.txt
+          (cd results && find . -type f ! -name evidence.sha256 -print0 | sort -z | xargs -0 sha256sum > evidence.sha256)
+          python3 results/tools/trace_queue42.py review results results/analysis
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-queue-work-C
+          path: results/
+          retention-days: 7
+          if-no-files-found: error
