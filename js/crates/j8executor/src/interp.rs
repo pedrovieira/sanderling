@@ -1588,6 +1588,52 @@ pub(crate) struct Core<'c, 'p, 'scope, 'x, 'b> {
     pub machine: Option<crate::machine::MachineCtx>,
 }
 
+impl<'scope> Core<'_, '_, 'scope, '_, '_> {
+    /// The result is used only by the following in-place length read. Entering that read
+    /// independently, including from machine code, still executes the original handler.
+    #[inline]
+    fn keys_length(&mut self, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, insns: &[Insn]) -> bool {
+        let pc = st.f().pc;
+        let Some(&read) = insns.get(pc) else { return false };
+        if read.op() != Some(Op::GetNamed) || read.a() != w.d() || read.d() != w.d() {
+            return false;
+        }
+        self.try_keys_length(st, prepared, w, read)
+    }
+
+    #[inline(never)]
+    fn try_keys_length(&mut self, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, read: Insn) -> bool {
+        let f = *st.f();
+        if self.exe.debug.is_some()
+            || self.exe.tier.is_some()
+            || self.a.profiler.is_enabled()
+            || self.a.mc.generation() != self.generation
+            || self.budget.tick <= 0
+            || self.budget.interrupted
+            || self.budget.terminated
+            || prepared.handlers[f.pc].get() != HandlerIndex::of(read, false)
+            || !prepared.property_ic(f.pc).met_list()
+            || !matches!(prepared.code.constants.get(usize::from(read.b())), Some(Constant::String(s)) if &**s == "length")
+        {
+            return false;
+        }
+        let win = f.base + usize::from(w.b());
+        let callee = st.regs[win];
+        let Some(count) = self.a.cached_keys_length(callee, st.regs[win + 2]) else { return false };
+        if self.budget.stop.is_set() {
+            return false;
+        }
+        // The call tick was already taken. No script, allocation or poll can observe the temporary.
+        Executor::record_call(self.a.mc.owner(), prepared, f.insn, callee, st.regs[win + 1]);
+        st.regs[f.base + usize::from(w.d())] = Value::Number(f64::from(count));
+        let frame = st.f_mut();
+        frame.insn = f.pc;
+        frame.pc = f.pc + 1;
+        self.budget.tick -= 1;
+        true
+    }
+}
+
 /// The registers of the running frame. Whoever makes one says that they stay where they are, and all are there that the instructions of its function name,
 /// as machine code has it too.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1738,7 +1784,6 @@ threaded! {
 /// Runs one instruction; with tail calls (nightly) it then jumps straight to the next instruction's handler while the
 /// frame and the code stay the same, so every handler ends in its own indirect jump. Anything else (another frame,
 /// a collection, a breakpoint, the end of the code) goes back to [`Executor::run`].
-#[cfg_attr(not(tail_calls), expect(unused_variables, reason = "the loop checks the generation"))]
 #[inline(never)]
 fn handler['c, 'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool](
     core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
@@ -1751,7 +1796,11 @@ fn handler['c, 'p, 'scope, 'x, 'b, const OP: u16, const RECORD: bool](
 ) -> Result<Flow<'scope>, Error> {
     // SAFETY: a frame's code lives as long as the frame, or until a collection.
     let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
-    let flow = core.exe.step_op::<OP, RECORD>(core.a, st, loaded, prepared, w, core.budget)?;
+    let flow = if const { OP == Op::Call.code() && !RECORD } && w.a() == 1 && core.keys_length(st, prepared, w, insns) {
+        Executor::served(core.budget, Ok(Flow::Next))?
+    } else {
+        core.exe.step_op::<OP, RECORD>(core.a, st, loaded, prepared, w, core.budget)?
+    };
     #[cfg(tail_calls)]
     go_on!({ turns(OP) }, { quiet(OP) }, flow, core, st, prepared, insns);
     Ok(flow)
@@ -1895,6 +1944,11 @@ fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
     window: Window<'scope>,
     insns: &[Insn],
 ) -> Result<Flow<'scope>, Error> {
+    if const { OP == Op::Call.code() } && w.a() == 1 && core.keys_length(st, prepared, w, insns) {
+        let flow = Executor::served(core.budget, Ok(Flow::Next))?;
+        go_on!({ false }, { false }, flow, core, st, prepared, insns);
+        return Ok(flow);
+    }
     let (callee, this) = (window.get(w.b()), window.get(w.b() + 1));
     if let Some(native) = callee.as_object().filter(|&o| !core.a.is_elsewhere(o)).and_then(|o| o.get().fast_native())
         && let Some(quick) = native.quick

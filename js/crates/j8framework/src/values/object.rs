@@ -377,8 +377,17 @@ enum FastKind {
 #[repr(C)]
 struct FastCell<T> {
     kind: FastKind,
+    // Private to this installation. Rebuilding a call cell clears the optimization.
+    object_keys: bool,
     data: T,
 }
+
+// Keep the native, closure and bound payload offsets read by generated code.
+const _: () = {
+    assert!(core::mem::offset_of!(FastCell<Native>, data) == core::mem::align_of::<Native>());
+    assert!(core::mem::offset_of!(FastCell<Closure<'static>>, data) == core::mem::align_of::<Closure<'static>>());
+    assert!(core::mem::offset_of!(FastCell<BoundStart<'static>>, data) == core::mem::align_of::<BoundStart<'static>>());
+};
 
 unsafe impl<T: crate::Trace> crate::Trace for FastCell<T> {
     fn trace(&self, t: &mut crate::Tracer<'_>) {
@@ -413,7 +422,7 @@ struct HostStart<'scope> {
 #[derive(Clone, Copy)]
 enum Fast<'scope> {
     Closure(&'scope Closure<'scope>),
-    Native(&'scope Native),
+    Native(&'scope FastCell<Native>),
     RegExp(&'scope RegExpData<'scope>),
     Bound(&'scope BoundStart<'scope>),
     Host(&'scope HostStart<'scope>),
@@ -422,7 +431,7 @@ enum Fast<'scope> {
 impl<'scope> Fast<'scope> {
     #[inline]
     fn alloc<T: crate::Trace + 'scope>(mc: &Mutation<'scope>, kind: FastKind, data: T) -> ScopeLocal<'scope, crate::Erased> {
-        crate::erase(mc.alloc(FastCell { kind, data }))
+        crate::erase(mc.alloc(FastCell { kind, object_keys: false, data }))
     }
 
     #[inline]
@@ -437,19 +446,19 @@ impl<'scope> Fast<'scope> {
         /// # Safety
         /// `p` is that of a cell with a `T`, which lasts for `'a`.
         #[inline]
-        unsafe fn data<'a, T: 'a>(p: *const FastKind) -> &'a T {
-            // SAFETY: by the contract. Only what the cell has is referred to.
-            unsafe { &(*p.cast::<FastCell<T>>()).data }
+        unsafe fn cell<'a, T: 'a>(p: *const FastKind) -> &'a FastCell<T> {
+            // SAFETY: the caller selected the payload type from this cell's tag.
+            unsafe { &*p.cast::<FastCell<T>>() }
         }
         let p = call.as_ptr().cast::<FastKind>();
         // SAFETY: the kind is the first in each of the cells, and says which one it is.
         unsafe {
             match *p {
-                FastKind::Closure => Self::Closure(data(p)),
-                FastKind::Native => Self::Native(data(p)),
-                FastKind::RegExp => Self::RegExp(data(p)),
-                FastKind::Bound => Self::Bound(data(p)),
-                FastKind::Host => Self::Host(data(p)),
+                FastKind::Closure => Self::Closure(&cell(p).data),
+                FastKind::Native => Self::Native(cell(p)),
+                FastKind::RegExp => Self::RegExp(&cell(p).data),
+                FastKind::Bound => Self::Bound(&cell(p).data),
+                FastKind::Host => Self::Host(&cell(p).data),
             }
         }
     }
@@ -486,7 +495,7 @@ impl Class {
         let kind = match (class & Self::UNIT_MASK, fast) {
             (Self::UNIT_ERROR, _) => ObjectKind::Error(Vec::new()),
             (Self::UNIT_DERIVED, Some(Fast::Closure(c))) => ObjectKind::Function(*c),
-            (Self::UNIT_DERIVED, Some(Fast::Native(n))) => ObjectKind::Native(*n),
+            (Self::UNIT_DERIVED, Some(Fast::Native(n))) => ObjectKind::Native(n.data),
             (Self::UNIT_DERIVED, Some(Fast::RegExp(r))) => ObjectKind::RegExp(*r),
             (Self::UNIT_DERIVED, None) => ObjectKind::Array,
             _ => ObjectKind::Ordinary,
@@ -1042,10 +1051,23 @@ impl<'scope> Object<'scope> {
         self.call.get().map(|call| unsafe { Fast::of(call) })
     }
 
+    /// For the realm installer immediately after installing the original Object.keys quick entry.
+    #[doc(hidden)]
+    pub fn mark_object_keys(&self, mc: &Mutation<'scope>) {
+        if let Some(data) = self.native().filter(|n| n.quick.is_some()) {
+            let tagged = FastCell { kind: FastKind::Native, object_keys: true, data };
+            self.call.set(mc.gc_scope(), Some(crate::erase(mc.alloc(tagged))));
+        }
+    }
+
+    pub(crate) fn is_object_keys(&self) -> bool {
+        matches!(self.fast(), Some(Fast::Native(cell)) if cell.object_keys && cell.data.quick.is_some())
+    }
+
     #[inline]
     pub fn native(&self) -> Option<Native> {
         match self.fast()? {
-            Fast::Native(n) => Some(*n),
+            Fast::Native(n) => Some(n.data),
             _ => None,
         }
     }
@@ -1054,7 +1076,7 @@ impl<'scope> Object<'scope> {
     #[inline]
     pub fn fast_native(&self) -> Option<&Native> {
         match self.fast()? {
-            Fast::Native(n) => Some(n),
+            Fast::Native(n) => Some(&n.data),
             _ => None,
         }
     }
@@ -1947,7 +1969,7 @@ impl<'scope> Object<'scope> {
     }
 
     pub fn share_regexp(mc: &Mutation<'scope>, data: RegExpData<'scope>) -> RegExpShared<'scope> {
-        RegExpShared(mc.alloc(FastCell { kind: FastKind::RegExp, data }))
+        RegExpShared(mc.alloc(FastCell { kind: FastKind::RegExp, object_keys: false, data }))
     }
 
     pub fn regexp_with(mc: &Mutation<'scope>, proto: JsObject<'scope>, shared: RegExpShared<'scope>) -> JsObject<'scope> {

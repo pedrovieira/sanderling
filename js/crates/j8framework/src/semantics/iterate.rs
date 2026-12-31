@@ -568,6 +568,19 @@ impl<'scope> Scope<'scope, '_> {
         Ok(false)
     }
 
+    /// Count a private Object.keys cache hit without publishing its backing array.
+    #[doc(hidden)]
+    pub fn cached_keys_length(&self, callee: Value<'scope>, arg: Value<'scope>) -> Option<u32> {
+        let function = callee.as_object()?;
+        let o = arg.as_object()?;
+        let here = self.mc.owner();
+        if function.get().owner() != here || o.get().owner() != here || !function.get().is_object_keys() || !o.has_ordinary_properties() {
+            return None;
+        }
+        let names = self.context.known_shapes.names(self.mc, o.props().shape_id()?)?;
+        names.get().length_near()
+    }
+
     /// The array of the names of an object's own enumerable properties, if it is one that [`Scope::own_enumerable_names`] knows them of. Others with
     /// the same names may get the same array: no script may.
     pub fn own_enumerable_array(&self, o: JsObject<'scope>) -> Option<JsObject<'scope>> {

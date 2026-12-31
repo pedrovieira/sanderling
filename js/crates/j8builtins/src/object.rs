@@ -723,6 +723,9 @@ impl Installer<'_, '_> {
         self.quick_call(ctor, |_, _, args| args.at(0).as_object().map(Value::from));
         self.quick(ctor, "getPrototypeOf", Objects::quickly_above);
         self.quick(ctor, "keys", Objects::quick_keys);
+        if let Some(keys) = ctor.own(self.mc, "keys").and_then(|v| v.as_object()) {
+            keys.get().mark_object_keys(self.mc);
+        }
         self.quick(ctor, "getOwnPropertySymbols", Objects::quick_no_symbols);
         self.quick(ctor, "create", Objects::quick_create);
         self.quick(ctor, "hasOwn", |a, _, args| a.quickly_has_own(args.at(0), args.at(1)).map(Value::from));
