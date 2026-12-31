@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use app_units::Au;
+use bitflags::bitflags;
 use embedder_traits::ViewportDetails;
 use euclid::{Point2D, Rect, SideOffsets2D, Size2D, Vector2D};
 use malloc_size_of_derive::MallocSizeOf;
@@ -486,6 +487,43 @@ pub(crate) enum StackingContextType {
     StackingContainer,
 }
 
+bitflags! {
+    /// Decisions shared by stacking construction and the paint passes. Only cache
+    /// predicates of this box's own style and flags. Zero means not yet computed.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct StackingFlags: u8 {
+        const VALID = 1;
+        const POSITIONED = 1 << 1;
+        const ABSOLUTE_OR_FIXED = 1 << 2;
+        const STACKING_CONTEXT = 1 << 3;
+        const TRANSFORM = 1 << 4;
+        const PERSPECTIVE = 1 << 5;
+        const ABSOLUTE_CONTAINING_BLOCK = 1 << 6;
+        const FIXED_CONTAINING_BLOCK = 1 << 7;
+    }
+}
+
+impl StackingFlags {
+    pub(crate) fn for_style(style: &ComputedValues, flags: FragmentFlags) -> Self {
+        let mut result = Self::VALID;
+        let position = style.get_box().position;
+        result.set(Self::POSITIONED, position != ComputedPosition::Static);
+        result.set(Self::ABSOLUTE_OR_FIXED, position.is_absolutely_positioned());
+        result.set(Self::STACKING_CONTEXT, style.establishes_stacking_context(flags));
+        result.set(Self::TRANSFORM, style.has_effective_transform(flags));
+        result.set(
+            Self::PERSPECTIVE,
+            style.get_box().perspective != Perspective::None && style.is_transformable(flags),
+        );
+        if style.establishes_containing_block_for_all_descendants(flags) {
+            result.insert(Self::FIXED_CONTAINING_BLOCK | Self::ABSOLUTE_CONTAINING_BLOCK);
+        } else if style.establishes_containing_block_for_absolute_descendants(flags) {
+            result.insert(Self::ABSOLUTE_CONTAINING_BLOCK);
+        }
+        result
+    }
+}
+
 #[derive(MallocSizeOf)]
 pub(crate) enum StackingContextFragments {
     Root,
@@ -645,12 +683,7 @@ impl Fragment {
                 // Absolutely positioned elements are processed when their originating
                 // `Fragment::AbsoluteOrFixedPositionedPlaceholder` placeholder is
                 // processed.
-                if fragment
-                    .style()
-                    .get_box()
-                    .position
-                    .is_absolutely_positioned()
-                {
+                if fragment.stacking_flags().contains(StackingFlags::ABSOLUTE_OR_FIXED) {
                     return;
                 }
 
@@ -720,14 +753,12 @@ struct OverflowFrameData {
 
 impl BoxFragment {
     pub(crate) fn stacking_context_type(&self) -> Option<StackingContextType> {
-        let flags = self.base.flags;
-        let style = self.style();
-        if style.establishes_stacking_context(flags) {
+        let flags = self.stacking_flags();
+        if flags.contains(StackingFlags::STACKING_CONTEXT) {
             return Some(StackingContextType::StackingContext);
         }
 
-        let box_style = &style.get_box();
-        if box_style.position != ComputedPosition::Static {
+        if flags.contains(StackingFlags::POSITIONED) {
             return Some(StackingContextType::StackingContainer);
         }
 
@@ -741,7 +772,11 @@ impl BoxFragment {
         parent_stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
     ) {
-        let containing_block = containing_block_info.containing_block_for_box(self);
+        let containing_block = if self.stacking_flags().contains(StackingFlags::ABSOLUTE_OR_FIXED) {
+            containing_block_info.containing_block_for_box(self)
+        } else {
+            containing_block_info.for_non_absolute_descendants
+        };
         let cumulative_containing_block = containing_block
             .rect
             .translate(containing_block.accumulated_reference_frame_offset);
@@ -970,11 +1005,7 @@ impl BoxFragmentWithStyle<'_> {
         stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
     ) {
-        let style = self.style();
-        let establishes_containing_block_for_all_descendants =
-            style.establishes_containing_block_for_all_descendants(self.base.flags);
-        let establishes_containing_block_for_absolute_descendants =
-            style.establishes_containing_block_for_absolute_descendants(self.base.flags);
+        let flags = self.stacking_flags();
 
         let original_scroll_node_id = containing_block.scroll_node_id;
         let mut new_scroll_node_id = original_scroll_node_id;
@@ -1033,10 +1064,10 @@ impl BoxFragmentWithStyle<'_> {
         // Create a new `ContainingBlockInfo` for descendants depending on
         // whether or not this fragment establishes a containing block for
         // absolute and fixed descendants.
-        let new_containing_block_info = if establishes_containing_block_for_all_descendants {
+        let new_containing_block_info = if flags.contains(StackingFlags::FIXED_CONTAINING_BLOCK) {
             containing_block_info
                 .new_for_absolute_and_fixed_descendants(&containing_block_for_descendants)
-        } else if establishes_containing_block_for_absolute_descendants {
+        } else if flags.contains(StackingFlags::ABSOLUTE_CONTAINING_BLOCK) {
             containing_block_info.new_for_absolute_descendants(&containing_block_for_descendants)
         } else {
             containing_block_info
@@ -1062,7 +1093,7 @@ impl BoxFragmentWithStyle<'_> {
         original_scroll_node_id: ScrollTreeNodeId,
         established_scroll_frame: bool,
     ) -> Option<ScrollTreeNodeId> {
-        if !self.style().is_transformable(self.base.flags) {
+        if !self.stacking_flags().contains(StackingFlags::PERSPECTIVE) {
             return None;
         }
 
@@ -1443,7 +1474,7 @@ impl BoxFragment {
         &self,
         containing_block_rect: &PhysicalRect<Au>,
     ) -> Option<ReferenceFrameData> {
-        if !self.style().has_effective_transform(self.base.flags) {
+        if !self.stacking_flags().contains(StackingFlags::TRANSFORM) {
             return None;
         }
 

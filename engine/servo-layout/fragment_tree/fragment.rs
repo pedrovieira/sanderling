@@ -408,19 +408,18 @@ impl Fragment {
             base.set_status(FragmentStatus::StyleChanged);
         }
 
-        let inner_box_fragment;
         let shared_style = match self {
             Fragment::LayoutRoot(fragment) => {
-                inner_box_fragment = fragment.inner_box_fragment();
-                &inner_box_fragment.style
+                return fragment.inner_box_fragment().repair_style(new_style);
             },
-            Fragment::Box(fragment) => &fragment.style,
+            Fragment::Box(fragment) | Fragment::Float(fragment) => {
+                return fragment.repair_style(new_style);
+            },
             Fragment::Text(fragment) => &fragment.run_data.inline_styles.style,
             Fragment::AbsoluteOrFixedPositionedPlaceholder(_) => return,
             Fragment::Positioning(fragment) => &fragment.style,
             Fragment::Image(fragment) => &fragment.style,
             Fragment::IFrame(fragment) => &fragment.style,
-            Fragment::Float(fragment) => &fragment.style,
         };
         *shared_style.borrow_mut() = new_style.clone();
     }

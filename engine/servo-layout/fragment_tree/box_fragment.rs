@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use app_units::{Au, MAX_AU, MIN_AU};
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
@@ -23,7 +23,7 @@ use style::properties::ComputedValues;
 
 use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
 use crate::SharedStyle;
-use crate::display_list::{ClipId, ToWebRender};
+use crate::display_list::{ClipId, StackingFlags, ToWebRender};
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::debug::{PrintableRect, PrintableSides};
 use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
@@ -176,8 +176,9 @@ impl std::fmt::Debug for PhysicalBoxSides {
 pub(crate) struct BoxFragment {
     pub base: BaseFragment,
 
-    /// The style for this [`BoxFragment`].
-    pub style: SharedStyle,
+    /// Only replace this style through repair_style, which clears the stacking decisions.
+    style: SharedStyle,
+    stacking_flags: AtomicU8,
 
     pub children: Vec<Fragment>,
 
@@ -254,6 +255,7 @@ impl BoxFragment {
         Self {
             base: BaseFragment::new(base_fragment_info, content_rect),
             style: style.into(),
+            stacking_flags: AtomicU8::new(0),
             children,
             cumulative_parent_origin: Default::default(),
             sides,
@@ -274,6 +276,29 @@ impl BoxFragment {
 
     pub(crate) fn style<'a>(&'a self) -> AtomicRef<'a, ServoArc<ComputedValues>> {
         self.style.borrow()
+    }
+
+    pub(super) fn repair_style(&self, new_style: &ServoArc<ComputedValues>) {
+        let mut style = self.style.borrow_mut();
+        self.stacking_flags.store(0, Ordering::Relaxed);
+        *style = new_style.clone();
+    }
+
+    /// Stacking and paint revisit a box after layout has finalized its fragment flags.
+    /// The byte holds the entire result. It publishes no pointers or geometry.
+    #[inline]
+    pub(crate) fn stacking_flags(&self) -> StackingFlags {
+        let cached = self.stacking_flags.load(Ordering::Relaxed);
+        if cached != 0 {
+            let flags = StackingFlags::from_bits_retain(cached);
+            debug_assert_eq!(flags, StackingFlags::for_style(&self.style(), self.base.flags));
+            return flags;
+        }
+        // Keep the style borrowed through the store so repair cannot race a cache fill.
+        let style = self.style();
+        let flags = StackingFlags::for_style(&style, self.base.flags);
+        self.stacking_flags.store(flags.bits(), Ordering::Relaxed);
+        flags
     }
 
     pub(crate) fn with_style(self: &Arc<Self>) -> BoxFragmentWithStyle<'_> {

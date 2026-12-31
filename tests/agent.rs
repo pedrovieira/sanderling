@@ -332,6 +332,16 @@ fn geometry_reads_follow_ancestor_mutations() {
 }
 
 #[test]
+fn stacking_order_follows_style_repairs() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("stacking-mutations.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["stacking mutations ok"]);
+}
+
+#[test]
 fn branches_calls_and_exception_continuations() {
     let site = serve(None);
     let mut agent = Agent::start();
