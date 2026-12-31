@@ -157,12 +157,17 @@ pub(crate) struct ServoParser {
     script_created_parser: bool,
     /// Whether the document is only a place to parse a fragment in.
     is_for_fragment: bool,
+    /// Sanderling: encoding hint for lazy `prefetch_decoder` initialization.
+    #[no_trace]
+    prefetch_encoding: &'static Encoding,
     /// A decoder exclusively for input to the prefetch tokenizer.
     ///
     /// Unlike the actual decoder, this one takes a best guess at the encoding and starts
     /// decoding immediately.
+    /// Sanderling: initialized lazily only if fast UTF-8 prefetch scanning falls back.
+    #[ignore_malloc_size_of = "Defined in tendril"]
     #[no_trace]
-    prefetch_decoder: RefCell<LossyDecoder<NetworkSink>>,
+    prefetch_decoder: RefCell<Option<LossyDecoder<NetworkSink>>>,
     /// We do a quick-and-dirty parse of the input looking for resources to prefetch.
     // TODO: if we had speculative parsing, we could do this when speculatively
     // building the DOM. https://github.com/servo/servo/pull/19203
@@ -469,7 +474,8 @@ impl ServoParser {
                     } => {
                         // Sanderling: `simple_html` only emits built-in HTML tags without `is`, so
                         // bypass custom element registry lookup and call `create_native_html_element`
-                        // directly. `<input>` is the only resettable tag `simple_html` can emit.
+                        // directly. Among resettable tags `simple_html` emits (`<input>`, `<output>`),
+                        // only `<input>` needs a parser-time reset (`<output>` has no children yet).
                         let is_input = name == local_name!("input");
                         let mut needs_input_reset = false;
                         let element = create_native_html_element(
@@ -548,12 +554,15 @@ impl ServoParser {
                         let closed = parent;
                         parent = parents.pop().expect("Closes match opens");
                         if let Some(child_elem) = closed.downcast::<Element>() {
-                            // Sanderling: `fieldset` tracks `first_legend` and `details` syncs its
-                            // UA shadow tree slots in `children_changed`, which `append_detached_parser_child`
-                            // skips per child. Run it once after all children are attached.
+                            // Sanderling: `fieldset` tracks `first_legend`, `details` syncs its
+                            // UA shadow tree slots, and `meter` updates its state in
+                            // `children_changed`, which `append_detached_parser_child` skips per
+                            // child. Run it once after all children are attached.
                             if matches!(
                                 *child_elem.local_name(),
-                                local_name!("fieldset") | local_name!("details")
+                                local_name!("fieldset") |
+                                    local_name!("details") |
+                                    local_name!("meter")
                             ) {
                                 vtable_for(&closed)
                                     .children_changed(cx, &ChildrenMutation::ReplaceAll);
@@ -865,10 +874,8 @@ impl ServoParser {
             stopped: Default::default(),
             script_created_parser: kind == ParserKind::ScriptCreated,
             is_for_fragment: kind == ParserKind::Fragment,
-            prefetch_decoder: RefCell::new(LossyDecoder::new_encoding_rs(
-                encoding_hint_from_content_type.unwrap_or(UTF_8),
-                Default::default(),
-            )),
+            prefetch_encoding: encoding_hint_from_content_type.unwrap_or(UTF_8),
+            prefetch_decoder: RefCell::new(None),
             prefetch_tokenizer: prefetch::Tokenizer::new(document),
             prefetch_input: BufferQueue::default(),
             #[cfg(feature = "devtools")]
@@ -928,18 +935,31 @@ impl ServoParser {
             self.push_tendril_input_chunk(decoded_chunk);
         }
 
-        if self.should_prefetch() {
+        if self.should_prefetch() && !chunk.is_empty() {
             // Push the chunk into the prefetch input stream,
             // which is tokenized eagerly, to scan for resources
             // to prefetch. If the user script uses `document.write()`
             // to overwrite the network input, this prefetching may
             // have been wasted, but in most cases it won't.
-            let mut prefetch_decoder = self.prefetch_decoder.borrow_mut();
-            prefetch_decoder.process(ByteTendril::from(chunk));
+            // Sanderling: fast-scan UTF-8 chunks in Data state so non-prefetchable HTML skips
+            // both `LossyDecoder` and `html5ever::Tokenizer`.
+            let fallback_offset = if self.prefetch_encoding == UTF_8 {
+                self.prefetch_tokenizer
+                    .feed_utf8_bytes_fast(chunk, &self.prefetch_input)
+            } else {
+                Some(0)
+            };
+            if let Some(offset) = fallback_offset {
+                let mut prefetch_decoder = self.prefetch_decoder.borrow_mut();
+                let decoder = prefetch_decoder.get_or_insert_with(|| {
+                    LossyDecoder::new_encoding_rs(self.prefetch_encoding, Default::default())
+                });
+                decoder.process(ByteTendril::from(&chunk[offset..]));
 
-            self.prefetch_input
-                .push_back(mem::take(&mut prefetch_decoder.inner_sink_mut().output));
-            self.prefetch_tokenizer.feed(&self.prefetch_input);
+                self.prefetch_input
+                    .push_back(mem::take(&mut decoder.inner_sink_mut().output));
+                self.prefetch_tokenizer.feed(&self.prefetch_input);
+            }
         }
     }
 

@@ -75,9 +75,11 @@ enum Kind {
 fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
     Some(match name {
         "abbr" => (Kind::Phrasing, local_name!("abbr")),
+        "audio" => (Kind::Phrasing, local_name!("audio")),
         "b" => (Kind::Phrasing, local_name!("b")),
         "bdi" => (Kind::Phrasing, local_name!("bdi")),
         "bdo" => (Kind::Phrasing, local_name!("bdo")),
+        "canvas" => (Kind::Phrasing, local_name!("canvas")),
         "cite" => (Kind::Phrasing, local_name!("cite")),
         "code" => (Kind::Phrasing, local_name!("code")),
         "data" => (Kind::Phrasing, local_name!("data")),
@@ -90,7 +92,10 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
         "label" => (Kind::Phrasing, local_name!("label")),
         "legend" => (Kind::Phrasing, local_name!("legend")),
         "mark" => (Kind::Phrasing, local_name!("mark")),
+        "meter" => (Kind::Phrasing, local_name!("meter")),
+        "output" => (Kind::Phrasing, local_name!("output")),
         "picture" => (Kind::Phrasing, local_name!("picture")),
+        "progress" => (Kind::Phrasing, local_name!("progress")),
         "q" => (Kind::Phrasing, local_name!("q")),
         "s" => (Kind::Phrasing, local_name!("s")),
         "samp" => (Kind::Phrasing, local_name!("samp")),
@@ -102,6 +107,7 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
         "time" => (Kind::Phrasing, local_name!("time")),
         "u" => (Kind::Phrasing, local_name!("u")),
         "var" => (Kind::Phrasing, local_name!("var")),
+        "video" => (Kind::Phrasing, local_name!("video")),
         "article" => (Kind::Block, local_name!("article")),
         "aside" => (Kind::Block, local_name!("aside")),
         "blockquote" => (Kind::Block, local_name!("blockquote")),
@@ -245,6 +251,8 @@ impl<'a> Reader<'a> {
 
     fn end_tag(&mut self) -> Option<()> {
         let name = self.tag_name();
+        // Sanderling: HTML5 allows ASCII whitespace between an end tag's name and `>`.
+        self.take_while(is_space);
         self.skip('>')?;
         let (open, _) = self.open.pop()?;
         if open != name {
@@ -380,10 +388,16 @@ impl<'a> Reader<'a> {
                 self.take(1);
             } else {
                 let text = self.take_while(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'#' | b'%')
+                    matches!(byte, b'!'..=b'~') &&
+                        !matches!(byte, b'"' | b'\'' | b'=' | b'<' | b'>' | b'`' | b'&')
                 });
-                // The value goes on until a space or `>`, whatever is in between.
-                if text.is_empty() || !self.rest.starts_with([' ', '\t', '\n', '\x0c', '\r', '>']) {
+                // Sanderling: unquoted attribute value runs until ASCII whitespace or `>`.
+                // Bail on trailing `/` right before `>` so self-closing vs value ambiguity goes
+                // to `html5ever`.
+                if text.is_empty() ||
+                    !self.rest.starts_with([' ', '\t', '\n', '\x0c', '\r', '>']) ||
+                    (text.ends_with('/') && self.rest.starts_with('>'))
+                {
                     return None;
                 }
                 value = Cow::Borrowed(text);
