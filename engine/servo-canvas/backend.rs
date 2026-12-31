@@ -26,6 +26,15 @@ pub(crate) trait GenericDrawTarget {
 
     fn new(size: Size2D<u32>) -> Self;
     fn create_similar_draw_target(&self, size: &Size2D<i32>) -> Self;
+    /// Added for Sanderling: clears the bitmap to transparent black and drops all clips in place,
+    /// avoiding recreating backend resources when the canvas size is unchanged.
+    fn reset(&mut self)
+    where
+        Self: Sized,
+    {
+        let size = self.get_size();
+        *self = self.create_similar_draw_target(&size);
+    }
     fn canvas_store_sizes(
         &self,
         ops: &mut malloc_size_of::MallocSizeOfOps,

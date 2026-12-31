@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use app_units::Au;
@@ -13,14 +14,51 @@ use harfrust::{
 };
 use num_traits::Zero as _;
 use read_fonts::types::GlyphId;
+use smallvec::SmallVec;
 
 use super::{GlyphShapingResult, unicode_script_to_iso15924_tag};
 use crate::{
     Font, ShapedGlyph, ShapedText, ShapingFlags, ShapingOptions, fixed_to_float, float_to_fixed,
 };
 
+/// Sanderling: Upper bound on glyph count for retaining a shaped `harfrust::Buffer` in the
+/// thread-local pool so an unusually long one-off text run does not pin a large allocation.
+const MAX_POOLED_BUFFER_GLYPHS: usize = 4096;
+
+thread_local! {
+    /// Sanderling: Reusable per-thread `harfrust::Buffer` avoiding repeated `info`/`pos`
+    /// heap allocations across shaping calls.
+    static HARFRUST_BUFFER: RefCell<Option<Buffer>> = const { RefCell::new(None) };
+}
+
 pub(crate) struct HarfrustGlyphShapingResult {
-    data: Buffer,
+    // Sanderling: Stored in `Option` so `Drop` can clear and recycle the buffer back into
+    // `HARFRUST_BUFFER` once glyph extraction finishes.
+    data: Option<Buffer>,
+}
+
+impl HarfrustGlyphShapingResult {
+    #[inline]
+    fn buffer(&self) -> &Buffer {
+        self.data
+            .as_ref()
+            .expect("HarfRust buffer is present until Drop")
+    }
+}
+
+impl Drop for HarfrustGlyphShapingResult {
+    fn drop(&mut self) {
+        if let Some(mut buffer) = self.data.take() &&
+            buffer.len() <= MAX_POOLED_BUFFER_GLYPHS
+        {
+            buffer.clear();
+            let _ = HARFRUST_BUFFER.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = Some(buffer);
+                }
+            });
+        }
+    }
 }
 
 struct ShapedGlyphIterator<'a> {
@@ -42,8 +80,9 @@ impl<'a> Iterator for ShapedGlyphIterator<'a> {
         let offset = self.current_glyph_offset;
         self.current_glyph_offset += 1;
 
-        let glyph_info_i = &self.shaped_glyph_data.data.glyph_infos().get(offset)?;
-        let pos_info_i = &self.shaped_glyph_data.data.glyph_positions().get(offset)?;
+        let buffer = self.shaped_glyph_data.buffer();
+        let glyph_info_i = buffer.glyph_infos().get(offset)?;
+        let pos_info_i = buffer.glyph_positions().get(offset)?;
 
         let x_offset = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.x_offset));
         let y_offset = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.y_offset));
@@ -72,11 +111,11 @@ impl<'a> Iterator for ShapedGlyphIterator<'a> {
 
 impl GlyphShapingResult for HarfrustGlyphShapingResult {
     fn len(&self) -> usize {
-        self.data.len()
+        self.buffer().len()
     }
 
     fn is_rtl(&self) -> bool {
-        let glyph_infos = self.data.glyph_infos();
+        let glyph_infos = self.buffer().glyph_infos();
         if let Some(first) = glyph_infos.first() &&
             let Some(last) = glyph_infos.last()
         {
@@ -131,7 +170,8 @@ impl Shaper {
             Some(language_override) => Language::from_tag(language_override),
             None => options.language.as_str().parse::<Language>().ok(),
         };
-        let features: Vec<_> = font_features
+        // Sanderling: Keep small OpenType feature lists inline on the stack.
+        let features: SmallVec<[Feature; 8]> = font_features
             .iter()
             .map(|(tag, value)| Feature::new(*tag, *value, ..))
             .collect();
@@ -149,7 +189,10 @@ impl Shaper {
             )
         });
 
-        let mut buffer = Buffer::new();
+        // Sanderling: Reuse the thread-local `harfrust::Buffer` across shaping calls.
+        let mut buffer = HARFRUST_BUFFER
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_else(Buffer::new);
         buffer.set_cluster_level(ClusterLevel::MonotoneCharacters);
         buffer.set_direction(direction);
         buffer.set_script(script);
@@ -170,7 +213,7 @@ impl Shaper {
         )
         .expect("Error shaping text with HarfRust");
 
-        HarfrustGlyphShapingResult { data: buffer }
+        HarfrustGlyphShapingResult { data: Some(buffer) }
     }
 
     #[allow(dead_code)]
