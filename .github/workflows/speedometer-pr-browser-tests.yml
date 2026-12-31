@@ -1,0 +1,100 @@
+name: Verify the packaged PR browser on a Linux graphics host
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-pr-browser-tests.yml]
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  integration:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      J8_TAIL_CALLS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81
+          persist-credentials: false
+      - name: Verify the original PR executable and its release resources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p receipt package stock
+          git rev-parse HEAD | tee receipt/source.txt
+          grep -qx 45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81 receipt/source.txt
+          rustc -vV > receipt/rust.txt
+          grep -qx 'commit-hash: 09a4ad6b65feb4e363c5625faf96a1e53db026b5' receipt/rust.txt
+          gh run download 52958987957 -R sanderlingbrowser/sanderling -n linux-prconfirmed25 -D package
+          cmp receipt/source.txt package/revision.txt
+          echo 'a7205d81debfd2a96c7b0b5b8265705b32691c3393979b09f82a7f417dc0348c  package/sanderling' | tee receipt/executable.sha256 | sha256sum -c -
+          cmp receipt/rust.txt package/rust.txt
+          sha256sum -c package/inputs.sha256
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 3 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | tee receipt/stock.sha256 | sha256sum -c -
+          tar -xJf "$name" -C stock
+      - name: Install the same graphics libraries as the scored hosts
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > receipt/graphics.txt
+          python3 -c 'import ctypes; ctypes.CDLL("libEGL.so.1")'
+      - name: Compile the unchanged repository integration tests
+        run: |
+          set -euo pipefail
+          cargo test --locked --test agent --test line_clamp --test root_container --no-run --message-format=json > "$RUNNER_TEMP/test-builds.jsonl"
+          git diff --exit-code -- tests Cargo.lock Cargo.toml
+          install -m 755 package/sanderling target/debug/sanderling
+          mapfile -t apps < <(find stock -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          assets=$(dirname "${apps[0]}")
+          cp -a "$assets/lists" target/debug/
+          if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" target/debug/; fi
+          cmp package/sanderling target/debug/sanderling
+      - name: Run all 15 agent tests and both layout tests on the pinned PR executable
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          tests, receipt = {}, {}
+          for line in (Path(os.environ["RUNNER_TEMP"]) / "test-builds.jsonl").read_text().splitlines():
+              row = json.loads(line)
+              if row.get("reason") == "compiler-artifact" and row.get("executable") and row["target"]["kind"] == ["test"]:
+                  tests[row["target"]["name"]] = row["executable"]
+          expected = {"agent": 15, "line_clamp": 1, "root_container": 1}
+          assert set(tests) == set(expected), tests
+          failed = []
+          for name, exe in sorted(tests.items()):
+              result = subprocess.run([exe, "--test-threads=1"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1100)
+              Path("receipt", name + ".log").write_bytes(result.stdout)
+              passed = re.findall(rb"^test (\w+) \.\.\. ok$", result.stdout, re.M)
+              receipt[name] = [s.decode() for s in passed]
+              print(name, len(passed), "passed of", expected[name], flush=True)
+              if result.returncode or len(passed) != expected[name]:
+                  print(result.stdout[-6000:].decode(errors="replace"), flush=True)
+                  failed.append(name)
+          Path("receipt/tests.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          assert not failed, failed
+          PY
+          cmp package/sanderling target/debug/sanderling
+          sha256sum -c receipt/executable.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-clean-pr-integration
+          path: receipt/
+          if-no-files-found: error
+          retention-days: 7
