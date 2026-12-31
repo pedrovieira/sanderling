@@ -80,6 +80,7 @@ def prepare(spec, apps):
     save(OUT / "builds.json", dict(spec=spec, hashes=hashes, release_sha256=RELEASE_SHA))
     bench_shapes.CASES.extend([("j8-keys-length.js", "keys length ok"), ("j8-numeric-names.js", "numeric names ok")])
     bench_shapes.CASES.extend(spec.get("cases", []))
+    bench_shapes.SNAPSHOTS.extend(spec.get("snapshots", []))
     save(OUT / "cases.json", bench_shapes.CASES)
     bench_shapes.verify_apps(apps)
     bench_images.compare(apps)

@@ -15,6 +15,8 @@ from bench_speedometer import Browser
 from bench_windows import applications
 
 
+SNAPSHOTS = []
+
 CASES = [
     ("j8-native-calls.js", "native calls ok"),
     ("j8-same-value.js", "same value ok"),
@@ -70,6 +72,17 @@ def check(label, build, reference, url):
                 if value != expected:
                     raise ValueError(f"{label} {name} returned {value!r}")
             browser.call("open", url=url)
+            for name, title, count in SNAPSHOTS:
+                snapshot = json.loads(browser.evaluate((tests / name).read_text(encoding="utf-8-sig")))
+                if snapshot["result"] != title or len(snapshot["rows"]) != count:
+                    raise ValueError(f"{label} incomplete {name}")
+                path = Path("results") / f"{label}-{Path(name).stem}.json"
+                path.write_text(json.dumps(snapshot, indent=2), encoding="utf8")
+                if label != reference and path.read_bytes() != path.with_name(
+                    f"{reference}-{Path(name).stem}.json"
+                ).read_bytes():
+                    raise ValueError(f"{label} {name} differs from {reference}")
+                browser.call("open", url=url)
             geometry_case = (tests / "geometry-mutations.js").read_text(encoding="utf8")
             measured = json.loads(browser.evaluate(geometry_case))
             if len(measured["rows"]) != 59:
