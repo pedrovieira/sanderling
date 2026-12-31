@@ -1,4 +1,4 @@
-"""Review ZIPs offline in order: behavior, 0..5 (0..3 with --count or --pr first), pricing, pricing-2, pricing-3,
+"""Review ZIPs offline in order: behavior, 0..5 (0..3 with --count, --pr or --pr-resume first), pricing, pricing-2, pricing-3,
 reports, reports-2, reports-3, followed by a new output directory.
 """
 import argparse
@@ -17,8 +17,11 @@ import review_combined_calls as base
 from review_combined_calls import check, parse
 
 COUNT = sys.argv[1:2] == ["--count"]
-PR = sys.argv[1:2] == ["--pr"]
-if PR:
+RESUME = sys.argv[1:2] == ["--pr-resume"]
+PR = RESUME or sys.argv[1:2] == ["--pr"]
+if RESUME:
+    import pr_resume_study as cfg
+elif PR:
     import pr_study as cfg
 elif COUNT:
     import key_count_study as cfg
@@ -200,7 +203,8 @@ def main():
         hashes, gate = verify_inputs(files)
         proof = {n.removeprefix("proof/"): b for n, b in files.items() if n.startswith("proof/")}
         job = parse(files["job.json"])
-        check(job["run"] == gate["run"] and job["harness"] == gate["harness"] and job["block"] == block
+        origin = (cfg.BEHAVIOR, cfg.BEHAVIOR_SHA) if RESUME and block == "behavior" else (gate["run"], gate["harness"])
+        check((job["run"], job["harness"]) == origin and job["block"] == block
               and job["attempt"] > 0 and job["hostname"] and job["image"] and files["graphics.txt"].strip()
               and files["cpu.txt"].strip(), f"Wrong job evidence in {path.name}")
         check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", job["hostname"]), "Invalid hostname")

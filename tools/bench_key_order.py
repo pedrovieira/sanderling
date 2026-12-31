@@ -14,7 +14,7 @@ import time
 
 import review_combined_calls as base
 from review_combined_calls import check, parse
-from review_key_order import COUNT, PR, STUDY, cfg, digest, receipt, verify_behavior, verify_inputs
+from review_key_order import COUNT, PR, RESUME, STUDY, cfg, digest, receipt, verify_behavior, verify_inputs
 
 OUT = Path("results")
 PROOF = OUT / "proof"
@@ -193,6 +193,24 @@ def main(block):
     check(os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and sys.platform == "linux"
           and os.getenv("GITHUB_REPOSITORY") == cfg.REPO, "Use the hosted study workflow")
     cfg.configure()
+    if RESUME and block == "restore":
+        prepare()
+        cfg.collect_prior(api, PROOF)
+        evidence = files()
+        hashes, _ = verify_inputs(evidence)
+        archived = base.read_zip(PROOF / "behavior.zip")
+        verify_behavior(archived, hashes)
+        check(parse(archived["proof/receipt.json"]) == receipt(archived), "Wrong behavior receipt")
+        for name, body in archived.items():
+            if not name.startswith("proof/"):
+                path = OUT / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(body)
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as f:
+            print("blocks=" + json.dumps(cfg.BLOCKS), file=f)
+        return
+    if RESUME:
+        check(block in cfg.BLOCKS, "Only restoration and measurements are allowed")
     if block == "prepare":
         return prepare()
     if PR and block == "integration":
