@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - evaluate selective mixed string widening against the integrated browser
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-selective-runs-p25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-selective-runs-p25
