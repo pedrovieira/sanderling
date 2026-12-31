@@ -18,7 +18,7 @@ use crate::parallel::{STACK_SAFETY_MARGIN_KB, STYLE_THREAD_STACK_SIZE_KB};
 use crate::properties::ComputedValues;
 #[cfg(feature = "servo")]
 use crate::properties::PropertyId;
-use crate::rule_cache::{ParallelMpcSlot, PersistentMpc, RuleCache};
+use crate::rule_cache::{MpcEntry, ParallelMpcSlot, PersistentMpc, RuleCache};
 use crate::rule_tree::{RuleCascadeFlags, StrongRuleNode};
 use crate::selector_parser::{EAGER_PSEUDO_COUNT, SnapshotMap};
 use crate::shared_lock::StylesheetGuards;
@@ -696,6 +696,10 @@ pub struct ThreadLocalStyleContext<E: TElement> {
     /// Sanderling: Optional Tier 1 persistent cross-reflow Matched Properties Cache owned
     /// exclusively during sequential traversals for zero-lock reads and writes.
     pub mpc: Option<PersistentMpc>,
+    /// Sanderling: Zero-contention per-worker buffer of newly cascaded primary styles
+    /// recorded during parallel Rayon traversals and merged into `SequentialStyleScratch::mpc`
+    /// once `with_pool_in_place_scope` joins. Lazily allocated (remains empty sequentially).
+    pub mpc_pending: Vec<MpcEntry>,
     /// The bloom filter used to fast-reject selector-matching.
     pub bloom_filter: StyleBloom<E>,
     /// The DOM depth of the element we're currently styling.
@@ -732,6 +736,7 @@ impl<E: TElement> ThreadLocalStyleContext<E> {
             sharing_cache: StyleSharingCache::new(),
             rule_cache: RuleCache::new(),
             mpc: None,
+            mpc_pending: Vec::new(),
             bloom_filter: StyleBloom::new(),
             current_dom_depth: 0,
             tasks: SequentialTaskList(Vec::new()),
@@ -753,6 +758,7 @@ impl<E: TElement> ThreadLocalStyleContext<E> {
             sharing_cache: StyleSharingCache::new(),
             rule_cache: std::mem::take(&mut scratch.rule_cache),
             mpc: Some(std::mem::take(&mut scratch.mpc)),
+            mpc_pending: Vec::new(),
             bloom_filter: StyleBloom::new(),
             current_dom_depth: 0,
             tasks: SequentialTaskList(Vec::new()),

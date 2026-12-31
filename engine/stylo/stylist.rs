@@ -127,7 +127,9 @@ impl Hash for StylesheetContentsPtr {
     }
 }
 
-type StyleSheetContentList = Vec<StylesheetContentsPtr>;
+/// Sanderling: Store up to 4 stylesheet pointers inline so `CascadeDataCache::lookup`
+/// avoids heap-allocating probe keys for typical UA/shadow-root stylesheet collections.
+type StyleSheetContentList = SmallVec<[StylesheetContentsPtr; 4]>;
 
 /// The @position-try rules that have changed.
 #[derive(Default, Debug, MallocSizeOf)]
@@ -211,7 +213,9 @@ impl CascadeDataDifference {
 /// A key in the cascade data cache.
 #[derive(Debug, Hash, Default, PartialEq, Eq)]
 struct CascadeDataCacheKey {
-    media_query_results: Vec<MediaListKey>,
+    /// Sanderling: Inline up to 8 effective media-list keys to avoid heap allocation
+    /// during `CascadeDataCache::lookup`.
+    media_query_results: SmallVec<[MediaListKey; 8]>,
     contents: StyleSheetContentList,
 }
 
@@ -4197,7 +4201,7 @@ impl CascadeData {
         device: &Device,
         stylesheet: &S,
         guard: &SharedRwLockReadGuard,
-        results: &mut Vec<MediaListKey>,
+        results: &mut SmallVec<[MediaListKey; 8]>,
         contents_list: &mut StyleSheetContentList,
         custom_media_map: &mut CustomMediaMap,
     ) where
@@ -4219,9 +4223,7 @@ impl CascadeData {
             Arc::from_raw_addrefed(contents)
         }));
 
-        let mut iter = stylesheet
-            .contents(guard)
-            .effective_rules(device, custom_media_map, guard);
+        let mut iter = contents.effective_rules(device, custom_media_map, guard);
         while let Some(rule) = iter.next() {
             match *rule {
                 CssRule::CustomMedia(ref custom_media) => {

@@ -101,8 +101,9 @@ where
 
 /// Sanderling: Like [`traverse_dom`], but reuses `scratch`'s persistent cross-reflow
 /// `RuleCache`, Tier 1 `PersistentMpc`, and `TreeCountingCaches` across reflows, avoids
-/// allocating a `VecDeque` for single-element traversals, and publishes `scratch.mpc` for
-/// lock-free read-only lookups if execution hands off to the Rayon thread pool.
+/// allocating a `VecDeque` for single-element traversals, publishes `scratch.mpc` for
+/// lock-free read-only lookups if execution hands off to the Rayon thread pool, and merges
+/// zero-contention per-worker `mpc_pending` batches back into `scratch.mpc` once joined.
 pub fn traverse_dom_with_scratch<E, D>(
     traversal: &D,
     token: PreTraverseToken<E>,
@@ -143,6 +144,7 @@ where
     let local_queue_size =
         crate::pref!("layout.css.stylo-local-work-queue.in-main-thread") as usize;
     let can_parallelize = work_unit_max > 0 && pool.is_some();
+    let parallel_handoff_threshold = local_queue_size + work_unit_max;
     let mut discovered = VecDeque::new();
     let opaque_root = send_root.opaque();
     let root_depth = send_root.depth();
@@ -190,7 +192,7 @@ where
             discovered.reserve(num_root_children.max(16));
             discovered.extend(root_children);
 
-            if can_parallelize && discovered.len() >= local_queue_size + work_unit_max {
+            if can_parallelize && discovered.len() >= parallel_handoff_threshold {
                 handoff_depth = Some(context.thread_local.current_dom_depth);
             } else {
                 let mut nodes_remaining_at_current_depth = discovered.len();
@@ -213,7 +215,7 @@ where
                     if nodes_remaining_at_current_depth == 0 {
                         context.thread_local.current_dom_depth += 1;
                         nodes_remaining_at_current_depth = discovered.len();
-                        if can_parallelize && discovered.len() >= local_queue_size + work_unit_max {
+                        if can_parallelize && discovered.len() >= parallel_handoff_threshold {
                             handoff_depth = Some(context.thread_local.current_dom_depth);
                             break;
                         }
@@ -233,6 +235,11 @@ where
 
     if let Some(handoff_depth) = handoff {
         ran_parallel = true;
+        // Sanderling: Capture the cache epoch before publishing `scratch.mpc` so we can
+        // verify no mid-traversal epoch bump occurred before merging worker `mpc_pending`
+        // batches back into `scratch.mpc`.
+        let parallel_epoch = traversal.shared_context().stylist.style_cache_epoch();
+        scratch.mpc.sync_epoch(parallel_epoch);
         // Declare the worker-thread contexts only when we actually parallelize.
         let mut scoped_tls = ScopedTLS::<ThreadLocalStyleContext<E>>::new(pool);
         // SAFETY: `with_pool_in_place_scope` uses `pool.in_place_scope_fifo`, which joins all
@@ -279,11 +286,23 @@ where
                 });
         }
 
-        // Collect statistics from thread-locals if requested.
-        if dump_stats || report_stats {
+        // Sanderling: Merge zero-contention per-worker `mpc_pending` batches into
+        // `scratch.mpc` now that all Rayon workers have joined. If `style_cache_epoch`
+        // advanced mid-traversal, `sync_epoch` clears stale entries and skips pre-bump data.
+        let final_epoch = traversal.shared_context().stylist.style_cache_epoch();
+        scratch.mpc.sync_epoch(final_epoch);
+        let merge_mpc = final_epoch == parallel_epoch;
+        if merge_mpc || dump_stats || report_stats {
             for slot in scoped_tls.slots() {
                 if let Some(cx) = slot.get_mut() {
-                    seq_stats += cx.statistics.clone();
+                    if merge_mpc && !cx.mpc_pending.is_empty() {
+                        scratch
+                            .mpc
+                            .insert_batch(final_epoch, cx.mpc_pending.drain(..));
+                    }
+                    if dump_stats || report_stats {
+                        seq_stats += cx.statistics.clone();
+                    }
                 }
             }
         }

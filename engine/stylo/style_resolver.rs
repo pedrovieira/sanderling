@@ -12,7 +12,7 @@ use crate::dom::{TElement, TNode};
 use crate::matching::MatchMethods;
 use crate::properties::longhands::display::computed_value::T as Display;
 use crate::properties::{AnimationDeclarations, ComputedValues, FirstLineReparenting};
-use crate::rule_cache::{MpcKey, PersistentMpc};
+use crate::rule_cache::{MpcEntry, MpcKey, PARALLEL_MPC_PENDING_CAP, PersistentMpc};
 use crate::rule_tree::{RuleCascadeFlags, RuleTree, StrongRuleNode};
 use crate::selector_parser::{PseudoElement, SelectorImpl};
 use crate::stylist::RuleInclusion;
@@ -421,30 +421,57 @@ where
             /* pseudo = */ None,
         );
 
-        // Sanderling: Populate Tier 1 persistent MPC on sequential traversals. Holding
-        // an owning `Arc<ComputedValues>` for `parent_style` guarantees zero pointer ABA.
-        if let Some(key) = mpc_key
-            && self.context.thread_local.mpc.is_some()
-            && PersistentMpc::is_style_cacheable(&resolved.0)
-            && let Some(ref rules) = resolved.0.rules
-        {
-            if let Some(parent_arc) = self
-                .element
-                .inheritance_parent()
-                .and_then(|p| p.borrow_data().map(|d| d.styles.primary().clone()))
-                .filter(|arc| (&**arc as *const ComputedValues as usize) == key.parent_style_ptr)
+        // Sanderling: Populate Tier 1 persistent MPC on both sequential traversals (direct
+        // insert) and parallel Rayon traversals (zero-contention per-worker `mpc_pending`
+        // buffer merged into `SequentialStyleScratch::mpc` once the parallel scope joins).
+        // Holding an owning `Arc<ComputedValues>` for `parent_style` guarantees zero ABA.
+        if let Some(key) = mpc_key {
+            let is_sequential = self.context.thread_local.mpc.is_some();
+            let collect_parallel = !is_sequential
+                && self.context.thread_local.mpc_pending.len() < PARALLEL_MPC_PENDING_CAP
+                && self.context.shared.parallel_mpc.is_active();
+            if (is_sequential || collect_parallel)
+                && PersistentMpc::is_style_cacheable(&resolved.0)
+                && let Some(ref rules) = resolved.0.rules
             {
-                rules.mark_cached_immutable(&self.context.shared.guards);
-                let epoch = self.context.shared.stylist.style_cache_epoch();
-                if let Some(mpc) = self.context.thread_local.mpc.as_mut() {
-                    mpc.insert(
-                        epoch,
-                        rules.clone(),
-                        parent_arc,
-                        resolved.0.clone(),
-                        key.input_flags,
-                        key.element_adjust_class,
-                    );
+                let is_recent_dup = collect_parallel
+                    && self
+                        .context
+                        .thread_local
+                        .mpc_pending
+                        .iter()
+                        .rev()
+                        .take(4)
+                        .any(|e| e.matches(&key));
+                if !is_recent_dup
+                    && let Some(parent_arc) = self
+                        .element
+                        .inheritance_parent()
+                        .and_then(|p| p.borrow_data().map(|d| d.styles.primary().clone()))
+                        .filter(|arc| {
+                            (&**arc as *const ComputedValues as usize) == key.parent_style_ptr
+                        })
+                {
+                    rules.mark_cached_immutable(&self.context.shared.guards);
+                    if let Some(mpc) = self.context.thread_local.mpc.as_mut() {
+                        let epoch = self.context.shared.stylist.style_cache_epoch();
+                        mpc.insert(
+                            epoch,
+                            rules.clone(),
+                            parent_arc,
+                            resolved.0.clone(),
+                            key.input_flags,
+                            key.element_adjust_class,
+                        );
+                    } else {
+                        self.context.thread_local.mpc_pending.push(MpcEntry::new(
+                            rules.clone(),
+                            parent_arc,
+                            resolved.0.clone(),
+                            key.input_flags,
+                            key.element_adjust_class,
+                        ));
+                    }
                 }
             }
         }
