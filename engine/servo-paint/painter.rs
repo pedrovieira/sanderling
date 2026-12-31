@@ -36,7 +36,6 @@ use profile_traits::time_profile;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::GenericReceiver;
 use servo_base::id::{PainterId, PipelineId, WebViewId};
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 use servo_config::{opts, pref};
@@ -1501,16 +1500,10 @@ impl Painter {
         &mut self,
         webview_id: WebViewId,
         display_list_descriptor: BuiltDisplayListDescriptor,
-        display_list_info_receiver: GenericReceiver<PaintDisplayListInfo>,
-        display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
+        display_list_info: Box<PaintDisplayListInfo>,
+        display_list_data: SerializableDisplayListPayload,
     ) {
-        let Ok(display_list_info) = display_list_info_receiver.recv() else {
-            return log::error!("Could not receive display list info");
-        };
-        let Ok(display_list_data) = display_list_data_receiver.recv() else {
-            return log::error!("Could not receive display list data");
-        };
-
+        let display_list_info = *display_list_info;
         let items_data = display_list_data.items_data;
         let spatial_tree = display_list_data.spatial_tree;
 

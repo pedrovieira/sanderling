@@ -20,13 +20,11 @@ use servo_base::id::{PipelineId, ScrollTreeNodeId};
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
 use servo_url::ServoUrl;
-use smallvec::{SmallVec, smallvec};
 use style::Zero;
 use style::color::{AbsoluteColor, ColorSpace};
 use style::computed_values::background_blend_mode::SingleComputedValue as BackgroundBlendMode;
 use style::computed_values::border_image_outset::T as BorderImageOutset;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
-use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
@@ -61,10 +59,12 @@ use crate::context::{ImageResolver, ResolvedImage};
 use crate::display_list::background::BackgroundPainter;
 use crate::display_list::conversions::FilterToWebRender;
 pub(crate) use crate::display_list::conversions::ToWebRender;
-use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
+use crate::display_list::paint_traversal::{
+    PaintTraversal, PaintTraversalHandler, PaintTraversalScratch, TraversalState,
+};
 use crate::fades::{self, FadingFragment, Names};
 use crate::fragment_tree::{
-    BackgroundMode, BaseFragment, BoxFragment, BoxFragmentWithStyle,
+    BackgroundMode, BaseFragment, BoxFragment, BoxFragmentWithStyle, BoxStyleFlags,
     CumulativeContentRectCalculation, Fragment, FragmentFlags, FragmentStatus, FragmentTree,
     IFrameFragment, ImageFragment, PositioningFragment, SpecificLayoutInfo, Tag, TextFragment,
 };
@@ -91,7 +91,7 @@ mod stacking_context;
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use masks::Masks;
 pub(crate) use paint_timing_handler::{
-    ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
+    ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler, PaintTimingTracking,
 };
 pub(crate) use scroll_bars::ScrollBarStyles;
 use scroll_bars::{Scroller, scrollable_axes};
@@ -106,6 +106,16 @@ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
 /// TODO: This should eventually come from the system theme.
 static UNFOCUSED_SELECTION_COLOR: LazyLock<AbsoluteColor> =
     LazyLock::new(|| AbsoluteColor::srgb_legacy(200, 200, 200, 1.0));
+
+/// Sanderling: reusable scratch buffers persisted across display list builds on
+/// [`crate::layout_impl::LayoutThread`] to avoid per-frame `Vec` allocations.
+#[derive(Default)]
+pub(crate) struct DisplayListScratch {
+    pub(crate) clip_map: Vec<ClipChainId>,
+    pub(crate) glyph_buffer: Vec<GlyphInstance>,
+    pub(crate) painted_frames: Vec<(ScrollTreeNodeId, LayoutRect)>,
+    pub(crate) traversal: PaintTraversalScratch,
+}
 
 pub(crate) struct DisplayListBuilder<'a> {
     /// The [`FragmentTree`] that we are building a display list for.
@@ -136,7 +146,7 @@ pub(crate) struct DisplayListBuilder<'a> {
 
     /// A mapping from [`ClipId`] To WebRender [`ClipChainId`] used when building this WebRender
     /// display list.
-    clip_map: Vec<ClipChainId>,
+    clip_map: &'a mut Vec<ClipChainId>,
 
     /// An [`ImageResolver`] to use during display list construction.
     image_resolver: Arc<ImageResolver>,
@@ -150,11 +160,18 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Statistics collected about the reflow, in order to write tests for incremental layout.
     reflow_statistics: &'a mut ReflowStatistics,
 
-    /// Whether the `largest_contentul_paint_enabled` preference is enabled.
-    largest_contentful_paint_enabled: bool,
+    /// Sanderling: whether LCP candidates need to be collected during this display list build.
+    collect_lcp: bool,
 
     /// Whether the `container_timing_enabled` preference is enabled.
     container_timing_enabled: bool,
+
+    /// Sanderling: active paint-timing tracking mask for this display list build.
+    paint_timing_tracking: PaintTimingTracking,
+
+    /// Sanderling: whether the `StackingContextTree` was reused after a repaint-only
+    /// `repair_style` (so child `mix-blend-mode` flags must be checked via `BoxStyleFlags`).
+    may_have_repaired_styles: bool,
 
     /// The background color used for the shell.
     shell_background_color: AbsoluteColor,
@@ -180,10 +197,10 @@ pub(crate) struct DisplayListBuilder<'a> {
 
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
-    glyph_buffer: Vec<GlyphInstance>,
+    glyph_buffer: &'a mut Vec<GlyphInstance>,
 
     /// Sanderling: where the frames are that have been painted so far.
-    painted_frames: Vec<(ScrollTreeNodeId, LayoutRect)>,
+    painted_frames: &'a mut Vec<(ScrollTreeNodeId, LayoutRect)>,
 
     /// Sanderling: what pages say about their scroll bars.
     scroll_bar_styles: &'a ScrollBarStyles<'a>,
@@ -247,6 +264,8 @@ impl DisplayListBuilder<'_> {
         highlighted_dom_node: Option<OpaqueNode>,
         debug: &DiagnosticsLogging,
         paint_timing_handler: &mut PaintTimingHandler,
+        paint_timing_eligible: bool,
+        halt_lcp: bool,
         reflow_statistics: &mut ReflowStatistics,
         frame_focused: bool,
         caret_place: Option<CaretPlace>,
@@ -260,8 +279,10 @@ impl DisplayListBuilder<'_> {
         webrender_display_list_builder: &mut Option<wr::DisplayListBuilder>,
         painted_parts: &mut PaintedParts,
         scroll_bar_styles: &ScrollBarStyles<'_>,
+        scratch: &mut DisplayListScratch,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
+        let may_have_repaired_styles = stacking_context_tree.may_have_repaired_styles;
         let paint_info = &mut stacking_context_tree.paint_info;
         let pipeline_id = paint_info.pipeline_id;
         let webrender_display_list_builder = webrender_display_list_builder
@@ -288,6 +309,23 @@ impl DisplayListBuilder<'_> {
             .into_srgb_legacy()
         };
 
+        let lcp_enabled = pref!(largest_contentful_paint_enabled);
+        let container_timing_enabled = pref!(container_timing_enabled);
+        let paint_timing_tracking = paint_timing_handler.tracking(
+            paint_timing_eligible,
+            halt_lcp,
+            lcp_enabled,
+            container_timing_enabled,
+        );
+        let collect_lcp = paint_timing_eligible && !halt_lcp && lcp_enabled;
+
+        scratch.clip_map.clear();
+        scratch
+            .clip_map
+            .reserve(stacking_context_tree.clip_store.0.len());
+        scratch.glyph_buffer.clear();
+        scratch.painted_frames.clear();
+
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
         let near_parts = scrolled_away::near_parts(&paint_info.scroll_tree);
         *painted_parts = PaintedParts::new(&paint_info.scroll_tree, &near_parts);
@@ -298,13 +336,15 @@ impl DisplayListBuilder<'_> {
             paint_info,
             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
             paint_body_background: true,
-            clip_map: Default::default(),
+            clip_map: &mut scratch.clip_map,
             image_resolver,
             device_pixel_ratio,
             paint_timing_handler,
             reflow_statistics,
-            largest_contentful_paint_enabled: pref!(largest_contentful_paint_enabled),
-            container_timing_enabled: pref!(container_timing_enabled),
+            collect_lcp,
+            container_timing_enabled,
+            paint_timing_tracking,
+            may_have_repaired_styles,
             shell_background_color,
             prefers_dark,
             fading_names,
@@ -313,8 +353,8 @@ impl DisplayListBuilder<'_> {
             masks,
             frame_focused,
             caret_place,
-            glyph_buffer: Vec::new(),
-            painted_frames: Vec::new(),
+            glyph_buffer: &mut scratch.glyph_buffer,
+            painted_frames: &mut scratch.painted_frames,
             scroll_bar_styles,
             covered_bars: Vec::new(),
             stacking_depth: 0,
@@ -345,11 +385,20 @@ impl DisplayListBuilder<'_> {
             (0, 0), /* tag */
         );
 
-        PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
+        PaintTraversal::traverse_with_scratch(
+            &stacking_context_tree.root_stacking_context,
+            &mut builder,
+            &mut scratch.traversal,
+        );
         builder.push_page_scroll_bars();
         builder.paint_dom_inspector_highlight();
 
         webrender_display_list_builder.end().1
+    }
+
+    #[inline]
+    fn needs_paint_timing_work(&self) -> bool {
+        !self.paint_timing_tracking.is_empty()
     }
 
     fn wr(&mut self) -> &mut wr::DisplayListBuilder {
@@ -390,11 +439,7 @@ impl DisplayListBuilder<'_> {
 
     /// Sanderling: Paints the caret of editable content next to an element or in an empty one.
     /// Servo only has carets in texts.
-    fn build_caret_beside_text(
-        &mut self,
-        state: &TraversalState,
-        fragment: &BoxFragmentWithStyle<'_>,
-    ) {
+    fn build_caret_beside_text(&mut self, state: &TraversalState, fragment: &Arc<BoxFragment>) {
         let Some(place) = self.caret_place else {
             return;
         };
@@ -481,44 +526,42 @@ impl DisplayListBuilder<'_> {
     }
 
     pub(crate) fn add_all_spatial_nodes(&mut self) {
-        // A count of the number of SpatialTree nodes pushed to the WebRender display
-        // list. This is merely to ensure that the currently-unused SpatialTreeItemKey
-        // produced for every SpatialTree node is unique.
-        let mut scroll_tree = std::mem::take(&mut self.paint_info.scroll_tree);
-        let mut mapping = Vec::with_capacity(scroll_tree.nodes.len());
+        // Sanderling: populate `webrender_id` in-place directly on `scroll_tree.nodes`,
+        // avoiding taking the tree, allocating a temporary `mapping` Vec, and a second loop.
+        let pipeline_id = self.pipeline_id();
+        let nodes = &mut self.paint_info.scroll_tree.nodes;
+        nodes[0].webrender_id = Some(SpatialId::root_reference_frame(pipeline_id));
+        nodes[1].webrender_id = Some(SpatialId::root_scroll_node(pipeline_id));
 
-        mapping.push(SpatialId::root_reference_frame(self.pipeline_id()));
-        mapping.push(SpatialId::root_scroll_node(self.pipeline_id()));
-
-        for (index, node) in scroll_tree.nodes.iter().enumerate().skip(2) {
-            let parent_scroll_node_id = node
+        for index in 2..nodes.len() {
+            let parent_scroll_node_id = nodes[index]
                 .parent
                 .expect("Should have already added root reference frame");
-            let parent_spatial_node_id = mapping
-                .get(parent_scroll_node_id.index)
+            let parent_spatial_node_id = nodes[parent_scroll_node_id.index]
+                .webrender_id
                 .expect("Should add spatial nodes to display list in order");
 
-            mapping.push(match &node.info {
+            let spatial_id = match &nodes[index].info {
                 SpatialTreeNodeInfo::ReferenceFrame(info) => {
                     let (transform, kind) = self.moving_nodes.describe(
-                        self.pipeline_id().into(),
+                        pipeline_id.into(),
                         index,
                         *info.transform.to_transform(),
                         info.kind,
                     );
-                    let spatial_id = self.wr().push_reference_frame(
+                    let spatial_id = self.webrender_display_list_builder.push_reference_frame(
                         info.origin,
-                        *parent_spatial_node_id,
+                        parent_spatial_node_id,
                         info.transform_style,
                         transform,
                         kind,
                     );
-                    self.wr().pop_reference_frame();
+                    self.webrender_display_list_builder.pop_reference_frame();
                     spatial_id
                 },
                 SpatialTreeNodeInfo::Scroll(info) => {
-                    self.wr().define_scroll_frame(
-                        *parent_spatial_node_id,
+                    self.webrender_display_list_builder.define_scroll_frame(
+                        parent_spatial_node_id,
                         info.external_id,
                         info.content_rect,
                         info.clip_rect,
@@ -528,8 +571,8 @@ impl DisplayListBuilder<'_> {
                     )
                 },
                 SpatialTreeNodeInfo::Sticky(info) => {
-                    self.wr().define_sticky_frame(
-                        *parent_spatial_node_id,
+                    self.webrender_display_list_builder.define_sticky_frame(
+                        parent_spatial_node_id,
                         info.frame_rect,
                         info.margins,
                         info.vertical_offset_bounds,
@@ -538,45 +581,14 @@ impl DisplayListBuilder<'_> {
                         None,                   /* transform */
                     )
                 },
-            });
+            };
+            nodes[index].webrender_id = Some(spatial_id);
         }
-
-        scroll_tree.update_mapping(mapping);
-        self.paint_info.scroll_tree = scroll_tree;
     }
 
-    /// Add the given [`Clip`] to the WebRender display list and create a mapping from
-    /// its [`ClipId`] to a WebRender [`ClipChainId`]. This happens:
-    ///  - When WebRender display list construction starts: All clips created during the
-    ///    `StackingContextTree` construction are added in one batch. These clips are used
-    ///    for things such as `overflow: scroll` elements.
-    ///  - When a clip is added during WebRender display list construction for individual
-    ///    items. In that case, this is called by [`Self::maybe_create_clip`].
-    pub(crate) fn add_clip_to_display_list(&mut self, clip: &Clip) -> ClipChainId {
-        assert_eq!(
-            clip.id.0,
-            self.clip_map.len(),
-            "Clips should be added in order"
-        );
-
+    /// Sanderling: define a WebRender clip chain for `clip` without pushing onto `clip_map`.
+    fn define_clip_chain_for_clip(&mut self, clip: &Clip) -> ClipChainId {
         let spatial_id = self.spatial_id(clip.parent_scroll_node_id);
-        let new_clip_ids: SmallVec<[wr::ClipId; 2]> = if let Some(masked_box) = &clip.mask {
-            self.define_mask_clips(masked_box, spatial_id)
-        } else if let Some(outline) = &clip.outline {
-            smallvec![self.define_outline_clip(outline, spatial_id)]
-        } else if clip.radii.is_zero() {
-            smallvec![self.wr().define_clip_rect(spatial_id, clip.rect)]
-        } else {
-            smallvec![self.wr().define_clip_rounded_rect(
-                spatial_id,
-                ComplexClipRegion {
-                    rect: clip.rect,
-                    radii: clip.radii,
-                    mode: ClipMode::Clip,
-                },
-            )]
-        };
-
         // WebRender has two different ways of expressing "no clip." ClipChainId::INVALID should be
         // used for primitives, but `None` is used for stacking contexts and clip chains. We convert
         // to the `Option<ClipChainId>` representation here. Just passing Some(ClipChainId::INVALID)
@@ -585,16 +597,43 @@ impl DisplayListBuilder<'_> {
             ClipChainId::INVALID => None,
             parent => Some(parent),
         };
-        let clip_chain_id = self
-            .wr()
-            .define_clip_chain(parent_clip_chain_id, new_clip_ids);
+        if let Some(masked_box) = &clip.mask {
+            let new_clip_ids = self.define_mask_clips(masked_box, spatial_id);
+            self.wr()
+                .define_clip_chain(parent_clip_chain_id, new_clip_ids)
+        } else {
+            let clip_id = if let Some(outline) = &clip.outline {
+                self.define_outline_clip(outline, spatial_id)
+            } else if clip.radii.is_zero() {
+                self.wr().define_clip_rect(spatial_id, clip.rect)
+            } else {
+                self.wr().define_clip_rounded_rect(
+                    spatial_id,
+                    ComplexClipRegion {
+                        rect: clip.rect,
+                        radii: clip.radii,
+                        mode: ClipMode::Clip,
+                    },
+                )
+            };
+            self.wr().define_clip_chain(parent_clip_chain_id, [clip_id])
+        }
+    }
+
+    /// Add the given [`Clip`] from the `StackingContextTree` to the WebRender display list
+    /// and record its [`ClipChainId`] in `clip_map`.
+    pub(crate) fn add_clip_to_display_list(&mut self, clip: &Clip) -> ClipChainId {
+        assert_eq!(
+            clip.id.0,
+            self.clip_map.len(),
+            "Clips should be added in order"
+        );
+        let clip_chain_id = self.define_clip_chain_for_clip(clip);
         self.clip_map.push(clip_chain_id);
         clip_chain_id
     }
 
-    /// Add a new clip to the WebRender display list being built. This only happens during
-    /// WebRender display list building and these clips should be added after all clips
-    /// from the `StackingContextTree` have already been processed.
+    /// Add a transient clip directly to the WebRender display list without polluting `clip_map`.
     fn maybe_create_clip(
         &mut self,
         state: &TraversalState,
@@ -606,15 +645,24 @@ impl DisplayListBuilder<'_> {
             return None;
         }
 
-        Some(self.add_clip_to_display_list(&Clip {
-            id: ClipId(self.clip_map.len()),
-            radii,
-            rect,
-            parent_scroll_node_id: state.spatial_id,
-            parent_clip_id: state.clip_id,
-            mask: None,
-            outline: None,
-        }))
+        let spatial_id = self.spatial_id(state.spatial_id);
+        let clip_id = if radii.is_zero() {
+            self.wr().define_clip_rect(spatial_id, rect)
+        } else {
+            self.wr().define_clip_rounded_rect(
+                spatial_id,
+                ComplexClipRegion {
+                    rect,
+                    radii,
+                    mode: ClipMode::Clip,
+                },
+            )
+        };
+        let parent_clip_chain_id = match self.clip_chain_id(state.clip_id) {
+            ClipChainId::INVALID => None,
+            parent => Some(parent),
+        };
+        Some(self.wr().define_clip_chain(parent_clip_chain_id, [clip_id]))
     }
 
     fn push_webrender_stacking_context_for_transform_if_necessary(
@@ -670,11 +718,20 @@ impl DisplayListBuilder<'_> {
             return false;
         }
 
-        let mut is_blend_container = stacking_context.children.iter().any(|child| {
-            child.fragment().is_some_and(|fragment| {
-                fragment.style().get_mix_blend_mode() != &ComputedMixBlendMode::Normal
+        // Sanderling: O(1) blend-container check using `has_mix_blend_mode_child` unless
+        // this tree was reused after a repaint-only `repair_style` (in which case check
+        // cached `BoxStyleFlags::HAS_MIX_BLEND_MODE` without borrowing every child's style).
+        let mut is_blend_container = if !self.may_have_repaired_styles {
+            stacking_context.has_mix_blend_mode_child
+        } else {
+            stacking_context.children.iter().any(|child| {
+                child.fragment().is_some_and(|fragment| {
+                    fragment
+                        .ensure_style_flags()
+                        .contains(BoxStyleFlags::HAS_MIX_BLEND_MODE)
+                })
             })
-        });
+        };
 
         let mix_blend_mode;
         let mut filters: Vec<_>;
@@ -775,6 +832,12 @@ impl DisplayListBuilder<'_> {
             clip_chain_id: self.clip_chain_id(state.clip_id),
             flags: style.webrender_primitive_flags(),
         }
+    }
+
+    /// Sanderling: whether [`Self::cover_frames`] can have something to do.
+    #[inline]
+    fn has_something_to_cover(&self) -> bool {
+        !self.painted_frames.is_empty() || !self.covered_bars.is_empty()
     }
 
     /// Sanderling: Tells the painter that the mouse finds this before the frames below it.
@@ -942,7 +1005,7 @@ impl DisplayListBuilder<'_> {
         natural_height: Option<Au>,
         load_time: Option<CrossProcessInstant>,
     ) {
-        if !self.largest_contentful_paint_enabled {
+        if !self.collect_lcp {
             return;
         }
 
@@ -1058,6 +1121,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     /// the value was unmodified), and whether there is a filter.
     type StackingContextState = (usize, Option<ScrollTreeNodeId>, bool);
 
+    fn paint_timing_tracking(&self) -> PaintTimingTracking {
+        self.paint_timing_tracking
+    }
+
     fn visit_stacking_context(
         &mut self,
         stacking_context: &StackingContext,
@@ -1098,7 +1165,7 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     fn leaves_out(
         &mut self,
         state: &TraversalState,
-        area: PhysicalRect<Au>,
+        area: impl FnOnce() -> PhysicalRect<Au>,
         stacking_context: Option<&BoxFragment>,
     ) -> bool {
         let Some(Some(near_part)) = self.near_parts.get(state.spatial_id.index) else {
@@ -1108,7 +1175,7 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         if self.filters > 0 {
             return false;
         }
-        let area = area.translate(state.origin.to_vector()).to_webrender();
+        let area = area().translate(state.origin.to_vector()).to_webrender();
         if near_part.intersects(&area) {
             return false;
         }
@@ -1162,26 +1229,35 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         self.paint_info.scroll_tree.get_node(node).parent
     }
 
-    fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
+    fn visit_box(&mut self, state: &TraversalState, fragment: &Arc<BoxFragment>) {
         fragment.base.visit_fragment(self);
 
-        // Changed for Sanderling: Servo forgets the node at the first fragment of another one.
+        // Sanderling: check the highlight tag before `.take()` so non-matching fragments
+        // do not drop `self.inspector_highlight`.
         if self
             .inspector_highlight
             .as_ref()
-            .is_some_and(|highlight| fragment.base.tag == Some(highlight.tag)) &&
-            let Some(mut inspector_highlight) = self.inspector_highlight.take()
+            .is_some_and(|highlight| fragment.base.tag == Some(highlight.tag))
         {
+            let mut inspector_highlight = self.inspector_highlight.take().unwrap();
             inspector_highlight.register_fragment_of_highlighted_dom_node(self, state, fragment);
             self.inspector_highlight = Some(inspector_highlight);
         }
 
-        if fragment.style().get_inherited_box().visibility != Visibility::Visible {
+        let sf = fragment.ensure_style_flags();
+        if !sf.contains(BoxStyleFlags::IS_VISIBLE) {
             return;
-        };
+        }
 
-        BuilderForBoxFragment::new(fragment, state.origin).build(self, state);
-        self.build_caret_beside_text(state, fragment);
+        // Sanderling: fast-skip `BuilderForBoxFragment` and style borrows completely for
+        // plain non-painting boxes when no iframes or scroll bars need hit-test cover.
+        if sf.contains(BoxStyleFlags::HAS_SELF_PAINT) || self.has_something_to_cover() {
+            let with_style = fragment.with_style();
+            BuilderForBoxFragment::new(&with_style, state.origin).build(self, state);
+        }
+        if self.caret_place.is_some() {
+            self.build_caret_beside_text(state, fragment);
+        }
     }
 
     fn visit_iframe(&mut self, state: &TraversalState, fragment: &Arc<IFrameFragment>) {
@@ -1236,8 +1312,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         // > child iframes, and vice versa. This means that a frame that
         // > contains just iframes will have first paint (due to the enclosing
         // > boxes of the paintable iframes) but no first contentful paint.
-        self.paint_timing_handler
-            .check_if_paintable(rect, state.accumulated_opacity);
+        if self.needs_paint_timing_work() {
+            self.paint_timing_handler
+                .check_if_paintable(rect, state.accumulated_opacity);
+        }
     }
 
     fn visit_image(
@@ -1288,9 +1366,9 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
                 ),
             }
 
-            if self
-                .paint_timing_handler
-                .check_if_paintable(rect, state.accumulated_opacity)
+            if self.needs_paint_timing_work() &&
+                self.paint_timing_handler
+                    .check_if_paintable(rect, state.accumulated_opacity)
             {
                 // From <https://www.w3.org/TR/paint-timing/#contentful>:
                 // An element target is contentful when one or more of the following apply:
@@ -1364,13 +1442,21 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         if style.get_inherited_box().visibility != Visibility::Visible {
             return;
         }
-        let rect = fragment
-            .base
-            .rect()
-            .translate(line_box_rect.origin.to_vector())
-            .to_webrender();
-        self.cover_frames(state, rect, &style);
-        Fragment::build_display_list_for_text_fragment(fragment, self, state, &line_box_rect);
+        if self.has_something_to_cover() {
+            let rect = fragment
+                .base
+                .rect()
+                .translate(line_box_rect.origin.to_vector())
+                .to_webrender();
+            self.cover_frames(state, rect, &style);
+        }
+        Fragment::build_display_list_for_text_fragment(
+            fragment,
+            &style,
+            self,
+            state,
+            &line_box_rect,
+        );
     }
 
     fn visit_positioning(&mut self, _state: &TraversalState, fragment: &Arc<PositioningFragment>) {
@@ -1463,22 +1549,29 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     }
 
     fn visit_box_for_outline(&mut self, state: &TraversalState, fragment: &Arc<BoxFragment>) {
-        let fragment = fragment.with_style();
-        if fragment.style().get_inherited_box().visibility != Visibility::Visible {
+        if !fragment
+            .ensure_style_flags()
+            .contains(BoxStyleFlags::IS_VISIBLE)
+        {
             return;
-        };
+        }
+        let fragment = fragment.with_style();
         BuilderForBoxFragment::new(&fragment, state.origin).build_outline(self, state)
     }
 
     fn visit_box_for_collapsed_table_borders(
         &mut self,
         state: &TraversalState,
-        fragment: &BoxFragmentWithStyle<'_>,
+        fragment: &Arc<BoxFragment>,
     ) {
-        if fragment.style().get_inherited_box().visibility != Visibility::Visible {
+        if !fragment
+            .ensure_style_flags()
+            .contains(BoxStyleFlags::IS_VISIBLE)
+        {
             return;
-        };
-        BuilderForBoxFragment::new(fragment, state.origin)
+        }
+        let fragment = fragment.with_style();
+        BuilderForBoxFragment::new(&fragment, state.origin)
             .build_collapsed_table_borders(self, state)
     }
 }
@@ -1525,6 +1618,7 @@ impl InspectorHighlight {
 impl Fragment {
     fn build_display_list_for_text_fragment(
         fragment: &TextFragment,
+        parent_style: &ServoArc<ComputedValues>,
         builder: &mut DisplayListBuilder,
         state: &TraversalState,
         line_box_rect: &PhysicalRect<Au>,
@@ -1536,7 +1630,7 @@ impl Fragment {
         baseline_origin.y += fragment.font_metrics.ascent;
 
         let (largest_advance, entirely_white_space) = collect_glyphs(
-            &mut builder.glyph_buffer,
+            builder.glyph_buffer,
             &fragment.glyphs,
             baseline_origin,
             fragment.justification_adjustment,
@@ -1546,7 +1640,6 @@ impl Fragment {
             return;
         }
 
-        let parent_style = fragment.style();
         // Gecko gets the text bounding box based on the ink overflow bounds. Since
         // we don't need to calculate this yet (as we do not implement `contain:
         // paint`), we just need to make sure these boundaries are big enough to
@@ -1554,7 +1647,7 @@ impl Fragment {
         // ascent are big enough and then just expand the advance-based boundaries by
         // twice the size of the biggest advance in the advance dimention.
         let glyph_bounds = rect.inflate(largest_advance * 2, Au::zero()).to_webrender();
-        let common = builder.common_properties(state, glyph_bounds, &parent_style);
+        let common = builder.common_properties(state, glyph_bounds, parent_style);
 
         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
         // back).
@@ -1574,22 +1667,31 @@ impl Fragment {
             );
         }
 
-        Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
+        Self::build_display_list_for_text_selection(
+            fragment,
+            parent_style,
+            builder,
+            state,
+            line_box_rect,
+        );
 
-        for decoration in [
-            TextDecorationLine::UNDERLINE,
-            TextDecorationLine::SPELLING_ERROR,
-            TextDecorationLine::GRAMMAR_ERROR,
-            TextDecorationLine::OVERLINE,
-        ] {
-            Self::build_display_list_for_text_decoration_line(
-                state,
-                &parent_style,
-                builder,
-                rect,
-                &fragment.font_metrics,
-                decoration,
-            );
+        if let Some(text_decorations) = state.text_decorations.as_deref() {
+            for decoration in [
+                TextDecorationLine::UNDERLINE,
+                TextDecorationLine::SPELLING_ERROR,
+                TextDecorationLine::GRAMMAR_ERROR,
+                TextDecorationLine::OVERLINE,
+            ] {
+                Self::build_display_list_for_text_decoration_line(
+                    state,
+                    text_decorations,
+                    parent_style,
+                    builder,
+                    rect,
+                    &fragment.font_metrics,
+                    decoration,
+                );
+            }
         }
 
         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
@@ -1620,16 +1722,17 @@ impl Fragment {
             builder.webrender_display_list_builder.push_text(
                 &common,
                 glyph_bounds,
-                &builder.glyph_buffer,
+                builder.glyph_buffer,
                 fragment.font_key,
                 rgba(glyph_fill_color),
                 None,
             );
         }
 
-        if builder
-            .paint_timing_handler
-            .check_if_paintable(glyph_bounds, state.accumulated_opacity)
+        if builder.needs_paint_timing_work() &&
+            builder
+                .paint_timing_handler
+                .check_if_paintable(glyph_bounds, state.accumulated_opacity)
         {
             // From <https://www.w3.org/TR/paint-timing/#contentful>:
             // An element target is contentful when one or more of the following apply:
@@ -1649,8 +1752,8 @@ impl Fragment {
                 );
 
                 // Accumulate this text fragment for LCP by the containing element's tag
-                if let Some(tag) = state.containing_element_tag &&
-                    builder.largest_contentful_paint_enabled
+                if builder.collect_lcp &&
+                    let Some(tag) = state.containing_element_tag
                 {
                     let transform = builder
                         .paint_info
@@ -1660,20 +1763,23 @@ impl Fragment {
                         tag,
                         rect.to_webrender(),
                         transform,
-                        &parent_style,
+                        parent_style,
                     );
                 }
             }
         }
 
-        Self::build_display_list_for_text_decoration_line(
-            state,
-            &parent_style,
-            builder,
-            rect,
-            &fragment.font_metrics,
-            TextDecorationLine::LINE_THROUGH,
-        );
+        if let Some(text_decorations) = state.text_decorations.as_deref() {
+            Self::build_display_list_for_text_decoration_line(
+                state,
+                text_decorations,
+                parent_style,
+                builder,
+                rect,
+                &fragment.font_metrics,
+                TextDecorationLine::LINE_THROUGH,
+            );
+        }
 
         if !shadows.0.is_empty() {
             builder.wr().pop_all_shadows();
@@ -1682,16 +1788,13 @@ impl Fragment {
 
     fn build_display_list_for_text_decoration_line(
         state: &TraversalState,
+        text_decorations: &[FragmentTextDecoration],
         parent_style: &ServoArc<ComputedValues>,
         builder: &mut DisplayListBuilder,
         rect: PhysicalRect<Au>,
         font_metrics: &FontMetrics,
         text_decoration_line: TextDecorationLine,
     ) {
-        if state.text_decorations.is_empty() {
-            return;
-        }
-
         let font_size = parent_style.get_font().font_size;
         let dppx = builder.device_pixel_ratio.get();
         let resolve_thickness = |thickness: &TextDecorationThickness| -> Au {
@@ -1714,7 +1817,7 @@ impl Fragment {
             }
         };
 
-        for text_decoration in state.text_decorations.iter() {
+        for text_decoration in text_decorations {
             if !text_decoration.line.contains(text_decoration_line) {
                 continue;
             }
@@ -1855,12 +1958,13 @@ impl Fragment {
     // and RTL text properly.
     fn build_display_list_for_text_selection(
         fragment: &TextFragment,
+        parent_style: &ServoArc<ComputedValues>,
         builder: &mut DisplayListBuilder<'_>,
         state: &TraversalState,
         line_box_rect: &PhysicalRect<Au>,
     ) {
         let run_data = &fragment.run_data;
-        let Some(selection) = *run_data.selection.borrow() else {
+        let Some(selection) = run_data.selection() else {
             return;
         };
 
@@ -1931,7 +2035,6 @@ impl Fragment {
         let fragment_origin =
             (state.origin + fragment_rect.origin.to_vector()) + Vector2D::new(start_x, Au::zero());
 
-        let parent_style = fragment.style();
         if !selection_character_range.is_empty() {
             let selection_rect = Rect::new(
                 Point2D::new(fragment_origin.x, line_box_rect.min_y()),
@@ -1950,7 +2053,7 @@ impl Fragment {
                 &unfocused_color
             };
 
-            let selection_common = builder.common_properties(state, selection_rect, &parent_style);
+            let selection_common = builder.common_properties(state, selection_rect, parent_style);
             builder
                 .wr()
                 .push_rect(&selection_common, selection_rect, rgba(*selection_color));
@@ -1981,7 +2084,7 @@ impl Fragment {
                 fragment.font_metrics.line_gap,
             ),
         );
-        builder.push_caret(state, insertion_point_rect, &parent_style);
+        builder.push_caret(state, insertion_point_rect, parent_style);
     }
 }
 
@@ -2111,7 +2214,9 @@ impl<'a> BuilderForBoxFragment<'a> {
     }
 
     fn build(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
-        builder.cover_frames(state, self.border_rect, self.fragment.style());
+        if builder.has_something_to_cover() {
+            builder.cover_frames(state, self.border_rect, self.fragment.style());
+        }
         if self
             .fragment
             .base
@@ -2121,20 +2226,17 @@ impl<'a> BuilderForBoxFragment<'a> {
             return;
         }
 
+        let sf = self
+            .fragment
+            .ensure_style_flags_with_style(self.fragment.style());
         self.build_backdrop_filter(builder, state);
         self.build_background(builder, state);
         self.build_box_shadow(builder, state);
-        if !self.fragment.is_table_grid_with_collapsed_borders() {
+        if !sf.contains(BoxStyleFlags::HAS_COLLAPSED_TABLE_BORDERS) {
             self.build_border(builder, state);
         }
 
-        let overflow = self
-            .fragment
-            .style()
-            .effective_overflow(self.fragment.base.flags);
-        let scrolls_via_user_input =
-            |overflow| matches!(overflow, ComputedOverflow::Scroll | ComputedOverflow::Auto);
-        if (scrolls_via_user_input(overflow.x) || scrolls_via_user_input(overflow.y)) &&
+        if sf.contains(BoxStyleFlags::SCROLLS_VIA_INPUT) &&
             self.fragment.style().get_inherited_ui().pointer_events != PointerEvents::None
         {
             let mut inner_state = state.clone();
@@ -2179,7 +2281,9 @@ impl<'a> BuilderForBoxFragment<'a> {
             // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
             // First paint ... includes non-default background paint and the enclosing box of an iframe.
             // The spec is vague. See also: https://github.com/w3c/paint-timing/issues/122
-            if background_color != builder.shell_background_color {
+            if builder.needs_paint_timing_work() &&
+                background_color != builder.shell_background_color
+            {
                 builder.mark_is_paintable();
             }
         }
@@ -2373,9 +2477,11 @@ impl<'a> BuilderForBoxFragment<'a> {
                         builder.wr().pop_stacking_context();
                     }
 
-                    builder
-                        .paint_timing_handler
-                        .check_if_paintable(layer.bounds, state.accumulated_opacity);
+                    if builder.needs_paint_timing_work() {
+                        builder
+                            .paint_timing_handler
+                            .check_if_paintable(layer.bounds, state.accumulated_opacity);
+                    }
                 },
                 ResolvedImage::Image { image, size, url } => {
                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
@@ -2442,9 +2548,10 @@ impl<'a> BuilderForBoxFragment<'a> {
                             builder.wr().pop_stacking_context();
                         }
 
-                        if builder
-                            .paint_timing_handler
-                            .check_if_paintable(layer.bounds, state.accumulated_opacity)
+                        if builder.needs_paint_timing_work() &&
+                            builder
+                                .paint_timing_handler
+                                .check_if_paintable(layer.bounds, state.accumulated_opacity)
                         {
                             // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
                             // An element target is contentful when one or more of the following apply:
@@ -2582,6 +2689,10 @@ impl<'a> BuilderForBoxFragment<'a> {
     }
 
     fn build_border(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+        // Sanderling: fast-exit before touching `rare_data`, `style.get_border()`, or `.to_webrender()`.
+        if self.fragment.border() == PhysicalSides::zero() {
+            return;
+        }
         if self.fragment.has_collapsed_borders() {
             // Avoid painting borders for tables and table parts in collapsed-borders mode,
             // since the resulting collapsed borders are painted on their own in a special way.
@@ -2591,10 +2702,6 @@ impl<'a> BuilderForBoxFragment<'a> {
         let style = self.fragment.style();
         let border = style.get_border();
         let border_widths = self.fragment.border().to_webrender();
-
-        if border_widths == SideOffsets2D::zero() {
-            return;
-        }
 
         // `border-image` replaces an element's border entirely.
         if self.build_border_image(builder, state, border, border_widths) {
@@ -2665,10 +2772,12 @@ impl<'a> BuilderForBoxFragment<'a> {
                     return false;
                 };
 
-                if builder.paint_timing_handler.check_if_paintable(
-                    Box2D::from_size(size.cast_unit()),
-                    state.accumulated_opacity,
-                ) {
+                if builder.needs_paint_timing_work() &&
+                    builder.paint_timing_handler.check_if_paintable(
+                        Box2D::from_size(size.cast_unit()),
+                        state.accumulated_opacity,
+                    )
+                {
                     // From <https://www.w3.org/TR/paint-timing/#contentful>:
                     // An element target is contentful when one or more of the following apply:
                     // > target has a background-image which is a contentful image,
@@ -2896,34 +3005,67 @@ fn rgba(color: AbsoluteColor) -> wr::ColorF {
 fn collect_glyphs(
     glyphs: &mut Vec<GlyphInstance>,
     shaped_text_slices: &[Arc<ShapedTextSlice>],
-    mut baseline_origin: PhysicalPoint<Au>,
+    baseline_origin: PhysicalPoint<Au>,
     justification_adjustment: Au,
 ) -> (Au, bool) {
     glyphs.clear();
+    let total_glyphs: usize = shaped_text_slices
+        .iter()
+        .map(|slice| slice.glyph_count())
+        .sum();
+    glyphs.reserve(total_glyphs);
+
     let mut largest_advance = Au::zero();
     let mut entirely_white_space = true;
+    let mut baseline_x = baseline_origin.x;
+    let baseline_y = baseline_origin.y.to_f32_px();
 
-    for shaped_text_slice in shaped_text_slices {
-        entirely_white_space &= shaped_text_slice.all_white_space();
-        for glyph in shaped_text_slice.glyphs() {
-            let glyph_offset = glyph.offset().unwrap_or(Point2D::zero());
-            let point = LayoutPoint::new(
-                baseline_origin.x.to_f32_px() + glyph_offset.x.to_f32_px(),
-                baseline_origin.y.to_f32_px() + glyph_offset.y.to_f32_px(),
-            );
-            let glyph_instance = GlyphInstance {
-                index: glyph.id(),
-                point,
-            };
-            glyphs.push(glyph_instance);
+    // Sanderling: hoist `baseline_y`, fast-path glyphs without offsets and non-justified text.
+    if justification_adjustment == Au::zero() {
+        for shaped_text_slice in shaped_text_slices {
+            entirely_white_space &= shaped_text_slice.all_white_space();
+            for glyph in shaped_text_slice.glyphs() {
+                let point = match glyph.offset() {
+                    Some(glyph_offset) => LayoutPoint::new(
+                        baseline_x.to_f32_px() + glyph_offset.x.to_f32_px(),
+                        baseline_y + glyph_offset.y.to_f32_px(),
+                    ),
+                    None => LayoutPoint::new(baseline_x.to_f32_px(), baseline_y),
+                };
+                glyphs.push(GlyphInstance {
+                    index: glyph.id(),
+                    point,
+                });
 
-            if glyph.char_is_word_separator() {
-                baseline_origin.x += justification_adjustment;
+                let advance = glyph.advance();
+                baseline_x += advance;
+                largest_advance.max_assign(advance);
             }
+        }
+    } else {
+        for shaped_text_slice in shaped_text_slices {
+            entirely_white_space &= shaped_text_slice.all_white_space();
+            for glyph in shaped_text_slice.glyphs() {
+                let point = match glyph.offset() {
+                    Some(glyph_offset) => LayoutPoint::new(
+                        baseline_x.to_f32_px() + glyph_offset.x.to_f32_px(),
+                        baseline_y + glyph_offset.y.to_f32_px(),
+                    ),
+                    None => LayoutPoint::new(baseline_x.to_f32_px(), baseline_y),
+                };
+                glyphs.push(GlyphInstance {
+                    index: glyph.id(),
+                    point,
+                });
 
-            let advance = glyph.advance();
-            baseline_origin.x += advance;
-            largest_advance.max_assign(advance);
+                if glyph.char_is_word_separator() {
+                    baseline_x += justification_adjustment;
+                }
+
+                let advance = glyph.advance();
+                baseline_x += advance;
+                largest_advance.max_assign(advance);
+            }
         }
     }
     (largest_advance, entirely_white_space)
@@ -3193,21 +3335,27 @@ impl BoxFragment {
 }
 
 impl BaseFragment {
+    #[inline]
     fn visit_fragment(&self, builder: &mut DisplayListBuilder) {
-        match self.status() {
-            FragmentStatus::New => {
-                builder.reflow_statistics.rebuilt_fragment_count += 1;
-                self.set_status(FragmentStatus::Clean)
-            },
-            FragmentStatus::StyleChanged => {
-                builder.reflow_statistics.restyle_fragment_count += 1;
-                self.set_status(FragmentStatus::Clean)
-            },
-            FragmentStatus::OnlyDescendantsChanged => {
-                builder.reflow_statistics.only_descendants_changed_count += 1;
-                self.set_status(FragmentStatus::Clean)
-            },
-            FragmentStatus::Clean => {},
+        let status = self.status.load(Ordering::Relaxed);
+        if status == FragmentStatus::Clean as u8 {
+            return;
         }
+        self.visit_fragment_slow(status, builder);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visit_fragment_slow(&self, status: u8, builder: &mut DisplayListBuilder) {
+        if status == FragmentStatus::New as u8 {
+            builder.reflow_statistics.rebuilt_fragment_count += 1;
+        } else if status == FragmentStatus::StyleChanged as u8 {
+            builder.reflow_statistics.restyle_fragment_count += 1;
+        } else if status == FragmentStatus::OnlyDescendantsChanged as u8 {
+            builder.reflow_statistics.only_descendants_changed_count += 1;
+        } else {
+            panic!("Unknown FragmentStatus value");
+        }
+        self.set_status(FragmentStatus::Clean);
     }
 }

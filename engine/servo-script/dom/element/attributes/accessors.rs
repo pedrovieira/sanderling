@@ -172,7 +172,7 @@ impl Element {
         if value {
             self.set_string_attribute(cx, local_name, DOMString::new());
         } else {
-            self.remove_attribute(cx, &ns!(), local_name);
+            self.remove_attribute_no_return(cx, &ns!(), local_name);
         }
     }
 
@@ -259,7 +259,7 @@ impl Element {
                 self.set_string_attribute(cx, local_name, val);
             },
             None => {
-                self.remove_attribute(cx, &ns!(), local_name);
+                self.remove_attribute_no_return(cx, &ns!(), local_name);
             },
         }
     }
@@ -275,7 +275,7 @@ impl Element {
                 self.set_tokenlist_attribute(cx, local_name, string_value);
             },
             None => {
-                self.remove_attribute(cx, &ns!(), local_name);
+                self.remove_attribute_no_return(cx, &ns!(), local_name);
             },
         }
     }

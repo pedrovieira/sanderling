@@ -35,6 +35,7 @@ use crate::geom::{
     PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
+use crate::layout_root::LayoutRootInputs;
 use crate::sizing::{
     ContentSizes, LazySize, Size, SizeConstraint, Sizes, TransferredInlineSize,
     compute_ratio_dependent_block_size,
@@ -653,14 +654,15 @@ impl HoistedAbsolutelyPositionedBox {
         *independent_formatting_context
             .layout_root_layout_inputs
             .borrow_mut() = is_layout_root.then(|| {
-            Box::new(LayoutRootLayoutInputs {
+            Box::new(LayoutRootInputs::AbsPos(LayoutRootLayoutInputs {
                 fully_adjusted_static_position_rect,
                 resolved_alignment: self.resolved_alignment,
                 containing_block_size: containing_block.size,
                 containing_block_style: containing_block.style.clone(),
                 containing_block_origin,
                 original_parent_writing_mode: self.original_parent_writing_mode,
-            })
+                style: independent_formatting_context.style().clone(),
+            }))
         });
 
         fragment
@@ -964,7 +966,7 @@ impl IndependentFormattingContext {
         // containing block for absolutes. We lay out any absolutely positioned children
         // here and pass the rest to `hoisted_absolutes_from_children.`
         positioning_context.layout_collected_children(layout_context, &mut new_box_fragment);
-        (new_box_fragment.into(), content_rect, positioning_context)
+        (new_box_fragment.into_arc(), content_rect, positioning_context)
     }
 }
 
@@ -1317,6 +1319,9 @@ pub(crate) struct LayoutRootLayoutInputs {
     containing_block_style: ServoArc<ComputedValues>,
     /// This is the writing mode of the absolute's tree parent.
     original_parent_writing_mode: WritingMode,
+    /// Sanderling: the style of the absolute itself, when all of the above was found.
+    #[conditional_malloc_size_of]
+    style: ServoArc<ComputedValues>,
 }
 
 impl std::fmt::Debug for LayoutRootLayoutInputs {
@@ -1336,6 +1341,22 @@ impl LayoutRootLayoutInputs {
         context: &IndependentFormattingContext,
         shared_fragment: &ArcRefCell<HoistedSharedFragment>,
     ) -> Result<(), ()> {
+        let style = context.style();
+        if style.in_top_layer() || !style.get_box().position.is_absolutely_positioned() {
+            return Err(());
+        }
+        // Sanderling: a flexbox or a grid has worked out the alignment and the cells from these.
+        let old_position = self.style.get_position();
+        let new_position = style.get_position();
+        if old_position.align_self != new_position.align_self ||
+            old_position.justify_self != new_position.justify_self ||
+            old_position.grid_row_start != new_position.grid_row_start ||
+            old_position.grid_row_end != new_position.grid_row_end ||
+            old_position.grid_column_start != new_position.grid_column_start ||
+            old_position.grid_column_end != new_position.grid_column_end
+        {
+            return Err(());
+        }
         let containing_block = DefiniteContainingBlock {
             size: self.containing_block_size,
             style: &self.containing_block_style,
@@ -1353,7 +1374,11 @@ impl LayoutRootLayoutInputs {
             return Err(());
         }
 
-        shared_fragment.borrow_mut().fragment = Some(Fragment::Box(box_fragment));
+        let mut shared = shared_fragment.borrow_mut();
+        if let Some(Fragment::Box(old_box)) = shared.fragment.as_ref() {
+            box_fragment.set_parent(old_box.parent());
+        }
+        shared.fragment = Some(Fragment::Box(box_fragment));
         Ok(())
     }
 }

@@ -14,6 +14,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use html5ever::{LocalName, local_name};
+
 /// Deeper markup than this is left to the full parser.
 const MAX_DEPTH: usize = 128;
 
@@ -21,7 +23,7 @@ const MAX_DEPTH: usize = 128;
 pub(crate) enum Step<'a> {
     /// Create an element in the current one and move into it.
     Open {
-        name: &'a str,
+        name: LocalName,
         /// Where its attributes are in [`SimpleHtml::attributes`].
         attributes: Range<usize>,
     },
@@ -59,21 +61,65 @@ enum Kind {
     VoidBlock,
 }
 
-fn kind_of(name: &str) -> Option<Kind> {
+/// Sanderling: returns both the insertion-mode [`Kind`] and the pre-interned static [`LocalName`]
+/// so callers avoid per-tag `LocalName::from` string-cache lookups.
+fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
     Some(match name {
-        "abbr" | "b" | "bdi" | "bdo" | "cite" | "code" | "data" | "del" | "dfn" | "em" | "i" |
-        "ins" | "kbd" | "label" | "mark" | "q" | "s" | "samp" | "small" | "span" | "strong" |
-        "sub" | "sup" | "time" | "u" | "var" => Kind::Phrasing,
-        "article" | "aside" | "blockquote" | "figcaption" | "figure" | "footer" | "header" |
-        "main" | "nav" | "ol" | "section" | "ul" => Kind::Block,
-        "address" | "div" => Kind::TransparentBlock,
-        "p" => Kind::Paragraph,
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Kind::Heading,
-        "li" => Kind::ListItem,
-        "button" => Kind::Button,
-        "a" => Kind::Link,
-        "br" | "img" | "input" | "wbr" => Kind::Void,
-        "hr" => Kind::VoidBlock,
+        "abbr" => (Kind::Phrasing, local_name!("abbr")),
+        "b" => (Kind::Phrasing, local_name!("b")),
+        "bdi" => (Kind::Phrasing, local_name!("bdi")),
+        "bdo" => (Kind::Phrasing, local_name!("bdo")),
+        "cite" => (Kind::Phrasing, local_name!("cite")),
+        "code" => (Kind::Phrasing, local_name!("code")),
+        "data" => (Kind::Phrasing, local_name!("data")),
+        "del" => (Kind::Phrasing, local_name!("del")),
+        "dfn" => (Kind::Phrasing, local_name!("dfn")),
+        "em" => (Kind::Phrasing, local_name!("em")),
+        "i" => (Kind::Phrasing, local_name!("i")),
+        "ins" => (Kind::Phrasing, local_name!("ins")),
+        "kbd" => (Kind::Phrasing, local_name!("kbd")),
+        "label" => (Kind::Phrasing, local_name!("label")),
+        "mark" => (Kind::Phrasing, local_name!("mark")),
+        "q" => (Kind::Phrasing, local_name!("q")),
+        "s" => (Kind::Phrasing, local_name!("s")),
+        "samp" => (Kind::Phrasing, local_name!("samp")),
+        "small" => (Kind::Phrasing, local_name!("small")),
+        "span" => (Kind::Phrasing, local_name!("span")),
+        "strong" => (Kind::Phrasing, local_name!("strong")),
+        "sub" => (Kind::Phrasing, local_name!("sub")),
+        "sup" => (Kind::Phrasing, local_name!("sup")),
+        "time" => (Kind::Phrasing, local_name!("time")),
+        "u" => (Kind::Phrasing, local_name!("u")),
+        "var" => (Kind::Phrasing, local_name!("var")),
+        "article" => (Kind::Block, local_name!("article")),
+        "aside" => (Kind::Block, local_name!("aside")),
+        "blockquote" => (Kind::Block, local_name!("blockquote")),
+        "figcaption" => (Kind::Block, local_name!("figcaption")),
+        "figure" => (Kind::Block, local_name!("figure")),
+        "footer" => (Kind::Block, local_name!("footer")),
+        "header" => (Kind::Block, local_name!("header")),
+        "main" => (Kind::Block, local_name!("main")),
+        "nav" => (Kind::Block, local_name!("nav")),
+        "ol" => (Kind::Block, local_name!("ol")),
+        "section" => (Kind::Block, local_name!("section")),
+        "ul" => (Kind::Block, local_name!("ul")),
+        "address" => (Kind::TransparentBlock, local_name!("address")),
+        "div" => (Kind::TransparentBlock, local_name!("div")),
+        "p" => (Kind::Paragraph, local_name!("p")),
+        "h1" => (Kind::Heading, local_name!("h1")),
+        "h2" => (Kind::Heading, local_name!("h2")),
+        "h3" => (Kind::Heading, local_name!("h3")),
+        "h4" => (Kind::Heading, local_name!("h4")),
+        "h5" => (Kind::Heading, local_name!("h5")),
+        "h6" => (Kind::Heading, local_name!("h6")),
+        "li" => (Kind::ListItem, local_name!("li")),
+        "button" => (Kind::Button, local_name!("button")),
+        "a" => (Kind::Link, local_name!("a")),
+        "br" => (Kind::Void, local_name!("br")),
+        "img" => (Kind::Void, local_name!("img")),
+        "input" => (Kind::Void, local_name!("input")),
+        "wbr" => (Kind::Void, local_name!("wbr")),
+        "hr" => (Kind::VoidBlock, local_name!("hr")),
         _ => return None,
     })
 }
@@ -82,7 +128,7 @@ fn kind_of(name: &str) -> Option<Kind> {
 /// not for elements such as `textarea`, `style` and `table`.
 pub(crate) fn is_simple_context(name: &str) -> bool {
     match kind_of(name) {
-        Some(kind) => !matches!(kind, Kind::Void | Kind::VoidBlock),
+        Some((kind, _)) => !matches!(kind, Kind::Void | Kind::VoidBlock),
         None => matches!(
             name,
             "body" | "dd" | "details" | "dl" | "dt" | "fieldset" | "form" | "legend" | "pre" |
@@ -94,10 +140,14 @@ pub(crate) fn is_simple_context(name: &str) -> bool {
 /// Reads `html`, or returns `None` if it needs the full parser. Only for the content of an
 /// element for which [`is_simple_context`] is true.
 pub(crate) fn read(html: &str) -> Option<SimpleHtml<'_>> {
+    // Sanderling: pre-size output buffers from input length to avoid repeated Vec reallocations.
     let mut reader = Reader {
         rest: html,
         open: Vec::new(),
-        output: SimpleHtml::default(),
+        output: SimpleHtml {
+            steps: Vec::with_capacity((html.len() / 12).clamp(2, 4096)),
+            attributes: Vec::with_capacity((html.len() / 32).min(1024)),
+        },
     };
     while !reader.rest.is_empty() {
         if let Some(rest) = reader.rest.strip_prefix("</") {
@@ -160,8 +210,8 @@ impl<'a> Reader<'a> {
     }
 
     fn start_tag(&mut self) -> Option<()> {
-        let name = self.tag_name();
-        let kind = kind_of(name)?;
+        let raw_name = self.tag_name();
+        let (kind, name) = kind_of(raw_name)?;
         if !self.fits_here(kind) || self.open.len() == MAX_DEPTH {
             return None;
         }
@@ -188,7 +238,7 @@ impl<'a> Reader<'a> {
         if is_void {
             self.output.steps.push(Step::Close);
         } else {
-            self.open.push((name, kind));
+            self.open.push((raw_name, kind));
         }
         Some(())
     }

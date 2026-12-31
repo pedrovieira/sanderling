@@ -329,9 +329,15 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             .max(MIN_WR_IMAGE_SIZE);
 
         // Step 1. Clear canvas's bitmap to transparent black.
-        self.draw_target = self
-            .draw_target
-            .create_similar_draw_target(&Size2D::new(size.width, size.height).cast());
+        // Sanderling: when the size is unchanged, reset in place instead of recreating the target
+        // (and tearing down/respawning its worker thread pool).
+        if size == self.draw_target.get_size().to_u64() && size.width > 0 && size.height > 0 {
+            self.draw_target.reset();
+        } else {
+            self.draw_target = self
+                .draw_target
+                .create_similar_draw_target(&Size2D::new(size.width, size.height).cast());
+        }
 
         self.update_image_rendering(None);
     }

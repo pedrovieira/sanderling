@@ -56,7 +56,7 @@ use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to
 use crate::dom::NodeExt;
 use crate::flow::inline::text_transform::TextTransformationIterator;
 use crate::fragment_tree::{
-    BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo,
+    BoxFragment, BoxStyleFlags, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo,
 };
 use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalRect, PhysicalSides};
 use crate::layout_impl::LayoutThread;
@@ -116,7 +116,11 @@ fn blocks_in_inline_box(
             fragments
                 .first()
                 .and_then(Fragment::retrieve_box_fragment)
-                .is_some_and(|fragment| fragment.with_style().is_inline_box())
+                .is_some_and(|fragment| {
+                    fragment
+                        .ensure_style_flags()
+                        .contains(BoxStyleFlags::IS_INLINE_BOX)
+                })
         })
         .unwrap_or_default()
     }
@@ -173,9 +177,11 @@ pub(crate) fn process_box_area_request(
             .iter()
             .filter(|fragment| {
                 inclusion.contains(BoxAreaInclusion::Inlines) ||
-                    fragment
-                        .retrieve_box_fragment()
-                        .is_none_or(|fragment| !fragment.with_style().is_inline_box())
+                    fragment.retrieve_box_fragment().is_none_or(|fragment| {
+                        !fragment
+                            .ensure_style_flags()
+                            .contains(BoxStyleFlags::IS_INLINE_BOX)
+                    })
             })
             .filter_map(|node| node.cumulative_box_area_rect(area, layout_thread.into()))
             .chain(blocks)
@@ -529,7 +535,9 @@ fn resolved_size_should_be_used_value(fragment: &Fragment) -> bool {
         Fragment::LayoutRoot(layout_root) => {
             resolved_size_should_be_used_value(&layout_root.inner())
         },
-        Fragment::Box(box_fragment) => !box_fragment.with_style().is_inline_box(),
+        Fragment::Box(box_fragment) => !box_fragment
+            .ensure_style_flags()
+            .contains(BoxStyleFlags::IS_INLINE_BOX),
         Fragment::Float(_) |
         Fragment::Positioning(_) |
         Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
@@ -706,10 +714,11 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         return None;
     }
 
-    if fragment
-        .retrieve_box_fragment()
-        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed)
-    {
+    if fragment.retrieve_box_fragment().is_some_and(|fragment| {
+        fragment
+            .ensure_style_flags()
+            .contains(BoxStyleFlags::IS_FIXED_POS)
+    }) {
         return None;
     }
 
@@ -1644,9 +1653,11 @@ pub(crate) fn block_around_text(
         ancestor = parent;
         let fragments = ancestor.fragments_for_pseudo(None);
         let is_block = fragments.first().is_some_and(|fragment| {
-            fragment
-                .retrieve_box_fragment()
-                .is_some_and(|fragment| !fragment.with_style().is_inline_box())
+            fragment.retrieve_box_fragment().is_some_and(|fragment| {
+                !fragment
+                    .ensure_style_flags()
+                    .contains(BoxStyleFlags::IS_INLINE_BOX)
+            })
         });
         if is_block {
             return Some((ancestor, fragments));

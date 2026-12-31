@@ -183,8 +183,23 @@ enum Sleep {
     /// `ASLEEP` is loading.
     Falling,
     Asleep,
-    /// The page is coming back.
-    Waking,
+    /// The page is coming back. Since then something has begun to load, or not yet.
+    Waking { has_begun: bool },
+}
+
+impl Sleep {
+    /// What a page says about loading and the address of its tab come on different ways, so either
+    /// can be first. Whether a page that `status` was about counts only now that the tab has got
+    /// its address, and has to be looked at again.
+    fn missed(self, is_empty: bool, status: LoadStatus) -> bool {
+        let is_done = matches!(status, LoadStatus::Complete | LoadStatus::Stopped);
+        match self {
+            Self::Awake | Self::Asked | Self::Asleep => false,
+            Self::Falling => is_empty && is_done,
+            // Otherwise, the status is still that of `ASLEEP`.
+            Self::Waking { has_begun } => !is_empty && has_begun,
+        }
+    }
 }
 
 /// Stays the same while the tabs move and others close.
@@ -948,7 +963,7 @@ impl Tabs {
                 return;
             };
             match tab.sleep {
-                Sleep::Awake | Sleep::Waking => return,
+                Sleep::Awake | Sleep::Waking { .. } => return,
                 Sleep::Asked => {
                     tab.sleep = Sleep::Awake;
                     return;
@@ -956,7 +971,7 @@ impl Tabs {
                 // Once it is asleep.
                 Sleep::Falling => None,
                 Sleep::Asleep => {
-                    tab.sleep = Sleep::Waking;
+                    tab.sleep = Sleep::Waking { has_begun: false };
                     tab.webview.clone()
                 }
             }
@@ -1685,8 +1700,14 @@ impl Tabs {
                 true
             }
             Sleep::Asleep => true,
-            Sleep::Waking => {
+            Sleep::Waking { .. } => {
                 if is_empty {
+                    // This can be about the page already.
+                    if status == LoadStatus::Started {
+                        self.update(webview, |tab| {
+                            tab.sleep = Sleep::Waking { has_begun: true };
+                        });
+                    }
                     return true;
                 }
                 if is_done {
@@ -1827,8 +1848,8 @@ impl WebViewDelegate for Tabs {
         self.update(&webview, |tab| match tab.sleep {
             Sleep::Falling | Sleep::Asleep => {}
             // Not before the page has its own.
-            Sleep::Waking if title.is_none() => {}
-            Sleep::Awake | Sleep::Asked | Sleep::Waking => {
+            Sleep::Waking { .. } if title.is_none() => {}
+            Sleep::Awake | Sleep::Asked | Sleep::Waking { .. } => {
                 tab.is_lively |= !tab.is_loading && tab.left_at.is_some();
                 tab.title = title.unwrap_or_default();
                 // Pages can change their address and title at once, and the title comes first. A
@@ -1914,8 +1935,14 @@ impl WebViewDelegate for Tabs {
     }
 
     fn notify_history_changed(&self, webview: WebView, urls: Vec<Url>, current: usize) {
+        let is_empty = urls.get(current).is_some_and(|url| url.as_str() == ASLEEP);
         // Whether the back and forward buttons work.
         self.update(&webview, |tab| tab.history = (urls, current));
+        // Without this, a tab could fall asleep forever and stay white.
+        let status = webview.load_status();
+        if self.sleep_of(&webview).missed(is_empty, status) {
+            self.notify_load_status_changed(webview, status);
+        }
     }
 
     fn notify_left_pages_gone(&self, _: WebView) {
@@ -2329,7 +2356,7 @@ impl extensions::Tabs for Tabs {
     fn asleep(&self, tab: WebViewId) -> Option<(Url, String)> {
         let tabs = self.tabs.borrow();
         let tab = &tabs[self.index(tab)?];
-        matches!(tab.sleep, Sleep::Falling | Sleep::Asleep | Sleep::Waking)
+        matches!(tab.sleep, Sleep::Falling | Sleep::Asleep | Sleep::Waking { .. })
             .then(|| Some((tab.url.clone()?, tab.title.clone())))?
     }
 
@@ -2571,5 +2598,27 @@ fn name(tab: &Tab) -> String {
     match &tab.url {
         Some(url) => crate::address::short(url).chars().take(LONGEST).collect(),
         None => "New tab".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tab_falls_asleep_and_wakes_in_whatever_order_the_news_come() {
+        use LoadStatus::{Complete, HeadParsed, Started};
+        // `ASLEEP` was complete before the tab had its address.
+        assert!(Sleep::Falling.missed(true, Complete));
+        // Only now it begins, or the page before has changed its own address.
+        assert!(!Sleep::Falling.missed(true, Started));
+        assert!(!Sleep::Falling.missed(false, Complete));
+        // The page was on its way, or even complete, before the tab had its address.
+        let begun = Sleep::Waking { has_begun: true };
+        assert!(begun.missed(false, HeadParsed) && begun.missed(false, Complete));
+        assert!(!begun.missed(true, Complete));
+        // This is still about `ASLEEP`.
+        assert!(!Sleep::Waking { has_begun: false }.missed(false, Complete));
+        assert!(!Sleep::Awake.missed(false, Complete) && !Sleep::Asleep.missed(true, Complete));
     }
 }

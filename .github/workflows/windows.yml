@@ -37,6 +37,16 @@ jobs:
             target
           key: windows-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
           restore-keys: windows-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+      # The cache brings the tests of earlier builds along, which would fill the disk.
+      - name: Leave out old programs
+        shell: bash
+        run: |
+          df -h . | tail -1
+          if [ -d target/release ]; then
+            find target/release -type f \( -name '*.exe' -o -name '*.pdb' \) -size +20M -delete
+            find target/release -mindepth 2 \( -name opengl32.dll -o -name libgallium_wgl.dll -o -name vulkan-1.dll \) -delete
+          fi
+          df -h . | tail -1
       - run: cargo build --release --locked
       - run: cargo test --release --locked --no-run
       - uses: actions/upload-artifact@v4
@@ -78,7 +88,8 @@ jobs:
         run: |
           # Newer versions of Cargo give each test a folder of its own.
           find target/release -mindepth 2 -name '*.exe' -printf '%h\n' | sort -u | while read -r folder; do
-            cp "$RUNNER_TEMP"/mesa/x64/{opengl32,libgallium_wgl}.dll target/release/vulkan-1.dll "$folder"
+            # Links, because a copy for each of the many tests fills the disk.
+            ln -f target/release/{opengl32,libgallium_wgl,vulkan-1}.dll "$folder"
           done
       # A locked-in process prefers the opengl32.dll of Windows, which finds drivers in the registry.
       - name: Install Mesa as the driver for OpenGL

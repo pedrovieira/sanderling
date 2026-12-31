@@ -1531,9 +1531,10 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
     fn Stringifier(&self, cx: &mut JSContext) -> DOMString {
         // Flush all layout before stringifying so that rendered text is up-to-date.
+        // Sanderling: stringification reads rendered text from layout boxes.
         self.document
             .window()
-            .layout_reflow(cx, QueryMsg::StyleQuery);
+            .layout_reflow(cx, QueryMsg::BoxTreeQuery);
 
         // > The stringification must return the string, which is the concatenation of the
         // > rendered text if there is a range associated with this.

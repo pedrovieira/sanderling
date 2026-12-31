@@ -49,8 +49,9 @@ use smallvec::SmallVec;
 use style::Atom;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
-use style::dom_apis::{QueryAll, QueryFirst};
+use style::dom_apis::{MayUseInvalidation, QueryAll, QueryFirst, query_selector};
 use style::selector_parser::PseudoElement;
+use style::stylesheets::UrlExtraData;
 use style::values::computed::{Inert, Interactivity};
 use style_traits::CSSPixel;
 use uuid::Uuid;
@@ -67,6 +68,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::{
     GetRootNodeOptions, NodeConstants, NodeMethods,
 };
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMode, SlotAssignmentMode,
@@ -77,7 +79,7 @@ use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::domname::namespace_from_domstring;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{
-    Castable, CharacterDataTypeId, EventTargetTypeId, NodeTypeId,
+    Castable, CharacterDataTypeId, ElementTypeId, EventTargetTypeId, HTMLElementTypeId, NodeTypeId,
 };
 use crate::dom::bindings::root::{
     Dom, DomRoot, DomSlice, LayoutDom, MutNullableDom, ToLayout, UnrootedDom,
@@ -94,6 +96,7 @@ use crate::dom::customelementregistry::{
 use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
+use crate::dom::element::element::{parse_a_selector_with, subtree_filter_bits};
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::event::{Event, EventBubbles, EventCancelable, EventFlags};
 use crate::dom::eventtarget::EventTarget;
@@ -309,6 +312,33 @@ impl Node {
         &self.layout_data
     }
 
+    /// Sanderling: fast path for inserting a freshly created detached child into a detached
+    /// parser fragment (`simple_html`). Avoids per-node script/layout blockers, ancestor walks,
+    /// slot reconciliation, custom element upgrades, and mutation observer checks that cannot
+    /// apply to brand-new detached standard HTML elements.
+    pub(crate) fn append_detached_parser_child(&self, cx: &mut JSContext, new_child: &Node) {
+        debug_assert!(!self.is_connected());
+        debug_assert!(!self.is_in_a_document_tree());
+        debug_assert!(!self.is_in_a_shadow_tree());
+        debug_assert!(new_child.parent_node.get().is_none());
+        debug_assert!(new_child.first_child.get().is_none());
+
+        match self.last_child.get_unrooted(cx.no_gc()) {
+            None => self.first_child.set(Some(new_child)),
+            Some(ref last_child) => {
+                last_child.next_sibling.set(Some(new_child));
+                new_child.prev_sibling.set(Some(last_child));
+            },
+        }
+        self.last_child.set(Some(new_child));
+        new_child.parent_node.set(Some(self));
+        note_moved_child(new_child);
+        self.children_count.set(self.children_count.get() + 1);
+
+        let context = BindContext::new(self, IsShadowTree::No);
+        vtable_for(new_child).bind_to_tree(cx, &context);
+    }
+
     /// Adds a new child to the end of this node's list of children.
     ///
     /// Fails unless `new_child` is disconnected from the tree.
@@ -425,6 +455,32 @@ impl Node {
         root: &Node,
         context: &UnbindContext,
     ) {
+        // Sanderling: when detaching from a disconnected parent (never in a document or shadow
+        // tree), none of `RESET_FLAGS | IS_IN_SHADOW_TREE`, animations, layout/style data,
+        // `containing_shadow_root`, disconnected custom element callbacks, or accessibility
+        // tree entries can be present, and non-Element nodes have no `unbind_from_tree` steps.
+        let parent_was_in_tree = context.parent.is_connected() ||
+            context.parent.is_in_a_document_tree() ||
+            context.parent.is_in_a_shadow_tree();
+        if !parent_was_in_tree {
+            for node in root.traverse_preorder(ShadowIncluding::No) {
+                if let Some(element) = node.downcast::<Element>() {
+                    vtable_for(&node).unbind_from_tree(cx, context);
+                    if let Some(shadow_root) = element.shadow_root() {
+                        for shadow_node in shadow_root
+                            .upcast::<Node>()
+                            .traverse_preorder(ShadowIncluding::Yes)
+                        {
+                            if shadow_node.is::<Element>() || shadow_node.is::<ShadowRoot>() {
+                                vtable_for(&shadow_node).unbind_from_tree(cx, context);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         // Flags that reset when a node is disconnected
         const RESET_FLAGS: NodeFlags = NodeFlags::IS_IN_A_DOCUMENT_TREE
             .union(NodeFlags::IS_CONNECTED)
@@ -1177,6 +1233,41 @@ impl Node {
         SimpleNodeIterator::new(self.GetPreviousSibling(), |n| n.GetPreviousSibling())
     }
 
+    pub(crate) fn following_siblings_unrooted<'b>(
+        &self,
+        no_gc: &'b NoGC,
+    ) -> impl Iterator<Item = UnrootedDom<'b, Node>> + use<'b> {
+        UnrootedSimpleNodeIterator::new(
+            self.get_next_sibling_unrooted(no_gc),
+            |n, no_gc| n.get_next_sibling_unrooted(no_gc),
+            no_gc,
+        )
+    }
+
+    pub(crate) fn preceding_siblings_unrooted<'b>(
+        &self,
+        no_gc: &'b NoGC,
+    ) -> impl Iterator<Item = UnrootedDom<'b, Node>> + use<'b> {
+        UnrootedSimpleNodeIterator::new(
+            self.get_previous_sibling_unrooted(no_gc),
+            |n, no_gc| n.get_previous_sibling_unrooted(no_gc),
+            no_gc,
+        )
+    }
+
+    /// Sanderling: fast-skip light-DOM `<slot>` subtree scans using `Element::subtree_filter`.
+    fn has_slot_descendant(&self, no_gc: &NoGC) -> bool {
+        let may_have_slot = match self.downcast::<Element>() {
+            Some(element) => {
+                element.subtree_may_have(subtree_filter_bits(&html5ever::local_name!("slot")))
+            },
+            None => self.is::<DocumentFragment>(),
+        };
+        may_have_slot &&
+            self.traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
+                .any(|elem| elem.is::<HTMLSlotElement>())
+    }
+
     pub(crate) fn following_nodes(
         &self,
         root: &Node,
@@ -1645,10 +1736,7 @@ impl Node {
         }
 
         // Step 16. If node has an inclusive descendant that is a slot:
-        let has_slot_descendant = node
-            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
-            .any(|element| element.is::<HTMLSlotElement>());
-        if has_slot_descendant {
+        if node.has_slot_descendant(cx.no_gc()) {
             // Step 16.1. Run assign slottables for a tree with oldParent’s root.
             old_parent
                 .GetRootNode(&GetRootNodeOptions::empty())
@@ -1771,13 +1859,23 @@ impl Node {
     ) -> Fallible<Option<DomRoot<Element>>> {
         // > The querySelector(selectors) method steps are to return the first result of running scope-match
         // > a selectors string selectors against this, if the result is not an empty list; otherwise null.
-        let document = self.owner_document();
-        let document_url = document.url().get_arc();
+        let document = self.owner_doc_unrooted(no_gc);
+        let selectors_str = selectors.str();
+        // Sanderling: look up the cached `SelectorList` without cloning it or cloning the document
+        // URL on cache hits.
+        let Some(selector_list) =
+            parse_a_selector_with(&selectors_str, || UrlExtraData(document.url().get_arc()))
+        else {
+            return Err(Error::Syntax(Some(format!(
+                "'{}' is an invalid selector",
+                &*selectors_str
+            ))));
+        };
 
         // If there are any duplicate ids, their targets may need to be updated in the id map before
         // layout runs, so that the map can gather their elements in DOM order. Changed for
         // Sanderling: only if the selectors ask for an id, as that can take a walk over the document.
-        if may_select_by_id(&selectors.str()) {
+        if may_select_by_id(&selectors_str) {
             document.id_map().resolve_all(no_gc, document.upcast());
         }
 
@@ -1786,9 +1884,15 @@ impl Node {
 
         let first_matching_element = with_layout_state(|| {
             let layout_node: LayoutDom<'_, _> = unsafe { traced_node.to_layout() };
-            ServoDangerousStyleNode::from(layout_node)
-                .scope_match_a_selectors_string::<QueryFirst>(document_url, &selectors.str())
-        })?;
+            let mut result = None;
+            query_selector::<ServoDangerousStyleElement<'_>, QueryFirst>(
+                ServoDangerousStyleNode::from(layout_node),
+                &selector_list,
+                &mut result,
+                MayUseInvalidation::No,
+            );
+            result
+        });
 
         Ok(first_matching_element.map(ServoDangerousStyleElement::rooted))
     }
@@ -1804,29 +1908,51 @@ impl Node {
         // > The querySelectorAll(selectors) method steps are to return the static result of running scope-match
         // > a selectors string selectors against this.
         let document = self.owner_document();
-        let document_url = document.url().get_arc();
+        let selectors_str = selectors.str();
+        // Sanderling: look up the cached `SelectorList` without cloning it or cloning the document
+        // URL on cache hits.
+        let Some(selector_list) =
+            parse_a_selector_with(&selectors_str, || UrlExtraData(document.url().get_arc()))
+        else {
+            return Err(Error::Syntax(Some(format!(
+                "'{}' is an invalid selector",
+                &*selectors_str
+            ))));
+        };
 
         // If there are any duplicate ids, their targets may need to be updated in the id map before
         // layout runs, so that the map can gather their elements in DOM order. Changed for
         // Sanderling: only if the selectors ask for an id, as that can take a walk over the document.
-        if may_select_by_id(&selectors.str()) {
+        if may_select_by_id(&selectors_str) {
             document.id_map().resolve_all(cx.no_gc(), document.upcast());
         }
 
-        let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
-        let matching_elements = with_layout_state(|| {
-            let layout_node: LayoutDom<'_, _> = unsafe { unrooted_node.to_layout() };
-            ServoDangerousStyleNode::from(layout_node)
-                .scope_match_a_selectors_string::<QueryAll>(document_url, &selectors.str())
-        })?;
-        let iter = matching_elements
-            .into_iter()
-            .map(ServoDangerousStyleElement::rooted)
-            .map(DomRoot::upcast::<Node>);
+        // Sanderling: collect `Vec<Dom<Node>>` directly under `no_gc` so we avoid rooting and
+        // immediately unrooting every matched element.
+        let nodes: Vec<Dom<Node>> = {
+            let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
+            let matching_elements = with_layout_state(|| {
+                let layout_node: LayoutDom<'_, _> = unsafe { unrooted_node.to_layout() };
+                let mut result = Default::default();
+                query_selector::<ServoDangerousStyleElement<'_>, QueryAll>(
+                    ServoDangerousStyleNode::from(layout_node),
+                    &selector_list,
+                    &mut result,
+                    MayUseInvalidation::No,
+                );
+                result
+            });
+            matching_elements
+                .into_iter()
+                .map(|elem| Dom::from_ref(unsafe { elem.element.as_ref() }.upcast::<Node>()))
+                .collect()
+        };
 
-        // NodeList::new_simple_list immediately collects the iterator, so we're not leaking LayoutDom
-        // elements here.
-        Ok(NodeList::new_simple_list(cx, document.window(), iter))
+        Ok(NodeList::new_simple_list_unrooted(
+            cx,
+            document.window(),
+            nodes,
+        ))
     }
 
     pub(crate) fn ancestors(&self) -> impl Iterator<Item = DomRoot<Node>> + use<> {
@@ -3056,10 +3182,43 @@ impl Node {
         from_document.add_script_and_layout_blocker();
 
         // Step 4. If node is a DocumentFragment node:
-        if let NodeTypeId::DocumentFragment(_) = node.type_id() {
-            // Step 4.1. Remove its children with the suppress observers flag set.
-            for kid in new_nodes {
-                Node::remove(cx, kid, node, SuppressObserver::Suppressed);
+        if let NodeTypeId::DocumentFragment(fragment_kind) = node.type_id() {
+            // Sanderling: fast-detach children of a plain disconnected `DocumentFragment` in
+            // O(count) without per-child blockers, flag-reset walks, or `unbind_from_tree`
+            // traversals when no live ranges, active selection, node iterators, cross-document
+            // move, or `<slot>` descendants can observe individual removals.
+            let mut has_node_iterators = false;
+            from_document
+                .node_iterators()
+                .for_each(|_| has_node_iterators = true);
+            let can_fast_detach = fragment_kind == DocumentFragmentTypeId::DocumentFragment &&
+                !node.is_connected() &&
+                !node.is_in_a_document_tree() &&
+                !node.is_in_a_shadow_tree() &&
+                from_document == parent_document &&
+                from_document.live_ranges().is_empty() &&
+                from_document
+                    .selection()
+                    .is_none_or(|selection| selection.RangeCount() == 0) &&
+                !has_node_iterators &&
+                new_nodes
+                    .iter()
+                    .all(|kid| !kid.has_slot_descendant(cx.no_gc()));
+            if can_fast_detach {
+                node.first_child.set(None);
+                node.last_child.set(None);
+                node.children_count.set(0);
+                for kid in new_nodes {
+                    kid.prev_sibling.set(None);
+                    kid.next_sibling.set(None);
+                    kid.parent_node.set(None);
+                    note_moved_child(kid);
+                }
+            } else {
+                // Step 4.1. Remove its children with the suppress observers flag set.
+                for kid in new_nodes {
+                    Node::remove(cx, kid, node, SuppressObserver::Suppressed);
+                }
             }
             vtable_for(node).children_changed(cx, &ChildrenMutation::ReplaceAll);
 
@@ -3102,6 +3261,18 @@ impl Node {
         let parent_shadow_root = parent.downcast::<Element>().and_then(Element::shadow_root);
         let parent_in_shadow_tree = parent.is_in_a_shadow_tree();
         let parent_as_slot = parent.downcast::<HTMLSlotElement>();
+        // Sanderling: precompute once whether `Element::update_nonce_post_connection` can fire,
+        // so we skip queueing `PostConnectionSteps` for nodes that have no post-connection work.
+        let has_header_csp = parent.is_connected() &&
+            parent_document.browsing_context().is_some() &&
+            parent_document
+                .window()
+                .upcast::<GlobalScope>()
+                .call_on_csp_list(|csp_list| {
+                    csp_list.as_ref().is_some_and(|csp_list| {
+                        csp_list.contains_a_header_delivered_content_security_policy()
+                    })
+                });
 
         // Step 7. For each node in nodes, in tree order:
         for kid in new_nodes {
@@ -3167,74 +3338,105 @@ impl Node {
                 }
                 continue;
             }
-            for descendant in kid.traverse_preorder(ShadowIncluding::Yes) {
-                // Step 7.7.1. Run the insertion steps with inclusiveDescendant.
-                // This is done in `parent.add_child()`.
+            // Sanderling: traverse unrooted to avoid per-node GC roots, deferring only rare
+            // custom-element reactions in tree order, removing the duplicate `try_upgrade_element`
+            // call, and recording only descendants that actually implement `post_connection_steps`.
+            let mut custom_reaction_elements: Option<
+                RootedTraceableBox<TraceableSmallVec<[Dom<Element>; 4]>>,
+            > = None;
+            {
+                let no_gc = cx.no_gc();
+                for descendant in kid.traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes) {
+                    // Step 7.7.1. Run the insertion steps with inclusiveDescendant.
+                    // This is done in `parent.add_child()`.
 
-                // From <https://github.com/whatwg/dom/issues/833>:
-                // try_upgrade_element fires even for disconnected elements.
-                if let Some(element) = descendant.downcast::<Element>() &&
-                    !element.is_custom()
-                {
-                    try_upgrade_element(cx, element);
-                }
+                    let is_connected = descendant.is_connected();
 
-                // Step 7.7.2. If inclusiveDescendant is not connected, then continue.
-                if !descendant.is_connected() {
-                    continue;
-                }
-
-                // Step 7.7.3. If inclusiveDescendant is an element
-                if let Some(element) = descendant.downcast::<Element>() {
-                    // and inclusiveDescendant’s custom element registry is non-null:
-                    if let Some(registry) = element.custom_element_registry() {
-                        // Step 7.7.3.1. If inclusiveDescendant’s custom element
-                        // registry’s is scoped is true, then append
-                        // inclusiveDescendant’s node document to inclusiveDescendant’s
-                        // custom element registry’s scoped document set.
-                        if registry.is_scoped() {
-                            registry
-                                .add_scoped_document(&element.owner_document_unrooted(cx.no_gc()));
+                    // Step 7.7.3. If inclusiveDescendant is an element
+                    if let Some(element) = descendant.downcast::<Element>() {
+                        if is_connected {
+                            // and inclusiveDescendant’s custom element registry is non-null:
+                            if let Some(registry) = element.custom_element_registry() {
+                                // Step 7.7.3.1. If inclusiveDescendant’s custom element
+                                // registry’s is scoped is true, then append
+                                // inclusiveDescendant’s node document to inclusiveDescendant’s
+                                // custom element registry’s scoped document set.
+                                if registry.is_scoped() {
+                                    registry
+                                        .add_scoped_document(&element.owner_document_unrooted(no_gc));
+                                }
+                            }
+                        }
+                        // Step 7.7.3.2, 7.7.3.3 & <https://github.com/whatwg/dom/issues/833>:
+                        // enqueue `connectedCallback` if connected & custom, otherwise try to
+                        // upgrade once per element (even if disconnected).
+                        if (is_connected && element.is_custom()) ||
+                            (!element.is_custom() &&
+                                (element.get_is().is_some() || element.local_name().contains('-')))
+                        {
+                            custom_reaction_elements
+                                .get_or_insert_default()
+                                .push(Dom::from_ref(element));
                         }
                     }
-                    // TODO: As per the spec, following steps should only be
-                    // executed for non-null custom element registry. But, it
-                    // causes some WPT tests to fail. Needs Investigation.
-                    //
-                    // Step 7.7.3.2. If inclusiveDescendant is custom, then enqueue
-                    // a custom element callback reaction with inclusiveDescendant,
-                    // callback name "connectedCallback", and « ».
+                    // Step 7.7.4. Otherwise, if inclusiveDescendant is a shadow
+                    // root, inclusiveDescendant’s custom element registry is
+                    // non-null, and inclusiveDescendant’s custom element registry’s
+                    // is scoped is true, then append inclusiveDescendant’s node
+                    // document to inclusiveDescendant’s custom element registry’s
+                    // scoped document set.
+                    else if is_connected &&
+                        let Some(shadow_root) = descendant.downcast::<ShadowRoot>() &&
+                        let Some(custom_element_registry) = shadow_root.custom_element_registry() &&
+                        custom_element_registry.is_scoped()
+                    {
+                        custom_element_registry
+                            .add_scoped_document(&shadow_root.owner_document_unrooted(no_gc));
+                    }
+
+                    // Step 7.7.2. If inclusiveDescendant is not connected, then continue.
+                    if !is_connected {
+                        continue;
+                    }
+
+                    // Step 11.1. Only record descendants that actually have post-connection steps:
+                    // `HTMLIFrameElement`, `HTMLObjectElement`, `HTMLScriptElement`, or elements
+                    // with a `nonce` attribute when the document has a header-delivered CSP.
+                    let needs_post_connection = match descendant.type_id() {
+                        NodeTypeId::Element(ElementTypeId::HTMLElement(
+                            HTMLElementTypeId::HTMLIFrameElement |
+                            HTMLElementTypeId::HTMLObjectElement |
+                            HTMLElementTypeId::HTMLScriptElement,
+                        )) => true,
+                        NodeTypeId::Element(_) => {
+                            has_header_csp &&
+                                descendant
+                                    .downcast::<Element>()
+                                    .is_some_and(|e| e.has_attribute(&html5ever::local_name!("nonce")))
+                        },
+                        _ => false,
+                    };
+                    if needs_post_connection {
+                        static_node_list
+                            .get_or_insert_default()
+                            .push(Dom::from_ref(&**descendant));
+                    }
+                }
+            }
+            if let Some(elements) = custom_reaction_elements {
+                let reaction_stack = ScriptThread::custom_element_reaction_stack();
+                for element in elements.iter() {
                     if element.is_custom() {
-                        ScriptThread::custom_element_reaction_stack().enqueue_callback_reaction(
+                        reaction_stack.enqueue_callback_reaction(
                             cx,
                             element,
                             CallbackReaction::Connected,
                             None,
                         );
-                    }
-                    // Step 7.7.3.3. Otherwise, try to upgrade inclusiveDescendant.
-                    else {
+                    } else {
                         try_upgrade_element(cx, element);
                     }
                 }
-                // Step 7.7.4. Otherwise, if inclusiveDescendant is a shadow
-                // root, inclusiveDescendant’s custom element registry is
-                // non-null, and inclusiveDescendant’s custom element registry’s
-                // is scoped is true, then append inclusiveDescendant’s node
-                // document to inclusiveDescendant’s custom element registry’s
-                // scoped document set.
-                else if let Some(shadow_root) = descendant.downcast::<ShadowRoot>() &&
-                    let Some(custom_element_registry) = shadow_root.custom_element_registry() &&
-                    custom_element_registry.is_scoped()
-                {
-                    custom_element_registry.add_scoped_document(shadow_root.owner_doc());
-                }
-
-                // Step 11.1 For each shadow-including inclusive descendant inclusiveDescendant of node,
-                //           in shadow-including tree order, append inclusiveDescendant to staticNodeList.
-                static_node_list
-                    .get_or_insert_default()
-                    .push(descendant.as_traced());
             }
         }
 
@@ -3463,10 +3665,7 @@ impl Node {
         }
 
         // Step 10. If node has an inclusive descendant that is a slot:
-        let has_slot_descendant = node
-            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
-            .any(|elem| elem.is::<HTMLSlotElement>());
-        if has_slot_descendant {
+        if node.has_slot_descendant(cx.no_gc()) {
             // Step 10.1 Run assign slottables for a tree with parent’s root.
             parent
                 .GetRootNode(&GetRootNodeOptions::empty())
@@ -3933,6 +4132,28 @@ impl Node {
         self.first_child.get_unrooted(no_gc)
     }
 
+    pub(crate) fn get_last_child_unrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, Node>> {
+        self.last_child.get_unrooted(no_gc)
+    }
+
+    /// Sanderling: returns the cached live direct-child `HTMLCollection` for `.children`.
+    pub(crate) fn children_collection(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
+        if let Some(collection) = self.ensure_rare_data().children_collection.get() {
+            return collection;
+        }
+
+        let doc = self.owner_doc();
+        let window = doc.window();
+        let collection = HTMLCollection::new_children(cx, window, self);
+        self.ensure_rare_data()
+            .children_collection
+            .set(Some(&collection));
+        collection
+    }
+
     pub(crate) fn first_flat_tree_child_unrooted<'a>(
         &self,
         no_gc: &'a NoGC,
@@ -3957,10 +4178,6 @@ impl Node {
         }
 
         self.get_first_child_unrooted(no_gc)
-    }
-
-    fn get_last_child_unrooted<'b>(&self, no_gc: &'b NoGC) -> Option<UnrootedDom<'b, Node>> {
-        self.last_child.get_unrooted(no_gc)
     }
 
     pub(crate) fn get_parent_node_unrooted<'a>(
@@ -4835,10 +5052,14 @@ impl VirtualMethods for Node {
             s.children_changed(cx, mutation);
         }
 
-        if let Some(data) = self.rare_data.borrow().as_ref() &&
-            let Some(list) = data.child_list.get()
-        {
-            list.as_children_list().children_changed(mutation);
+        let no_gc = cx.no_gc();
+        if let Some(data) = self.rare_data.borrow().as_ref() {
+            if let Some(list) = data.child_list.get_unrooted(no_gc) {
+                list.as_children_list().children_changed(no_gc, mutation);
+            }
+            if let Some(children) = data.children_collection.get_unrooted(no_gc) {
+                children.children_changed(no_gc, mutation);
+            }
         }
 
         let document = self.owner_doc_unrooted(cx.no_gc());

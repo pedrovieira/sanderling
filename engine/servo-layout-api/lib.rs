@@ -22,7 +22,7 @@ mod writing_mode_ext;
 use std::any::Any;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -128,6 +128,32 @@ pub struct StyleData {
 
     /// Sanderling: what container queries need.
     pub container_query: ContainerQueryData,
+
+    /// Sanderling: whether a descendant has deferred layout damage from a style-only flush.
+    /// Fits in existing struct alignment padding next to `ContainerQueryData`.
+    pub has_dirty_layout_descendants: AtomicBool,
+}
+
+impl StyleData {
+    /// Sanderling: mark this element as having a descendant with deferred layout damage.
+    #[inline]
+    pub fn set_dirty_layout_descendants(&self) {
+        self.has_dirty_layout_descendants
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Sanderling: check and clear whether this element has a descendant with deferred layout
+    /// damage.
+    #[inline]
+    pub fn take_dirty_layout_descendants(&self) -> bool {
+        if self.has_dirty_layout_descendants.load(Ordering::Relaxed) {
+            self.has_dirty_layout_descendants
+                .store(false, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Information that we need stored in each DOM node.
@@ -416,6 +442,9 @@ pub trait Layout {
     /// Marks that this layout needs to produce a new display list for rendering updates.
     fn set_needs_new_display_list(&self);
 
+    /// Sanderling: returns true if a style-only flush deferred box/fragment tree layout.
+    fn has_pending_layout_damage(&self) -> bool;
+
     /// Sanderling: finds the elements whose style may change because of a `:has()` when `node` is
     /// removed, and gives them a restyle hint. It has to be called right before. `changes` are
     /// those in the node and its descendants since the last reflow. Returns whether there are any,
@@ -683,6 +712,9 @@ pub enum ScrollContainerResponse {
 pub enum QueryMsg {
     BoxArea,
     BoxAreas,
+    /// Sanderling: a query that inspects layout boxes or rendered text (needs box tree
+    /// construction, unlike `StyleQuery` which only needs computed styles).
+    BoxTreeQuery,
     ClientRectQuery,
     CurrentCSSZoomQuery,
     EffectiveOverflow,
@@ -794,6 +826,8 @@ bitflags! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct ReflowPhasesRun: u8 {
         const RanLayout = 1 << 0;
+        /// Sanderling: computed styles were updated, while box/fragment tree layout was deferred.
+        const DeferredLayout = 1 << 1;
         const BuiltStackingContextTree = 1 << 2;
         const BuiltDisplayList = 1 << 3;
         const UpdatedScrollNodeOffset = 1 << 4;

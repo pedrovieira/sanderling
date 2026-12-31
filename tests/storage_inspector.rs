@@ -205,7 +205,7 @@ fn looks_into_storage() {
         .build();
     let browser = Browser { servo, page, view };
     let title = browser.wait("the page", || {
-        browser.view.page_title().filter(|title| title != "loading")
+        browser.view.page_title().filter(|title| title != "loading" && !title.is_empty())
     });
     assert_eq!(title, "ready");
     let client = browser.page.inspector.watch(&browser.view);

@@ -622,15 +622,15 @@ impl Paint {
             PaintMessage::SendDisplayList {
                 webview_id,
                 display_list_descriptor,
-                display_list_info_receiver,
-                display_list_data_receiver,
+                display_list_info,
+                display_list_data,
             } => {
                 if let Some(mut painter) = self.maybe_painter_mut(self.painter_of(webview_id)) {
                     painter.handle_new_display_list(
                         webview_id,
                         display_list_descriptor,
-                        display_list_info_receiver,
-                        display_list_data_receiver,
+                        display_list_info,
+                        display_list_data,
                     );
                 }
             },

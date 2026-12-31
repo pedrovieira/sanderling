@@ -27,9 +27,7 @@ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, RectExt};
 use crate::display_list::clip::{Clip, ClipId};
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler};
 use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState};
-use crate::fragment_tree::{
-    BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment,
-};
+use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags, TextFragment};
 use crate::geom::PhysicalRect;
 
 struct DomPositionCandidate {
@@ -210,7 +208,7 @@ impl PaintTraversalHandler for HitTest<'_> {
     fn leaves_out(
         &mut self,
         state: &TraversalState,
-        area: PhysicalRect<Au>,
+        area: impl FnOnce() -> PhysicalRect<Au>,
         _stacking_context: Option<&BoxFragment>,
     ) -> bool {
         if !self.hit_test_clip_id(state.clip_id) {
@@ -218,7 +216,7 @@ impl PaintTraversalHandler for HitTest<'_> {
         }
         self.location_in_spatial_node(state.spatial_id)
             .is_some_and(|(point, _)| {
-                !area
+                !area()
                     .translate(state.origin.to_vector())
                     .to_webrender()
                     // Rectangles are rounded when they get to the painter.
@@ -227,8 +225,8 @@ impl PaintTraversalHandler for HitTest<'_> {
             })
     }
 
-    fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
-        Fragment::Box(fragment.box_fragment.clone()).hit_test(state, self);
+    fn visit_box(&mut self, state: &TraversalState, fragment: &Arc<BoxFragment>) {
+        Fragment::Box(fragment.clone()).hit_test(state, self);
     }
 
     fn visit_text(

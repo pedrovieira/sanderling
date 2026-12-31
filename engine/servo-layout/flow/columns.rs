@@ -11,8 +11,6 @@
 //! Tables, flexible boxes, grids and boxes that scroll stay in one piece. Pages that are written
 //! from top to bottom have no columns.
 
-use std::sync::Arc;
-
 use app_units::Au;
 use script::layout_dom::ServoDangerousStyleElement;
 use style::Zero;
@@ -296,8 +294,11 @@ impl Cuts {
                 Fragment::Float(float) => {
                     self.floats.push(border_area(float, *content_start));
                 },
-                Fragment::Box(fragment) if is_in_flow(block) => {
-                    let (start, end) = border_area(fragment, *content_start);
+                Fragment::Box(_) | Fragment::LayoutRoot(_) if is_in_flow(block) => {
+                    let Some(fragment) = fragment.retrieve_box_fragment() else {
+                        continue;
+                    };
+                    let (start, end) = border_area(&fragment, *content_start);
                     if let Some(before) = before {
                         let break_before = break_before(block);
                         let is_forced = is_forced(before.break_after) || is_forced(break_before);
@@ -318,7 +319,7 @@ impl Cuts {
                         break_after: break_after(block),
                     });
                     if let Some(contents) = contents_to_cut(block) {
-                        self.collect(contents, &starts(fragment, *content_start));
+                        self.collect(contents, &starts(&fragment, *content_start));
                     }
                 },
                 _ => {},
@@ -649,7 +650,7 @@ impl Columns {
                     sides,
                     None,
                 );
-                WithLogicalRect::new(Fragment::Box(Arc::new(fragment)), rect_with_border)
+                WithLogicalRect::new(Fragment::Box(fragment.into_arc()), rect_with_border)
             })
             .collect()
     }
@@ -699,6 +700,12 @@ impl Mover<'_> {
             Fragment::Box(original) => original.clone(),
             Fragment::Float(float) => {
                 let start = border_area(float, content_start).0;
+                return whole(fragment, start);
+            },
+            Fragment::LayoutRoot(_) if block.is_some_and(|block| is_in_flow(&block.borrow())) => {
+                let start = fragment
+                    .retrieve_box_fragment()
+                    .map_or(content_start, |root| border_area(&root, content_start).0);
                 return whole(fragment, start);
             },
             _ => return whole(fragment, content_start),
@@ -760,7 +767,9 @@ impl Mover<'_> {
             let mut rect = original.content_rect();
             rect.origin.y = start;
             rect.size.height = end - start;
-            let piece = Arc::new(original.piece(children, rect, column == first, column == last));
+            let piece = original
+                .piece(children, rect, column == first, column == last)
+                .into_arc();
             pieces.push(Piece {
                 column,
                 fragment: Fragment::Box(piece),

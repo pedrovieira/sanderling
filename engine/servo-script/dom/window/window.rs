@@ -334,6 +334,9 @@ const IDLE_CALLBACK_DELAY: Duration = Duration::from_millis(4);
 /// How long it waits again while the user types.
 const IDLE_CALLBACK_PAUSE: Duration = Duration::from_millis(50);
 
+/// Sanderling: how long the embedder's `GetWindowRect` answer stays cached on `Window`.
+const CLIENT_WINDOW_CACHE_TTL: Duration = Duration::from_millis(250);
+
 #[dom_struct]
 pub(crate) struct Window {
     globalscope: GlobalScope,
@@ -417,6 +420,11 @@ pub(crate) struct Window {
     /// The [`ViewportDetails`] of this [`Window`]'s frame.
     #[no_trace]
     viewport_details: Cell<ViewportDetails>,
+
+    /// Sanderling: cached answer of `EmbedderMsg::GetWindowRect` and when it arrived.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Holds nothing on the heap"]
+    client_window_cache: Cell<Option<(DeviceIndependentIntRect, Instant)>>,
 
     /// A handle for communicating messages to the bluetooth thread.
     #[no_trace]
@@ -2550,6 +2558,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
 
         let dpr = self.device_pixel_ratio();
         let size = Size2D::new(width, height).to_f32() * dpr;
+        self.client_window_cache.set(None);
         self.send_to_embedder(EmbedderMsg::ResizeTo(self.webview_id(), size.to_i32()));
     }
 
@@ -2566,6 +2575,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // TODO determine if this operation is allowed
         let dpr = self.device_pixel_ratio();
         let point = Point2D::new(x, y).to_f32() * dpr;
+        self.client_window_cache.set(None);
         let msg = EmbedderMsg::MoveTo(self.webview_id(), point.to_i32());
         self.send_to_embedder(msg);
     }
@@ -3058,11 +3068,21 @@ impl Window {
     }
 
     fn client_window(&self) -> DeviceIndependentIntRect {
+        // Sanderling: scripts read outerWidth/outerHeight/screenX/screenY back-to-back;
+        // cache briefly to avoid repeated synchronous IPC roundtrips to the embedder.
+        if let Some((rect, since)) = self.client_window_cache.get() &&
+            since.elapsed() < CLIENT_WINDOW_CACHE_TTL
+        {
+            return rect;
+        }
+
         let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
 
         self.send_to_embedder(EmbedderMsg::GetWindowRect(self.webview_id(), sender));
 
-        receiver.recv().unwrap_or_default()
+        let rect = receiver.recv().unwrap_or_default();
+        self.client_window_cache.set(Some((rect, Instant::now())));
+        rect
     }
 
     /// Prepares to tick animations and then does a reflow which also advances the
@@ -3277,7 +3297,12 @@ impl Window {
                 .handle_new_iframe_sizes_after_layout(cx, self, iframe_sizes);
         }
 
-        document.update_animations_post_reflow();
+        // Sanderling: when layout was deferred by a style-only flush, newly styled elements
+        // do not have boxes yet, so skip `!is_shown` animation cancellation until layout runs.
+        let layout_was_deferred = reflow_result
+            .reflow_phases_run
+            .contains(ReflowPhasesRun::DeferredLayout);
+        document.update_animations_post_reflow(layout_was_deferred);
 
         (
             reflow_result.reflow_phases_run,
@@ -3534,11 +3559,14 @@ impl Window {
             return;
         }
         parent_window.flush_ancestor_layouts_if_necessary(cx);
-        if parent_window
+        // Sanderling: also flush ancestor windows that have deferred layout damage from a
+        // style-only flush so descendant iframes observe updated sizes.
+        let parent_needs_flush = parent_window
             .document_unrooted(cx.no_gc())
             .restyle_reason(cx.no_gc())
-            .needs_restyle()
-        {
+            .needs_restyle() ||
+            parent_window.layout().has_pending_layout_damage();
+        if parent_needs_flush {
             parent_window.reflow(
                 cx,
                 ReflowGoal::LayoutQuery(QueryMsg::FlushForUpdateTheRenderingQuery),
@@ -4115,6 +4143,8 @@ impl Window {
     /// triggering a reflow if any change occurred.
     pub(crate) fn set_viewport_details(&self, viewport_details: ViewportDetails) {
         self.viewport_details.set(viewport_details);
+        // Sanderling: viewport/scale changes invalidate the cached outer window rect.
+        self.client_window_cache.set(None);
         if !self.layout_mut().set_viewport_details(viewport_details) {
             return;
         }
@@ -4893,6 +4923,7 @@ impl Window {
             unhandled_resize_event: Default::default(),
             viewport_details_at_last_resize_steps: Cell::new(viewport_details),
             viewport_details: Cell::new(viewport_details),
+            client_window_cache: Cell::new(None),
             layout_blocker: Cell::new(LayoutBlocker::WaitingForParse),
             current_state: Cell::new(WindowState::Alive),
             #[cfg(feature = "devtools")]

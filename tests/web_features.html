@@ -230,6 +230,26 @@
             return [text.getBBox().width > 15, hit(5, 45), getComputedStyle(box).transform, path.getTotalLength() > 100, hit(63, 57), hit(68, 60)];
         }, [true, "text", "matrix(1, 0, 0, 1, 10, 20)", true, "path", "svg"]);
         await once("zoomed borders", () => { const box = make("<div style='zoom:2;border:solid;width:10px'></div>"); return [getComputedStyle(box).borderLeftWidth, box.getBoundingClientRect().width]; }, ["3px", 32]);
+        await once("styles right after a change", () => {
+            const box = make("<div style='position:relative;display:grid;width:300px;height:100px'><i style='position:absolute;width:100px;height:20px'></i></div>"), item = box.firstChild;
+            const before = [item.offsetLeft, item.offsetTop];
+            item.style.alignSelf = item.style.justifySelf = "center";
+            const found = [before.join(), item.offsetLeft, item.offsetTop];
+            box.style.gridTemplateColumns = "100px 200px"; item.style.justifySelf = "start"; item.offsetLeft;
+            item.style.gridColumn = "2 / 3"; found.push(item.offsetLeft);
+            box.style.display = "flex"; item.style.alignSelf = "start"; found.push(item.offsetTop);
+            item.style.alignSelf = "end"; found.push(item.offsetTop);
+            return found;
+        }, ["0,0", 100, 40, 100, 0, 80]);
+        await once(":has() with cousins", () => {
+            const box = make("<div><style>.has-cousin:has(~ div .wanted) + p { width: 7px }</style><div class=has-cousin></div><p></p><div><div></div></div></div>");
+            const width = () => getComputedStyle(box.querySelector("p")).width === "7px";
+            const seen = [width()], tree = document.createElement("div"), child = document.createElement("div");
+            child.className = "wanted"; tree.append(child); box.lastChild.append(tree); seen.push(width());
+            child.className = ""; seen.push(width());
+            child.className = "wanted"; seen.push(width());
+            return seen;
+        }, [false, true, false, true]);
         await once("moving parts of drawings", async () => {
             const box = make(`<svg width=200 height=100 viewBox="0 0 200 100">
                 <circle id=ball cx=10 cy=10 r=4 fill=red><animate id=first attributeName=cx values="10;30;50" dur=2s fill=freeze />
