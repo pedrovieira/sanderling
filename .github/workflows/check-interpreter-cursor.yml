@@ -15,16 +15,39 @@ jobs:
         with:
           ref: bc8b9e67c1233f4c06f8af1f5202dfb245ba0492
           persist-credentials: false
-      - name: Compile the targeted test in the J8 workspace
+      - name: Compile and run the focused tests once per dispatch mode
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = bc8b9e67c1233f4c06f8af1f5202dfb245ba0492
-          cargo test --manifest-path js/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --test cursor --no-run --message-format=json > cursor-build.jsonl
-      - name: Run the same test executable through both dispatch modes
-        run: |
-          set -euo pipefail
-          path=$(jq -r 'select(.target.name == "cursor" and .executable != null) | .executable' cursor-build.jsonl)
-          test -x "$path"
           for mode in 1 0; do
-            J8_TAIL_CALLS="$mode" "$path" --test-threads=1
+            J8_TAIL_CALLS="$mode" cargo test --manifest-path js/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --test cursor -- --test-threads=1
           done
+  existing-browser:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            pages
+          persist-credentials: false
+      - name: Run the new fixtures against both established executables
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_release_variants.py harness/tools/controls-p25.json prepare
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: existing-cursor-reflector-checks
+          path: results/
+          retention-days: 7
