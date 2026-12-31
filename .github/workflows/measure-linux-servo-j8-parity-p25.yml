@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Measure the combined engine after restoring rectangle and CSS parsing behavior
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-servo-j8-parity-p25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-servo-j8-parity-p25
