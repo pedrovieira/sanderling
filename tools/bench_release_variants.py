@@ -102,13 +102,17 @@ def stage_binaries(spec, apps):
 
 def prepare(spec, apps):
     stage_binaries(spec, apps)
-    if spec.get("servo_parity"):
+    within_release = spec.get("preview27_parity", False)
+    if spec.get("servo_parity") and not within_release:
         from bench_servo_parity import compare
         compare(apps)
     bench_shapes.CASES.extend([("j8-keys-length.js", "keys length ok"), ("j8-numeric-names.js", "numeric names ok")])
     bench_shapes.CASES.extend(spec.get("cases", []))
     bench_shapes.SNAPSHOTS.extend(spec.get("snapshots", []))
     save(OUT / "cases.json", bench_shapes.CASES)
+    if within_release:
+        from preview27_parity import prepare as verify_by_release
+        return verify_by_release(spec, apps)
     bench_targeted.compare(apps, rgb=True)
     bench_shapes.verify_apps(apps)
     bench_images.compare(apps)
