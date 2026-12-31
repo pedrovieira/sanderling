@@ -91,8 +91,9 @@ fn hash_str_pair(text: &str) -> (u64, u64, usize) {
 
 /// Sanderling: returns `true` if `css` could contain a top-level `@import` rule in its preamble.
 /// Prevents `CSSStyleSheet::replaceSync()` (`AllowImportRules::No`) from caching a sheet with
-/// stripped `@import` rules under the same key as `<style>` / `<link>` (`AllowImportRules::Yes`).
-fn preamble_may_contain_import(css: &str) -> bool {
+/// stripped `@import` rules under the same key as `<style>` / `<link>` (`AllowImportRules::Yes`),
+/// and gates asynchronous inline `<style>` parsing on `STYLE_THREAD_POOL`.
+pub(crate) fn preamble_may_contain_import(css: &str) -> bool {
     let bytes = css.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -197,10 +198,46 @@ fn preamble_may_contain_import(css: &str) -> bool {
     }
 }
 
+/// Sanderling: returns `true` if `css` could resolve relative URLs against `url_data`
+/// (via `url(...)`, `src(...)`, `image-set(...)`, custom properties, or backslash escapes).
+fn css_may_depend_on_base_url(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'\\' => return true,
+            b'-' if i + 1 < len &&
+                bytes[i + 1] == b'-' &&
+                (i == 0 ||
+                    !(bytes[i - 1].is_ascii_alphanumeric() ||
+                        bytes[i - 1] == b'_' ||
+                        bytes[i - 1] == b'-')) =>
+            {
+                return true;
+            },
+            b'u' | b'U' if i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"url(") => {
+                return true;
+            },
+            b's' | b'S' if i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"src(") => {
+                return true;
+            },
+            b'i' | b'I'
+                if i + 10 <= len && bytes[i..i + 10].eq_ignore_ascii_case(b"image-set(") =>
+            {
+                return true;
+            },
+            _ => {},
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Sanderling: allocation-free lookup identity for [`StylesheetContentsCache`], shared across
 /// inline `<style>`, external `<link>`, and `CSSStyleSheet::replaceSync()`.
 #[derive(Clone, Copy, Eq, Hash, MallocSizeOf, PartialEq)]
-struct StylesheetContentsCacheId {
+pub(crate) struct StylesheetContentsCacheId {
     lock_id: u64,
     text_hash_primary: u64,
     text_hash_secondary: u64,
@@ -405,6 +442,120 @@ impl StylesheetContentsCache {
             Self::insert_or_get_existing(cache_id, contents)
         } else {
             (None, contents)
+        }
+    }
+
+    /// Sanderling: checks the author cache for an inline `<style>` without parsing, returning
+    /// either the cached `(key, contents)` or the precomputed `StylesheetContentsCacheId` so an
+    /// asynchronous `STYLE_THREAD_POOL` parse avoids re-hashing the CSS text.
+    pub(crate) fn lookup_author_prepared(
+        stylesheet_text: &str,
+        url_data: &UrlExtraData,
+        quirks_mode: QuirksMode,
+    ) -> Result<(StylesheetContentsCacheKey, ServoArc<StylesheetContents>), StylesheetContentsCacheId>
+    {
+        let cache_id = StylesheetContentsCacheId::new(
+            Self::current_lock_id(),
+            stylesheet_text,
+            url_data.as_str(),
+            Origin::Author,
+            quirks_mode,
+        );
+        match Self::lookup(&cache_id) {
+            Some(hit) => Ok(hit),
+            None => Err(cache_id),
+        }
+    }
+
+    /// Sanderling: thread-safe parse and cache insertion for `@import`-free inline `<style>` blocks
+    /// running on `STYLE_THREAD_POOL`. Never calls `shared_lock.read()`, so it is safe to execute
+    /// concurrently with `ScriptThread` CSSOM writes.
+    pub(crate) fn parse_and_insert_inline_async(
+        cache_id: StylesheetContentsCacheId,
+        stylesheet_text: &str,
+        shared_lock: &SharedRwLock,
+        url_data: UrlExtraData,
+        quirks_mode: QuirksMode,
+    ) -> (
+        Option<StylesheetContentsCacheKey>,
+        ServoArc<StylesheetContents>,
+    ) {
+        if let Some((owner_key, contents)) = Self::lookup(&cache_id) {
+            return (Some(owner_key), contents);
+        }
+
+        let contents = StylesheetContents::from_str(
+            stylesheet_text,
+            url_data,
+            Origin::Author,
+            shared_lock,
+            None,
+            None,
+            quirks_mode,
+            AllowImportRules::Yes,
+            /* sanitized_output = */ None,
+        );
+        Self::insert_or_get_existing(cache_id, contents)
+    }
+
+    /// Sanderling: cache lookup/populate for immutable `Origin::User` stylesheets (ad-blocker
+    /// cosmetic hiding rules and extension user styles), sharing parsed `Arc<StylesheetContents>`
+    /// across main documents and iframes with zero re-parsing.
+    pub(crate) fn get_or_insert_user(
+        stylesheet_text: &str,
+        shared_lock: &SharedRwLock,
+        url_data: UrlExtraData,
+        quirks_mode: QuirksMode,
+    ) -> ServoArc<StylesheetContents> {
+        if stylesheet_text.is_empty() {
+            return StylesheetContents::from_str(
+                "",
+                url_data,
+                Origin::User,
+                shared_lock,
+                None,
+                None,
+                quirks_mode,
+                AllowImportRules::No,
+                /* sanitized_output = */ None,
+            );
+        }
+
+        let cache_url = if css_may_depend_on_base_url(stylesheet_text) {
+            url_data.as_str()
+        } else {
+            ""
+        };
+        let cache_id = StylesheetContentsCacheId::new(
+            Self::current_lock_id(),
+            stylesheet_text,
+            cache_url,
+            Origin::User,
+            quirks_mode,
+        );
+        if let Some((_, contents)) = Self::lookup(&cache_id) {
+            return contents;
+        }
+
+        let contents = {
+            let _span = profile_traits::trace_span!("ParseStylesheet").entered();
+            StylesheetContents::from_str(
+                stylesheet_text,
+                url_data,
+                Origin::User,
+                shared_lock,
+                None,
+                None,
+                quirks_mode,
+                AllowImportRules::No,
+                /* sanitized_output = */ None,
+            )
+        };
+        if Self::contents_can_be_cached(&contents, shared_lock) {
+            let (_, contents) = Self::insert_or_get_existing(cache_id, contents);
+            contents
+        } else {
+            contents
         }
     }
 

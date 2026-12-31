@@ -31,23 +31,23 @@ use servo_base::generic_channel::{GenericSender, GenericSharedMemory};
 use servo_url::Host;
 
 /// How much there is for one site or extension at most. Processes give no more (`machine_code.rs` in script).
-// Sanderling: raised from 16 MiB to 32 MiB to keep full Tier-2 Ion caches for large apps like Gmail.
-pub(crate) const MOST_FOR_A_SITE: usize = 32 << 20;
+// Sanderling: raised from 32 MiB to 64 MiB to keep full Tier-2 Ion caches for large apps like Gmail.
+pub(crate) const MOST_FOR_A_SITE: usize = 64 << 20;
 
 /// How much there is in RAM for all sites and extensions. Those that were used last stay.
-// Sanderling: raised from 96 MiB to 128 MiB to match 32 MiB per-site cap.
-const MOST_IN_MEMORY: usize = 128 << 20;
+// Sanderling: raised to 160 MiB to hold multiple warm 64 MiB site caches in RAM.
+const MOST_IN_MEMORY: usize = 160 << 20;
 
 /// How much there is on disk across `sites/` and `ext/`. Oldest files by mtime are evicted first.
-// Sanderling: raised from 256 MiB to 384 MiB to match 32 MiB per-site cap.
+// Sanderling: 384 MiB disk LRU cap sized for 64 MiB per-site caches.
 const MOST_ON_DISK: u64 = 384 << 20;
 
 /// Sanderling: blobs larger than this are inserted into RAM without copying on `router-proxy` and
 /// snapshotted into browser-owned shared memory on `CodeStoreWriter` before checksum + disk write.
 const INLINE_COPY_THRESHOLD: usize = 64 << 10;
 
-/// Disk file header magic (v2: 128-bit fast 4-lane word-wise payload checksum).
-const FILE_MAGIC: [u8; 8] = *b"SNDCODE2";
+/// Disk file header magic (v3: matches `j8cranelift::kept` v2 record header with 8B fingerprint + 128-bit payload checksum).
+const FILE_MAGIC: [u8; 8] = *b"SNDCODE3";
 
 /// Fixed binary header size: 8B magic + 32B build key + 16B payload checksum + 4B payload length.
 const HEADER_LEN: usize = 8 + 32 + 16 + 4;
@@ -276,6 +276,14 @@ impl Store {
         code: GenericSharedMemory,
     ) -> Option<(GenericSharedMemory, u64)> {
         if code.is_empty() || code.len() > MOST_FOR_A_SITE || self.distrusted.contains(&site) {
+            return None;
+        }
+        // Sanderling: refuse to let a small auxiliary process (e.g. a subdomain iframe/popup or a
+        // process that never hydrated `Given`) overwrite a much larger warm site cache blob.
+        if let Some(existing) = self.sites.get(&site)
+            && !existing.code.is_empty()
+            && code.len().saturating_mul(2) < existing.code.len()
+        {
             return None;
         }
         self.clock += 1;
@@ -996,6 +1004,21 @@ mod tests {
         store.distrust(site("a.com"));
         store.put(site("a.com"), &[1]);
         assert!(store.get(&site("a.com")).is_none());
+    }
+
+    #[test]
+    fn small_blob_does_not_overwrite_much_larger_warm_blob() {
+        let mut store = Store::default();
+        let warm = vec![1u8; 1000];
+        let tiny = vec![2u8; 100];
+        let similar = vec![3u8; 600];
+        assert!(store.put(site("mail.google.com"), &warm).is_some());
+        // Much smaller auxiliary blob (< half existing) is refused.
+        assert!(store.put(site("mail.google.com"), &tiny).is_none());
+        assert_eq!(store.get(&site("mail.google.com")).unwrap().len(), 1000);
+        // Normal reload blob (>= half existing) replaces cleanly.
+        assert!(store.put(site("mail.google.com"), &similar).is_some());
+        assert_eq!(store.get(&site("mail.google.com")).unwrap().len(), 600);
     }
 
     #[test]

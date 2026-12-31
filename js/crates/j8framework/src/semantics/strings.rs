@@ -250,7 +250,15 @@ impl<'scope> Scope<'scope, '_> {
     /// The text of `v` if that is `null`, `undefined`, `true` or `false`, the same string each time.
     #[inline]
     pub fn primitive_text(&self, v: Value<'scope>) -> Option<JsString<'scope>> {
-        Some(self.known_text(core::str::from_utf8(Self::primitive_bytes(v)?).ok()?))
+        // Sanderling: return pre-allocated primitive string singletons directly instead of
+        // hashing and probing `KnownShapes::texts`.
+        match v.kind() {
+            ValueKind::Bool(true) => Some(self.context.true_str),
+            ValueKind::Bool(false) => Some(self.context.false_str),
+            ValueKind::Null => Some(self.context.null_str),
+            ValueKind::Undefined | ValueKind::Uninit => Some(self.context.type_names[0]),
+            _ => None,
+        }
     }
 
     fn primitive_bytes(v: Value<'scope>) -> Option<&'static [u8]> {

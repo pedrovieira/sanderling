@@ -172,6 +172,7 @@ impl ExecutionData {
             *count += 1;
             i
         };
+        // Sanderling: decode `w.op()` once per instruction (eliminating the redundant `Self::is_call(w)` decode).
         let feedback = code
             .insns
             .iter()
@@ -187,24 +188,23 @@ impl ExecutionData {
                     Some(Op::LoadNewTarget) => asks_target = true,
                     _ => {}
                 }
-                if Self::is_call(w) {
+                if matches!(op, Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct)) {
                     calls += 1;
                 }
-                (op, calls)
-            })
-            .map(|(op, calls)| match op {
-                Some(Op::Call) => calls - 1,
-                Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
-                Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
-                Some(Op::LoadModule) => next(&mut imports),
-                Some(Op::GetKeyed | Op::SetKeyed | Op::SetKeyedSloppy) => next(&mut kinds),
-                Some(Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty | Op::NewFunctionContext | Op::NewBlockContext | Op::Construct) => next(&mut images),
-                Some(op) => match op.spec().feedback() {
-                    FeedbackKind::TypeHistory => next(&mut types),
-                    FeedbackKind::LoopCounter => next(&mut loops),
-                    _ => NO_IC,
-                },
-                None => NO_IC,
+                match op {
+                    Some(Op::Call) => calls - 1,
+                    Some(Op::GetNamed | Op::SetNamed | Op::SetNamedSloppy | Op::DefineNamed | Op::CallNamed) => next(&mut properties),
+                    Some(Op::LoadGlobal | Op::LoadGlobalTypeof | Op::StoreGlobal | Op::StoreGlobalSloppy | Op::CallGlobal) => next(&mut globals),
+                    Some(Op::LoadModule) => next(&mut imports),
+                    Some(Op::GetKeyed | Op::SetKeyed | Op::SetKeyedSloppy) => next(&mut kinds),
+                    Some(Op::NewClosure | Op::NewObject | Op::NewObjectEmpty | Op::NewArray | Op::NewArrayEmpty | Op::NewFunctionContext | Op::NewBlockContext | Op::Construct) => next(&mut images),
+                    Some(op) => match op.spec().feedback() {
+                        FeedbackKind::TypeHistory => next(&mut types),
+                        FeedbackKind::LoopCounter => next(&mut loops),
+                        _ => NO_IC,
+                    },
+                    None => NO_IC,
+                }
             })
             .collect();
         let forwards = forwards_args
@@ -213,7 +213,7 @@ impl ExecutionData {
                 let checks = matches!(w.op(), Some(Op::FindConstructor | Op::CheckSuperConstructor | Op::CheckSuperNotCalled | Op::CheckSuperCalled | Op::JumpIfTrue | Op::JumpIfUndefined | Op::JumpIfNotUndefined | Op::JumpIfReceiver | Op::ConstructForward | Op::Return));
                 checks || matches!(w.op(), Some(Op::LoadNewTarget | Op::LoadHole | Op::LoadUndefined | Op::Mov | Op::ContextOf))
             });
-        let generator = code.insns.iter().take(4).find(|w| w.op() == Some(Op::LoadNewTarget)).map(|w| w.d());
+        let generator = code.insns.iter().take(4).find(|w| w.raw_op() == Op::LoadNewTarget.code()).map(|w| w.d());
         Self {
             code: Arc::clone(code),
             feedback,
@@ -268,8 +268,14 @@ impl ExecutionData {
     }
 
     /// Whether there is call feedback for the instruction.
+    // Sanderling: compare raw 12-bit opcodes directly to avoid `Op::from_code` table decode.
+    #[inline]
     fn is_call(w: &j8bytecode::Insn) -> bool {
-        matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::CallGlobal | Op::Construct))
+        const CALL: u16 = Op::Call.code();
+        const CALL_NAMED: u16 = Op::CallNamed.code();
+        const CALL_GLOBAL: u16 = Op::CallGlobal.code();
+        const CONSTRUCT: u16 = Op::Construct.code();
+        matches!(w.raw_op(), CALL | CALL_NAMED | CALL_GLOBAL | CONSTRUCT)
     }
 
     /// Of the instruction at `pc`, which makes something.

@@ -424,11 +424,11 @@ impl SanitizationData {
 }
 
 /// Sanderling: minimum stylesheet size (in bytes) to attempt parallel chunked CSS parsing.
-const PARALLEL_PARSE_MIN_BYTES: usize = 32 * 1024;
+const PARALLEL_PARSE_MIN_BYTES: usize = 16 * 1024;
 /// Sanderling: minimum remaining body slice (after `@import`/`@namespace` preamble) to split.
-const PARALLEL_PARSE_MIN_REMAINING_BYTES: usize = 24 * 1024;
+const PARALLEL_PARSE_MIN_REMAINING_BYTES: usize = 12 * 1024;
 /// Sanderling: target minimum chunk size (in bytes) per worker task.
-const PARALLEL_PARSE_TARGET_CHUNK_BYTES: usize = 16 * 1024;
+const PARALLEL_PARSE_TARGET_CHUNK_BYTES: usize = 8 * 1024;
 /// Sanderling: cap parallel CSS chunks to avoid excessive overhead on many-core machines.
 const PARALLEL_PARSE_MAX_CHUNKS: usize = 8;
 
@@ -483,8 +483,10 @@ fn skip_css_escape(bytes: &[u8], backslash_pos: usize) -> usize {
 
 /// Sanderling: spec-accurate single-pass byte scanner that finds safe top-level CSS rule
 /// boundaries in `State::Body` and splits `css` into up to `desired_chunks` contiguous slices.
-/// Returns `None` on any syntax anomaly (unclosed blocks/strings/URLs, bad strings, stray
-/// top-level `}`) or when fewer than 2 chunks result, falling back to sequential parsing.
+/// Recovers from `<bad-url-token>` in unquoted `url(...)` (e.g., inline SVG data URIs),
+/// unclosed `(`/`[` before `}`, and stray top-level `}` per CSS Syntax Level 3 error recovery.
+/// Returns `None` on unclosed blocks/strings/URLs, bad strings, or when fewer than 2 chunks
+/// result, falling back to sequential parsing.
 fn find_top_level_css_chunks<'a>(
     css: &'a str,
     desired_chunks: usize,
@@ -609,6 +611,9 @@ fn find_top_level_css_chunks<'a>(
             if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
                 stack.push(b')');
             } else {
+                // Sanderling: consume both valid unquoted `<url-token>` and CSS Syntax Level 3
+                // §4.3.14 `<bad-url-token>` remnants (e.g., unquoted inline SVG data URIs with
+                // `"`, `'`, or `(`) up to the closing unescaped `)`, handling valid `\` escapes.
                 let mut closed = false;
                 while i < len {
                     let ub = bytes[i];
@@ -618,11 +623,12 @@ fn find_top_level_css_chunks<'a>(
                         break;
                     } else if ub == b'\\' {
                         if i + 1 < len && matches!(bytes[i + 1], b'\n' | b'\r' | b'\x0c') {
-                            return None;
+                            // Invalid escape enters `<bad-url-token>` recovery; consume `\` as a
+                            // plain byte and keep scanning for the closing `)`.
+                            i += 1;
+                        } else {
+                            i = skip_css_escape(bytes, i);
                         }
-                        i = skip_css_escape(bytes, i);
-                    } else if matches!(ub, b'"' | b'\'' | b'(') {
-                        return None;
                     } else {
                         i += 1;
                     }
@@ -644,11 +650,11 @@ fn find_top_level_css_chunks<'a>(
             b'(' => stack.push(b')'),
             b'[' => stack.push(b']'),
             b'}' => {
-                if stack.is_empty() {
-                    return None;
-                }
-                if stack.last() == Some(&b'}') {
-                    stack.pop();
+                // Sanderling: unwind any unclosed `(` or `[` inside an enclosing `{}` block up to
+                // the matching `}` (CSS error recovery), and ignore stray top-level `}` instead
+                // of aborting parallel parsing for the entire stylesheet.
+                if let Some(pos) = stack.iter().rposition(|&c| c == b'}') {
+                    stack.truncate(pos);
                     if stack.is_empty() {
                         let end = i + 1;
                         rule_started = false;
@@ -661,6 +667,9 @@ fn find_top_level_css_chunks<'a>(
                             next_target = end + target_size;
                         }
                     }
+                } else if stack.is_empty() {
+                    rule_started = false;
+                    is_at_rule = false;
                 }
             },
             b')' | b']' => {

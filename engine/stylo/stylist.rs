@@ -5053,7 +5053,15 @@ impl CascadeData {
         // Sanderling: pre-reserve public hash maps proportionally for large author stylesheets
         // to reduce repeated growth rehashes during insertion.
         if contents.origin == Origin::Author && rules.len() >= 64 {
+            let est_classes = (rules.len() / 2).min(4096);
+            let est_ids = (rules.len() / 16).min(256);
             let est_attrs = (rules.len() / 8).min(512);
+            let _ = self
+                .normal_rules
+                .element_map
+                .class_hash
+                .try_reserve(est_classes);
+            let _ = self.normal_rules.element_map.id_hash.try_reserve(est_ids);
             let _ = self
                 .normal_rules
                 .element_map
@@ -5067,10 +5075,18 @@ impl CascadeData {
             if rebuild_kind.should_rebuild_invalidation() {
                 let _ = self
                     .invalidation_map
+                    .class_to_selector
+                    .try_reserve(est_classes);
+                let _ = self
+                    .invalidation_map
+                    .id_to_selector
+                    .try_reserve(est_ids);
+                let _ = self
+                    .invalidation_map
                     .other_attribute_affecting_selectors
                     .try_reserve(est_attrs);
                 let _ = self.attribute_dependencies.try_reserve(est_attrs);
-                let _ = self.mapped_ids.try_reserve((rules.len() / 16).min(256));
+                let _ = self.mapped_ids.try_reserve(est_ids);
             }
         }
 

@@ -155,6 +155,10 @@ struct Given {
     /// scripts in `Given` so unchanged functions inside nonce-bearing inline scripts, `blob:`,
     /// `about:blank`, and `eval` hit cached machine code safely.
     by_digest: FxHashMap<Digest, (usize, u8)>,
+    /// Sanderling: immutable 64-bit structural fingerprint set across all scripts in `Given`,
+    /// shared via `Arc` with hydrated `Kept` shelves so cold `Kept::find()` misses skip `Sha256`
+    /// and never contend on `AGAIN`.
+    fingerprints: Arc<FxHashSet<u64>>,
 }
 
 impl Given {
@@ -163,6 +167,7 @@ impl Given {
         let mut scripts = Vec::new();
         let mut by_key = FxHashMap::default();
         let mut by_digest = FxHashMap::default();
+        let mut fingerprints = FxHashSet::default();
         let build = build().filter(|build| all.starts_with(*build));
         if build.is_none() {
             std::eprintln!("The machine code of an earlier process is not from this build");
@@ -177,7 +182,7 @@ impl Given {
             if let Some(slice) = all.get(start..end) {
                 let key = (u64::from_le_bytes(*hash), u64::from_le_bytes(*length) as usize);
                 let script_idx = scripts.len();
-                Self::scan_digests(slice, script_idx, &mut by_digest);
+                Self::scan_digests(slice, script_idx, &mut by_digest, &mut fingerprints);
                 by_key.entry(key).or_insert(script_idx);
                 scripts.push(GivenScript {
                     key,
@@ -187,16 +192,22 @@ impl Given {
                 });
             }
         }
-        Self { bytes, scripts, by_key, by_digest }
+        Self { bytes, scripts, by_key, by_digest, fingerprints: Arc::new(fingerprints) }
     }
 
     /// Sanderling: lightweight header scan over one script's serialized function records.
     /// Allocates zero `Executable` memory and zero per-function buffers.
-    fn scan_digests(slice: &[u8], script_idx: usize, by_digest: &mut FxHashMap<Digest, (usize, u8)>) {
+    fn scan_digests(
+        slice: &[u8],
+        script_idx: usize,
+        by_digest: &mut FxHashMap<Digest, (usize, u8)>,
+        fingerprints: &mut FxHashSet<u64>,
+    ) {
         let mut rest = slice;
         while !rest.is_empty() {
             let Some((digest, after)) = rest.split_first_chunk::<32>() else { break };
             let Some((&raw_age, after)) = after.split_first() else { break };
+            let Some((fp_bytes, after)) = after.split_first_chunk::<8>() else { break };
             let Some((entries, after)) = number(after) else { break };
             let Some((merged, after)) = number(after) else { break };
             let Some((size, after)) = number(after) else { break };
@@ -208,6 +219,7 @@ impl Given {
                 break;
             };
             let Some((_, after)) = after.split_at_checked(skip) else { break };
+            fingerprints.insert(u64::from_le_bytes(*fp_bytes));
             let new_opted = (raw_age & Kept::OPTED) != 0;
             let new_age = raw_age & Kept::AGE_MASK;
             by_digest
@@ -237,8 +249,9 @@ impl Again {
     // Sanderling: raised from 128 to 256 for large multi-bundle web apps like Gmail.
     const KEPT: usize = 256;
     /// All that machine code takes no more than this, once the next script with some is loaded.
-    // Sanderling: raised from 32 MiB to 48 MiB to match 32 MiB per-site cache plus headroom.
-    const SIZE: usize = 48 << 20;
+    // Sanderling: raised from 48 MiB to 128 MiB so 64 MiB warm caches plus Tier-2 Ion upgrade
+    // headroom never trigger premature eviction of main application bundles.
+    const SIZE: usize = 128 << 20;
     /// Shorter ones hardly have functions that are worth it.
     const SHORT: usize = 1000;
 
@@ -290,6 +303,12 @@ impl Again {
     /// hit, maintaining strict lock order `AGAIN -> kept.functions`.
     fn hydrate_script(key: Option<Key>, kept: &Kept, target_gen: u64) {
         let mut again = Self::lock_with_given();
+        let given_fps = again
+            .given
+            .as_ref()
+            .filter(|g| !g.fingerprints.is_empty())
+            .map(|g| Arc::clone(&g.fingerprints));
+        let mut parsed_to_install = None;
         if let Some(key) = key
             && let Some(given) = again.given.as_mut()
             && let Some(&script_idx) = given.by_key.get(&key)
@@ -298,24 +317,30 @@ impl Again {
             let script = &mut given.scripts[script_idx];
             if !script.taken_by_key {
                 script.taken_by_key = true;
-                let parsed = script
+                parsed_to_install = script
                     .materialized
                     .take()
                     .or_else(|| bytes.get(script.place.clone()).and_then(Kept::parse));
-                if let Some(parsed) = parsed {
-                    let mut functions = kept.functions();
-                    let all = functions.all.get_or_insert_with(HashMap::new);
-                    for (digest, func) in parsed {
-                        all.entry(digest)
-                            .and_modify(|existing| {
-                                if !existing.opted && func.opted {
-                                    *existing = func.clone();
-                                }
-                            })
-                            .or_insert(func);
-                    }
-                    functions.hold();
+            }
+        }
+        {
+            let mut functions = kept.functions();
+            functions.given_fingerprints = given_fps;
+            if let Some(parsed) = parsed_to_install {
+                let all = functions.all.get_or_insert_with(HashMap::new);
+                for (digest, func) in parsed {
+                    all.entry(digest)
+                        .and_modify(|existing| {
+                            if !existing.opted && func.opted {
+                                *existing = func.clone();
+                            }
+                        })
+                        .or_insert(func);
                 }
+                functions.hold();
+            }
+            if functions.given_fingerprints.is_some() || !functions.fingerprints.is_empty() {
+                kept.has_entries.store(true, Ordering::Release);
             }
         }
         kept.hydrated_gen.store(target_gen, Ordering::Release);
@@ -366,13 +391,13 @@ impl Again {
     fn evict_excess(&mut self) {
         // Sanderling: evict scripts with zero compiled code before evicting scripts holding code.
         if self.scripts.len() > Self::MOST
-            && !self.make_room(0, |loads| loads.kept.functions().size == 0)
+            && !self.make_room(0, |functions| functions.size == 0)
         {
             self.make_room(Self::MOST, |_| true);
         }
-        self.make_room(Self::KEPT, |loads| loads.kept.functions().size > 0);
+        self.make_room(Self::KEPT, |functions| functions.size > 0);
         while self.size() > Self::SIZE {
-            if !self.make_room(0, |loads| loads.kept.functions().size > 0) {
+            if !self.make_room(0, |functions| functions.size > 0) {
                 break;
             }
         }
@@ -480,7 +505,7 @@ impl Again {
                     continue;
                 }
                 let budget = most.saturating_sub(all.len().saturating_add(Self::HEAD));
-                if budget < 45 {
+                if budget < Kept::RECORD_HEAD {
                     break;
                 }
                 let Some(slice) = bytes.get(script.place.clone()) else {
@@ -492,6 +517,7 @@ impl Again {
                     let record_start = rest;
                     let Some((digest, after)) = rest.split_first_chunk::<32>() else { break };
                     let Some((&raw_age, after)) = after.split_first() else { break };
+                    let Some((_, after)) = after.split_first_chunk::<8>() else { break };
                     let Some((entries, after)) = number(after) else { break };
                     let Some((merged, after)) = number(after) else { break };
                     let Some((size, after)) = number(after) else { break };
@@ -552,11 +578,41 @@ impl Again {
     }
 
     /// Leaves `most` of those that `counts` is so for. Returns whether an entry was removed.
-    fn make_room(&mut self, most: usize, counts: impl Fn(&Loads) -> bool) -> bool {
-        if self.scripts.values().filter(|loads| counts(loads)).count() > most
-            && let Some(oldest) = self.scripts.iter().filter(|(_, loads)| counts(loads)).min_by_key(|(_, loads)| loads.last).map(|(&key, _)| key)
+    fn make_room(&mut self, most: usize, counts: impl Fn(&Functions) -> bool) -> bool {
+        // Sanderling: evict least-useful scripts `(total_hits, opted_count, last)` rather than
+        // dropping earliest-loaded main bundles (`clock = 1`) first.
+        let mut matched = 0usize;
+        let mut victim: Option<(Key, (u64, usize, u64))> = None;
+        for (&key, loads) in &self.scripts {
+            let functions = loads.kept.functions();
+            if !counts(&functions) {
+                continue;
+            }
+            matched += 1;
+            let (total_hits, opted_count) = functions
+                .all
+                .iter()
+                .flatten()
+                .fold((0u64, 0usize), |(hits, opted), (_, f)| {
+                    (hits.saturating_add(u64::from(f.hits)), opted + usize::from(f.opted))
+                });
+            let score = (total_hits, opted_count, loads.last);
+            if victim.is_none_or(|(_, best)| score < best) {
+                victim = Some((key, score));
+            }
+        }
+        if matched > most
+            && let Some((key, _)) = victim
         {
-            self.scripts.remove(&oldest);
+            self.scripts.remove(&key);
+            // Sanderling: clear `taken_by_key` in `Given` so `Again::give()` never drops an
+            // evicted script's previously persisted code from both `self.scripts` and `self.given`.
+            if let Some(given) = self.given.as_mut()
+                && let Some(&script_idx) = given.by_key.get(&key)
+                && let Some(script) = given.scripts.get_mut(script_idx)
+            {
+                script.taken_by_key = false;
+            }
             return true;
         }
         false
@@ -642,6 +698,10 @@ pub struct Kept {
     key: Option<Key>,
     /// Sanderling: last `GIVEN_GEN` checked against `Given::by_key` for this script.
     hydrated_gen: AtomicU64,
+    /// Sanderling: fast-path flag cleared on empty transient shelves until at least one local
+    /// function or `Given` fingerprint set is available, avoiding even locking `functions` on
+    /// cold first-visit `find()` misses.
+    has_entries: AtomicBool,
     functions: Mutex<Functions>,
 }
 
@@ -649,6 +709,10 @@ pub struct Kept {
 struct Functions {
     /// None until the file was read.
     all: Option<HashMap<Digest, Function>>,
+    /// Sanderling: 64-bit structural fingerprints of all functions currently in `all`.
+    fingerprints: FxHashSet<u64>,
+    /// Sanderling: shared site-wide fingerprint pre-filter from `Again::given` (if any).
+    given_fingerprints: Option<Arc<FxHashSet<u64>>>,
     /// Whether there are some that the file does not have.
     new: bool,
     /// Sanderling: count of newly compiled functions recorded since the last `give()`.
@@ -662,14 +726,27 @@ struct Functions {
 }
 
 impl Functions {
-    /// Accounts for the executable memory held by all parsed functions.
+    /// Accounts for the executable memory and fingerprints held by all parsed functions.
     fn hold(&mut self) {
         self.size = 0;
         self.memories.clear();
-        let Self { all: Some(all), size, memories, .. } = self else { return };
+        self.fingerprints.clear();
+        let Self { all: Some(all), size, memories, fingerprints, .. } = self else { return };
+        fingerprints.reserve(all.len());
         for function in all.values() {
             *size += function.size;
             memories.insert(function.memory.base(), function.memory.bytes().len());
+            fingerprints.insert(function.fingerprint);
+        }
+    }
+
+    /// Sanderling: populates `fingerprints` from `all` after reading a persisted `.code` file.
+    fn hold_fingerprints(&mut self) {
+        self.fingerprints.clear();
+        let Self { all: Some(all), fingerprints, .. } = self else { return };
+        fingerprints.reserve(all.len());
+        for function in all.values() {
+            fingerprints.insert(function.fingerprint);
         }
     }
 
@@ -683,7 +760,7 @@ impl Functions {
     /// Sanderling: writes non-expired functions not already in `seen` (substituting any better
     /// cross-script copy from `upgrades`), recording emitted digests into `seen`.
     fn write_dedup(&self, most: usize, seen: &mut FxHashSet<Digest>, upgrades: &FxHashMap<Digest, Function>) -> Vec<u8> {
-        if most < 45 {
+        if most < Kept::RECORD_HEAD {
             return Vec::new();
         }
         let mut order: Vec<(&Digest, &Function)> = self
@@ -694,13 +771,14 @@ impl Functions {
             .map(|(digest, f)| (digest, upgrades.get(digest).unwrap_or(f)))
             .filter(|&(_, f)| f.age < Kept::OLD)
             .collect();
-        // Sanderling: preserve freshest, Tier-2 `opted`, and hottest functions first.
-        order.sort_unstable_by_key(|&(digest, f)| (f.age, core::cmp::Reverse(f.opted), core::cmp::Reverse(f.hits), *digest));
+        // Sanderling: preserve freshest, Tier-2 `opted`, hottest, and most compact functions first,
+        // using `*digest` only as a final deterministic tie-breaker instead of random truncation.
+        order.sort_unstable_by_key(|&(digest, f)| (f.age, core::cmp::Reverse(f.opted), core::cmp::Reverse(f.hits), f.size, *digest));
         let mut bytes = Vec::new();
         for (digest, f) in order {
-            let record_len = 45 + 4 * f.entries.len() + 36 * f.merged.len() + f.size;
+            let record_len = Kept::RECORD_HEAD + 4 * f.entries.len() + 36 * f.merged.len() + f.size;
             if bytes.len() + record_len > most {
-                if bytes.len() + 45 > most {
+                if bytes.len() + Kept::RECORD_HEAD > most {
                     break;
                 }
                 continue;
@@ -709,6 +787,7 @@ impl Functions {
             bytes.extend_from_slice(digest);
             let raw_age = ((f.age + 1) & Kept::AGE_MASK) | if f.opted { Kept::OPTED } else { 0 };
             bytes.push(raw_age);
+            bytes.extend_from_slice(&f.fingerprint.to_le_bytes());
             for n in [f.entries.len(), f.merged.len(), f.size] {
                 bytes.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
             }
@@ -732,6 +811,8 @@ struct Function {
     entries: Arc<[u32]>,
     /// The functions merged into it: the instruction that calls, and the digest of the bytecode.
     merged: Arc<[(u32, Digest)]>,
+    /// Sanderling: 64-bit structural pre-filter fingerprint serialized in each record header.
+    fingerprint: u64,
     /// How often the file was written since a run called it.
     age: u8,
     /// Sanderling: whether compiled with Tier-2 Ion (`IsaKind::ScriptOpt`) rather than Tier-1 Fastalloc.
@@ -742,22 +823,32 @@ struct Function {
 
 impl Kept {
     /// All the code of one file. One extension's takes one or two megabytes.
-    // Sanderling: raised from 16 MiB to 32 MiB to match `code_store::MOST_FOR_A_SITE`.
-    const MOST: usize = 32 << 20;
+    // Sanderling: raised from 32 MiB to 64 MiB to match `code_store::MOST_FOR_A_SITE`.
+    const MOST: usize = 64 << 20;
 
     /// All that is made of one script of a page.
-    // Sanderling: raised from 16 MiB to 32 MiB for large single-bundle apps like Gmail.
-    const MOST_FOR_NOW: usize = 32 << 20;
+    // Sanderling: raised from 32 MiB to 64 MiB for large single-bundle apps like Gmail.
+    const MOST_FOR_NOW: usize = 64 << 20;
 
     /// The file loses functions that so many writers of it did not call.
     const OLD: u8 = 8;
+
+    /// Sanderling: serialized function record header size: 32B digest + 1B age/flags + 8B
+    /// structural fingerprint + 12B `(entries, merged, code_size)`.
+    const RECORD_HEAD: usize = 32 + 1 + 8 + 12;
 
     /// Sanderling: bit 7 of the serialized `age` byte marks Tier-2 Ion (`opted`) machine code.
     const OPTED: u8 = 0x80;
     const AGE_MASK: u8 = 0x7F;
 
     fn new(file: PathBuf) -> Self {
-        Self { file: Some(file), key: None, hydrated_gen: AtomicU64::new(0), functions: Mutex::default() }
+        Self {
+            file: Some(file),
+            key: None,
+            hydrated_gen: AtomicU64::new(0),
+            has_entries: AtomicBool::new(true),
+            functions: Mutex::default(),
+        }
     }
 
     fn for_now(key: Key) -> Self {
@@ -765,6 +856,7 @@ impl Kept {
             file: None,
             key: Some(key),
             hydrated_gen: AtomicU64::new(0),
+            has_entries: AtomicBool::new(false),
             functions: Mutex::new(Functions { all: Some(HashMap::new()), ..Functions::default() }),
         }
     }
@@ -784,21 +876,68 @@ impl Kept {
         // No function has that digest, so that nothing is merged at those before.
         let before = std::iter::repeat_n((u32::MAX, [0; 32]), first);
         let merged: Arc<[(u32, Digest)]> = before.chain(merged.iter().map(|Merged { called, .. }| (called.pc, digest(&called.source.code, called.source.nature())))).collect();
-        let digest = digest(&source.code, source.nature());
+        let nature = source.nature();
+        let digest = digest(&source.code, nature);
+        let fingerprint = fast_fingerprint(&source.code, nature);
         let mut functions = self.functions();
-        let Functions { all: Some(all), new, new_count, new_opted, size: sum, memories } = &mut *functions else { return };
+        let Functions { all: Some(all), fingerprints, size: sum, memories, .. } = &mut *functions else { return };
         // Sanderling: never downgrade a persisted Tier-2 `opted` entry with Tier-1 (`!opted`),
         // while allowing a Tier-2 `opted` compile to upgrade an existing Tier-1 entry.
-        let (existing_size, existing_hits) = match all.get(&digest) {
+        let (is_existing, existing_size, existing_hits) = match all.get(&digest) {
             Some(existing) if existing.opted && !opted => return,
-            Some(existing) => (existing.size, existing.hits),
-            None => (0, 0),
+            Some(existing) => (true, existing.size, existing.hits),
+            None => (false, 0, 0),
         };
+        let mut evicted = false;
         if self.file.is_none() {
-            if sum.saturating_sub(existing_size) + size > Self::MOST_FOR_NOW {
-                return;
+            let projected = sum.saturating_sub(existing_size).saturating_add(size);
+            if projected > Self::MOST_FOR_NOW {
+                if is_existing {
+                    // Sanderling: updating an existing digest (e.g. Tier-1 -> Tier-2 Ion upgrade)
+                    // always replaces the older entry even at `MOST_FOR_NOW`; if `opted`, also trim
+                    // cold/large Tier-1 entries when possible to stay within cap.
+                    if opted {
+                        while sum.saturating_sub(existing_size).saturating_add(size) > Self::MOST_FOR_NOW {
+                            let Some(victim) = all
+                                .iter()
+                                .filter(|&(&d, f)| d != digest && !f.opted)
+                                .min_by_key(|(_, f)| (f.hits, core::cmp::Reverse(f.size)))
+                                .map(|(&d, _)| d)
+                            else {
+                                break;
+                            };
+                            if let Some(removed) = all.remove(&victim) {
+                                *sum = sum.saturating_sub(removed.size);
+                                evicted = true;
+                            }
+                        }
+                    }
+                } else if opted && size <= Self::MOST_FOR_NOW {
+                    // Sanderling: inserting a new Tier-2 Ion function at `MOST_FOR_NOW` may evict
+                    // cold/large Tier-1 entries instead of silently dropping Tier-2 code.
+                    let evictable: usize = all.iter().filter(|(_, f)| !f.opted).map(|(_, f)| f.size).sum();
+                    if sum.saturating_sub(evictable).saturating_add(size) > Self::MOST_FOR_NOW {
+                        return;
+                    }
+                    while sum.saturating_add(size) > Self::MOST_FOR_NOW {
+                        let Some(victim) = all
+                            .iter()
+                            .filter(|(_, f)| !f.opted)
+                            .min_by_key(|(_, f)| (f.hits, core::cmp::Reverse(f.size)))
+                            .map(|(&d, _)| d)
+                        else {
+                            break;
+                        };
+                        if let Some(removed) = all.remove(&victim) {
+                            *sum = sum.saturating_sub(removed.size);
+                            evicted = true;
+                        }
+                    }
+                } else {
+                    return;
+                }
             }
-            *sum = sum.saturating_sub(existing_size) + size;
+            *sum = sum.saturating_sub(existing_size).saturating_add(size);
             memories.insert(memory.base(), memory.bytes().len());
         }
         all.insert(
@@ -809,16 +948,23 @@ impl Kept {
                 size,
                 entries: entries.into(),
                 merged,
+                fingerprint,
                 age: 0,
                 opted,
                 hits: existing_hits.max(1),
             },
         );
-        *new = true;
-        *new_count += 1;
-        if opted {
-            *new_opted = true;
+        fingerprints.insert(fingerprint);
+        if evicted {
+            // Sanderling: rebuild `memories` and `fingerprints` accurately after Tier-1 evictions.
+            functions.hold();
         }
+        functions.new = true;
+        functions.new_count += 1;
+        if opted {
+            functions.new_opted = true;
+        }
+        self.has_entries.store(true, Ordering::Release);
     }
 
     fn save(&self) -> std::io::Result<()> {
@@ -860,6 +1006,8 @@ impl Kept {
         while !rest.is_empty() {
             let (digest, after) = rest.split_first_chunk::<32>()?;
             let (&raw_age, after) = after.split_first()?;
+            let (fp_bytes, after) = after.split_first_chunk::<8>()?;
+            let fingerprint = u64::from_le_bytes(*fp_bytes);
             let age = raw_age & Self::AGE_MASK;
             let opted = (raw_age & Self::OPTED) != 0;
             let (entries, after) = number(after)?;
@@ -869,16 +1017,16 @@ impl Kept {
             let (merged, after) = after.split_at_checked(merged.checked_mul(36)?)?;
             let (code, after) = after.split_at_checked(size)?;
             let merged = merged.as_chunks::<36>().0.iter().map(|m| Some((number(m)?.0 as u32, *m.last_chunk::<32>()?))).collect::<Option<Arc<[_]>>>()?;
-            found.push((*digest, age, opted, entries.as_chunks::<4>().0.iter().map(|n| u32::from_le_bytes(*n)).collect::<Arc<[u32]>>(), merged, code));
+            found.push((*digest, fingerprint, age, opted, entries.as_chunks::<4>().0.iter().map(|n| u32::from_le_bytes(*n)).collect::<Arc<[u32]>>(), merged, code));
             rest = after;
         }
         if found.is_empty() {
             return Some(HashMap::new());
         }
-        let memory = Arc::new(Executable::new(&found.iter().map(|f| f.5).collect::<Vec<_>>())?);
+        let memory = Arc::new(Executable::new(&found.iter().map(|f| f.6).collect::<Vec<_>>())?);
         let mut at = 0;
-        let functions = found.into_iter().map(|(digest, age, opted, entries, merged, code)| {
-            let function = Function { memory: Arc::clone(&memory), at, size: code.len(), entries, merged, age, opted, hits: 0 };
+        let functions = found.into_iter().map(|(digest, fingerprint, age, opted, entries, merged, code)| {
+            let function = Function { memory: Arc::clone(&memory), at, size: code.len(), entries, merged, fingerprint, age, opted, hits: 0 };
             at += code.len().next_multiple_of(Executable::ALIGN);
             (digest, function)
         });
@@ -895,25 +1043,51 @@ impl Shelf for Kept {
             if generation != 0 && self.hydrated_gen.load(Ordering::Acquire) != generation {
                 Again::hydrate_script(self.key, self, generation);
             }
+            // Sanderling: skip locking `self.functions` and hashing altogether when neither this
+            // script nor `Given` has any cached functions (cold Pass 1 fast path).
+            if !self.has_entries.load(Ordering::Acquire) {
+                return None;
+            }
         }
-        let d = digest(code, nature);
-        let hit = {
+        // Sanderling: 64-bit structural fingerprint pre-filter (~5 ns) skips cryptographic
+        // `Sha256` on guaranteed misses while preserving full 256-bit SHA-256 verification on hits.
+        let (in_local, in_given) = {
             let mut functions = self.functions();
-            let all = functions.all.get_or_insert_with(|| self.file.as_deref().and_then(Self::read).unwrap_or_default());
-            if let Some(function) = all.get_mut(&d).filter(|f| Self::entries_valid(f, code)) {
+            if functions.all.is_none() {
+                let loaded = self.file.as_deref().and_then(Self::read).unwrap_or_default();
+                functions.all = Some(loaded);
+                functions.hold_fingerprints();
+            }
+            if functions.fingerprints.is_empty() && functions.given_fingerprints.is_none() {
+                return None;
+            }
+            let fp = fast_fingerprint(code, nature);
+            let in_local = functions.fingerprints.contains(&fp);
+            let in_given = functions.given_fingerprints.as_ref().is_some_and(|g| g.contains(&fp));
+            if !in_local && !in_given {
+                return None;
+            }
+            (in_local, in_given)
+        };
+        let d = digest(code, nature);
+        let hit = if in_local {
+            let mut functions = self.functions();
+            if let Some(function) = functions.all.as_mut().and_then(|all| all.get_mut(&d)).filter(|f| Self::entries_valid(f, code)) {
                 function.age = 0;
                 function.hits = function.hits.saturating_add(1);
                 Some(function.clone())
             } else {
                 None
             }
+        } else {
+            None
         };
         let function = match hit {
             Some(function) => function,
             // Sanderling: site-wide bytecode-`Digest` fallback across all `Given` scripts so
             // unchanged functions inside nonce-bearing inline `<script>`s or `about:blank`/`eval`
             // hit cached machine code safely and get promoted into this script.
-            None if self.file.is_none() && HAS_GIVEN.load(Ordering::Acquire) => {
+            None if self.file.is_none() && in_given && HAS_GIVEN.load(Ordering::Acquire) => {
                 let mut function = Again::find_in_given(&d)?;
                 if !Self::entries_valid(&function, code) {
                     return None;
@@ -921,11 +1095,12 @@ impl Shelf for Kept {
                 function.age = 0;
                 function.hits = 1;
                 let mut functions = self.functions();
-                if let Functions { all: Some(all), size: sum, memories, .. } = &mut *functions {
+                if let Functions { all: Some(all), fingerprints, size: sum, memories, .. } = &mut *functions {
                     let existing_size = all.get(&d).map_or(0, |f| f.size);
                     if sum.saturating_sub(existing_size) + function.size <= Self::MOST_FOR_NOW {
                         *sum = sum.saturating_sub(existing_size) + function.size;
                         memories.insert(function.memory.base(), function.memory.bytes().len());
+                        fingerprints.insert(function.fingerprint);
                         all.insert(d, function.clone());
                     }
                 }
@@ -954,44 +1129,105 @@ fn number(bytes: &[u8]) -> Option<(usize, &[u8])> {
     Some((u32::from_le_bytes(*n) as usize, rest))
 }
 
+/// Sanderling: bumped whenever the serialized function record header changes (v2 adds the 8-byte
+/// `fast_fingerprint` pre-filter to each record header).
+const FORMAT_VERSION: &str = "KEPT-V2";
+
+/// Sanderling: ~5 ns non-cryptographic 64-bit structural pre-filter over deterministic bytecode
+/// properties already hashed by [`digest`]. Used only to skip `Sha256` on guaranteed misses;
+/// every fingerprint hit is still verified against the full 256-bit cryptographic [`Digest`].
+#[inline]
+fn fast_fingerprint(code: &Code, nature: Nature) -> u64 {
+    #[inline]
+    fn mix(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    let insns = &*code.insns;
+    let n = insns.len();
+    let header = (u64::from(code.registers) << 32)
+        | (u64::from(code.params) << 16)
+        | (u64::from(nature.wraps_this) << 1)
+        | u64::from(nature.derived);
+    let counts = ((n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ ((code.constants.len() as u64).rotate_left(21))
+        ^ ((code.handlers.len() as u64).rotate_left(43));
+    let mut h = mix(header ^ counts);
+    if n > 0 {
+        h = mix(h ^ insns[0].bits());
+        h = mix(h ^ insns[n - 1].bits().rotate_left(13));
+        if n > 2 {
+            h = mix(h ^ insns[n >> 1].bits().rotate_left(29));
+            if n > 4 {
+                h = mix(h ^ insns[n >> 2].bits().rotate_left(7));
+                h = mix(h ^ insns[n - 1 - (n >> 2)].bits().rotate_left(41));
+            }
+        }
+    }
+    h
+}
+
 /// Of all that the machine code of a function depends on. What the compiler goes by besides, such as how properties were found,
 /// the code tests when it runs.
 fn digest(code: &Code, nature: Nature) -> Digest {
-    let mut all = Vec::with_capacity(16 + code.insns.len() * 8);
-    let mut word = |w: u64| all.extend_from_slice(&w.to_le_bytes());
-    word(u64::from(code.registers) << 32 | u64::from(code.params));
-    word(u64::from(nature.wraps_this) << 1 | u64::from(nature.derived));
-    word(code.insns.len() as u64);
-    code.insns.iter().for_each(|w| word(w.bits()));
-    word(code.handlers.len() as u64);
-    for h in &*code.handlers {
-        word(u64::from(h.start) << 32 | u64::from(h.end));
-        word(u64::from(h.handler));
-    }
-    for constant in &*code.constants {
-        match constant {
-            Constant::Number(n) => {
-                word(0);
-                word(n.to_bits());
+    let tag = (u8::from(nature.wraps_this) << 1) | u8::from(nature.derived);
+    // Sanderling: cache the SHA-256 digest on `Code` (keyed by `Nature` bits) and stream through
+    // a fixed stack buffer directly into `Sha256` with zero heap allocations.
+    code.cached_digest(tag, || {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 256];
+        let mut len = 0usize;
+        {
+            let mut word = |w: u64| {
+                if len == buf.len() {
+                    hasher.update(buf);
+                    len = 0;
+                }
+                buf[len..len + 8].copy_from_slice(&w.to_le_bytes());
+                len += 8;
+            };
+            word(u64::from(code.registers) << 32 | u64::from(code.params));
+            word(u64::from(tag));
+            word(code.insns.len() as u64);
+            code.insns.iter().for_each(|w| word(w.bits()));
+            word(code.handlers.len() as u64);
+            for h in &*code.handlers {
+                word(u64::from(h.start) << 32 | u64::from(h.end));
+                word(u64::from(h.handler));
             }
-            // The names of properties, some of which it treats in their own way.
-            Constant::String(s) => word(match &**s {
-                "length" => 1,
-                "charCodeAt" => 6,
-                name if !Source::is_common(name) => 7,
-                _ => 2,
-            }),
-            Constant::Utf16(_) => word(3),
-            Constant::JumpTable(cases) => {
-                word(4);
-                word(cases.len() as u64);
-                cases.iter().for_each(|&c| word(u64::from(c)));
+            for constant in &*code.constants {
+                match constant {
+                    Constant::Number(n) => {
+                        word(0);
+                        word(n.to_bits());
+                    }
+                    // The names of properties, some of which it treats in their own way.
+                    Constant::String(s) => word(match &**s {
+                        "length" => 1,
+                        "charCodeAt" => 6,
+                        name if !Source::is_common(name) => 7,
+                        _ => 2,
+                    }),
+                    Constant::Utf16(_) => word(3),
+                    Constant::JumpTable(cases) => {
+                        word(4);
+                        word(cases.len() as u64);
+                        cases.iter().for_each(|&c| word(u64::from(c)));
+                    }
+                    // The interpreter does what needs these.
+                    _ => word(5),
+                }
             }
-            // The interpreter does what needs these.
-            _ => word(5),
         }
-    }
-    Sha256::digest(&all).into()
+        if len > 0 {
+            hasher.update(&buf[..len]);
+        }
+        hasher.finalize().into()
+    })
 }
 
 /// What tells this build of the program from others, which can have other helpers at the same places of their table. The program's file can be replaced by a newer
@@ -1000,6 +1236,7 @@ fn build() -> Option<&'static Digest> {
     static BUILD: OnceLock<Option<Digest>> = OnceLock::new();
     let make = || {
         let mut all = Sha256::new();
+        all.update(FORMAT_VERSION.as_bytes());
         // The code between compiled functions and the rest: how the compiler makes it, and which places it knows.
         all.update(crate::launcher_code()?.1.bytes());
         let own = [shelf as fn(&'static str, &'static ScriptText) -> _ as usize, mark as fn(_) -> _ as usize, give as fn(_) -> _ as usize];
@@ -1018,7 +1255,7 @@ fn mark(bytes: &[u8]) -> Option<Digest> {
         let written = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
         let isa = crate::isa(true)?;
         let processor: Vec<String> = isa.isa_flags().iter().map(ToString::to_string).collect();
-        let text = std::format!("{} {} {} {} {:?}", env!("CARGO_PKG_VERSION"), file.len(), written.as_nanos(), isa.triple(), processor);
+        let text = std::format!("{} {FORMAT_VERSION} {} {} {} {:?}", env!("CARGO_PKG_VERSION"), file.len(), written.as_nanos(), isa.triple(), processor);
         Some(Sha256::digest(text).into())
     });
     Some(Sha256::new().chain_update((*program)?).chain_update(bytes).finalize().into())

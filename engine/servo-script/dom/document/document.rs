@@ -524,6 +524,9 @@ pub(crate) struct Document {
     /// List of stylesheets associated with nodes in this document. |None| if the list needs to be refreshed.
     #[custom_trace]
     stylesheets: DomRefCell<DocumentStylesheetSet<ServoStylesheetInDocument>>,
+    /// Sanderling: `<style>` elements whose CSS is being parsed asynchronously on
+    /// `STYLE_THREAD_POOL` and must be resolved before stylesheets or computed styles are read.
+    pending_style_blocks: DomRefCell<Vec<Dom<Element>>>,
     /// Sanderling: whether stylesheets have changed since the last reflow in a way that layout does
     /// not know, so that every element needs new styles.
     has_unknown_stylesheet_changes: Cell<bool>,
@@ -1602,7 +1605,32 @@ impl Document {
     }
 
     pub(crate) fn stylesheets_changed_since_last_reflow(&self) -> bool {
-        self.stylesheets.borrow().has_changed()
+        self.stylesheets.borrow().has_changed() || !self.pending_style_blocks.borrow().is_empty()
+    }
+
+    /// Sanderling: register a `<style>` element whose stylesheet is being parsed asynchronously
+    /// on `STYLE_THREAD_POOL` so it will be resolved before any stylesheet or layout read.
+    pub(crate) fn add_pending_style_block(&self, element: &Element) {
+        let mut pending = self.pending_style_blocks.borrow_mut();
+        if !pending.iter().any(|entry| &**entry == element) {
+            pending.push(Dom::from_ref(element));
+        }
+    }
+
+    /// Sanderling: resolve all asynchronously parsed `<style>` blocks before flushing or reading
+    /// stylesheets or styles. Drains the list before calling `resolve_pending_style_block()` so
+    /// reentrant mutations cannot double-borrow `pending_style_blocks`.
+    pub(crate) fn resolve_pending_style_blocks(&self) {
+        let pending: Vec<DomRoot<Element>> = {
+            let mut list = self.pending_style_blocks.borrow_mut();
+            if list.is_empty() {
+                return;
+            }
+            list.drain(..).map(|e| e.as_rooted()).collect()
+        };
+        for element in pending {
+            element.resolve_pending_style_block();
+        }
     }
 
     /// Sanderling: returns true if a document-wide restyle reason (stylesheets, theme, viewport,
@@ -2100,13 +2128,22 @@ impl Document {
     }
 
     pub(crate) fn notify_embedder_of_load_completion(&self) {
-        if self.window().is_top_level() && !self.loader().aborted() {
-            self.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
-                self.webview_id(),
-                LoadStatus::Complete,
-            ));
-            self.maybe_fetch_fallback_favicon();
+        if self.window().is_top_level() {
+            if !self.loader().aborted() {
+                self.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
+                    self.webview_id(),
+                    LoadStatus::Complete,
+                ));
+                self.maybe_fetch_fallback_favicon();
+            }
+            // Sanderling: always enter settling and schedule post-load tidy-up for top-level
+            // documents (even if aborted during boot/navigation) so `is_settling` is never left
+            // false with an unguarded `MIN_GROWTH` cliff in `keep_memory_low()`.
             with_script_thread(|script_thread| script_thread.schedule_tidy_up_after_load());
+        } else {
+            with_script_thread(|script_thread| {
+                script_thread.schedule_tidy_up_after_subframe_load()
+            });
         }
     }
 
@@ -3926,6 +3963,11 @@ impl Document {
         // We need to inhibit the loader before anything else and prevent any further movement
         // through "the-end" loading phases.
         self.loader.borrow_mut().abort();
+        // Sanderling: keep `is_settling` armed when a top-level document aborts during
+        // boot/navigation so there is no unguarded gap before load completion or next navigation.
+        if self.window().is_top_level() {
+            with_script_thread(|script_thread| script_thread.schedule_tidy_up_after_load());
+        }
         self.current_the_end_loading_phase
             .set(TheEndLoadingPhase::Done);
 
@@ -5415,6 +5457,7 @@ impl Document {
             iframes: IFrameCollection::new(),
             shared_style_locks,
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
+            pending_style_blocks: DomRefCell::new(Vec::new()),
             has_unknown_stylesheet_changes: Cell::new(false),
             stylesheet_list: MutNullableDom::new(None),
             // https://html.spec.whatwg.org/multipage/#current-document-readiness
@@ -5960,6 +6003,9 @@ impl Document {
     /// Flushes the stylesheet list, and returns whether any stylesheet changed, and whether one
     /// changed in a way that layout does not know.
     pub(crate) fn flush_stylesheets_for_reflow(&self) -> (bool, bool) {
+        // Sanderling: resolve any asynchronously parsed `<style>` blocks before flushing
+        // stylesheets into layout so all rules are installed in DOM order before reflow.
+        self.resolve_pending_style_blocks();
         // NOTE(emilio): The invalidation machinery is used on the replicated
         // list in layout.
         let mut stylesheets = self.stylesheets.borrow_mut();
@@ -6378,6 +6424,7 @@ impl Document {
     }
 
     pub(crate) fn stylesheet_count(&self) -> usize {
+        self.resolve_pending_style_blocks();
         self.stylesheets.borrow().len()
     }
 
@@ -6386,6 +6433,7 @@ impl Document {
         cx: &mut JSContext,
         index: usize,
     ) -> Option<DomRoot<CSSStyleSheet>> {
+        self.resolve_pending_style_blocks();
         let stylesheets = self.stylesheets.borrow();
 
         stylesheets
@@ -7322,6 +7370,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://drafts.csswg.org/cssom/#dom-document-stylesheets>
     fn StyleSheets(&self, cx: &mut JSContext) -> DomRoot<StyleSheetList> {
+        self.resolve_pending_style_blocks();
         self.stylesheet_list.or_init(|| {
             StyleSheetList::new(
                 cx,

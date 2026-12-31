@@ -198,12 +198,16 @@ impl MachineCtx {
     /// The context for machine code that runs `st`.
     #[inline]
     fn new<'scope>(exe: &Executor<'_>, launcher: &Launcher, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, budget: &mut Budget<'_>) -> Self {
+        // Sanderling: compute native stack guard once per `MachineCtx` instead of probing `stack_left`
+        // on every `launch` iteration within the same `Executor::run` frame.
+        let (here, left) = a.stack_left();
+        let stack = here - (left / Self::SHARE).min(Self::STACK_ROOM);
         Self {
             tick: &raw mut budget.tick,
             frame: core::ptr::null_mut(),
             floor: core::ptr::null_mut(),
             frames: core::ptr::null(),
-            stack: 0,
+            stack,
             top: core::ptr::null_mut(),
             known: InContext::NONE,
             callees: core::ptr::null(),
@@ -449,8 +453,7 @@ impl MachineCtx {
             self.frame = frames.add(st.frames.len() - 1);
             self.floor = self.frame;
             (*self.frame).note = Frame::SLOW;
-            let (here, left) = a.stack_left();
-            self.stack = here - (left / Self::SHARE).min(Self::STACK_ROOM);
+            // Sanderling: `self.stack` is cached by `MachineCtx::new` (and refreshed by `callback::launch_called`).
             let limit = Self::limit(st);
             let regs = st.regs.as_mut_ptr();
             self.regs = regs.cast_const().cast();
@@ -1127,6 +1130,8 @@ impl CallLayout {
     pub const GLOBALS: usize = core::mem::offset_of!(ExecutionData, globals) + Table::<ic::GlobalIc>::START;
     pub const IMAGES: usize = core::mem::offset_of!(ExecutionData, images) + Table::<j8framework::Image>::START;
     pub const SITES: usize = core::mem::offset_of!(ExecutionData, heat) + core::mem::offset_of!(Heat, sites);
+    /// Sanderling: address of the function's portable [`Direct`] call-site cache slice.
+    pub const DIRECTS: usize = core::mem::offset_of!(ExecutionData, heat) + core::mem::offset_of!(Heat, directs);
 
     /// Of a [`Callee`], one of a table with so many: its place there is the code of the function, shifted by one and by the other of these and combined.
     pub const CALLEE: usize = size_of::<Callee>();
@@ -1313,7 +1318,8 @@ pub(crate) struct Callees {
 impl Callees {
     /// Few enough for all to stay near the processor: functions that are called only once for each object go through here too, and a look at a place
     /// that is far away costs as much as one at the function.
-    const SIZE: usize = 1 << 8;
+    // Sanderling: raised from 256 to 1024 (64 KiB) to cut `Callees` collision misses on large SPA bundles.
+    const SIZE: usize = 1 << 10;
 
     /// The table for `generation`.
     fn of(&self, generation: u64) -> *const Callee {
@@ -1445,9 +1451,6 @@ pub struct MachineJob {
     pub places: usize,
     /// The address of [`Places::changes`], as with `places`.
     pub changes: usize,
-    /// The address of the calls it makes by itself, each a [`Direct`], and which these are, sorted: the function, 0 for this one and else the place
-    /// among `callees` and one, and the instruction.
-    pub calls: (usize, Vec<(u32, u32)>),
     /// Whether the function has machine code already.
     pub again: bool,
     made: Arc<OnceBox<Option<Machine>>>,
@@ -1750,6 +1753,9 @@ pub(crate) struct Heat {
     looks: Cell<u8>,
     entries: Cell<*const [u16]>,
     sites: Cell<*const Site>,
+    /// Sanderling: portable per-function [`Direct`] call-site cache (one slot per call/construct
+    /// instruction in bytecode order), loaded via [`CallLayout::DIRECTS`].
+    directs: Cell<*const Direct>,
     stage: core::cell::RefCell<Stage>,
     /// How often the machine code came to an instruction that it does not have, and how many of these there were when it was asked for.
     strays: Cell<u32>,
@@ -1762,7 +1768,8 @@ pub(crate) struct Heat {
     /// What the machine code has in it, also the older one.
     kept: core::cell::RefCell<crate::Relied>,
     reaches: core::cell::RefCell<Vec<Box<ic::Reaches>>>,
-    calls: core::cell::RefCell<Vec<Arc<[Direct]>>>,
+    /// Sanderling: owns the backing slice for [`Self::directs`], shared with [`Callees::calls`].
+    directs_buf: core::cell::OnceCell<Arc<[Direct]>>,
     missed: core::cell::RefCell<Missed>,
     /// How often that was since then.
     misses: Cell<u32>,
@@ -1790,7 +1797,7 @@ pub(crate) struct Heat {
 impl Default for Heat {
     fn default() -> Self {
         // The first call is the first look.
-        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), calls: core::cell::RefCell::default(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0), opted_kept: Cell::new(false), opted_from_shelf: Cell::new(false) }
+        Self { batched: Cell::new(0), count: Cell::new(u32::MAX - 1), waits: Cell::new(0), looks: Cell::new(0), stage: core::cell::RefCell::default(), enter: Cell::new(None), registers: Cell::new(0), entries: Cell::new(&[]), sites: Cell::new(core::ptr::null()), directs: Cell::new(core::ptr::null()), strays: Cell::new(0), unrun: Cell::new(0), used: Cell::new(false), seen: Cell::new(0), all: core::cell::RefCell::default(), all_sites: core::cell::RefCell::default(), kept: core::cell::RefCell::default(), reaches: core::cell::RefCell::default(), directs_buf: core::cell::OnceCell::new(), missed: core::cell::RefCell::default(), misses: Cell::new(0), apart: Cell::new(false), guesses: Cell::new(false), merged: core::cell::RefCell::default(), held: Cell::new(false), rests: Cell::new(0), simple: Cell::new(false), samples: Cell::new(0), opted_kept: Cell::new(false), opted_from_shelf: Cell::new(false) }
     }
 }
 
@@ -1854,6 +1861,11 @@ impl Heat {
         let all = self.all.borrow();
         let all_sites = self.all_sites.borrow();
         all.iter().filter_map(|m| m.get()).flatten().flat_map(|m| &m.sites).chain(&**all_sites).for_each(|site| site.callee.set(Callee::NONE));
+        // Sanderling: clear ephemeral GC pointers cached in portable `Direct` entries on GC trace
+        // (alongside `Callees::forget()` on every generation bump).
+        if let Some(directs) = self.directs_buf.get() {
+            directs.iter().for_each(Direct::forget);
+        }
     }
 
     /// The machine code met something else at instruction `pc` than it is made for.
@@ -2033,10 +2045,12 @@ impl Executor<'_> {
         const DEEP: usize = 3;
         /// A million steps, some milliseconds. With 16 times as many, the most of a game's functions kept their simple code for minutes, and a frame took
         /// twice as long.
-        const SEEN: u32 = 32;
-        /// Sanderling: require sustained hotness before upgrading already Tier-2 Ion shelf code
-        /// into a page-specialized `trusts = true` version, preventing warm-boot JIT burn.
-        const SEEN_OPTED: u32 = 2048;
+        // Sanderling: lowered from 32 to 16 so hot Pass-1 functions promote to portable Tier-2 Ion
+        // and persist into `code/sites/*.bin` before Pass 1 exits.
+        const SEEN: u32 = 16;
+        /// Sanderling: raised from 2048 to 8192 so shelf-loaded Tier-2 Ion functions don't churn
+        /// into non-portable `trusts = true` recompiles during Gmail's warm boot.
+        const SEEN_OPTED: u32 = 8192;
         for f in st.frames.iter().rev().take(DEEP) {
             // SAFETY: a frame's code lives as long as the frame.
             let loaded: &Loaded = unsafe { f.loaded.get() };
@@ -2238,7 +2252,15 @@ impl Executor<'_> {
         // What is kept would be wrong elsewhere.
         let trusts = TRUSTS.load(core::sync::atomic::Ordering::Relaxed) && shelf.is_none() && heat.all.borrow().len() < VERSIONS;
         let mut kept = trusts.then(crate::Relied::default);
-        let source = Source::new(self, loaded, prepared, kept.as_mut());
+        let mut source = Source::new(self, loaded, prepared, kept.as_mut());
+        // Sanderling: disable `is_unrun` cold-branch pruning for `< 400`-instruction portable
+        // Tier-2 (`persist_opted`) compiles so Pass-2 shelf-loaded Ion functions don't stray on
+        // cold branches and trigger repeated Pass-2/3 recompiles.
+        const FULL_PORTABLE_OPT_INSNS: usize = 400;
+        let full_portable_opt = persist_opted && shelf.is_some() && source.code.insns.len() < FULL_PORTABLE_OPT_INSNS;
+        if full_portable_opt {
+            source.unrun = Box::default();
+        }
         let (mut callees, mut all) = (Vec::new(), Vec::new());
         // Each level is a frame that may have to be opened.
         let more = if trusts { MachineCtx::SPARE - 2 } else { 0 };
@@ -2257,27 +2279,8 @@ impl Executor<'_> {
             self.callees(&mut callees, &mut all, (None, more), (&loaded.bytecode().insns, prepared), kept.as_mut());
         }
         let mut reaches = 0;
-        let mut calls = (0, Vec::new());
         if let Some(kept) = kept {
-            let mut records = Vec::new();
             heat.merged.replace(all.iter().map(|(loaded, _)| loaded.id).collect());
-            for (which, (loaded, prepared)) in (0..).zip([(loaded, prepared)].into_iter().chain(all)) {
-                let insns = &loaded.bytecode().insns;
-                for (pc, seen) in prepared.calls.get().into_iter().flatten() {
-                    let w = insns[*pc as usize];
-                    if matches!(seen.seen(), ic::CallSeen::Function(_) | ic::CallSeen::Bound(_)) && matches!(w.op(), Some(Op::Call | Op::CallNamed | Op::Construct)) {
-                        calls.1.push((which, *pc));
-                        records.push(Direct::new(*pc, w));
-                    }
-                }
-            }
-            if !records.is_empty() {
-                let new: Arc<[Direct]> = records.into();
-                calls.0 = new.as_ptr().expose_provenance();
-                self.callees.directs.set(self.callees.directs.get() + new.len());
-                self.callees.calls.borrow_mut().push(Arc::clone(&new));
-                heat.calls.borrow_mut().push(new);
-            }
             if !kept.reaches.is_empty() {
                 let new = ic::Reaches::new(kept.reaches);
                 reaches = new.address();
@@ -2294,17 +2297,42 @@ impl Executor<'_> {
             all.shapes.dedup();
             all.codes.extend(kept.codes);
         }
-        heat.unrun.set(source.unrun.len());
+        heat.unrun.set(if full_portable_opt { prepared.unrun().count() } else { source.unrun.len() });
         heat.missed.borrow_mut().new = false;
         heat.misses.set(0);
         heat.apart.set(false);
         heat.guesses.set(trusts);
         let (places, changes) = if source.guesses() { (core::ptr::from_ref(self.lookups.places()).expose_provenance(), Places::changes().expose_provenance()) } else { (0, 0) };
-        let job = MachineJob { shelf: shelf.cloned(), source, callees, sites, reaches, places, changes, calls, again: heat.is_made(), made: Arc::clone(&made) };
+        let job = MachineJob { shelf: shelf.cloned(), source, callees, sites, reaches, places, changes, again: heat.is_made(), made: Arc::clone(&made) };
         heat.stage.replace(match self.wasm_tier.as_ref().filter(|_| self.debug.is_none()) {
             Some(t) if t.script(job) => Stage::Asked(made),
             _ => Stage::Never,
         });
+    }
+
+    /// Sanderling: lazily allocates the portable per-function [`Direct`] call-site cache (one slot
+    /// per call/construct instruction in bytecode order) and registers it with [`Self::callees`]
+    /// so GC, `forget_code`, and tier-up invalidation clear cached entries safely.
+    fn ensure_directs(&self, prepared: &ExecutionData) {
+        if prepared.heat.directs_buf.get().is_some() {
+            return;
+        }
+        let records: Vec<Direct> = prepared
+            .code
+            .insns
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| ExecutionData::is_call(w))
+            .map(|(pc, &w)| Direct::new(pc as u32, w))
+            .collect();
+        let arc: Arc<[Direct]> = records.into();
+        if !arc.is_empty() {
+            debug_assert!(arc.as_ptr().addr() & 7 == 0, "Direct entries must be aligned for Frame::note");
+            prepared.heat.directs.set(arc.as_ptr());
+            self.callees.directs.set(self.callees.directs.get() + arc.len());
+            self.callees.calls.borrow_mut().push(Arc::clone(&arc));
+        }
+        let _ = prepared.heat.directs_buf.set(arc);
     }
 
     /// Has the function use the machine code it was compiled to, if that is there.
@@ -2325,6 +2353,8 @@ impl Executor<'_> {
             }
             Some(None) => Stage::Never,
             Some(Some(machine)) => {
+                // Sanderling: ensure portable `Direct` slots exist before any machine code executes.
+                self.ensure_directs(prepared);
                 let entries = machine.entries.iter().copied().chain(core::iter::repeat(Machine::NO_ENTRY));
                 for ((handler, entry), &w) in prepared.handlers.iter().zip(entries).zip(&loaded.bytecode().insns) {
                     if entry != Machine::NO_ENTRY {
@@ -2867,7 +2897,8 @@ impl Executor<'_> {
                         // Who has the instruction.
                         let by = (*(*ctx).frame.sub(1)).loaded.get();
                         let (loaded, prepared) = ((*(*ctx).frame).loaded.get(), &*(*ctx).prepared);
-                        if by.bytecode().insns[pc as usize].op() == Some(Op::Construct) && loaded.constructs_lean(prepared) {
+                        // Sanderling: compare raw 12-bit opcode instead of decoding `w.op()`.
+                        if by.bytecode().insns[pc as usize].raw_op() == Op::Construct.code() && loaded.constructs_lean(prepared) {
                             let made = Some(window.add(1).read()).filter(|_| !loaded.derived);
                             by.prepared().image(pc as usize).note_new(&*(*ctx).a.cast::<Scope<'_, '_>>(), made, [class, target], callee);
                         }
@@ -2875,7 +2906,7 @@ impl Executor<'_> {
                     }
                     None if let Some(status) = Self::construct_native(&mut *ctx, pc as usize, win, argc, ret) => status,
                     None => Self::for_call(ctx, pc, &mut |exe, a, st, loaded, prepared, w, budget| {
-                        if w.op() == Some(Op::Construct) {
+                        if w.raw_op() == Op::Construct.code() {
                             // It keeps what `class` was, which the window has no more.
                             return exe.step_op::<{ Op::Construct.code() }, false>(a, st, loaded, prepared, w, budget);
                         }
@@ -2904,13 +2935,19 @@ impl Executor<'_> {
             let st = (*ctx).state();
             let register = |r: u16| st.regs[base + usize::from(r)];
             let given = register(w.d());
-            let (key, value) = match w.op()? {
-                Op::GetNamed => (None, None),
-                Op::SetNamed => (None, Some((given, true))),
-                Op::SetNamedSloppy => (None, Some((given, false))),
-                Op::GetKeyed => (Some(register(w.b())), None),
-                Op::SetKeyed => (Some(register(w.b())), Some((given, true))),
-                Op::SetKeyedSloppy => (Some(register(w.b())), Some((given, false))),
+            const GET_NAMED: u16 = Op::GetNamed.code();
+            const SET_NAMED: u16 = Op::SetNamed.code();
+            const SET_NAMED_SLOPPY: u16 = Op::SetNamedSloppy.code();
+            const GET_KEYED: u16 = Op::GetKeyed.code();
+            const SET_KEYED: u16 = Op::SetKeyed.code();
+            const SET_KEYED_SLOPPY: u16 = Op::SetKeyedSloppy.code();
+            let (key, value) = match w.raw_op() {
+                GET_NAMED => (None, None),
+                SET_NAMED => (None, Some((given, true))),
+                SET_NAMED_SLOPPY => (None, Some((given, false))),
+                GET_KEYED => (Some(register(w.b())), None),
+                SET_KEYED => (Some(register(w.b())), Some((given, true))),
+                SET_KEYED_SLOPPY => (Some(register(w.b())), Some((given, false))),
                 _ => return None,
             };
             let key = match (key, prepared.code.constants.get(usize::from(w.b()))) {
@@ -2998,14 +3035,19 @@ impl Executor<'_> {
                 if let Some(entered) = Self::open_proxied(ctx, (pc, w), of, (base, top), base + ret as usize) {
                     return entered;
                 }
-                if let Some(op @ (Op::SetNamed | Op::SetNamedSloppy)) = w.op() {
-                    return Self::call_setter(ctx, (pc, op, w.d().into()), of, (base, top), base + ret as usize);
-                }
-                // The others only come here if they may meet a proxy, which this is not.
-                match w.op() {
-                    Some(Op::GetKeyed) => return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::GetKeyed.code() }, false>(a, st, loaded, prepared, w, budget)) as usize,
-                    Some(Op::SetKeyed) => return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::SetKeyed.code() }, false>(a, st, loaded, prepared, w, budget)) as usize,
-                    Some(Op::SetKeyedSloppy) => return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<{ Op::SetKeyedSloppy.code() }, false>(a, st, loaded, prepared, w, budget)) as usize,
+                // Sanderling: dispatch on raw 12-bit opcode once instead of decoding `w.op()` twice.
+                const SET_NAMED: u16 = Op::SetNamed.code();
+                const SET_NAMED_SLOPPY: u16 = Op::SetNamedSloppy.code();
+                const GET_KEYED: u16 = Op::GetKeyed.code();
+                const SET_KEYED: u16 = Op::SetKeyed.code();
+                const SET_KEYED_SLOPPY: u16 = Op::SetKeyedSloppy.code();
+                match w.raw_op() {
+                    SET_NAMED => return Self::call_setter(ctx, (pc, Op::SetNamed, w.d().into()), of, (base, top), base + ret as usize),
+                    SET_NAMED_SLOPPY => return Self::call_setter(ctx, (pc, Op::SetNamedSloppy, w.d().into()), of, (base, top), base + ret as usize),
+                    // The others only come here if they may meet a proxy, which this is not.
+                    GET_KEYED => return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<GET_KEYED, false>(a, st, loaded, prepared, w, budget)) as usize,
+                    SET_KEYED => return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<SET_KEYED, false>(a, st, loaded, prepared, w, budget)) as usize,
+                    SET_KEYED_SLOPPY => return Self::for_machine(ctx, pc, false, |exe, a, st, loaded, prepared, w, budget| exe.step_op::<SET_KEYED_SLOPPY, false>(a, st, loaded, prepared, w, budget)) as usize,
                     _ => {}
                 }
                 let getter = match of.as_object().and_then(|o| Self::found_at(&*ctx, o, pc)) {
@@ -3070,7 +3112,8 @@ impl Executor<'_> {
         if of.as_object().is_none() && let Some(v) = self.lookups.known_of_primitive(a, of, prepared.known_name(pc as usize)) {
             return v.bits();
         }
-        let name = Self::text_in(&prepared.code, usize::from(if w.op() == Some(Op::CallNamed) { w.d() } else { w.b() }));
+        // Sanderling: compare raw 12-bit opcode instead of decoding `w.op()`.
+        let name = Self::text_in(&prepared.code, usize::from(if w.raw_op() == Op::CallNamed.code() { w.d() } else { w.b() }));
         let number = prepared.property_name(self, pc as usize, name);
         let ic = prepared.property_ic(pc as usize);
         if let Some(o) = of.as_object().filter(|o| o.get().props().is_dict())
@@ -3278,10 +3321,51 @@ impl Executor<'_> {
             };
             let Some(o) = of.as_object() else { return 0 };
             // Sanderling: fast-path string-keyed stores on plain non-array objects, bypassing
-            // array element, private-field, and TypedArray checks (and lookup caches for dicts).
-            if matches!(key.kind(), ValueKind::String(_)) && o.is_plain() && !o.is_array() {
-                if o.get().props().is_dict() {
+            // array element, private-field, and TypedArray checks (and lookup caches for dicts),
+            // and populating `Places` immediately on Call #1 for shaped/bare ordinary objects
+            // instead of waiting for the 3-call `Lookups` filter + redundant `Shape::find`.
+            if let ValueKind::String(s) = key.kind() && o.is_plain() && !o.is_array() {
+                let d = o.get();
+                let props = d.props();
+                if props.is_dict() {
                     return a.put_quietly(o, key, value).into();
+                }
+                if o.has_ordinary_properties() {
+                    let k: &str = &s;
+                    if let Some(slot) = props.position(k) {
+                        if props.attrs(slot).writable() && props.write_data(a.mc, slot, value) {
+                            exe.lookups.places().keep(o, key.bits() ^ Places::WRITTEN_KEY, 0, Some(slot));
+                            return 1;
+                        }
+                        return 0;
+                    }
+                    let before_kind = Places::kind(d);
+                    let before_len = props.len();
+                    let before_gen = a.mc.generation();
+                    let done = a.put_quietly(o, key, value);
+                    if done
+                        && let Some(kind) = before_kind
+                        && a.mc.generation() == before_gen
+                        && ic::Ic::name_ok(k)
+                        && o.get().props().len() == before_len + 1
+                        && o.get().props().shape_id().is_some()
+                    {
+                        let mut cur = o.get().proto();
+                        let mut plain_protos = true;
+                        while let Some(p) = cur {
+                            let pd = p.get();
+                            if !pd.is_plain() || pd.props().is_dict() {
+                                plain_protos = false;
+                                break;
+                            }
+                            cur = pd.proto();
+                        }
+                        if plain_protos {
+                            debug_assert_eq!(o.get().props().position(k), Some(before_len));
+                            exe.lookups.places().keep_added(o, key.bits() ^ Places::WRITTEN_KEY, kind, before_len);
+                        }
+                    }
+                    return done.into();
                 }
             } else {
                 if o.put_next_element(a.mc, &a.context, key, value) || o.put_element(a.mc, key, value) || exe.lookups.set_private(a.mc, of, key, value) {
@@ -3432,6 +3516,8 @@ impl Executor<'_> {
                     (Some(closure), Some((_, prepared))) if closure.code.is_some() => {
                         // It runs without anybody else knowing.
                         prepared.heat.used.set(true);
+                        // Sanderling: ensure merged callee's portable `Direct` slice exists before `Site::DATA` is used.
+                        exe.ensure_directs(prepared);
                         site.code.set(closure.code);
                         site.closure.set(callee.as_object().and_then(|o| o.get().closure_place()).map_or(0, |place| place.expose_provenance()));
                         site.callee.set(callee.bits());

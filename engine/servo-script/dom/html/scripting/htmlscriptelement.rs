@@ -384,7 +384,9 @@ impl FetchResponseListener for ClassicContext {
 
         match (response.as_ref(), self.status.as_ref()) {
             (Err(error), _) | (_, Err(error)) => {
-                error!(
+                // Sanderling: ad-blocked/aborted classic scripts are normal; avoid noisy stderr
+                // pipe writes on `Script#1`.
+                debug!(
                     "Fetching classic script failed {:?} ({:?})",
                     error, self.url
                 );
@@ -984,10 +986,16 @@ impl HTMLScriptElement {
                 ScriptType::Classic => {
                     // Changed for Sanderling: a long script compiles on another thread. The parser
                     // waits for it, as for a script from the network, and other things go on.
+                    // Sanderling: for parser-blocking inline scripts, `Script#1` immediately
+                    // suspends the HTML parser while waiting for `ModuleCompiler`, so keep scripts
+                    // `<= 64 KiB` synchronous on `Script#1` to avoid thread-handoff/wake latency
+                    // while external/async/defer scripts stay at `LONG_SCRIPT = 16 KiB`.
+                    const LONG_INLINE_PARSER_BLOCKING_SCRIPT: usize = 64 * 1024;
                     if was_parser_inserted &&
                         doc.get_current_parser()
                             .is_some_and(|parser| parser.script_nesting_level() <= 1) &&
                         !doc.has_pending_parsing_blocking_script() &&
+                        text.len() > LONG_INLINE_PARSER_BLOCKING_SCRIPT &&
                         global.is_long_script(&text)
                     {
                         doc.set_pending_parsing_blocking_script(self, None);

@@ -77,6 +77,12 @@ pub struct Context<'scope> {
     /// What `typeof` gives, as in `Scope::TYPE_NAMES`: constants with the same text are the same string.
     pub type_names: alloc::vec::Vec<crate::JsString<'scope>>,
     pub empty: crate::JsString<'scope>,
+    /// Sanderling: pre-allocated primitive string singletons (`"null"`, `"true"`, `"false"`),
+    /// paired with `type_names[0]` (`"undefined"`) so `to_string` and `primitive_text` skip
+    /// hashing and probing `KnownShapes::texts`.
+    pub(crate) null_str: crate::JsString<'scope>,
+    pub(crate) true_str: crate::JsString<'scope>,
+    pub(crate) false_str: crate::JsString<'scope>,
     /// Sanderling: pre-allocated GC handles for `empty`, `chars`, and `TYPE_NAMES` so `constant_string`
     /// shares a single handle entry across all functions instead of claiming a new handle per constant slot.
     pub(crate) empty_handle: crate::Handle<'scope, crate::JsStr<'scope>>,
@@ -355,10 +361,41 @@ impl KnownShapes {
 
     #[inline]
     fn text_hash(text: &str) -> u64 {
-        let mut parts = text.as_bytes().chunks_exact(8);
-        let mix = |hash: u64, part: u64| (hash.rotate_left(5) ^ part).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let hash = parts.by_ref().fold(text.len() as u64, |hash, part| mix(hash, part.try_into().map_or(0, u64::from_le_bytes)));
-        mix(hash, parts.remainder().iter().fold(0, |rest, &b| rest << 8 | u64::from(b)))
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let b = text.as_bytes();
+        let len = b.len();
+        // Sanderling: fast u16/u32/u64 path for short keys (`<= 8` bytes, the common case for
+        // JS property names) instead of a byte-by-byte fold, followed by a 32-bit avalanche mix
+        // so both the set index (bits 53..64) and tag (bits 37..53) depend on every byte.
+        if len <= 8 {
+            let word = match len {
+                0 => 0,
+                1 => u64::from(b[0]),
+                2 => u64::from(u16::from_ne_bytes([b[0], b[1]])),
+                3 => u64::from(u16::from_ne_bytes([b[0], b[1]])) | (u64::from(b[2]) << 16),
+                4 => u64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]])),
+                5..=7 => {
+                    let lo = u64::from(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+                    let hi = u64::from(u32::from_ne_bytes([b[len - 4], b[len - 3], b[len - 2], b[len - 1]]));
+                    lo | (hi << 32)
+                }
+                8 => u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                _ => unreachable!(),
+            };
+            let h = ((len as u64).rotate_left(5) ^ word).wrapping_mul(K);
+            return (h ^ (h >> 32)).wrapping_mul(K);
+        }
+        let mix = |hash: u64, part: u64| (hash.rotate_left(5) ^ part).wrapping_mul(K);
+        let mut parts = b.chunks_exact(8);
+        let mut hash = len as u64;
+        for part in parts.by_ref() {
+            hash = mix(hash, u64::from_ne_bytes([part[0], part[1], part[2], part[3], part[4], part[5], part[6], part[7]]));
+        }
+        if !parts.remainder().is_empty() {
+            let tail = &b[len - 8..len];
+            hash = mix(hash, u64::from_ne_bytes([tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7]]));
+        }
+        (hash ^ (hash >> 32)).wrapping_mul(K)
     }
 
     /// The string with these ASCII characters, at most [`crate::JsStr::SHORT`] of them: the same one as the last time, so that what is known about names by
@@ -369,32 +406,71 @@ impl KnownShapes {
         self.renew(mc);
         let hash = Self::text_hash(text);
         let [slot0, slot1] = &self.texts[((hash >> 53) as usize) & (Self::TEXT_SETS - 1)];
-        let at0 = slot0.load(Ordering::Relaxed);
-        if at0 != 0 {
-            // SAFETY: as in `names`.
-            let known: crate::JsString<'scope> = unsafe { crate::gc_from_raw(core::ptr::with_exposed_provenance(at0)) };
-            if known.as_bytes() == text.as_bytes() {
-                return known;
+        #[cfg(target_pointer_width = "64")]
+        {
+            // Sanderling: pack a non-zero 16-bit hash fingerprint into the unused top 16 bits of
+            // each 64-bit user-mode pointer so empty slots and hash collisions reject in a single
+            // register compare without chasing cold GC-heap `JsStr` cache lines.
+            const PTR_MASK: usize = (1usize << 48) - 1;
+            const TAG_MASK: usize = !PTR_MASK;
+            let tag = ((((hash >> 37) as usize) & 0xFFFF) | 1) << 48;
+            let at0 = slot0.load(Ordering::Relaxed);
+            if at0 & TAG_MASK == tag {
+                // SAFETY: `tag` has bit 48 set so `at0 != 0`; low 48 bits hold a live `JsStr` ptr from this generation.
+                let known: crate::JsString<'scope> = unsafe { crate::gc_from_raw(core::ptr::with_exposed_provenance(at0 & PTR_MASK)) };
+                if known.as_bytes() == text.as_bytes() {
+                    return known;
+                }
             }
-        }
-        let at1 = slot1.load(Ordering::Relaxed);
-        if at1 != 0 {
-            // SAFETY: as in `names`.
-            let known: crate::JsString<'scope> = unsafe { crate::gc_from_raw(core::ptr::with_exposed_provenance(at1)) };
-            if known.as_bytes() == text.as_bytes() {
-                // Sanderling: promote way-1 hit to MRU way 0 so hot keys survive collisions.
-                slot1.store(at0, Ordering::Relaxed);
-                slot0.store(at1, Ordering::Relaxed);
-                return known;
+            let at1 = slot1.load(Ordering::Relaxed);
+            if at1 & TAG_MASK == tag {
+                // SAFETY: as above.
+                let known: crate::JsString<'scope> = unsafe { crate::gc_from_raw(core::ptr::with_exposed_provenance(at1 & PTR_MASK)) };
+                if known.as_bytes() == text.as_bytes() {
+                    // Sanderling: promote way-1 hit to MRU way 0 so hot keys survive collisions.
+                    slot1.store(at0, Ordering::Relaxed);
+                    slot0.store(at1, Ordering::Relaxed);
+                    return known;
+                }
             }
+            let made = crate::JsStr::alloc_known(mc, text, true);
+            // To make it may have taken a collection.
+            self.renew(mc);
+            let ptr = made.as_ptr().expose_provenance();
+            if ptr & TAG_MASK == 0 {
+                let prev0 = slot0.load(Ordering::Relaxed);
+                slot1.store(prev0, Ordering::Relaxed);
+                slot0.store(tag | ptr, Ordering::Relaxed);
+            }
+            made
         }
-        let made = crate::JsStr::alloc_known(mc, text, true);
-        // To make it may have taken a collection.
-        self.renew(mc);
-        let prev0 = slot0.load(Ordering::Relaxed);
-        slot1.store(prev0, Ordering::Relaxed);
-        slot0.store(made.as_ptr().expose_provenance(), Ordering::Relaxed);
-        made
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let at0 = slot0.load(Ordering::Relaxed);
+            if at0 != 0 {
+                // SAFETY: as in `names`.
+                let known: crate::JsString<'scope> = unsafe { crate::gc_from_raw(core::ptr::with_exposed_provenance(at0)) };
+                if known.as_bytes() == text.as_bytes() {
+                    return known;
+                }
+            }
+            let at1 = slot1.load(Ordering::Relaxed);
+            if at1 != 0 {
+                // SAFETY: as in `names`.
+                let known: crate::JsString<'scope> = unsafe { crate::gc_from_raw(core::ptr::with_exposed_provenance(at1)) };
+                if known.as_bytes() == text.as_bytes() {
+                    slot1.store(at0, Ordering::Relaxed);
+                    slot0.store(at1, Ordering::Relaxed);
+                    return known;
+                }
+            }
+            let made = crate::JsStr::alloc_known(mc, text, true);
+            self.renew(mc);
+            let prev0 = slot0.load(Ordering::Relaxed);
+            slot1.store(prev0, Ordering::Relaxed);
+            slot0.store(made.as_ptr().expose_provenance(), Ordering::Relaxed);
+            made
+        }
     }
 
     /// Sanderling: 2-way set-associative handle cache for short ASCII constant strings so multiple
@@ -647,6 +723,9 @@ impl<'scope> Context<'scope> {
         let type_name_handles: alloc::vec::Vec<_> = type_names[..crate::Scope::TYPE_NAMES.len()].iter().map(|&s| mc.gc_scope().handle_to(s)).collect();
         let empty = crate::JsStr::alloc_known(mc, "", true);
         let empty_handle = mc.gc_scope().handle_to(empty);
+        let null_str = crate::JsStr::alloc_known(mc, "null", true);
+        let true_str = crate::JsStr::alloc_known(mc, "true", true);
+        let false_str = crate::JsStr::alloc_known(mc, "false", true);
         Self {
             date_proto: derived(object_proto),
             weak_ref_proto: derived(object_proto),
@@ -753,6 +832,9 @@ impl<'scope> Context<'scope> {
             chars,
             type_names,
             empty,
+            null_str,
+            true_str,
+            false_str,
             empty_handle,
             char_handles,
             type_name_handles,

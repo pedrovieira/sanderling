@@ -8,7 +8,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::{Handle, HandleSlot, Weak};
-use j8lockfree::{AtomicRefCell, OnceBox};
+use j8lockfree::OnceBox;
 
 use crate::Collect;
 use rustc_hash::FxHasher;
@@ -166,15 +166,46 @@ impl Index {
     fn find<'k>(&self, name: &str, key: impl Fn(usize) -> &'k str) -> Option<usize> {
         self.0.find(Self::hash(name), |&at| key(at as usize) == name).map(|&at| at as usize)
     }
+}
 
-    /// Sanderling: finds `name` among indices strictly less than `limit`, so earlier shapes
-    /// sharing a [`SharedKeys`] table never observe keys appended by descendant shapes.
-    fn find_before<'k>(&self, name: &str, limit: usize, key: impl Fn(usize) -> &'k str) -> Option<usize> {
-        self.0
-            .find(Self::hash(name), |&at| (at as usize) < limit && key(at as usize) == name)
-            .map(|&at| at as usize)
+/// Sanderling: zero-overhead thread-local `RefCell` when shapes are isolate-local
+/// (`!feature = "crossheap"`), falling back to `AtomicRefCell` when `crossheap` is enabled.
+#[cfg(not(feature = "crossheap"))]
+#[repr(transparent)]
+struct IsoRefCell<T>(core::cell::RefCell<T>);
+
+#[cfg(not(feature = "crossheap"))]
+// SAFETY: without `crossheap`, shapes and their `SharedKeys` / `ShapeSide` belong to a single
+// isolate thread (same invariant as `IsoCell`).
+unsafe impl<T> Send for IsoRefCell<T> {}
+#[cfg(not(feature = "crossheap"))]
+unsafe impl<T> Sync for IsoRefCell<T> {}
+
+#[cfg(not(feature = "crossheap"))]
+impl<T> IsoRefCell<T> {
+    #[inline]
+    fn new(value: T) -> Self {
+        Self(core::cell::RefCell::new(value))
+    }
+
+    #[inline]
+    fn borrow(&self) -> core::cell::Ref<'_, T> {
+        self.0.borrow()
+    }
+
+    #[inline]
+    fn borrow_mut(&self) -> core::cell::RefMut<'_, T> {
+        self.0.borrow_mut()
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
     }
 }
+
+#[cfg(feature = "crossheap")]
+type IsoRefCell<T> = j8lockfree::AtomicRefCell<T>;
 
 /// Sanderling: one immutable key entry inside a [`SharedKeys`] power-of-2 slab.
 #[derive(Clone, Copy)]
@@ -184,11 +215,30 @@ struct KeyEntry {
     attrs: Attrs,
 }
 
-/// Sanderling: mutable writer tail of [`SharedKeys`], guarded by `AtomicRefCell` only during
+/// Sanderling: direct `(index, ptr, len)` hash-table entry inside [`SharedKeysWrite`] pointing into
+/// `SharedKeys`'s immutable UTF-8 byte chunks so `SharedKeys::find` avoids `slab_pos()` and
+/// `Acquire`-loading `self.slabs[slab_idx]` on every hash probe.
+#[derive(Clone, Copy)]
+struct SharedKeyIndexEntry {
+    index: u32,
+    ptr: *const u8,
+    len: u32,
+}
+
+impl SharedKeyIndexEntry {
+    #[inline]
+    unsafe fn as_str<'a>(self) -> &'a str {
+        // SAFETY: caller ensures `self.ptr..self.ptr + self.len` points to immutable UTF-8 bytes
+        // owned by the live `SharedKeys` (or `NonNull::dangling()` when `len == 0`).
+        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(self.ptr, self.len as usize)) }
+    }
+}
+
+/// Sanderling: mutable writer tail of [`SharedKeys`], guarded by [`IsoRefCell`] only during
 /// appends and hash lookups; slab reads (`key`/`attrs`) are completely lock-free.
 struct SharedKeysWrite {
     len: usize,
-    index: Index,
+    index: hashbrown::HashTable<SharedKeyIndexEntry>,
     /// Immutable UTF-8 byte slabs (raw pointers + capacities, freed only in [`SharedKeys::drop`]).
     text_chunks: Vec<(*mut u8, usize)>,
     cur_chunk: *mut u8,
@@ -196,16 +246,16 @@ struct SharedKeysWrite {
     cur_cap: usize,
 }
 
-/// Sanderling: append-only power-of-2 slab key table + incremental hash [`Index`] shared across
+/// Sanderling: append-only power-of-2 slab key table + incremental hash index shared across
 /// linear chains of shapes with `len > LINEAR`. Slabs and UTF-8 byte chunks are never moved or
 /// reallocated while alive, keeping `&str` borrows tied to `&Shape` sound.
 struct SharedKeys {
     slabs: [AtomicPtr<KeyEntry>; Self::NUM_SLABS],
-    write: AtomicRefCell<SharedKeysWrite>,
+    write: IsoRefCell<SharedKeysWrite>,
 }
 
 // SAFETY: `SharedKeys` exclusively owns all allocated entry slabs and UTF-8 text chunks; writers
-// are serialized by `AtomicRefCell` and readers only access indices `< shape.len()` whose entry
+// are serialized by `IsoRefCell` and readers only access indices `< shape.len()` whose entry
 // and UTF-8 bytes were initialized prior to publishing the `Shape`.
 unsafe impl Send for SharedKeys {}
 unsafe impl Sync for SharedKeys {}
@@ -233,9 +283,9 @@ impl SharedKeys {
     fn from_iter<'k>(keys: impl Iterator<Item = (&'k str, Attrs)>, count: usize, total_bytes: usize) -> Self {
         let mut shared = Self {
             slabs: core::array::from_fn(|_| AtomicPtr::new(core::ptr::null_mut())),
-            write: AtomicRefCell::new(SharedKeysWrite {
+            write: IsoRefCell::new(SharedKeysWrite {
                 len: 0,
-                index: Index(hashbrown::HashTable::with_capacity(count)),
+                index: hashbrown::HashTable::with_capacity(count),
                 text_chunks: Vec::new(),
                 cur_chunk: core::ptr::null_mut(),
                 cur_used: 0,
@@ -292,11 +342,8 @@ impl SharedKeys {
             w.cur_used += key.len();
             dst.cast_const()
         };
-        let entry = KeyEntry {
-            ptr,
-            len: u32::try_from(key.len()).expect("a key is shorter than 4 GiB"),
-            attrs,
-        };
+        let key_len = u32::try_from(key.len()).expect("a key is shorter than 4 GiB");
+        let entry = KeyEntry { ptr, len: key_len, attrs };
         let (slab_idx, offset) = Self::slab_pos(i);
         debug_assert!(slab_idx < Self::NUM_SLABS);
         let existing_slab = self.slabs[slab_idx].load(Ordering::Relaxed);
@@ -312,7 +359,16 @@ impl SharedKeys {
             // yet (`i == w.len`), so no reader can observe `existing_slab.add(offset)` yet.
             unsafe { existing_slab.add(offset).write(entry) };
         }
-        w.index.push(i, |idx| self.key(idx));
+        let idx_entry = SharedKeyIndexEntry {
+            index: u32::try_from(i).expect("fewer than 2^32 properties"),
+            ptr,
+            len: key_len,
+        };
+        let hash = Index::hash(key);
+        w.index.insert_unique(hash, idx_entry, |&e| {
+            // SAFETY: `e.ptr..e.ptr + e.len` lives in `w.text_chunks` for the lifetime of `SharedKeys`.
+            Index::hash(unsafe { e.as_str() })
+        });
         w.len = i + 1;
     }
 
@@ -342,7 +398,17 @@ impl SharedKeys {
     #[inline]
     fn find(&self, name: &str, limit: usize) -> Option<usize> {
         let w = self.write.borrow();
-        w.index.find_before(name, limit, |i| self.key(i))
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len();
+        let hash = Index::hash(name);
+        w.index
+            .find(hash, |&e| {
+                (e.index as usize) < limit
+                    && e.len as usize == name_len
+                    // SAFETY: `e.ptr..e.ptr + e.len` lives in `w.text_chunks` for the lifetime of `self`.
+                    && unsafe { core::slice::from_raw_parts(e.ptr, name_len) == name_bytes }
+            })
+            .map(|&e| e.index as usize)
     }
 }
 
@@ -398,8 +464,8 @@ impl<'scope> Transitions<'scope> {
 }
 
 pub struct ShapeSide<'scope> {
-    transitions: AtomicRefCell<Transitions<'scope>>,
-    /// Sanderling: shared slab key table + incremental hash `Index` for shapes with `len > LINEAR`.
+    transitions: IsoRefCell<Transitions<'scope>>,
+    /// Sanderling: shared slab key table + incremental hash index for shapes with `len > LINEAR`.
     keys: Option<Arc<SharedKeys>>,
     /// The prototype that the shape is the root for. Whoever has an object of a shape that comes from it has that too: nobody else is to keep it.
     proto: OnceBox<Weak<'scope, crate::ObjectBrand>>,
@@ -686,7 +752,7 @@ impl<'scope> Shape<'scope> {
     /// A shape with the same keys that no object has yet, and maybe other attributes of one.
     fn alone(&self, mc: &Mutation<'scope>, other: Option<(usize, Attrs)>) -> ShapeRef<'scope> {
         let len = self.len();
-        let traits = self.traits | if other.is_some_and(|(_, attrs)| !attrs.configurable()) { Self::FIXED } else { 0 };
+        let traits = self.traits | other.map_or(0, |(i, attrs)| Self::traits_of(self.key(i), attrs));
         let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: self.len, bytes: self.bytes, searches: IsoCell::new(self.searches.get()), traits, root: 0 };
         if len <= LINEAR {
             // SAFETY: `len <= LINEAR`, so keys live in inline `table()`.
@@ -747,13 +813,15 @@ impl<'scope> Shape<'scope> {
         let h = mc.gc_scope().alloc_handle_tail(s, tail, fill);
         h.this.set(h.id());
         let side = mc.alloc(ShapeSide {
-            transitions: AtomicRefCell::new(Transitions::Empty),
+            transitions: IsoRefCell::new(Transitions::Empty),
             keys: Some(shared),
             proto: OnceBox::default(),
         });
         h.get().side.set(mc.gc_scope(), Some(side));
         h
     }
+
+    pub(crate) const MAX_FAST: usize = self::MAX_FAST;
 
     pub fn handle(&self, _: &Mutation<'scope>) -> ShapeRef<'scope> {
         unsafe { Handle::from_id(self.this.get()) }
@@ -767,14 +835,26 @@ impl<'scope> Shape<'scope> {
         self.traits & Self::DIGITS != 0
     }
 
+    /// Sanderling: true if any property other than `"__proto__"` is non-writable (including any
+    /// accessor, since [`Attrs::from`] clears `WRITABLE` for accessors).
+    #[inline]
+    pub(crate) fn has_other_non_writable(&self) -> bool {
+        self.traits & Self::NON_WRITABLE_OTHER != 0
+    }
+
     /// A key begins with a digit.
     const DIGITS: u32 = 1;
     /// A property may be one that is not configurable.
     const FIXED: u32 = 2;
+    /// Sanderling: a property other than `"__proto__"` is non-writable or an accessor.
+    const NON_WRITABLE_OTHER: u32 = 4;
 
     fn traits_of(key: &str, attrs: Attrs) -> u32 {
         let digit = key.as_bytes().first().is_some_and(u8::is_ascii_digit);
-        (if digit { Self::DIGITS } else { 0 }) | if attrs.configurable() { 0 } else { Self::FIXED }
+        let non_writable_other = !attrs.writable() && (key.len() != 9 || key != "__proto__");
+        (if digit { Self::DIGITS } else { 0 })
+            | (if attrs.configurable() { 0 } else { Self::FIXED })
+            | (if non_writable_other { Self::NON_WRITABLE_OTHER } else { 0 })
     }
 
     pub fn len(&self) -> usize {
@@ -797,7 +877,7 @@ impl<'scope> Shape<'scope> {
         if let Some(s) = self.side() {
             return s;
         }
-        let s = mc.alloc(ShapeSide { transitions: AtomicRefCell::new(Transitions::Empty), keys: None, proto: OnceBox::default() });
+        let s = mc.alloc(ShapeSide { transitions: IsoRefCell::new(Transitions::Empty), keys: None, proto: OnceBox::default() });
         self.side.set(mc.gc_scope(), Some(s));
         ScopeLocal::get(s)
     }
@@ -1071,11 +1151,24 @@ impl<'scope> Dict<'scope> {
         unsafe { Value::from_bits(crate::ValueBits::NOTHING) }
     }
 
-    fn new(mc: &Mutation<'scope>, all: impl Iterator<Item = (SmallStr, Attrs, Slot<'scope>)>) -> Self {
-        let (keys, slots) = all.map(|(k, a, s)| (Some((k, a)), ValueCell::new(s.encode(mc)))).unzip();
-        let mut d = Self { keys, index: None, slots, holes: 0, stamp: IsoCell::new(0), reads: IsoCell::new(0), known: IsoCell::new(false) };
-        d.reindex();
-        d
+    fn new(mc: &Mutation<'scope>, all: impl ExactSizeIterator<Item = (SmallStr, Attrs, Slot<'scope>)>) -> Self {
+        // Sanderling: reserve `+ 16` headroom so transitioning from a 64-prop `Shape` to `Dict`
+        // and inserting subsequent keys does not immediately triple-reallocate and fire `places::changed()`.
+        let cap = all.len() + 16;
+        let mut keys = Vec::with_capacity(cap);
+        let mut slots = Vec::with_capacity(cap);
+        for (k, a, s) in all {
+            keys.push(Some((k, a)));
+            slots.push(ValueCell::new(s.encode(mc)));
+        }
+        let index = (keys.len() > LINEAR).then(|| {
+            let mut idx = Index(hashbrown::HashTable::with_capacity(cap));
+            for i in 0..keys.len() {
+                idx.push(i, |j| Self::name(&keys, j));
+            }
+            idx
+        });
+        Self { keys, index, slots, holes: 0, stamp: IsoCell::new(0), reads: IsoCell::new(0), known: IsoCell::new(false) }
     }
 
     fn slot(&self, i: usize) -> Slot<'scope> {
@@ -1141,6 +1234,51 @@ impl<'scope> Dict<'scope> {
             None if self.keys.len() > LINEAR => self.close(),
             None => {}
         }
+    }
+
+    /// Sanderling: single-pass writable data update or plain insertion into a dictionary,
+    /// computing `Index::hash(key)` once under a single `borrow_mut`. Returns `false` if `key`
+    /// already exists as a non-writable or accessor property.
+    fn put_data(&mut self, mc: &Mutation<'scope>, key: &str, v: Value<'scope>) -> bool {
+        if let Some(index) = &self.index {
+            let hash = Index::hash(key);
+            if let Some(&at) = index.0.find(hash, |&at| Self::name(&self.keys, at as usize) == key) {
+                let i = at as usize;
+                if self.attrs(i).writable() && self.slots[i].get().as_accessor().is_none() {
+                    self.slots[i].set(mc, v);
+                    return true;
+                }
+                return false;
+            }
+            if self.slots.len() == self.slots.capacity() {
+                self.moves();
+            }
+            let i = self.keys.len();
+            self.keys.push(Some((SmallStr::from(key), Attrs::PLAIN)));
+            self.slots.push(ValueCell::new(v));
+            let at = u32::try_from(i).expect("fewer than 2^32 properties");
+            let keys = &self.keys;
+            if let Some(index) = &mut self.index {
+                index.0.insert_unique(hash, at, |&at| Index::hash(Self::name(keys, at as usize)));
+            }
+            return true;
+        }
+        if let Some(i) = self.keys.iter().position(|k| k.as_ref().is_some_and(|(k, _)| **k == *key)) {
+            if self.attrs(i).writable() && self.slots[i].get().as_accessor().is_none() {
+                self.slots[i].set(mc, v);
+                return true;
+            }
+            return false;
+        }
+        if self.slots.len() == self.slots.capacity() {
+            self.moves();
+        }
+        self.keys.push(Some((SmallStr::from(key), Attrs::PLAIN)));
+        self.slots.push(ValueCell::new(v));
+        if self.keys.len() > LINEAR {
+            self.close();
+        }
+        true
     }
 
     /// Takes the holes out.
@@ -1522,6 +1660,15 @@ impl<'scope> Props<'scope> {
         if let Some(c) = self.cell_non_dict(i) {
             c.set(mc, slot.encode(mc));
         }
+    }
+
+    /// Sanderling: single-pass writable data update or plain insertion when `self` is already a
+    /// dictionary. Returns `None` if `self` is not a dictionary, `Some(true)` on update/insert,
+    /// or `Some(false)` if `key` exists as a non-writable or accessor property.
+    #[inline]
+    pub(crate) fn put_dict_data(&self, mc: &Mutation<'scope>, key: &str, v: Value<'scope>) -> Option<bool> {
+        let d = self.dict_cell()?;
+        Some(d.borrow_mut(mc).put_data(mc, key, v))
     }
 
     /// Goes over the keys, in the order they were added, but for those of private fields.

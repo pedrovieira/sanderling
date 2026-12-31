@@ -30,6 +30,7 @@ use crate::dom::bindings::root::Dom;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
 use crate::dom::html::htmlscriptelement::script_fetch_request;
+use crate::dom::medialist::MediaList;
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::dom::srcset::SourceSet;
 use crate::fetch::fetch::create_a_potential_cors_request;
@@ -645,6 +646,65 @@ impl TokenSink for PrefetchSink {
                         .pipeline_id(Some(self.pipeline_id))
                         .referrer_policy(referrer_policy)
                         .integrity_metadata(integrity_metadata);
+
+                        let _ = self
+                            .resource_threads
+                            .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
+                    } else if rel
+                        .value
+                        .split_ascii_whitespace()
+                        .any(|token| token.eq_ignore_ascii_case("preload")) &&
+                        let Some(destination) =
+                            self.get_value(tag, local_name!("as")).and_then(|as_attr| {
+                                let trimmed = as_attr.trim();
+                                if trimmed.eq_ignore_ascii_case("script") {
+                                    Some(Destination::Script)
+                                } else if trimmed.eq_ignore_ascii_case("style") {
+                                    Some(Destination::Style)
+                                } else if trimmed.eq_ignore_ascii_case("font") {
+                                    Some(Destination::Font)
+                                } else {
+                                    None
+                                }
+                            }) &&
+                        self.get_value(tag, local_name!("media")).is_none_or(|media| {
+                            media.trim().is_empty() ||
+                                MediaList::matches_environment(&self.document, media)
+                        }) &&
+                        let Some(href) = self.get_value(tag, local_name!("href")) &&
+                        !href.is_empty() &&
+                        let Some(url) = self.parse_url(href) &&
+                        self.seen.borrow_mut().insert(url.clone())
+                    {
+                        // Sanderling: speculatively prefetch `<link rel="preload" as="script"|"style"|"font">`
+                        // during early HTML chunk scanning so `HttpCache` warms immediately.
+                        debug!("Prefetch preload ({:?}) {}", destination, url);
+                        let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
+                        let referrer_policy =
+                            self.get_referrer_policy(tag, local_name!("referrerpolicy"));
+                        let integrity_metadata = self
+                            .get_attr(tag, local_name!("integrity"))
+                            .map(|attr| String::from(&attr.value))
+                            .unwrap_or_default();
+                        let cryptographic_nonce = self
+                            .get_attr(tag, local_name!("nonce"))
+                            .map(|attr| String::from(&attr.value))
+                            .unwrap_or_default();
+
+                        let request = create_a_potential_cors_request(
+                            Some(self.webview_id),
+                            url,
+                            destination,
+                            cors_setting,
+                            None,
+                            self.referrer.clone(),
+                        )
+                        .client(self.request_client.clone())
+                        .pipeline_id(Some(self.pipeline_id))
+                        .origin(self.document.origin().immutable().clone())
+                        .referrer_policy(referrer_policy)
+                        .integrity_metadata(integrity_metadata)
+                        .cryptographic_nonce_metadata(cryptographic_nonce);
 
                         let _ = self
                             .resource_threads

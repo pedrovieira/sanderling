@@ -18,8 +18,8 @@ use servo_url::ServoUrl;
 use servo_url::origin::EXTENSION_SCHEME;
 
 /// How much the browser takes.
-// Sanderling: raised from 16 MiB to 32 MiB to match `code_store::MOST_FOR_A_SITE` and `Kept::MOST_FOR_NOW`.
-const MOST: usize = 32 << 20;
+// Sanderling: raised from 32 MiB to 64 MiB to match `code_store::MOST_FOR_A_SITE` and `Kept::MOST_FOR_NOW`.
+const MOST: usize = 64 << 20;
 
 /// Minimum interval before the background flusher sends another update if `store()` just ran.
 const MIN_BACKGROUND_GAP: Duration = Duration::from_secs(1);

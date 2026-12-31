@@ -44,6 +44,7 @@ use devtools_traits::{
 };
 use embedder_traits::user_contents::{
     InheritedAddresses, UserContentManagerId, UserContents, UserScript, UserScriptFilter,
+    UserStyleSheet,
 };
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
@@ -117,7 +118,6 @@ use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::context::QuirksMode;
-use style::error_reporting::RustLogReporter;
 use style::global_style_data::STYLE_THREAD_POOL;
 use style::media_queries::MediaList;
 use style::shared_lock::SharedRwLock;
@@ -261,42 +261,105 @@ impl Drop for ScriptUserInteractingGuard {
     }
 }
 
+/// Sanderling: parses a user stylesheet on demand without a CSS error reporter so Stylo's
+/// parallel CSS parser remains enabled and user stylesheets never spam stderr.
+fn parse_user_stylesheet(
+    user_stylesheet: &UserStyleSheet,
+    ua_or_user_lock: &SharedRwLock,
+) -> DocumentStyleSheet {
+    let stylesheet = Stylesheet::from_str(
+        user_stylesheet.source(),
+        user_stylesheet.url().into(),
+        Origin::User,
+        ServoArc::new(ua_or_user_lock.wrap(MediaList::empty())),
+        ua_or_user_lock.clone(),
+        None,
+        None,
+        QuirksMode::NoQuirks,
+        AllowImportRules::Yes,
+    );
+    DocumentStyleSheet(ServoArc::new(stylesheet), None)
+}
+
+/// Sanderling: holds a filtered extension stylesheet unparsed until a document URL actually
+/// matches its [`UserScriptFilter`].
+struct LazyUserStyleSheet {
+    raw: UserStyleSheet,
+    parsed: RefCell<Option<DocumentStyleSheet>>,
+}
+
+impl LazyUserStyleSheet {
+    fn new(raw: UserStyleSheet) -> Self {
+        Self {
+            raw,
+            parsed: RefCell::new(None),
+        }
+    }
+
+    fn get_or_parse(&self, ua_or_user_lock: &SharedRwLock) -> DocumentStyleSheet {
+        let mut parsed = self.parsed.borrow_mut();
+        if let Some(stylesheet) = parsed.as_ref() {
+            return stylesheet.clone();
+        }
+        let stylesheet = parse_user_stylesheet(&self.raw, ua_or_user_lock);
+        *parsed = Some(stylesheet.clone());
+        stylesheet
+    }
+}
+
 /// This is the `ScriptThread`'s version of [`UserContents`] with the difference that user
-/// stylesheets are represented as parsed `DocumentStyleSheet`s instead of simple source strings.
+/// stylesheets are parsed lazily into [`DocumentStyleSheet`]s on first matching document load.
 struct ScriptThreadUserContents {
     user_scripts: Rc<Vec<UserScript>>,
-    user_stylesheets: Rc<Vec<DocumentStyleSheet>>,
-    /// Sanderling: stylesheets that are only for some pages.
-    filtered_stylesheets: Vec<(UserScriptFilter, DocumentStyleSheet)>,
+    /// Sanderling: shared lock used when lazily parsing user stylesheets.
+    ua_or_user_lock: SharedRwLock,
+    /// Sanderling: unfiltered user stylesheets parsed lazily on first document load.
+    raw_user_stylesheets: Vec<UserStyleSheet>,
+    user_stylesheets: RefCell<Option<Rc<Vec<DocumentStyleSheet>>>>,
+    /// Sanderling: stylesheets that are only for some pages, parsed lazily only when a document
+    /// URL matches their filter.
+    filtered_stylesheets: Vec<(UserScriptFilter, LazyUserStyleSheet)>,
 }
 
 impl ScriptThreadUserContents {
     fn new(user_contents: UserContents, shared_locks: &SharedRwLocks) -> Self {
-        let mut user_stylesheets = Vec::new();
+        let mut raw_user_stylesheets = Vec::new();
         let mut filtered_stylesheets = Vec::new();
-        for user_stylesheet in &user_contents.stylesheets {
-            let stylesheet = Stylesheet::from_str(
-                user_stylesheet.source(),
-                user_stylesheet.url().into(),
-                Origin::User,
-                ServoArc::new(shared_locks.ua_or_user.wrap(MediaList::empty())),
-                shared_locks.ua_or_user.clone(),
-                None,
-                Some(&RustLogReporter),
-                QuirksMode::NoQuirks,
-                AllowImportRules::Yes,
-            );
-            let stylesheet = DocumentStyleSheet(ServoArc::new(stylesheet), None);
-            match user_stylesheet.filter() {
-                Some(filter) => filtered_stylesheets.push((filter.clone(), stylesheet)),
-                None => user_stylesheets.push(stylesheet),
+        for user_stylesheet in user_contents.stylesheets {
+            match user_stylesheet.filter().cloned() {
+                Some(filter) => {
+                    filtered_stylesheets.push((filter, LazyUserStyleSheet::new(user_stylesheet)));
+                },
+                None => raw_user_stylesheets.push(user_stylesheet),
             }
         }
+        let user_stylesheets = if raw_user_stylesheets.is_empty() {
+            Some(Rc::new(Vec::new()))
+        } else {
+            None
+        };
         Self {
             user_scripts: Rc::new(user_contents.scripts),
-            user_stylesheets: Rc::new(user_stylesheets),
+            ua_or_user_lock: shared_locks.ua_or_user.clone(),
+            raw_user_stylesheets,
+            user_stylesheets: RefCell::new(user_stylesheets),
             filtered_stylesheets,
         }
+    }
+
+    fn unfiltered_stylesheets(&self) -> Rc<Vec<DocumentStyleSheet>> {
+        let mut parsed = self.user_stylesheets.borrow_mut();
+        if let Some(stylesheets) = parsed.as_ref() {
+            return stylesheets.clone();
+        }
+        let stylesheets: Rc<Vec<DocumentStyleSheet>> = Rc::new(
+            self.raw_user_stylesheets
+                .iter()
+                .map(|user_stylesheet| parse_user_stylesheet(user_stylesheet, &self.ua_or_user_lock))
+                .collect(),
+        );
+        *parsed = Some(stylesheets.clone());
+        stylesheets
     }
 
     fn stylesheets_for(
@@ -309,16 +372,15 @@ impl ScriptThreadUserContents {
             .filtered_stylesheets
             .iter()
             .filter(|(filter, _)| filter.applies_to(url.as_url(), inherited, is_top_level))
-            .map(|(_, stylesheet)| stylesheet.clone())
             .peekable();
+        let base = self.unfiltered_stylesheets();
         if matching.peek().is_none() {
-            return self.user_stylesheets.clone();
+            return base;
         }
         Rc::new(
-            self.user_stylesheets
-                .iter()
+            base.iter()
                 .cloned()
-                .chain(matching)
+                .chain(matching.map(|(_, sheet)| sheet.get_or_parse(&self.ua_or_user_lock)))
                 .collect(),
         )
     }
@@ -1458,6 +1520,20 @@ impl ScriptThread {
         self.schedule_tidy_up(0, Duration::from_secs(1));
     }
 
+    /// Sanderling: for non-top-level documents, schedule post-load tidy-up when this thread is
+    /// already settling (in case an earlier tidy-up timer fired while the subframe was loading)
+    /// or hosts no top-level document at all (iframe-only `ScriptThread`).
+    pub(crate) fn schedule_tidy_up_after_subframe_load(&self) {
+        let has_top_level = self
+            .documents
+            .borrow()
+            .iter()
+            .any(|(_, document)| document.window().is_top_level());
+        if self.is_settling.get() || !has_top_level {
+            self.schedule_tidy_up_after_load();
+        }
+    }
+
     /// Added for Sanderling: nearly all that scripts make while a page builds itself is still in
     /// use then, so collections would find little garbage and only hold up the page. The memory is
     /// tidied up afterwards in any case.
@@ -1489,14 +1565,23 @@ impl ScriptThread {
     }
 
     fn is_loading_a_page(&self) -> bool {
-        self.incomplete_loads
-            .borrow()
-            .iter()
-            .any(|load| load.parent_info.is_none()) ||
+        // Sanderling: also check `incomplete_parser_contexts` (bridging the gap between
+        // `handle_page_headers_available` removing `incomplete_loads` and `load_document()`
+        // setting `ReadyState::Loading`) as well as non-top-level loads/documents so iframe-only
+        // `ScriptThread`s and early document loads are not misclassified as idle. Use
+        // `try_borrow()` because `handle_fetch_metadata`/`handle_fetch_chunk` hold a mutable
+        // borrow across parsing.
+        !self.incomplete_loads.borrow().is_empty() ||
+            self.incomplete_parser_contexts
+                .0
+                .try_borrow()
+                .map_or(true, |contexts| !contexts.is_empty()) ||
             self.documents.borrow().iter().any(|(_, document)| {
-                document.window().is_top_level() &&
-                    document.is_fully_active() &&
-                    document.ReadyState() != DocumentReadyState::Complete
+                document.is_fully_active() &&
+                    matches!(
+                        document.ReadyState(),
+                        DocumentReadyState::Loading | DocumentReadyState::Interactive
+                    )
             })
     }
 
@@ -1662,9 +1747,11 @@ impl ScriptThread {
         const CHECK_AFTER: Duration = Duration::from_secs(1);
         const MIN_GROWTH: usize = 64 * 1024 * 1024;
         const MAX_GROWTH: usize = 128 * 1024 * 1024;
-        // Sanderling: allow 768 MiB growth while loading/settling so large SPAs do not trigger
-        // mid-load `collect_garbage()` cascades; idle tidy-up still shrinks afterwards.
-        const GROWTH_WHILE_LOADING: usize = 768 * 1024 * 1024;
+        // Sanderling: allow 1024 MiB growth while loading/settling (Windows `process_memory()`
+        // measures virtual commit charge including warm `CodeStore`, `sanderling_memory` spares,
+        // and `paragc` headroom) so large SPAs do not trigger mid-load `collect_garbage()`
+        // cascades; idle tidy-up still shrinks afterwards.
+        const GROWTH_WHILE_LOADING: usize = 1024 * 1024 * 1024;
         // Sanderling: require far more closed frames while loading/settling before iframe teardown
         // bypasses `GROWTH_WHILE_LOADING` and triggers a mid-load `collect_garbage()`.
         const MAX_CLOSED_PAGES_WHILE_LOADING: usize = 32;
@@ -1690,13 +1777,26 @@ impl ScriptThread {
         let Some(memory) = servo_allocator::process_memory() else {
             return;
         };
+        // Sanderling: keep loading headroom while `is_settling` is true (matching
+        // `leave_room_while_loading`), so SPAs finishing their initial HTML shell do not plunge
+        // to `MIN_GROWTH` and trigger a mid-load `collect_garbage()` cascade.
+        let is_loading_or_settling = self.is_loading_or_settling();
+        let closed_pages_limit = if is_loading_or_settling {
+            MAX_CLOSED_PAGES_WHILE_LOADING
+        } else {
+            MAX_CLOSED_PAGES
+        };
         if self.has_collected.take() &&
-            self.would_collecting_stop_a_game() &&
-            self.closed_pages.get() < MAX_CLOSED_PAGES
+            (is_loading_or_settling || self.would_collecting_stop_a_game()) &&
+            self.closed_pages.get() < closed_pages_limit
         {
             // The engine has just looked at everything, so what is left is in use. A game that
             // loads its world grows by hundreds of MiB, and collecting again would stop it for
             // half a second and find nothing.
+            // Sanderling: likewise while loading or settling, an automatic J8 GC has already
+            // reclaimed JS garbage; re-baselining `memory_after_collection` and suppressing the
+            // redundant `collect_garbage()` avoids both a 72-106 ms pause and a post-shrink
+            // `VirtualAlloc` recommit storm. Idle tidy-up still shrinks memory once settled.
             self.memory_after_collection.set(memory);
             return;
         }
@@ -1704,10 +1804,6 @@ impl ScriptThread {
         self.memory_after_collection.set(lowest);
         // When the memory really is in use, the next collection has to wait for more growth.
         let is_animating = self.is_animating();
-        // Sanderling: keep loading headroom while `is_settling` is true (matching
-        // `leave_room_while_loading`), so SPAs finishing their initial HTML shell do not plunge
-        // from 256 MiB to 64 MiB and trigger a mid-load `collect_garbage()` cascade.
-        let is_loading_or_settling = self.is_loading_or_settling();
         let allowed = if is_loading_or_settling {
             GROWTH_WHILE_LOADING
         } else if self.would_collecting_stop_a_game() {
@@ -1717,11 +1813,6 @@ impl ScriptThread {
             (lowest / 6).clamp(MIN_GROWTH, MAX_GROWTH_WHILE_ANIMATING)
         } else {
             (lowest / 10).clamp(MIN_GROWTH, MAX_GROWTH)
-        };
-        let closed_pages_limit = if is_loading_or_settling {
-            MAX_CLOSED_PAGES_WHILE_LOADING
-        } else {
-            MAX_CLOSED_PAGES
         };
         let has_garbage =
             memory - lowest >= allowed || self.closed_pages.get() >= closed_pages_limit;
@@ -4671,6 +4762,13 @@ impl ScriptThread {
         };
 
         let load = self.incomplete_loads.borrow_mut().remove(idx);
+        // Sanderling: enter settling immediately when a top-level navigation transitions out of
+        // `incomplete_loads` so there is never an unguarded gap where `keep_memory_low()` drops
+        // from `GROWTH_WHILE_LOADING` to `MIN_GROWTH` (even if the response aborts or has no
+        // metadata).
+        if load.parent_info.is_none() {
+            self.schedule_tidy_up_after_load();
+        }
         // Added for Sanderling.
         if load.parent_info.is_none() && metadata.is_some_and(|metadata| metadata.is_isolated) {
             script_bindings::shared_memory::isolate_for(origin.immutable().clone());

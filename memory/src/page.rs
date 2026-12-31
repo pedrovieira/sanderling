@@ -12,8 +12,10 @@ use crate::{sizes, spare, system};
 const STEP: usize = 4 << 10;
 /// How much to make usable at once, on systems where that is a call.
 // Sanderling: match Windows's 64 KiB allocation granularity (and `SLICE`) instead of 16 KiB so
-// small-block pages commit in a single `VirtualAlloc(MEM_COMMIT)` syscall instead of four.
+// small-block pages commit in a single `VirtualAlloc(MEM_COMMIT)` syscall instead of four, and
+// commit 512 KiB medium-block pages in 256 KiB halves (2 syscalls instead of 8).
 const COMMIT_STEP: usize = 64 << 10;
+const MEDIUM_COMMIT_STEP: usize = 256 << 10;
 /// More blocks than any page has.
 const MOST_BLOCKS: usize = SLICE / 8;
 
@@ -135,6 +137,13 @@ impl Page {
         self.heap.load(Relaxed)
     }
 
+    /// Sanderling: detach this page from its owning heap before pooling or releasing it so
+    /// `block_info()` on the former owner thread cannot mistake a pooled/reused page for its own.
+    #[inline(always)]
+    pub fn clear_heap(&self) {
+        self.heap.store(null_mut(), Relaxed);
+    }
+
     #[inline(always)]
     pub fn block_size(&self) -> usize {
         self.block_size.load(Relaxed)
@@ -148,6 +157,47 @@ impl Page {
             _ => size * self.divided.load(Relaxed) as usize,
         };
         if address.wrapping_sub(REGION.start(self).addr()) < end { size } else { 0 }
+    }
+
+    /// Sanderling: returns `(block_start, block_size, is_mine_committed)` for `address` in this
+    /// page, or `None` if `address` is outside initialized blocks or the page is free.
+    #[inline]
+    pub fn block_info(&self, address: usize) -> Option<(usize, usize, bool)> {
+        let kind = self.kind();
+        let size = self.block_size();
+        if size == 0 {
+            return None;
+        }
+        let page_start = REGION.start(self).addr();
+        let offset = address.checked_sub(page_start)?;
+        match kind {
+            Kind::Blocks => {
+                let divided = self.divided.load(Relaxed) as usize;
+                let end = size.saturating_mul(divided);
+                if offset >= end {
+                    return None;
+                }
+                let block_offset = (offset / size) * size;
+                let block_start = page_start + block_offset;
+                // SAFETY / race-freedom: `clear_heap()` clears `self.heap` before a page leaves
+                // its heap (in `spare::keep`), and only the owning thread mutates `given` /
+                // `committed` or decommits pages of its heap. Thus when `self.heap() == mine()`,
+                // reading `given` and `committed` is race-free and no other thread can decommit.
+                let is_mine_committed = std::ptr::eq(self.heap(), crate::heap::mine())
+                    && self.given.get() == 0
+                    && block_offset + size <= self.committed.get() as usize;
+                Some((block_start, size, is_mine_committed))
+            },
+            Kind::Large => {
+                if offset >= size {
+                    return None;
+                }
+                // Large pages have no owning thread heap (`heap == null`), so another thread can
+                // free and decommit them concurrently.
+                Some((page_start, size, false))
+            },
+            Kind::Free | Kind::Inner => None,
+        }
     }
 
     /// A new page for blocks of a class, or null.
@@ -187,7 +237,7 @@ impl Page {
         this.remote.store(0, Relaxed);
         this.block_size.store(size, Relaxed);
         this.divided.store(0, Relaxed);
-        this.heap.store(std::ptr::from_ref(heap).cast_mut(), Relaxed);
+        this.heap.store(std::ptr::from_ref(heap).cast_mut(), Release);
         page
     }
 
@@ -284,10 +334,15 @@ impl Page {
     }
 
     #[inline(always)]
-    fn seal(block: *mut Block) -> usize {
+    fn seal_with(block: *mut Block, base: usize, secret: usize) -> usize {
         // For null, any number that is no block will do. The first slice has none.
-        let offset = if block.is_null() { 0 } else { block.addr() - REGION.base() };
-        offset ^ REGION.secret()
+        let offset = if block.is_null() { 0 } else { block.addr() - base };
+        offset ^ secret
+    }
+
+    #[inline(always)]
+    fn seal(block: *mut Block) -> usize {
+        Self::seal_with(block, REGION.base(), REGION.secret())
     }
 
     /// Takes a block out of the list. Null if there is none.
@@ -390,28 +445,48 @@ impl Page {
     /// Divides off some more blocks. False if there is no more room.
     pub fn divide(&self) -> bool {
         let (size, divided) = (self.block_size(), self.divided.load(Relaxed));
-        let count = ((STEP / size) as u32).max(1).min(self.room.get() - divided);
+        let bytes = self.bytes.get();
+        let committed = self.committed.get() as usize;
+        // Sanderling: on Windows, divide in larger batches (16 KiB fresh, 32 KiB when already
+        // fully committed e.g. reused from `spare` or post-64 KiB commit) to cut `Page::divide`
+        // frequency while preserving Linux's 4 KiB lazy-faulting granularity.
+        let step = if cfg!(windows) {
+            if committed >= bytes { 32 << 10 } else { 16 << 10 }
+        } else {
+            STEP
+        };
+        let count = ((step / size) as u32).max(1).min(self.room.get() - divided);
         if count == 0 {
             return false;
         }
         let start = REGION.start(self);
         let from = divided as usize * size;
         let end = from + count as usize * size;
-        let committed = self.committed.get() as usize;
         if end > committed && !system::COMMITS {
             self.committed.set(end as u32);
         } else if end > committed {
-            let more = (end - committed).next_multiple_of(COMMIT_STEP);
-            let more = more.min(self.bytes.get() - committed);
+            let commit_step = if bytes > SLICE { MEDIUM_COMMIT_STEP } else { COMMIT_STEP };
+            let more = (end - committed).next_multiple_of(commit_step);
+            let more = more.min(bytes - committed);
             // SAFETY: this part of the page has not been used since the system gave it.
             if !unsafe { system::commit(start.add(committed), more) } {
                 return false;
             }
             self.committed.set((committed + more) as u32);
         }
+        // Sanderling: hoist region base/secret, page start, and block size out of the inner
+        // free-list initialization loop so dividing blocks avoids per-block table lookups/atomics.
+        let (base, secret) = (REGION.base(), REGION.secret());
         let mut next = self.free.get();
-        for block in (divided..divided + count).rev() {
-            next = self.link(block as usize, next);
+        // SAFETY: `from..end` lies within `0..bytes` and is committed above.
+        unsafe {
+            let mut ptr = start.add(end);
+            for _ in 0..count {
+                ptr = ptr.sub(size);
+                let block = ptr.cast::<Block>();
+                (*block).next = Self::seal_with(next, base, secret);
+                next = block;
+            }
         }
         self.free.set(next);
         self.divided.store(divided + count, Relaxed);
