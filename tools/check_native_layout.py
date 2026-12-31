@@ -26,7 +26,7 @@ def symbols(image):
 
 
 def order(path):
-    return list(dict.fromkeys(name for name in path.read_text().splitlines() if name))
+    return list(dict.fromkeys(name for name in path.read_text().splitlines() if name and not name.startswith("#")))
 
 
 def matched(names, table):
