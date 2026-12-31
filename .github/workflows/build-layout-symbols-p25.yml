@@ -1,0 +1,71 @@
+name: Speedometer - capture the integrated preview 25 native symbol map
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-layout-symbols-p25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc814c5513e34ce88f1eb15756bf1b88374352f0
+          persist-credentials: false
+      - name: Verify the pinned source and build an ordinary locked preview
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = bc814c5513e34ce88f1eb15756bf1b88374352f0
+          mkdir output
+          git rev-parse HEAD > output/revision.txt
+          rustc -vV | tee output/rust.txt | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz packaging/profile/linux.profdata.xz > output/inputs.sha256
+          grep -qx '3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e  Cargo.lock' output/inputs.sha256
+          grep -qx '5d1f39039891eed60e5808f94e8c748a3fa11eb7ae25f6c620c2d86178a6da63  packaging/profile/often.profdata.xz' output/inputs.sha256
+          grep -qx '3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1  packaging/profile/linux.profdata.xz' output/inputs.sha256
+          python3 -B packaging/profile/test_build.py
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling | tee output/profile-build.log
+          grep -qx 'Using linux.profdata.xz' output/profile-build.log
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/linux.profdata.xz)
+          if command -v llvm-strip >/dev/null; then
+            llvm-strip --strip-all -o output/sanderling target/preview/sanderling
+          else
+            strip --strip-all -o output/sanderling target/preview/sanderling
+          fi
+          (cd output && sha256sum sanderling > builds.sha256)
+          git diff --exit-code
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53000100200
+          name: linux-servo-text-boundaries-p25
+          path: reference
+      - name: Compare the text section and preserve symbols
+        run: |
+          set -euo pipefail
+          mkdir symbols
+          sha256sum reference/sanderling | grep '^a7d8fc77f4900a5897d4f9ca1550afc2c3ee73739d8ca6e76ad19dc6ef1b4940 '
+          objcopy --dump-section .text="$RUNNER_TEMP/original-text" reference/sanderling "$RUNNER_TEMP/reference-copy"
+          objcopy --dump-section .text="$RUNNER_TEMP/new-text" target/preview/sanderling "$RUNNER_TEMP/new-copy"
+          cmp "$RUNNER_TEMP/original-text" "$RUNNER_TEMP/new-text"
+          sha256sum "$RUNNER_TEMP/original-text" | awk '{print $1}' > symbols/reference-text.sha256
+          readelf -Wl target/preview/sanderling > symbols/program-headers.txt
+          readelf -WS target/preview/sanderling > symbols/sections.txt
+          nm -n -S --defined-only --no-demangle target/preview/sanderling | gzip -n > symbols/nm.txt.gz
+          cp output/{builds.sha256,revision.txt,rust.txt,inputs.sha256} symbols/
+          cp target/preview/sanderling symbols/sanderling.unstripped
+          (cd symbols && sha256sum sanderling.unstripped nm.txt.gz > symbols.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: integrated-preview25-symbols
+          path: symbols/
+          retention-days: 7
+          if-no-files-found: error
