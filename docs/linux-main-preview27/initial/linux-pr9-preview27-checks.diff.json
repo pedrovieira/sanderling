@@ -1,0 +1,804 @@
+{
+  "archive": "eafa9f458c195a52db84db32f227458b4aae8be6fb670e80aab3f60a5aecb952",
+  "builds": {
+    "spec": {
+      "description": "Measure PR 9 on updated Preview 27 main with an unchanged upstream source build, released Preview 25 and PR 9 controls",
+      "cycles": 1,
+      "servo_parity": true,
+      "cases": [
+        [
+          "dom-live-ledger.js",
+          "live ledger ok"
+        ],
+        [
+          "dom-parser-style.js",
+          "CSS1Compat / BackCompat 7px unset 5px / CSS1Compat 7px unset 5px"
+        ]
+      ],
+      "builds": {
+        "W": {
+          "run": 52978640310,
+          "artifact": "linux-linux-blended-package25",
+          "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+          "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+        },
+        "Y": {
+          "run": 53015555436,
+          "artifact": "linux-upstream-main27",
+          "revision": "0ec50c8dbf697ed7217f7ac93bbfc2d237360130"
+        },
+        "M": {
+          "run": 53016022445,
+          "artifact": "linux-pr9-main27",
+          "revision": "8453966391d52a7aafa4d0ebf46041f6ee1e96cd"
+        }
+      },
+      "snapshots": [
+        [
+          "stacking-mutations.js",
+          "stacking mutations ok",
+          18
+        ]
+      ],
+      "extra_references": {
+        "M": [
+          "Y"
+        ]
+      }
+    },
+    "hashes": {
+      "R": "2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79",
+      "W": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6",
+      "Y": "89445ba024e19e334d598265b0f10dfae26e6a68c0885f7120d101c12c0517dd",
+      "M": "1e5f66a2672a4d20c78640e2f82dce31c45e7439089ba93a4fcd71f0980c482d"
+    },
+    "release_sha256": "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e"
+  },
+  "comparisons": {
+    "R-W": {
+      "servo-parity/R/frame.rgb.zlib": {
+        "same": true,
+        "sha256": [
+          "68003366bdd70548fdcc11e6ae570ce7fc5a52b595a52e15b6318bf79b37d096",
+          "68003366bdd70548fdcc11e6ae570ce7fc5a52b595a52e15b6318bf79b37d096"
+        ]
+      },
+      "servo-parity/R/state.json": {
+        "same": true,
+        "sha256": [
+          "25f8f7f060b043a59d758df4ca2aee17b8eae3269f0c10afd3ef5a26ddba1e0d",
+          "25f8f7f060b043a59d758df4ca2aee17b8eae3269f0c10afd3ef5a26ddba1e0d"
+        ]
+      },
+      "targeted/R/0.jpg": {
+        "same": true,
+        "sha256": [
+          "24edb8cc1a346d0763df2d5530cd4f7b264947109b3c5635b743df9f2bdeac2f",
+          "24edb8cc1a346d0763df2d5530cd4f7b264947109b3c5635b743df9f2bdeac2f"
+        ]
+      },
+      "targeted/R/0.json": {
+        "same": true,
+        "sha256": [
+          "89348ee957a2ea63567cf535cf16afbad4fe50608afc606b2a08c1824bce1295",
+          "89348ee957a2ea63567cf535cf16afbad4fe50608afc606b2a08c1824bce1295"
+        ]
+      },
+      "targeted/R/0.rgb.zlib": {
+        "same": true,
+        "sha256": [
+          "d68cd982f403f076cfafb37138d678b3efe213d8d38aaa58aad5c1b8a8c4e505",
+          "d68cd982f403f076cfafb37138d678b3efe213d8d38aaa58aad5c1b8a8c4e505"
+        ]
+      },
+      "targeted/R/1.jpg": {
+        "same": true,
+        "sha256": [
+          "f04a7bfe3ab54c5205534d9c0bd40d0ee2d1f3cc175de60c09eb943bb6dca80e",
+          "f04a7bfe3ab54c5205534d9c0bd40d0ee2d1f3cc175de60c09eb943bb6dca80e"
+        ]
+      },
+      "targeted/R/1.json": {
+        "same": true,
+        "sha256": [
+          "ba436bdede078e2ab8921a7d952857af7f23ea50b8b8c3d3746aecdba89b6b24",
+          "ba436bdede078e2ab8921a7d952857af7f23ea50b8b8c3d3746aecdba89b6b24"
+        ]
+      },
+      "targeted/R/1.rgb.zlib": {
+        "same": true,
+        "sha256": [
+          "991e7cdcf03d76cc857d56cab4e314c6534fac15292438885d3846ca8240b5e1",
+          "991e7cdcf03d76cc857d56cab4e314c6534fac15292438885d3846ca8240b5e1"
+        ]
+      },
+      "targeted/R/2.jpg": {
+        "same": true,
+        "sha256": [
+          "c9a3b1d1f9fbfc5a9bf5eb3cbb4d03182dabbbfe4ca088a9f138bec5d011a52e",
+          "c9a3b1d1f9fbfc5a9bf5eb3cbb4d03182dabbbfe4ca088a9f138bec5d011a52e"
+        ]
+      },
+      "targeted/R/2.json": {
+        "same": true,
+        "sha256": [
+          "2c5b6b96b714a1deb99fe8a9e6c42c57873174b11e220d6cad81e4575b31dfde",
+          "2c5b6b96b714a1deb99fe8a9e6c42c57873174b11e220d6cad81e4575b31dfde"
+        ]
+      },
+      "targeted/R/2.rgb.zlib": {
+        "same": true,
+        "sha256": [
+          "32c26263a9071d171db199795cb4825311e6fe833d82160dab835506129c051a",
+          "32c26263a9071d171db199795cb4825311e6fe833d82160dab835506129c051a"
+        ]
+      }
+    },
+    "R-Y": {
+      "servo-parity/R/frame.rgb.zlib": {
+        "same": true,
+        "sha256": [
+          "68003366bdd70548fdcc11e6ae570ce7fc5a52b595a52e15b6318bf79b37d096",
+          "68003366bdd70548fdcc11e6ae570ce7fc5a52b595a52e15b6318bf79b37d096"
+        ]
+      },
+      "servo-parity/R/state.json": {
+        "same": true,
+        "sha256": [
+          "25f8f7f060b043a59d758df4ca2aee17b8eae3269f0c10afd3ef5a26ddba1e0d",
+          "25f8f7f060b043a59d758df4ca2aee17b8eae3269f0c10afd3ef5a26ddba1e0d"
+        ]
+      },
+      "targeted/R/0.jpg": {
+        "same": false,
+        "sha256": [
+          "24edb8cc1a346d0763df2d5530cd4f7b264947109b3c5635b743df9f2bdeac2f",
+          "5d32f9249a33e45d2c8b4def8a4dad36d21383cc43b5f2443851d19c366ceb44"
+        ]
+      },
+      "targeted/R/0.json": {
+        "same": true,
+        "sha256": [
+          "89348ee957a2ea63567cf535cf16afbad4fe50608afc606b2a08c1824bce1295",
+          "89348ee957a2ea63567cf535cf16afbad4fe50608afc606b2a08c1824bce1295"
+        ]
+      },
+      "targeted/R/0.rgb.zlib": {
+        "same": false,
+        "sha256": [
+          "d68cd982f403f076cfafb37138d678b3efe213d8d38aaa58aad5c1b8a8c4e505",
+          "bf685c456bb471dddfc3b31035dff9520a2baab97e68c30bf3c8e1753b74bb9a"
+        ],
+        "difference": {
+          "count": 648,
+          "bounds": [
+            25,
+            231,
+            258,
+            314
+          ],
+          "top": [
+            [
+              "f7efd6/afaca2",
+              426
+            ],
+            [
+              "c7575d/9c6f71",
+              222
+            ]
+          ],
+          "y_x0_x1": [
+            [
+              231,
+              256,
+              257
+            ],
+            [
+              232,
+              255,
+              258
+            ],
+            [
+              233,
+              255,
+              258
+            ],
+            [
+              234,
+              255,
+              258
+            ],
+            [
+              235,
+              255,
+              258
+            ],
+            [
+              236,
+              255,
+              258
+            ],
+            [
+              237,
+              255,
+              258
+            ],
+            [
+              238,
+              255,
+              258
+            ],
+            [
+              239,
+              255,
+              258
+            ],
+            [
+              240,
+              255,
+              258
+            ],
+            [
+              241,
+              255,
+              258
+            ],
+            [
+              242,
+              255,
+              258
+            ],
+            [
+              243,
+              255,
+              258
+            ],
+            [
+              244,
+              255,
+              258
+            ],
+            [
+              245,
+              255,
+              258
+            ],
+            [
+              246,
+              255,
+              258
+            ],
+            [
+              247,
+              255,
+              258
+            ],
+            [
+              248,
+              255,
+              258
+            ],
+            [
+              249,
+              255,
+              258
+            ],
+            [
+              250,
+              255,
+              258
+            ],
+            [
+              251,
+              255,
+              258
+            ],
+            [
+              252,
+              255,
+              258
+            ],
+            [
+              253,
+              255,
+              258
+            ],
+            [
+              254,
+              255,
+              258
+            ],
+            [
+              255,
+              255,
+              258
+            ],
+            [
+              256,
+              255,
+              258
+            ],
+            [
+              257,
+              255,
+              258
+            ],
+            [
+              258,
+              255,
+              258
+            ],
+            [
+              259,
+              255,
+              258
+            ],
+            [
+              260,
+              256,
+              257
+            ],
+            [
+              311,
+              26,
+              157
+            ],
+            [
+              312,
+              25,
+              158
+            ],
+            [
+              313,
+              25,
+              158
+            ],
+            [
+              314,
+              26,
+              157
+            ]
+          ]
+        }
+      },
+      "targeted/R/1.jpg": {
+        "same": false,
+        "sha256": [
+          "f04a7bfe3ab54c5205534d9c0bd40d0ee2d1f3cc175de60c09eb943bb6dca80e",
+          "472f8fe47daf668c0e00d6daf3c209405b004574cfaa724f1bd9e2a56ac9cb67"
+        ]
+      },
+      "targeted/R/1.json": {
+        "same": true,
+        "sha256": [
+          "ba436bdede078e2ab8921a7d952857af7f23ea50b8b8c3d3746aecdba89b6b24",
+          "ba436bdede078e2ab8921a7d952857af7f23ea50b8b8c3d3746aecdba89b6b24"
+        ]
+      },
+      "targeted/R/1.rgb.zlib": {
+        "same": false,
+        "sha256": [
+          "991e7cdcf03d76cc857d56cab4e314c6534fac15292438885d3846ca8240b5e1",
+          "9f67060e5c745c657d5568b7e85fb2f0901ce324418149d13cc98168b4154825"
+        ],
+        "difference": {
+          "count": 644,
+          "bounds": [
+            41,
+            282,
+            253,
+            352
+          ],
+          "top": [
+            [
+              "bebbac/868683",
+              644
+            ]
+          ],
+          "y_x0_x1": [
+            [
+              282,
+              251,
+              252
+            ],
+            [
+              283,
+              250,
+              253
+            ],
+            [
+              284,
+              250,
+              253
+            ],
+            [
+              285,
+              250,
+              253
+            ],
+            [
+              286,
+              250,
+              253
+            ],
+            [
+              287,
+              250,
+              253
+            ],
+            [
+              288,
+              250,
+              253
+            ],
+            [
+              289,
+              250,
+              253
+            ],
+            [
+              290,
+              250,
+              253
+            ],
+            [
+              291,
+              250,
+              253
+            ],
+            [
+              292,
+              250,
+              253
+            ],
+            [
+              293,
+              250,
+              253
+            ],
+            [
+              294,
+              250,
+              253
+            ],
+            [
+              295,
+              250,
+              253
+            ],
+            [
+              296,
+              250,
+              253
+            ],
+            [
+              297,
+              250,
+              253
+            ],
+            [
+              298,
+              250,
+              253
+            ],
+            [
+              299,
+              250,
+              253
+            ],
+            [
+              300,
+              250,
+              253
+            ],
+            [
+              301,
+              250,
+              253
+            ],
+            [
+              302,
+              250,
+              253
+            ],
+            [
+              303,
+              250,
+              253
+            ],
+            [
+              304,
+              250,
+              253
+            ],
+            [
+              305,
+              250,
+              253
+            ],
+            [
+              306,
+              250,
+              253
+            ],
+            [
+              307,
+              250,
+              253
+            ],
+            [
+              308,
+              250,
+              253
+            ],
+            [
+              309,
+              250,
+              253
+            ],
+            [
+              310,
+              250,
+              253
+            ],
+            [
+              311,
+              251,
+              252
+            ],
+            [
+              349,
+              42,
+              172
+            ],
+            [
+              350,
+              41,
+              173
+            ],
+            [
+              351,
+              41,
+              173
+            ],
+            [
+              352,
+              42,
+              172
+            ]
+          ]
+        }
+      },
+      "targeted/R/2.jpg": {
+        "same": false,
+        "sha256": [
+          "c9a3b1d1f9fbfc5a9bf5eb3cbb4d03182dabbbfe4ca088a9f138bec5d011a52e",
+          "f1d51862b429289b02e022d8cb49aaf4c704c2cb08dbde6a69ea618daccc9c13"
+        ]
+      },
+      "targeted/R/2.json": {
+        "same": true,
+        "sha256": [
+          "2c5b6b96b714a1deb99fe8a9e6c42c57873174b11e220d6cad81e4575b31dfde",
+          "2c5b6b96b714a1deb99fe8a9e6c42c57873174b11e220d6cad81e4575b31dfde"
+        ]
+      },
+      "targeted/R/2.rgb.zlib": {
+        "same": false,
+        "sha256": [
+          "32c26263a9071d171db199795cb4825311e6fe833d82160dab835506129c051a",
+          "bb2fa81a65cf5d9c3d714c7a1e416139db9e1d97a9031389ed9ba12bf871d125"
+        ],
+        "difference": {
+          "count": 636,
+          "bounds": [
+            37,
+            236,
+            260,
+            300
+          ],
+          "top": [
+            [
+              "f7efd6/afaca2",
+              636
+            ]
+          ],
+          "y_x0_x1": [
+            [
+              236,
+              258,
+              259
+            ],
+            [
+              237,
+              257,
+              260
+            ],
+            [
+              238,
+              257,
+              260
+            ],
+            [
+              239,
+              257,
+              260
+            ],
+            [
+              240,
+              257,
+              260
+            ],
+            [
+              241,
+              257,
+              260
+            ],
+            [
+              242,
+              257,
+              260
+            ],
+            [
+              243,
+              257,
+              260
+            ],
+            [
+              244,
+              257,
+              260
+            ],
+            [
+              245,
+              257,
+              260
+            ],
+            [
+              246,
+              257,
+              260
+            ],
+            [
+              247,
+              257,
+              260
+            ],
+            [
+              248,
+              257,
+              260
+            ],
+            [
+              249,
+              257,
+              260
+            ],
+            [
+              250,
+              257,
+              260
+            ],
+            [
+              251,
+              257,
+              260
+            ],
+            [
+              252,
+              257,
+              260
+            ],
+            [
+              253,
+              257,
+              260
+            ],
+            [
+              254,
+              257,
+              260
+            ],
+            [
+              255,
+              257,
+              260
+            ],
+            [
+              256,
+              257,
+              260
+            ],
+            [
+              257,
+              257,
+              260
+            ],
+            [
+              258,
+              257,
+              260
+            ],
+            [
+              259,
+              257,
+              260
+            ],
+            [
+              260,
+              257,
+              260
+            ],
+            [
+              261,
+              257,
+              260
+            ],
+            [
+              262,
+              257,
+              260
+            ],
+            [
+              263,
+              258,
+              259
+            ],
+            [
+              297,
+              38,
+              168
+            ],
+            [
+              298,
+              37,
+              169
+            ],
+            [
+              299,
+              37,
+              169
+            ],
+            [
+              300,
+              38,
+              168
+            ]
+          ]
+        }
+      }
+    },
+    "R-M": {
+      "servo-parity/R/frame.rgb.zlib": {
+        "same": true,
+        "sha256": [
+          "68003366bdd70548fdcc11e6ae570ce7fc5a52b595a52e15b6318bf79b37d096",
+          "68003366bdd70548fdcc11e6ae570ce7fc5a52b595a52e15b6318bf79b37d096"
+        ]
+      },
+      "servo-parity/R/state.json": {
+        "same": true,
+        "sha256": [
+          "25f8f7f060b043a59d758df4ca2aee17b8eae3269f0c10afd3ef5a26ddba1e0d",
+          "25f8f7f060b043a59d758df4ca2aee17b8eae3269f0c10afd3ef5a26ddba1e0d"
+        ]
+      }
+    },
+    "Y-M": {
+      "servo-parity/Y/frame.rgb.zlib": {
+        "same": true,
+        "sha256": [
+          "68003366bdd70548fdcc11e6ae570ce7fc5a52b595a52e15b6318bf79b37d096",
+          "68003366bdd70548fdcc11e6ae570ce7fc5a52b595a52e15b6318bf79b37d096"
+        ]
+      },
+      "servo-parity/Y/state.json": {
+        "same": true,
+        "sha256": [
+          "25f8f7f060b043a59d758df4ca2aee17b8eae3269f0c10afd3ef5a26ddba1e0d",
+          "25f8f7f060b043a59d758df4ca2aee17b8eae3269f0c10afd3ef5a26ddba1e0d"
+        ]
+      }
+    }
+  }
+}
