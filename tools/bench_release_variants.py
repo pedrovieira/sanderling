@@ -1,0 +1,131 @@
+"""Measure locked Linux binaries on independent hosted VMs using the standard browser drivers."""
+import argparse
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+
+import bench_engine
+import bench_images
+import bench_shapes
+import bench_speedometer
+import bench_targeted
+from review_combined_calls import check, check_page
+
+
+OUT = Path("results")
+RELEASE = "sanderling-0.1.0-preview.25-linux-x64.tar.xz"
+RELEASE_SHA = "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e"
+STOCK = "2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79"
+PR = "a7205d81debfd2a96c7b0b5b8265705b32691c3393979b09f82a7f417dc0348c"
+W = "45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81"
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def save(path, obj):
+    path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf8")
+
+
+def prepare(spec, apps):
+    release = Path("release")
+    release.mkdir()
+    url = f"https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/{RELEASE}"
+    subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", RELEASE], check=True)
+    check(digest(Path(RELEASE)) == RELEASE_SHA, "Unexpected release archive")
+    subprocess.run(["tar", "-xJf", RELEASE, "-C", release], check=True)
+    stock, = [p for p in release.rglob("sanderling") if p.is_file()]
+    check(digest(stock) == STOCK, "Unexpected released executable")
+    hashes = {}
+    for label, exe in apps.items():
+        exe.parent.mkdir(parents=True)
+        binary = stock
+        if label != "R":
+            data = spec["builds"][label]
+            src = Path("inputs") / label
+            subprocess.run(["gh", "run", "download", str(data["run"]), "-R",
+                            "sanderlingbrowser/sanderling", "-n", data["artifact"], "-D", src], check=True)
+            binary = src / "sanderling"
+            check((src / "revision.txt").read_text().strip() == data["revision"], f"Source mismatch {label}")
+            first = (src / "builds.sha256").read_text().splitlines()[0].split()
+            check(first == [digest(binary), "sanderling"], f"Build manifest mismatch {label}")
+            if label == "W":
+                check(digest(binary) == PR and data["revision"] == W, "Unexpected PR control")
+            for name in ("inputs.sha256", "rust.txt", "builds.sha256", "revision.txt"):
+                shutil.copyfile(src / name, OUT / f"{label}-{name}")
+            check("09a4ad6b65feb4e363c5625faf96a1e53db026b5" in (src / "rust.txt").read_text(),
+                  f"Compiler revision differs for {label}")
+            check((src / "inputs.sha256").read_text().splitlines()[0].split() ==
+                  ["3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e", "Cargo.lock"],
+                  f"Dependency lock differs for {label}")
+        shutil.copyfile(binary, exe)
+        exe.chmod(0o755)
+        for item in ("lists", "extensions"):
+            if (stock.parent / item).is_dir():
+                shutil.copytree(stock.parent / item, exe.parent / item)
+        hashes[label] = digest(exe)
+    check(len(set(hashes.values())) == len(hashes), "Duplicate executable in cohort")
+    save(Path("engines") / "hashes.json", hashes)
+    save(OUT / "builds.json", dict(spec=spec, hashes=hashes, release_sha256=RELEASE_SHA))
+    bench_shapes.CASES.extend([("j8-keys-length.js", "keys length ok"), ("j8-numeric-names.js", "numeric names ok")])
+    bench_shapes.CASES.extend(spec.get("cases", []))
+    save(OUT / "cases.json", bench_shapes.CASES)
+    bench_shapes.verify_apps(apps)
+    bench_images.compare(apps)
+    bench_targeted.compare(apps, rgb=True)
+
+
+def measure(spec, apps, block):
+    hashes = json.loads(Path("engines/hashes.json").read_text())
+    check(hashes == {k: digest(v) for k, v in apps.items()}, "Transferred executables differ")
+    check(hashes["R"] == STOCK and hashes["W"] == PR, "Control executables differ")
+    keys = list(apps)
+    save(OUT / "job.json", dict(block=block, sha=os.environ["GITHUB_SHA"], host=socket.gethostname(),
+         image=os.environ["ImageVersion"], run=os.environ["GITHUB_RUN_ID"], hashes=hashes, spec=spec))
+    (OUT / "cpu.txt").write_bytes(subprocess.check_output(["lscpu"]))
+    if block.startswith("speed-"):
+        host = int(block.split("-")[1])
+        # Williams orders balance both position and carryover. Reverse on the same machine.
+        count = len(keys)
+        offsets = [0] + [(i+1)//2 if i % 2 else count-i//2 for i in range(1, count)]
+        labels = [keys[(host + i) % count] for i in offsets]
+        ordered = []
+        for lap, order in enumerate((labels, labels[::-1])):
+            for k in order:
+                folder = OUT / f"round-{lap+1}-{k}"
+                bench_speedometer.run(apps[k], Path("benchmark"), folder)
+                score = json.loads((folder / "score.json").read_text())
+                check(score["sha256"] == hashes[k] and score["viewport"] == [1280, 900, 1] and
+                      score["revision"] == bench_speedometer.REVISION, f"Unexpected scored inputs {k}")
+                ordered.append(dict(lap=lap, label=k, score=score["score"]))
+                save(OUT / "order.json", ordered)
+    else:
+        page, host = block.split("-")
+        count = {"pricing": 60, "reports": 40}[page]
+        offset = int(host) % len(keys)
+        order = keys[offset:] + keys[:offset]
+        data = OUT / (page + ".jsonl")
+        bench_engine.compare({k: (apps[k], {}) for k in order}, count, data, page_name=page)
+        check_page({data.name: data.read_bytes()}, page, socket.gethostname(), "".join(order))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("spec", type=Path)
+    parser.add_argument("block")
+    args = parser.parse_args()
+    check(sys.platform == "linux" and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted", "Hosted Linux only")
+    spec = json.loads(args.spec.read_text())
+    apps = {k: Path("engines") / k / "sanderling" for k in ["R", *spec["builds"]]}
+    OUT.mkdir(exist_ok=True)
+    if args.block == "prepare":
+        prepare(spec, apps)
+    else:
+        measure(spec, apps, args.block)
