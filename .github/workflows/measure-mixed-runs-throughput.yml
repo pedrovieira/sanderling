@@ -1,0 +1,50 @@
+name: Paired mixed text controls and held-out DOM and JSON throughput
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-mixed-runs-throughput.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  throughput:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            .github/workflows
+            tools
+            pages
+            tests
+            metrics
+          persist-credentials: false
+      - name: Require all pinned builds and their repository tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 harness/tools/mixed_runs48.py prepare
+      - name: Install runtime graphics libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Run six four-browser blocks per set and verify the browser answers
+        timeout-minutes: 18
+        run: |
+          git -C harness rev-parse HEAD > results/harness.txt
+          lscpu > results/processor.txt
+          cp harness/.github/workflows/measure-mixed-runs-throughput.yml results/
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/mixed_runs48.py run
+          python3 harness/tools/mixed_runs48.py review
+          cat results/grouped.csv
+          (cd results && sha256sum *.json *.jsonl *.js *.py *.csv *.txt *.yml > evidence.sha256)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-mixed-runs-throughput
+          path: results/
+          if-no-files-found: error
+          retention-days: 14
