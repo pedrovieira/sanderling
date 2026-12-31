@@ -101,6 +101,9 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 29. Early previews, with a list of what is wrong
 **Instead of** waiting until it is good. **Because** real computers and real sites find faults that we don't. **Cost:** the first impression. The warning not to use it for anything private stays until somebody else has reviewed it.
 
+### 30. Ask before every link that opens another app
+**Instead of** remembering a yes for each site. **Because** any page can lead to such a link, and what is in it goes to a program that may trust it too much. **Cost:** one more click for each meeting. **Again if** people start to click it away without reading, which would make it worthless. [Links for other apps](Browser-Shell.md#links-for-other-apps)
+
 ## Open
 
 Not decided yet, with the arguments so far:

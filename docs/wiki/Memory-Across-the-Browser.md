@@ -47,7 +47,7 @@ A film from a site like YouTube arrives in pieces that a script puts into a buff
 
 Why not lower the 100 MB? A full buffer is reported as an error to the script, and not every site handles that.
 
-Decoders are the other part. A paused video keeps its decoder, with a set of decoded pictures of 3 MB each, on the graphics card or in memory. Decoders are given back after 15 seconds in pause, after 2 at the end, and after 1 if the film never started. Four idle videos went from 182 to 36 MB. The film picks up again from the last full picture before the place where it stood.
+Decoders are the other part. A paused video keeps its decoder, with a set of decoded pictures of 3 MB each, on the graphics card or in memory. Decoders are given back after 15 seconds in pause, after 2 at the end, and after 1 if the film never started. Four idle videos went from 182 to 36 MB. In a tab that has been hidden for ten seconds, pictures aren't decoded either, unless a script reads them. The sound goes on. The film picks up again from the last full picture before the place where it stood.
 
 ## Caches with limits
 
@@ -84,7 +84,7 @@ It was suggested to compress memory ourselves, and expand it on access. The meas
 - [heaptrack](https://github.com/KDE/heaptrack) on Linux shows who allocated.
 - Measure with several films or sites *in a row*. A single one tells you the size, and only a row tells you the slope.
 - Wait before you read a number. Up to a minute passes before things are given back.
-- On Linux, before blaming a page, look at the C library. It raises its own threshold for giving blocks back once a large one was freed, and then seems to leak.
+- On Linux, before blaming a page, look at the C library. It gives large blocks back at once, but only until the first one is freed. Then it takes that size for common, and keeps such blocks for the thread. Each film has threads of its own, so about 30 MB stayed for every film in full HD that had ever been played. If you set the threshold yourself, the library stops learning, and that is all that [the repair in preview.25](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-allocator/lib.rs) does. Rust code uses our allocator. The system's decoders and drivers use the library's.
 
 ## What is left
 

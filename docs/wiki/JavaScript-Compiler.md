@@ -59,6 +59,12 @@ Further rules, all found by measuring:
 - **Functions of more than 8,000 instructions stay in the interpreter.** They are nearly always the outermost code of a bundle, which runs once.
 - **Machine code that no longer runs is dropped at a collection**, but only after it has been idle for eight of them. Collections can follow each other within a single frame of an animation, and forgetting a game's functions between frames was as bad as it sounds.
 
+### Moving calls to newer code
+
+Compiled code calls other compiled functions directly, by an address in a small record at the place of the call. When a function gets newer code, those records have to be found. The first version forgot *all* of them, each time. While a large app loads, hundreds of functions are renewed within seconds, and thousands of calls had to find their way again after every one.
+
+Older code isn't wrong, though. It is only slower. So since preview.25 calls go on to the old code for a while, and the functions with newer code are collected in a list ([machine.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8executor/src/machine.rs), `renew` and `lead_on`). The records are gone through once for the whole list: when it is long enough that each function on it pays for about a thousand records, or at the latest after compiled code has been entered 1,024 times.
+
 ## Merging calls
 
 Small functions are merged into their callers, up to 64 of them, where one may have at most 100 instructions, or 20 if it is called rarely. Getters are merged as well. The limits for what counts as small are generous to tiny functions, which cost hardly more than the call.

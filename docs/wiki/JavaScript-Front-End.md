@@ -30,6 +30,8 @@ What we do instead is guess, in a way that can't be wrong. A quick scan over the
 
 The scan can therefore be wrong without any harm. A piece that isn't really a statement is one that the parser never arrives at, so nobody ever asks for it. The resulting tree is always the one that a single thread would have made. That property is why we allow ourselves a scan that doesn't understand JavaScript fully, and it is the reason to prefer this design over one with a "correct" splitter that would have to be proven.
 
+Deciding *where* to cut is less trivial than it sounds. Until preview.25 the scan only cut between statements of the program and of function bodies, not inside blocks. The scripts of one very large company consist of huge functions whose whole content stands in `try { … } catch { … }`, so for the scan they were one statement, and one thread did everything. Now a block inside a function may be cut too ([nesting.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8compiler/src/nesting.rs)), with two exceptions that it has to recognize: the body of a `switch`, which holds cases and not statements, and whatever follows `try`, `catch`, `else` or the condition of an `if`, since that belongs to a statement that has begun. If it gets one of these wrong, the piece is wasted and nothing else happens.
+
 The limits are in [pieces.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8compiler/src/js/pieces.rs):
 
 - Only texts from 96 KiB on are split. Below that, starting threads costs more than it saves.
@@ -83,6 +85,18 @@ An object's property names and their order form its shape, which objects made al
 - **Beyond a few shapes per place**, a second table for the whole page takes over ([lookups.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8executor/src/lookups.rs)). A framework's inner loop that sees hundreds of shapes would otherwise fall back to a hash lookup each time.
 
 Shapes are also what the machine code compiler reads. It has no type analysis of its own to speak of. It looks at what the caches have seen.
+
+### Objects with thousands of names
+
+Shapes have a limit. An object that gets a new shape for each of its 5,000 properties would leave a long trail of shapes that nobody else uses. So a large object, or one from which properties are deleted, keeps its names in a table of its own, a *dictionary*. It has no shape, and an inline cache has nothing to compare. For a long time that was fine, since we believed that such objects are used as maps, with a different name each time.
+
+One company's compiler for JavaScript does something else. It puts *all functions of an application* into a single object named `_`, thousands of them, and every call in the program is `_.ab(…)`. In its mail client, each of those calls was a search by text.
+
+Since preview.25 a dictionary has a stamp ([shape.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8framework/src/storage/shape.rs)). It is a number that no other dictionary has ever had, and it stays the same for as long as each property stays in its place. Adding a property doesn't change it, because the others don't move. Deleting one does. A table for the page remembers "under this stamp, this name is at place 1,204" ([lookups.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8executor/src/lookups.rs)). Nothing in there has to be cleared after a garbage collection, as a stamp never comes back. Compiled code goes one step further and keeps the address of the slot itself, until the dictionary announces that its slots are about to move.
+
+Dictionaries of up to 1,024 names that are read more often than they have names get a shape again, because then the ordinary caches are better.
+
+A related table ([scopes.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/js/crates/j8executor/src/scopes.rs)) does the same for variables that have to be searched by name, as in functions with a sloppy `eval`. There the shapes of the scopes on the way serve as the stamp.
 
 ## Quadratic traps
 
