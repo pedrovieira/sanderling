@@ -107,7 +107,8 @@ class Diagnostic(Browser):
                 break
             time.sleep(.1)
         require(len(ids) == 1, f"Expected one script process, saw {ids}")
-        targets = str(ids.pop())
+        self.profile_pid = ids.pop()
+        targets = str(self.profile_pid)
         print("Profiling browser script process", targets)
         perf = Path(os.environ["PERF"]).resolve(strict=True)
         require(perf.name == "perf" and perf.is_relative_to("/usr/lib")
@@ -177,6 +178,12 @@ def run(profile):
                     timeline(browser, out)
                     require(info["viewport"] == [1280, 900, 1], "Unexpected viewport")
                     verify(rows, expected)
+                    if profile:
+                        until = time.monotonic_ns()
+                        require(any(pid == browser.profile_pid and name.startswith("Script#")
+                                    for pid, _, name in threads(proc.pid)), "Lost the profiled script process")
+                        require(browser.profiler.poll() is None, "Profiler stopped before end of trace")
+                        (out / "jit-process.json").write_text(json.dumps(dict(pid=browser.profile_pid, until_ns=until)))
                 finally:
                     done.set()
                     if watch:

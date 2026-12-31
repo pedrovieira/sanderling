@@ -1,8 +1,8 @@
-name: Speedometer 3.1 - unscored script process sampling with Preview 25 resources
+name: Speedometer 3.1 - unscored J8 method sampling with Preview 25 resources
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-linux-trace.yml, tools/trace_linux.py]
+    paths: [.github/workflows/speedometer-linux-trace.yml, tools/trace_linux.py, tools/trace_jit_methods.py]
 permissions:
   contents: read
   actions: read
@@ -29,16 +29,31 @@ jobs:
           rustc -vV
           command -v xvfb-run
           command -v llvm-strip || command -v strip
-      - name: Build the locked Linux browser using the shared preview compiler record
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            packaging/profile
+            metrics
+            pages
+            tests
+          persist-credentials: false
+      - name: Build the locked diagnostic browser with J8 lifetime records
         run: |
           set -euo pipefail
           mkdir output
           git rev-parse HEAD > output/revision.txt
           rustc -vV > output/rust.txt
           sha256sum Cargo.lock packaging/profile/often.profdata.xz > output/inputs.sha256
+          python3 harness/tools/trace_jit_methods.py instrument
+          git diff --check
+          git diff -- js > output/instrumentation.patch
+          test -s output/instrumentation.patch
           python3 packaging/profile/build.py --profile preview --locked --bin sanderling
           sha256sum -c output/inputs.sha256
-          git diff --exit-code -- Cargo.lock Cargo.toml js src engine
+          git diff --exit-code -- Cargo.lock Cargo.toml src engine
+          git diff -- js | cmp - output/instrumentation.patch
           cmp target/profile/often.profdata <(xz -dc packaging/profile/often.profdata.xz)
           # Use the exact same stripping step as the control build.
           cp target/preview/sanderling output/sanderling.debug
@@ -54,16 +69,6 @@ jobs:
           sha256sum sanderling sanderling.debug | tee builds.sha256
           sha256sum code.debug
           df -h /
-      - uses: actions/checkout@v4
-        with:
-          path: harness
-          sparse-checkout: |
-            tools
-            packaging/profile
-            metrics
-            pages
-            tests
-          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: WebKit/Speedometer
@@ -86,6 +91,8 @@ jobs:
           cmp archive/inputs.sha256 output/inputs.sha256
           cmp archive/rust.txt output/rust.txt
           cp output/builds.sha256 results/symbol-build.sha256
+          cp output/instrumentation.patch results/
+          cp harness/tools/trace_jit_methods.py results/
           echo '127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b  archive/sanderling' | sha256sum -c -
           (cd harness && sha256sum -c ../archive/inputs.sha256)
           test "$(cat archive/revision.txt)" = 1eb38e59ca34a7b86825eaf6f80773492eac2180
@@ -93,7 +100,7 @@ jobs:
           install -m 755 output/sanderling.debug engines/J/sanderling
           objcopy --dump-section .text=raw.text output/sanderling.debug symbol-copy
           objcopy --dump-section .text=release.text archive/sanderling release-copy
-          if cmp -s raw.text release.text; then echo "Identical machine code"; else echo "::notice::Same source rebuilt with different code layout. For profiling only."; fi
+          if cmp -s raw.text release.text; then echo "Identical machine code"; else echo "::notice::Instrumented diagnostic build. Exclude from score comparisons."; fi
           sha256sum raw.text release.text > results/text.sha256
           name="sanderling-0.1.0-preview.25-linux-x64.tar.xz"
           url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name"
@@ -132,20 +139,23 @@ jobs:
           "$perf_path" --version | tee results/profiler.txt
           test "$(stat -c %u "$perf_path")" = 0
           echo "PERF=$perf_path" >> "$GITHUB_ENV"
-      - name: Profile only the J8 scheduling control script process
+      - name: Record J8 method lifetimes on the profiled script process
         timeout-minutes: 13
         shell: bash
         run: |
           set -euo pipefail
+          export SANDERLING_PAGE_ERRORS="$PWD/results/jit-events.log"
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/trace_linux.py --profile
           "$PERF" script -i - --ns -F comm,tid,time,ip,sym,dso < browser.perf > samples.txt
-          gzip -c samples.txt > results/samples.txt.gz
+          gzip -c samples.txt > results/samples-original.txt.gz
+          gzip results/jit-events.log
+          python3 harness/tools/trace_jit_methods.py resolve results
           grep -c 'Script#' samples.txt
           grep -c 'j8executor' samples.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-process25
+          name: speedometer-linux-methods25
           path: results/
           retention-days: 7
           if-no-files-found: warn
