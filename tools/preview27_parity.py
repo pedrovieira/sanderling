@@ -17,15 +17,11 @@ import bench_shapes
 import bench_targeted
 from bench_jit import Page
 from review_combined_calls import check
+from preview27_cohorts import REVISIONS, exact_references
 
 
 OUT = Path("results")
-REVISIONS = {
-    "W": "5ad306456edb9e5407ea2d3be5456102018d737c",
-    "V": "bc814c5513e34ce88f1eb15756bf1b88374352f0",
-    "Y": "0ec50c8dbf697ed7217f7ac93bbfc2d237360130",
-    "M": "8453966391d52a7aafa4d0ebf46041f6ee1e96cd",
-}
+
 
 
 def save(path, value):
@@ -152,10 +148,10 @@ def differences(key, a, b, pair):
 
 def prepare(spec, apps):
     labels = "".join(apps)
-    check(labels in ("RWVY","RWYM") and spec["servo_parity"] is True and
+    pairs = exact_references(labels)
+    check(spec["servo_parity"] is True and
           all(spec["builds"][k]["revision"] == REVISIONS[k] for k in labels[1:]),
           "Unrecognized release groups")
-    pairs = {"W":"R","V":"R"} if labels=="RWVY" else {"W":"R","M":"Y"}
     target = OUT / "targeted"
     target.mkdir()
     (target / "fixture.html").write_bytes(bench_targeted.PAGE)

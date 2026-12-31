@@ -1,0 +1,24 @@
+"""Pinned source and compatibility groups shared by capture and offline replay."""
+REVISIONS = {
+    "W": "5ad306456edb9e5407ea2d3be5456102018d737c",
+    "V": "bc814c5513e34ce88f1eb15756bf1b88374352f0",
+    "Y": "0ec50c8dbf697ed7217f7ac93bbfc2d237360130",
+    "M": "8453966391d52a7aafa4d0ebf46041f6ee1e96cd",
+    "J": "93504c0422a164781e94bbc0ab24260437c03978",
+}
+
+PREVIEW27_LABELS = frozenset("YMJ")
+
+
+def exact_references(labels):
+    if labels == "RWVY":
+        return {"W": "R", "V": "R"}
+    if labels in ("RWYM", "RWYMJ"):
+        return {key: ("R" if key == "W" else "Y") for key in labels if key not in "RY"}
+    raise ValueError(f"Unrecognized browser study order {labels}")
+
+
+def cases_digest(labels):
+    if "J" in labels:
+        return "40d6803647484d1cf412766caa3046cf4ed12ad4967bab252c1b65cdc3091930"
+    return "1ffb42ef0b43f2ebb96ea61d73196d538dc98da22a4b1d90745d87971f4b4faf"

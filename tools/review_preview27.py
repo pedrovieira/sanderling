@@ -5,19 +5,21 @@ import sys
 import zlib
 
 from review_combined_calls import check, parse, read_zip
+from preview27_cohorts import REVISIONS, cases_digest, exact_references
 
 
 def verify(checked):
     builds = parse(checked["builds.json"])
     hashes = builds["hashes"]
     labels = "".join(hashes)
-    check(labels in ("RWVY","RWYM") and builds["spec"]["preview27_parity"] is True, "Wrong release cohorts")
+    pairs = exact_references(labels)
+    check(builds["spec"]["preview27_parity"] is True and
+          all(builds["spec"]["builds"][k]["revision"] == REVISIONS[k] for k in labels[1:]), "Wrong release cohorts")
     refs = parse(checked["references27.json"])
-    pairs = {"W":"R","V":"R"} if labels=="RWVY" else {"W":"R","M":"Y"}
     check(refs["release"]=={"25":"R","27":"Y"} and refs["exact_pairs"]==pairs and
-          refs["executables"]=={k:hashes[k] for k in "RY"} and len(set(hashes.values()))==4,
+          refs["executables"]=={k:hashes[k] for k in "RY"} and len(set(hashes.values()))==len(labels),
           "Reference identity")
-    check(sha256(checked["cases.json"]).hexdigest()=="1ffb42ef0b43f2ebb96ea61d73196d538dc98da22a4b1d90745d87971f4b4faf"
+    check(sha256(checked["cases.json"]).hexdigest()==cases_digest(labels)
           and sha256(checked["targeted/fixture.html"]).hexdigest()=="d6e6b541463ac6a110a79b311ad137b58e4e24df91ee8f90012cba91a72135f3"
           and parse(checked["targeted/builds.json"])==hashes, "Fixture identity")
     names = ["servo-parity/{}/state.json", "servo-parity/{}/frame.rgb.zlib", "{}-answers.json",
