@@ -41,8 +41,10 @@ jobs:
           builds = spec["builds"]
           count = len(builds) + 1
           assert 3 <= count <= 5 and "W" in builds
-          blocks = [f"speed-{i}" for i in range(count)]
-          blocks += [f"{page}-{i}" for page in ("pricing", "reports") for i in range(3)]
+          cycles = spec.get("cycles", 1)
+          assert cycles in (1, 2)
+          blocks = [f"speed-{i}" for i in range(count * cycles)]
+          blocks += [f"{page}-{i}" for page in ("pricing", "reports") for i in range(3 * cycles)]
           waits = sorted({v["run"] for k, v in builds.items() if k != "W"})
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("blocks=" + json.dumps(blocks), file=out)

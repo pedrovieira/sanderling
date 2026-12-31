@@ -56,6 +56,8 @@ def prepare(spec, apps):
             check((src / "revision.txt").read_text().strip() == data["revision"], f"Source mismatch {label}")
             first = (src / "builds.sha256").read_text().splitlines()[0].split()
             check(first == [digest(binary), "sanderling"], f"Build manifest mismatch {label}")
+            if "sha256" in data:
+                check(digest(binary) == data["sha256"], f"Candidate binary mismatch {label}")
             if label == "W":
                 check(digest(binary) == PR and data["revision"] == W, "Unexpected PR control")
             for name in ("inputs.sha256", "rust.txt", "builds.sha256", "revision.txt"):

@@ -27,7 +27,9 @@ def review(folder, name, workflow):
     seen, hosts, positions, edges = {}, set(), [], Counter()
     runs = set()
     n = len(labels)
-    for group, count in (("speed", n), ("pricing", 3), ("reports", 3)):
+    cycles = spec.get("cycles", 1)
+    check(cycles in (1, 2), "Unknown replication count")
+    for group, count in (("speed", n * cycles), ("pricing", 3 * cycles), ("reports", 3 * cycles)):
         for host in range(count):
             block = f"{group}-{host}"
             files = read_zip(folder / f"{name}-{block}.zip")
@@ -64,15 +66,16 @@ def review(folder, name, workflow):
                         for metric in ("score", "early", "late"):
                             samples[group, metric][host][lap, k] = summary[metric]
             else:
-                order = labels[host:] + labels[:host]
+                offset = host % n
+                order = labels[offset:] + labels[:offset]
                 rows = check_page(files, group, job["host"], "".join(order))
                 for key, v in rows.items():
                     for metric in (("load_ms", "calls", "repeated") if group == "pricing" else ("load_ms", "metrics")):
                         samples[group, metric][host][key] = v[metric]
     check(len(hosts) == len(assigned), "Incomplete runner assignment")
     check(len(runs) == 1, "Archives from different measurement runs")
-    check(all(Counter(col) == Counter(labels*2) for col in zip(*positions, strict=True)), "Position imbalance")
-    check(edges == Counter({(a,b): 2 for a in labels for b in labels if a != b}), "Carryover imbalance")
+    check(all(Counter(col) == Counter(labels*(2*cycles)) for col in zip(*positions, strict=True)), "Position imbalance")
+    check(edges == Counter({(a,b): 2*cycles for a in labels for b in labels if a != b}), "Carryover imbalance")
     effects = []
     for key in labels:
         for reference in ("R", "W"):
@@ -88,7 +91,7 @@ def review(folder, name, workflow):
                     wins += sum(sign * ratio > 0 for ratio in log_ratios)
                     total += len(rounds)
                 m = mean(means)
-                t = {3: 4.302652730, 4: 3.182446305, 5: 2.776445105}[len(means)]
+                t = {3: 4.302652730, 4: 3.182446305, 5: 2.776445105, 6: 2.570581836}[len(means)]
                 half = t * stdev(means) / math.sqrt(len(means))
                 effects.append(dict(candidate=key, reference=reference, group=group, metric=metric,
                                     pct=100*math.expm1(m), low=100*math.expm1(m-half), high=100*math.expm1(m+half),

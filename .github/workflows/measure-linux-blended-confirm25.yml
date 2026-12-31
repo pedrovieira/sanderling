@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Independent confirmation of the blended Linux profile
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-blended-confirm25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-blended-confirm25
