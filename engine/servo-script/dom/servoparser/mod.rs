@@ -376,19 +376,23 @@ impl ServoParser {
         url: &ServoUrl,
     ) -> bool {
         let input = input.str();
+        // Sanderling: HTML5 "initial" / "before html" / "before head" insertion modes ignore
+        // leading ASCII whitespace (HT, LF, FF, CR, SP), so trim it before checking for `<` and
+        // before passing to `simple_html::read` (which inserts directly into `<body>`).
+        let input = input.trim_ascii_start();
         // What comes before the first element decides where the body starts.
         if document.has_browsing_context() || !input.starts_with('<') {
             return false;
         }
-        let Some(html) = simple_html::read(&input) else {
+        let Some(html) = simple_html::read(input) else {
             return false;
         };
 
         // There is no doctype. The first element implies those around it.
         document.set_quirks_mode(ServoQuirksMode::Quirks);
         let reaction_stack = document.custom_element_reaction_stack();
-        let mut append = |cx: &mut JSContext, name, parent: &Node| {
-            let element = create_element_for_token(
+        let make = |cx: &mut JSContext, name| {
+            DomRoot::upcast::<Node>(create_element_for_token(
                 cx,
                 QualName::new(None, ns!(html), name),
                 vec![],
@@ -397,15 +401,23 @@ impl ServoParser {
                 ParsingAlgorithm::Normal,
                 &reaction_stack,
                 false,
-            );
-            let element = DomRoot::upcast::<Node>(element);
-            Node::insert(cx, &element, parent, None, SuppressObserver::Unsuppressed);
-            element
+            ))
         };
-        let root = append(cx, local_name!("html"), document.upcast());
-        append(cx, local_name!("head"), &root);
-        let body = append(cx, local_name!("body"), &root);
-        Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Normal);
+        let root = make(cx, local_name!("html"));
+        Node::insert(
+            cx,
+            &root,
+            document.upcast(),
+            None,
+            SuppressObserver::Unsuppressed,
+        );
+        let head = make(cx, local_name!("head"));
+        Node::insert(cx, &head, &root, None, SuppressObserver::Unsuppressed);
+        // Sanderling: populate `<body>` while detached so `append_simple_html` uses the fast
+        // detached path, then attach `<body>` to `<html>` in a single `Node::insert`.
+        let body = make(cx, local_name!("body"));
+        Self::append_simple_html(cx, html, document, &body, ParsingAlgorithm::Fragment);
+        Node::insert(cx, &body, &root, None, SuppressObserver::Unsuppressed);
 
         // As in `finish`.
         document.update_the_current_document_readiness(cx, DocumentReadyState::Interactive);
@@ -444,7 +456,9 @@ impl ServoParser {
                     } => {
                         // Sanderling: `simple_html` only emits built-in HTML tags without `is`, so
                         // bypass custom element registry lookup and call `create_native_html_element`
-                        // directly.
+                        // directly. `<input>` is the only resettable tag `simple_html` can emit.
+                        let is_input = name == local_name!("input");
+                        let mut needs_input_reset = false;
                         let element = create_native_html_element(
                             cx,
                             QualName::new(None, ns!(html), name),
@@ -457,14 +471,45 @@ impl ServoParser {
                         if !range.is_empty() {
                             element.attrs().reserve_exact(range.len());
                             for (attr_name, value) in attributes.by_ref().take(range.len()) {
+                                if is_input &&
+                                    (matches!(attr_name, "value" | "checked") ||
+                                        (attr_name == "type" &&
+                                            !value.eq_ignore_ascii_case("checkbox") &&
+                                            !value.eq_ignore_ascii_case("text")))
+                                {
+                                    needs_input_reset = true;
+                                }
+                                let local_name = match attr_name {
+                                    "class" => local_name!("class"),
+                                    "id" => local_name!("id"),
+                                    "type" => local_name!("type"),
+                                    "value" => local_name!("value"),
+                                    "href" => local_name!("href"),
+                                    "src" => local_name!("src"),
+                                    "style" => local_name!("style"),
+                                    "title" => local_name!("title"),
+                                    "name" => local_name!("name"),
+                                    "alt" => local_name!("alt"),
+                                    "for" => local_name!("for"),
+                                    "checked" => local_name!("checked"),
+                                    "disabled" => local_name!("disabled"),
+                                    "placeholder" => local_name!("placeholder"),
+                                    "target" => local_name!("target"),
+                                    "rel" => local_name!("rel"),
+                                    "role" => local_name!("role"),
+                                    "tabindex" => local_name!("tabindex"),
+                                    "width" => local_name!("width"),
+                                    "height" => local_name!("height"),
+                                    _ => LocalName::from(attr_name),
+                                };
                                 element.set_attribute_from_simple_parser(
                                     cx,
-                                    LocalName::from(attr_name),
+                                    local_name,
                                     DOMString::from(value),
                                 );
                             }
                         }
-                        if element.is_resettable() {
+                        if is_input && needs_input_reset {
                             element.reset(cx);
                         }
                         let node = DomRoot::upcast::<Node>(element);

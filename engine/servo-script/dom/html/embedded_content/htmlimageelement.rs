@@ -141,6 +141,9 @@ pub(crate) struct HTMLImageElement {
     /// Added for Sanderling: whether the pending request is there because the window has another size
     /// or resolution now, and not because the element has another picture.
     is_reacting_to_environment_change: Cell<bool>,
+    /// Sanderling: whether this image is currently counted in its owner document's
+    /// `loading_images_count`.
+    counted_as_loading: Cell<bool>,
     generation: Cell<u32>,
 }
 
@@ -186,6 +189,23 @@ impl HTMLImageElement {
                 .iter()
                 .filter_map(|name| element.get_attribute_string_value(name))
                 .any(|value| !value.trim().is_empty())
+    }
+
+    /// Sanderling: keeps the owner document's `loading_images_count` in sync with
+    /// `is_connected() && is_on_its_way()` so `Window::visible_area` can skip walking the DOM.
+    fn sync_loading_image_count(&self) {
+        let should_count = self.upcast::<Node>().is_connected() && self.is_on_its_way();
+        let was_counted = self.counted_as_loading.get();
+        if should_count == was_counted {
+            return;
+        }
+        self.counted_as_loading.set(should_count);
+        let document = self.owner_document();
+        if should_count {
+            document.increment_loading_images_count();
+        } else {
+            document.decrement_loading_images_count();
+        }
     }
 
     pub(crate) fn image_data(&self) -> Option<Image> {
@@ -406,6 +426,7 @@ impl HTMLImageElement {
             current_request.metadata = Some(image.metadata());
             current_request.image = Some(image.clone());
         }
+        self.sync_loading_image_count();
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -425,6 +446,7 @@ impl HTMLImageElement {
             current_request.state = State::CompletelyAvailable;
             current_request.load_time = Some(CrossProcessInstant::now());
         }
+        self.sync_loading_image_count();
 
         self.pending_request.safe_borrow_mut(cx.no_gc()).take();
 
@@ -483,6 +505,7 @@ impl HTMLImageElement {
                 // available.
                 self.current_request.safe_borrow_mut(cx.no_gc()).state = State::PartiallyAvailable;
                 self.current_request.safe_borrow_mut(cx.no_gc()).metadata = Some(meta);
+                self.sync_loading_image_count();
                 (false, false)
             },
             (ImageResponse::MetadataLoaded(_), ImageRequestPhase::Pending) => {
@@ -532,6 +555,7 @@ impl HTMLImageElement {
 
                 // Step 3. Set the current request's state to broken.
                 self.current_request.safe_borrow_mut(cx.no_gc()).state = State::Broken;
+                self.sync_loading_image_count();
 
                 self.load_broken_image_icon(cx.no_gc());
 
@@ -628,6 +652,8 @@ impl HTMLImageElement {
                 request.image = None;
                 request.metadata = None;
                 request.current_pixel_density = None;
+                drop(request);
+                self.sync_loading_image_count();
             },
             ImageRequestPhase::Pending => {
                 if let Some(pending_request) = &*self.pending_request.borrow() {
@@ -658,12 +684,12 @@ impl HTMLImageElement {
             request.image = None;
             request.metadata = None;
         }
-        let document = self.owner_document();
         LoadBlocker::terminate(cx, &request.borrow().blocker);
         *request
             .safe_borrow_mut(cx.no_gc())
             .blocker
             .safe_borrow_mut(cx.no_gc()) = self.load_blocker(url);
+        self.sync_loading_image_count();
     }
 
     fn init_pending_image_request(
@@ -681,7 +707,6 @@ impl HTMLImageElement {
             request.image = None;
             request.metadata = None;
         }
-        let document = self.owner_document();
         LoadBlocker::terminate(
             cx,
             &request
@@ -869,6 +894,7 @@ impl HTMLImageElement {
                         current_request.source_url = None;
                         current_request.parsed_url = None;
                     }
+                    this.sync_loading_image_count();
 
                     // Step 11.2.2. If all of the following are true:
                     // the element has a src attribute or it uses srcset or picture; and
@@ -916,6 +942,7 @@ impl HTMLImageElement {
                         current_request.source_url = Some(selected_source);
                         current_request.parsed_url = None;
                     }
+                    this.sync_loading_image_count();
 
                     // Step 13.4.2. If maybe omit events is not set or previousURL is not equal to
                     // selected source, then fire an event named error at the img element.
@@ -1030,6 +1057,8 @@ impl HTMLImageElement {
                     // Step 7.4.6. Set the current request's current pixel density to selected pixel
                     // density.
                     current_request.current_pixel_density = selected_pixel_density;
+                    drop(current_request);
+                    self.sync_loading_image_count();
 
                     // Step 7.4.7. Queue an element task on the DOM manipulation task source given
                     // the img element and the following steps:
@@ -1067,6 +1096,7 @@ impl HTMLImageElement {
 
         // Step 8. Queue a microtask to perform the rest of this algorithm, allowing the task that
         // invoked this algorithm to continue.
+        self.sync_loading_image_count();
         let task = ImageElementMicrotask::UpdateImageData {
             elem: Dom::from_ref(self),
             generation: self.generation.get(),
@@ -1344,6 +1374,7 @@ impl HTMLImageElement {
                     return
                 }
                 *this.current_request.safe_borrow_mut(cx.no_gc()) = this.pending_request.safe_borrow_mut(cx.no_gc()).take().expect("Should have a pending request");
+                this.sync_loading_image_count();
 
 
                 this.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
@@ -1383,6 +1414,7 @@ impl HTMLImageElement {
             image_request: Cell::new(ImageRequestPhase::Current),
             is_waiting_to_be_near: Default::default(),
             is_reacting_to_environment_change: Default::default(),
+            counted_as_loading: Cell::new(false),
             current_request: AtomicRefCell::new(Box::new(ImageRequest {
                 state: State::Unavailable,
                 parsed_url: None,
@@ -1479,6 +1511,7 @@ impl HTMLImageElement {
 
         self.current_request.safe_borrow_mut(no_gc).metadata = Some(broken_image_icon.metadata);
         self.current_request.safe_borrow_mut(no_gc).image = Some(Image::Raster(broken_image_icon));
+        self.sync_loading_image_count();
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -1973,8 +2006,12 @@ impl VirtualMethods for HTMLImageElement {
     }
 
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
+        if self.counted_as_loading.replace(false) {
+            old_doc.decrement_loading_images_count();
+        }
         self.super_type().unwrap().adopting_steps(cx, old_doc);
         self.update_the_image_data(cx);
+        self.sync_loading_image_count();
     }
 
     fn attribute_mutated(
@@ -2125,6 +2162,7 @@ impl VirtualMethods for HTMLImageElement {
         if parent.is::<HTMLPictureElement>() && *parent == *context.parent {
             self.update_the_image_data(cx);
         }
+        self.sync_loading_image_count();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-img-element:html-element-removing-steps>
@@ -2138,6 +2176,7 @@ impl VirtualMethods for HTMLImageElement {
         if context.parent.is::<HTMLPictureElement>() && !self.upcast::<Node>().has_parent() {
             self.update_the_image_data(cx);
         }
+        self.sync_loading_image_count();
     }
 
     /// <https://html.spec.whatwg.org/multipage#the-img-element:html-element-moving-steps>

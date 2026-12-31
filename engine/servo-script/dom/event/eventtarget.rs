@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::default::Default;
 use std::ffi::CString;
@@ -20,7 +20,11 @@ use js::jsval::JSVal;
 use js::rust::wrappers2::CompileFunction;
 use js::rust::{CompileOptionsWrapper, HandleObject, transform_u16_to_source_text};
 use libc::c_char;
+use malloc_size_of::{
+    MallocConditionalSizeOf, MallocShallowSizeOf, MallocSizeOf, MallocSizeOfOps,
+};
 use rustc_hash::{FxBuildHasher, FxHashSet};
+use smallvec::SmallVec;
 use script_bindings::callback::{HasCallbackHolder, OwnerWindow, RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
@@ -388,24 +392,35 @@ impl std::cmp::PartialEq for EventListenerEntry {
     }
 }
 
-#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[derive(Clone, JSTraceable)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 /// A mix of potentially uncompiled and compiled event listeners of the same type.
+/// Sanderling: inline capacity of 1 avoids a separate heap allocation for the common single-listener case.
 pub(crate) struct EventListeners(
-    #[conditional_malloc_size_of] Vec<Rc<RefCell<EventListenerEntry>>>,
+    #[custom_trace] SmallVec<[Rc<RefCell<EventListenerEntry>>; 1]>,
 );
+
+impl MallocSizeOf for EventListeners {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        let mut n = self.0.shallow_size_of(ops);
+        for elem in self.0.iter() {
+            n += elem.conditional_size_of(ops);
+        }
+        n
+    }
+}
 
 impl js::gc::Rootable for EventListeners {}
 
 impl Deref for EventListeners {
-    type Target = Vec<Rc<RefCell<EventListenerEntry>>>;
-    fn deref(&self) -> &Vec<Rc<RefCell<EventListenerEntry>>> {
+    type Target = SmallVec<[Rc<RefCell<EventListenerEntry>>; 1]>;
+    fn deref(&self) -> &SmallVec<[Rc<RefCell<EventListenerEntry>>; 1]> {
         &self.0
     }
 }
 
 impl DerefMut for EventListeners {
-    fn deref_mut(&mut self) -> &mut Vec<Rc<RefCell<EventListenerEntry>>> {
+    fn deref_mut(&mut self) -> &mut SmallVec<[Rc<RefCell<EventListenerEntry>>; 1]> {
         &mut self.0
     }
 }
@@ -434,6 +449,11 @@ impl EventListeners {
     }
 }
 
+/// Sanderling: bitmask flags cached on [`EventTarget`] recording whether any capturing or
+/// bubbling listener is currently registered on this target.
+pub(crate) const HAS_CAPTURING_LISTENER: u8 = 1 << 0;
+pub(crate) const HAS_BUBBLING_LISTENER: u8 = 1 << 1;
+
 /// The set of event listeners registered on an [`EventTarget`], keyed by event type.
 type EventListenerMap = HashMapTracedValues<Atom, EventListeners, FxBuildHasher>;
 
@@ -441,6 +461,9 @@ type EventListenerMap = HashMapTracedValues<Atom, EventListeners, FxBuildHasher>
 pub struct EventTarget {
     reflector_: Reflector,
     handlers: DomRefCell<Option<Box<EventListenerMap>>>,
+    /// Sanderling: bitmask of `HAS_CAPTURING_LISTENER` / `HAS_BUBBLING_LISTENER` for O(1)
+    /// phase checks during event dispatch.
+    listener_phase_mask: Cell<u8>,
 }
 
 /// Sanderling: the type of the events that the handler `on{name}` is for. As published, those for
@@ -460,7 +483,33 @@ impl EventTarget {
         EventTarget {
             reflector_: Reflector::new(),
             handlers: DomRefCell::new(None),
+            listener_phase_mask: Cell::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn listener_phase_mask(&self) -> u8 {
+        self.listener_phase_mask.get()
+    }
+
+    fn recompute_listener_phase_mask(&self, handlers: &EventListenerMap) {
+        let mut mask = 0u8;
+        for entries in handlers.values() {
+            for entry in entries.iter() {
+                let entry = entry.borrow();
+                if !entry.removed() {
+                    mask |= match entry.phase() {
+                        ListenerPhase::Capturing => HAS_CAPTURING_LISTENER,
+                        ListenerPhase::Bubbling => HAS_BUBBLING_LISTENER,
+                    };
+                    if mask == (HAS_CAPTURING_LISTENER | HAS_BUBBLING_LISTENER) {
+                        self.listener_phase_mask.set(mask);
+                        return;
+                    }
+                }
+            }
+        }
+        self.listener_phase_mask.set(mask);
     }
 
     /// Mutably borrow the listener map, allocating it if this target has none yet.
@@ -505,6 +554,9 @@ impl EventTarget {
     /// Determine if there are any listeners for a given event type.
     /// See <https://github.com/whatwg/dom/issues/453>.
     pub(crate) fn has_listeners_for(&self, type_: &Atom) -> bool {
+        if self.listener_phase_mask.get() == 0 {
+            return false;
+        }
         match self
             .handlers
             .borrow()
@@ -516,15 +568,38 @@ impl EventTarget {
         }
     }
 
+    /// Sanderling: O(1) fast-reject check for whether this target has at least one active
+    /// listener for `type_` in `phase`, avoiding cloning/rooting `EventListeners` in `invoke`.
+    pub(crate) fn has_listeners_for_phase(&self, type_: &Atom, phase: ListenerPhase) -> bool {
+        let bit = match phase {
+            ListenerPhase::Capturing => HAS_CAPTURING_LISTENER,
+            ListenerPhase::Bubbling => HAS_BUBBLING_LISTENER,
+        };
+        if (self.listener_phase_mask.get() & bit) == 0 {
+            return false;
+        }
+        self.handlers
+            .borrow()
+            .as_ref()
+            .and_then(|handlers| handlers.get(type_))
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    let entry = entry.borrow();
+                    !entry.removed() && entry.phase() == phase
+                })
+            })
+    }
+
     pub(crate) fn get_listeners_for(&self, type_: &Atom) -> EventListeners {
         self.handlers
             .borrow()
             .as_ref()
             .and_then(|handlers| handlers.get(type_))
-            .map_or(EventListeners(vec![]), |listeners| listeners.clone())
+            .map_or_else(|| EventListeners(SmallVec::new()), |listeners| listeners.clone())
     }
 
     pub(crate) fn remove_all_listeners(&self, cx: &JSContext) {
+        self.listener_phase_mask.set(0);
         // Take the whole map out first, so the listener-removed notifications
         // below run without holding a borrow on `handlers`.
         rooted!(&in(cx) let handlers = self.handlers.safe_borrow_mut(cx.no_gc()).take());
@@ -543,13 +618,29 @@ impl EventTarget {
     /// <https://dom.spec.whatwg.org/#default-passive-value>
     fn default_passive_value(&self, ty: &Atom) -> bool {
         // Return true if all of the following are true:
-        let event_type = ty.trim_matches(HTML_SPACE_CHARACTERS);
-
-        // type is one of "touchstart", "touchmove", "wheel", or "mousewheel"
-        let matches_event_type = event_type.eq_ignore_ascii_case("touchstart") ||
-            event_type.eq_ignore_ascii_case("touchmove") ||
-            event_type.eq_ignore_ascii_case("wheel") ||
-            event_type.eq_ignore_ascii_case("mousewheel");
+        // Sanderling: fast-path exact matches and single-byte reject for common lowercase event
+        // types ("click", "keydown", "input", etc.) before `trim_matches`.
+        let s: &str = ty;
+        let matches_event_type = match s {
+            "touchstart" | "touchmove" | "wheel" | "mousewheel" => true,
+            _ => {
+                let bytes = s.as_bytes();
+                if bytes.len() < 5 ||
+                    !matches!(
+                        bytes[0],
+                        b't' | b'w' | b'm' | b'T' | b'W' | b'M' | ..=b' '
+                    )
+                {
+                    false
+                } else {
+                    let event_type = s.trim_matches(HTML_SPACE_CHARACTERS);
+                    event_type.eq_ignore_ascii_case("touchstart") ||
+                        event_type.eq_ignore_ascii_case("touchmove") ||
+                        event_type.eq_ignore_ascii_case("wheel") ||
+                        event_type.eq_ignore_ascii_case("mousewheel")
+                }
+            },
+        };
 
         if !matches_event_type {
             return false;
@@ -588,12 +679,13 @@ impl EventTarget {
         let mut handlers = self.ensure_handlers();
         let entries = match handlers.entry(ty.clone()) {
             Occupied(entry) => entry.into_mut(),
-            Vacant(entry) => entry.insert(EventListeners(vec![])),
+            Vacant(entry) => entry.insert(EventListeners(SmallVec::new())),
         };
 
         let index = entries
             .iter()
             .position(|entry| matches!(entry.borrow().listener, EventListenerType::Inline(_)));
+        let mut removed = false;
         match index {
             Some(idx) => {
                 // Replace if there's something to replace with, but remove entirely if there isn't.
@@ -603,36 +695,49 @@ impl EventTarget {
                     );
                 } else {
                     entries.remove(idx).borrow_mut().removed = true;
+                    removed = true;
                     self.notify_listener_removed(&ty);
                 }
             },
             None => {
                 if listener.is_some() {
+                    let passive = self.default_passive_value(&ty);
                     entries.push(Rc::new(RefCell::new(EventListenerEntry {
                         phase: ListenerPhase::Bubbling,
                         listener: EventListenerType::Inline(
                             listener.take().expect("Guaranteed above").into(),
                         ),
                         once: false,
-                        passive: self.default_passive_value(&ty),
+                        passive,
                         removed: false,
                     })));
-                    self.note_blocking_wheel(&ty, self.default_passive_value(&ty));
+                    self.listener_phase_mask
+                        .set(self.listener_phase_mask.get() | HAS_BUBBLING_LISTENER);
+                    self.note_blocking_wheel(&ty, passive);
                     self.notify_listener_added(&ty)
                 }
             },
+        }
+        if removed {
+            self.recompute_listener_phase_mask(&handlers);
         }
     }
 
     pub(crate) fn remove_listener(&self, ty: &Atom, entry: &Rc<RefCell<EventListenerEntry>>) {
         let mut handlers = self.handlers.borrow_mut();
 
-        if let Some(handlers) = handlers.as_mut() &&
-            let Some(entries) = handlers.get_mut(ty) &&
-            let Some(position) = entries.iter().position(|e| *e == *entry)
-        {
-            entries.remove(position).borrow_mut().removed = true;
-            self.notify_listener_removed(ty);
+        if let Some(handlers) = handlers.as_mut() {
+            let mut removed = false;
+            if let Some(entries) = handlers.get_mut(ty) &&
+                let Some(position) = entries.iter().position(|e| *e == *entry)
+            {
+                entries.remove(position).borrow_mut().removed = true;
+                removed = true;
+            }
+            if removed {
+                self.recompute_listener_phase_mask(handlers);
+                self.notify_listener_removed(ty);
+            }
         }
     }
 
@@ -986,7 +1091,7 @@ impl EventTarget {
         let mut handlers = self.ensure_handlers();
         let entries = match handlers.entry(ty.clone()) {
             Occupied(entry) => entry.into_mut(),
-            Vacant(entry) => entry.insert(EventListeners(vec![])),
+            Vacant(entry) => entry.insert(EventListeners(SmallVec::new())),
         };
 
         let phase = if options.parent.capture {
@@ -997,7 +1102,10 @@ impl EventTarget {
 
         // Step 4. If listener’s passive is null, then set it to the default passive value
         // given listener’s type and eventTarget.
-        let passive = options.passive.unwrap_or(self.default_passive_value(&ty));
+        // Sanderling: lazy evaluation avoids calling `default_passive_value` when passive is explicit.
+        let passive = options
+            .passive
+            .unwrap_or_else(|| self.default_passive_value(&ty));
 
         // Step 5. If eventTarget’s event listener list does not contain an event listener
         // whose type is listener’s type, callback is listener’s callback, and capture is
@@ -1013,6 +1121,12 @@ impl EventTarget {
                 passive,
                 removed: false,
             })));
+            let bit = match phase {
+                ListenerPhase::Capturing => HAS_CAPTURING_LISTENER,
+                ListenerPhase::Bubbling => HAS_BUBBLING_LISTENER,
+            };
+            self.listener_phase_mask
+                .set(self.listener_phase_mask.get() | bit);
             self.note_blocking_wheel(&ty, passive);
             self.notify_listener_added(&ty);
         }
@@ -1031,29 +1145,38 @@ impl EventTarget {
         };
         let ty_atom = Atom::from(ty);
         let mut handlers = self.handlers.borrow_mut();
-        if let Some(handlers) = handlers.as_mut() &&
-            let Some(entries) = handlers.get_mut(&ty_atom)
-        {
-            let phase = if options.capture {
-                ListenerPhase::Capturing
-            } else {
-                ListenerPhase::Bubbling
-            };
-            if let Some(position) = entries
-                .iter()
-                .position(|entry| entry.borrow().matches_additive(phase, listener))
-            {
-                // Step 2. Set listener’s removed to true and remove listener from eventTarget’s event listener list.
-                entries.remove(position).borrow_mut().removed = true;
+        if let Some(handlers) = handlers.as_mut() {
+            let mut removed = false;
+            if let Some(entries) = handlers.get_mut(&ty_atom) {
+                let phase = if options.capture {
+                    ListenerPhase::Capturing
+                } else {
+                    ListenerPhase::Bubbling
+                };
+                if let Some(position) = entries
+                    .iter()
+                    .position(|entry| entry.borrow().matches_additive(phase, listener))
+                {
+                    // Step 2. Set listener’s removed to true and remove listener from eventTarget’s event listener list.
+                    entries.remove(position).borrow_mut().removed = true;
+                    removed = true;
+                }
+            }
+            if removed {
+                self.recompute_listener_phase_mask(handlers);
                 self.notify_listener_removed(&ty_atom);
             }
         }
     }
 
     /// <https://dom.spec.whatwg.org/#get-the-parent>
-    pub(crate) fn get_the_parent(&self, event: &Event) -> Option<DomRoot<EventTarget>> {
+    pub(crate) fn get_the_parent(
+        &self,
+        event: &Event,
+        event_type: &Atom,
+    ) -> Option<DomRoot<EventTarget>> {
         if let Some(document) = self.downcast::<Document>() {
-            if event.type_() == atom!("load") || !document.has_browsing_context() {
+            if *event_type == atom!("load") || !document.has_browsing_context() {
                 return None;
             } else {
                 return Some(DomRoot::from_ref(document.window().upcast::<EventTarget>()));
@@ -1116,6 +1239,10 @@ impl EventTarget {
             let Some(a_node) = a.downcast::<Node>() else {
                 return a;
             };
+            // Sanderling: nodes in a document tree always have the Document as root, never a ShadowRoot.
+            if a_node.is_in_a_document_tree() {
+                return a;
+            }
             let a_root = a_node.GetRootNode(&GetRootNodeOptions::empty());
             if !a_root.is::<ShadowRoot>() {
                 return a;
@@ -1139,6 +1266,10 @@ impl EventTarget {
 
     /// <https://html.spec.whatwg.org/multipage/#event-handler-content-attributes>
     pub(crate) fn is_content_event_handler(name: &str) -> bool {
+        // Sanderling: every event handler content attribute starts with "on"; fast-reject all others.
+        if name.as_bytes().get(..2) != Some(b"on") {
+            return false;
+        }
         CONTENT_EVENT_HANDLER_NAMES.contains(&name)
     }
 

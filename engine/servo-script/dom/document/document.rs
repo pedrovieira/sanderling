@@ -572,6 +572,9 @@ pub(crate) struct Document {
     pending_restyles: DomRefCell<FxHashMap<Dom<Element>, NoTrace<PendingRestyle>>>,
     /// Sanderling: the inputs whose shadow trees are made before the next layout.
     late_shadow_trees: DomRefCell<FxHashSet<Dom<HTMLInputElement>>>,
+    /// Sanderling: number of connected `HTMLImageElement`s whose image is still loading,
+    /// enabling O(1) `Window::visible_area` when zero.
+    loading_images_count: Cell<usize>,
     /// Sanderling: nodes whose children have changed since the last reflow, where a `:has()`
     /// may have looked.
     parents_changed_for_has_selectors: DomRefCell<FxHashSet<Dom<Node>>>,
@@ -1582,6 +1585,63 @@ impl Document {
 
     pub(crate) fn stylesheets_changed_since_last_reflow(&self) -> bool {
         self.stylesheets.borrow().has_changed()
+    }
+
+    /// Sanderling: returns true if a document-wide restyle reason (stylesheets, theme, viewport,
+    /// top layer, or `:has()` parent change) could alter an element's rendered visibility.
+    pub(crate) fn has_global_restyle_reason(&self) -> bool {
+        self.stylesheets_changed_since_last_reflow() ||
+            !self.parents_changed_for_has_selectors.borrow().is_empty() ||
+            self.needs_restyle.get().intersects(
+                RestyleReason::StylesheetsChanged |
+                    RestyleReason::ThemeChanged |
+                    RestyleReason::ViewportChanged |
+                    RestyleReason::TopLayerChanged,
+            )
+    }
+
+    /// Sanderling: returns true if `node` or any of its flat-tree ancestors has a pending
+    /// attribute or inline-style restyle that could hide or disable it.
+    pub(crate) fn has_attr_restyle_on_inclusive_ancestors(
+        &self,
+        no_gc: &NoGC,
+        node: &Node,
+    ) -> bool {
+        let pending = self.pending_restyles.borrow();
+        if pending.is_empty() {
+            return false;
+        }
+        node.inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .any(|ancestor| {
+                let Some(element) = UnrootedDom::downcast::<Element>(ancestor) else {
+                    return false;
+                };
+                let Some(restyle) = pending.get(&*element) else {
+                    return false;
+                };
+                restyle.0.hint.contains(RestyleHint::RESTYLE_STYLE_ATTRIBUTE) ||
+                    restyle.0.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot.id_changed ||
+                            snapshot.class_changed ||
+                            snapshot.other_attributes_changed
+                    })
+            })
+    }
+
+    /// Sanderling: number of connected `HTMLImageElement`s currently still on their way.
+    pub(crate) fn loading_images_count(&self) -> usize {
+        self.loading_images_count.get()
+    }
+
+    pub(crate) fn increment_loading_images_count(&self) {
+        self.loading_images_count
+            .set(self.loading_images_count.get().saturating_add(1));
+    }
+
+    pub(crate) fn decrement_loading_images_count(&self) {
+        let count = self.loading_images_count.get();
+        debug_assert!(count > 0);
+        self.loading_images_count.set(count.saturating_sub(1));
     }
 
     pub(crate) fn restyle_reason(&self, no_gc: &NoGC) -> RestyleReason {
@@ -4937,6 +4997,7 @@ impl Document {
             appropriate_template_contents_owner_document: Default::default(),
             pending_restyles: DomRefCell::new(FxHashMap::default()),
             late_shadow_trees: Default::default(),
+            loading_images_count: Cell::new(0),
             parents_changed_for_has_selectors: Default::default(),
             nodes_moved_for_has_selectors: Default::default(),
             needs_restyle: Cell::new(RestyleReason::DOMChanged),
@@ -5579,6 +5640,19 @@ impl Document {
             // Disconnected elements don’t need styling, and will get a full restyle when/if
             // connected later. For elements created by scripts, it is common to set attributes
             // before inserting them.
+            return;
+        }
+
+        // Sanderling: unstyled elements (newly inserted or inside `display: none` subtrees)
+        // receive a full initial style computation when styled, so skip allocating `Snapshot`
+        // and inserting into `pending_restyles` unless a `:has()` selector may have inspected them.
+        if !el.is_styled() && !may_be_searched_by_has(el) {
+            if el
+                .upcast::<Node>()
+                .get_flag(NodeFlags::HAS_RESOLVED_PRESENTATIONAL_HINTS)
+            {
+                el.dirty_presentational_hints();
+            }
             return;
         }
 
@@ -6937,6 +7011,10 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         cx: &js::context::JSContext,
         id: DOMString,
     ) -> Option<DomRoot<Element>> {
+        // Sanderling: empty IDs never match any element; skip `Atom::from`.
+        if id.is_empty() {
+            return None;
+        }
         self.get_element_by_id(cx, &Atom::from(id))
     }
 
@@ -6947,17 +7025,68 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         mut local_name: DOMString,
         options: StringOrElementCreationOptions,
     ) -> Fallible<DomRoot<Element>> {
-        // Step 1. If localName is not a valid element local name, then throw an "InvalidCharacterError" DOMException.
-        if !is_valid_element_local_name(&local_name.str()) {
-            return Err(Error::InvalidCharacter(Some(
-                "Provided element local name is invalid".into(),
-            )));
-        }
+        // Sanderling: fast-path the most common lowercase ASCII HTML tag names to skip
+        // `is_valid_element_local_name`, `make_ascii_lowercase`, and dynamic `LocalName::from`.
+        let fast_local_name = match &*local_name.str() {
+            "div" => Some(local_name!("div")),
+            "span" => Some(local_name!("span")),
+            "li" => Some(local_name!("li")),
+            "a" => Some(local_name!("a")),
+            "p" => Some(local_name!("p")),
+            "input" => Some(local_name!("input")),
+            "button" => Some(local_name!("button")),
+            "label" => Some(local_name!("label")),
+            "ul" => Some(local_name!("ul")),
+            "ol" => Some(local_name!("ol")),
+            "td" => Some(local_name!("td")),
+            "tr" => Some(local_name!("tr")),
+            "th" => Some(local_name!("th")),
+            "table" => Some(local_name!("table")),
+            "thead" => Some(local_name!("thead")),
+            "tbody" => Some(local_name!("tbody")),
+            "tfoot" => Some(local_name!("tfoot")),
+            "section" => Some(local_name!("section")),
+            "header" => Some(local_name!("header")),
+            "footer" => Some(local_name!("footer")),
+            "nav" => Some(local_name!("nav")),
+            "main" => Some(local_name!("main")),
+            "h1" => Some(local_name!("h1")),
+            "h2" => Some(local_name!("h2")),
+            "h3" => Some(local_name!("h3")),
+            "h4" => Some(local_name!("h4")),
+            "h5" => Some(local_name!("h5")),
+            "h6" => Some(local_name!("h6")),
+            "img" => Some(local_name!("img")),
+            "form" => Some(local_name!("form")),
+            "br" => Some(local_name!("br")),
+            "strong" => Some(local_name!("strong")),
+            "em" => Some(local_name!("em")),
+            "article" => Some(local_name!("article")),
+            "option" => Some(local_name!("option")),
+            "select" => Some(local_name!("select")),
+            "textarea" => Some(local_name!("textarea")),
+            "template" => Some(local_name!("template")),
+            "canvas" => Some(local_name!("canvas")),
+            _ => None,
+        };
 
-        // Step 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
-        if self.is_html_document {
-            local_name.make_ascii_lowercase();
-        }
+        let local_name = if let Some(fast_local_name) = fast_local_name {
+            fast_local_name
+        } else {
+            // Step 1. If localName is not a valid element local name, then throw an "InvalidCharacterError" DOMException.
+            if !is_valid_element_local_name(&local_name.str()) {
+                return Err(Error::InvalidCharacter(Some(
+                    "Provided element local name is invalid".into(),
+                )));
+            }
+
+            // Step 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
+            if self.is_html_document {
+                local_name.make_ascii_lowercase();
+            }
+
+            LocalName::from(local_name)
+        };
 
         // Step 4. Let namespace be the HTML namespace, if this is an HTML document or this’s content type is "application/xhtml+xml"; otherwise null.
         let ns = if self.is_html_document || self.is_xhtml_document() {
@@ -6965,7 +7094,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         } else {
             ns!()
         };
-        let name = QualName::new(None, ns, LocalName::from(local_name));
+        let name = QualName::new(None, ns, local_name);
 
         let is = match options {
             StringOrElementCreationOptions::String(_) => None,
@@ -8658,4 +8787,30 @@ impl Iterator for LocalDescendantNavigablesIterator {
         }
         None
     }
+}
+
+/// Sanderling: mirrors `has_selector::may_be_searched` in `servo-layout`, returning true if a
+/// `:has()` selector may have searched this element so its attribute changes still need snapshots
+/// even when unstyled.
+fn may_be_searched_by_has(el: &Element) -> bool {
+    if el
+        .get_selector_flags()
+        .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING)
+    {
+        return true;
+    }
+    let node = el.upcast::<Node>();
+    if node.GetParentElement().is_some_and(|parent| {
+        parent
+            .get_selector_flags()
+            .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR)
+    }) {
+        return true;
+    }
+    node.preceding_siblings()
+        .find_map(DomRoot::downcast::<Element>)
+        .is_some_and(|prev| {
+            prev.get_selector_flags()
+                .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
+        })
 }

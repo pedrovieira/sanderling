@@ -41,7 +41,9 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
-use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
+use crate::dom::eventtarget::{
+    EventListeners, EventTarget, HAS_BUBBLING_LISTENER, HAS_CAPTURING_LISTENER, ListenerPhase,
+};
 use crate::dom::focusevent::FocusEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
@@ -341,13 +343,22 @@ impl Event {
         // Step 1. Set event’s dispatch flag.
         self.set_flags(EventFlags::Dispatch);
 
+        // Sanderling: snapshot event type and legacy fallback type once per dispatch instead of
+        // cloning `Atom` repeatedly across ancestors and invoke phases.
+        let event_type = self.type_();
+        let legacy_type = if self.is_trusted.get() {
+            legacy_event_type(&event_type)
+        } else {
+            None
+        };
+
         // From <https://www.w3.org/TR/largest-contentful-paint/#sec-modifications-DOM>
         // > Right after step 1, we add the following step:
         // > > If target’s relevant global object is a Window object, event’s
         // > > type is scroll and its isTrusted is true, set target’s relevant
         // > > global object’s has dispatched scroll event to true.
         if let Some(window) = target.global().downcast::<Window>() &&
-            self.type_() == *"scroll" &&
+            event_type == *"scroll" &&
             self.is_trusted.get()
         {
             window.mark_has_dispatched_scroll_event();
@@ -396,6 +407,7 @@ impl Event {
 
             // Step 6.3. Append to an event path with event, target, targetOverride, relatedTarget,
             // touchTargets, and false.
+            let mut path_phase_mask = target.listener_phase_mask();
             self.append_to_path(
                 &target,
                 Some(target_override.upcast::<EventTarget>()),
@@ -405,7 +417,7 @@ impl Event {
 
             // Step 6.4. Let isActivationEvent be true, if event is a MouseEvent object and event’s
             // type attribute is "click"; otherwise false.
-            let is_activation_event = self.is::<MouseEvent>() && self.type_() == atom!("click");
+            let is_activation_event = self.is::<MouseEvent>() && event_type == atom!("click");
 
             // Step 6.5. If isActivationEvent is true and target has activation behavior,
             // then set activationTarget to target.
@@ -431,13 +443,18 @@ impl Event {
             let mut slot_in_closed_tree = false;
 
             // Step 6.8. Let parent be the result of invoking target’s get the parent with event.
-            let mut parent_or_none = target.get_the_parent(self);
+            let mut parent_or_none = target.get_the_parent(self, &event_type);
             let mut done = false;
 
             let target_root_of = |target: &EventTarget| {
-                target
-                    .downcast::<Node>()
-                    .map(|node| node.GetRootNode(&GetRootNodeOptions::empty()))
+                target.downcast::<Node>().map(|node| {
+                    // Sanderling: O(1) root for connected light-DOM nodes (no ancestor walk).
+                    if node.is_in_a_document_tree() {
+                        DomRoot::upcast::<Node>(node.owner_document())
+                    } else {
+                        node.GetRootNode(&GetRootNodeOptions::empty())
+                    }
+                })
             };
             let mut target_root = target_root_of(&target);
 
@@ -514,6 +531,7 @@ impl Event {
 
                     // Step 6.9.6.2. Append to an event path with event, parent, null, relatedTarget, touchTargets,
                     // and slot-in-closed-tree.
+                    path_phase_mask |= parent.listener_phase_mask();
                     self.append_to_path(
                         &parent,
                         None,
@@ -546,6 +564,7 @@ impl Event {
 
                     // Step 6.9.8.3. Append to an event path with event, parent, target, relatedTarget,
                     // touchTargets, and slot-in-closed-tree.
+                    path_phase_mask |= parent.listener_phase_mask();
                     self.append_to_path(
                         &parent,
                         Some(&target),
@@ -557,7 +576,7 @@ impl Event {
                 // Step 6.9.9. If parent is non-null, then set parent to the result of invoking parent’s
                 // get the parent with event
                 if !done {
-                    parent_or_none = parent.get_the_parent(self);
+                    parent_or_none = parent.get_the_parent(self, &event_type);
                 } else {
                     parent_or_none = None;
                 }
@@ -604,83 +623,117 @@ impl Event {
                     .and_then(|activatable| activatable.legacy_pre_activation_behavior(cx));
             }
 
-            #[cfg(not(feature = "devtools"))]
-            let timeline_window: Option<DomRoot<Window>> = None;
-            #[cfg(feature = "devtools")]
-            let timeline_window = DomRoot::downcast::<Window>(target.global())
-                .filter(|window| window.need_emit_timeline_marker(TimelineMarkerType::DOMEvent));
+            let any_capture_listener = (path_phase_mask & HAS_CAPTURING_LISTENER) != 0;
+            let any_bubble_listener = (path_phase_mask & HAS_BUBBLING_LISTENER) != 0;
 
-            // Precompute, for each segment, the index of the segment whose shadow-adjusted
-            // target applies to it (its own, or the nearest preceding one that is non-null).
-            // "invoke" uses this to set event.target so resolving it once here turns invoke's
-            // per-segment backward scan which made dispatch O(path^2) into O(path). Indices
-            // keep this free of unrooted GC pointers: the targets stay reachable through the
-            // traced `self.path`.
-            let target_indices: SmallVec<[usize; EVENT_PATH_INLINE_CAPACITY]> = {
+            // Sanderling: fast path when no target on the path has any registered listener at all.
+            // Preserve the exact final `event.target` and `event.related_target` that Step 6.14
+            // would set (required by post-dispatch default actions and `event.target` readers).
+            if !any_capture_listener && !any_bubble_listener && legacy_type.is_none() {
                 let path = self.path.borrow();
-                let mut current = 0;
-                let mut indices = SmallVec::with_capacity(path.len());
-                for (index, segment) in path.iter().enumerate() {
+                if !path.is_empty() {
+                    let last_idx = if self.bubbles.get() {
+                        path.len() - 1
+                    } else {
+                        path.iter()
+                            .rposition(|segment| segment.shadow_adjusted_target.is_some())
+                            .unwrap_or(0)
+                    };
+                    let target_idx = path[..=last_idx]
+                        .iter()
+                        .rposition(|segment| segment.shadow_adjusted_target.is_some())
+                        .unwrap_or(0);
+                    self.target
+                        .set(path[target_idx].shadow_adjusted_target.as_deref());
+                    self.related_target
+                        .set(path[last_idx].related_target.as_deref());
+                }
+            } else {
+                #[cfg(not(feature = "devtools"))]
+                let timeline_window: Option<DomRoot<Window>> = None;
+                #[cfg(feature = "devtools")]
+                let timeline_window = DomRoot::downcast::<Window>(target.global())
+                    .filter(|window| window.need_emit_timeline_marker(TimelineMarkerType::DOMEvent));
+
+                // Precompute, for each segment, the index of the segment whose shadow-adjusted
+                // target applies to it (its own, or the nearest preceding one that is non-null).
+                // "invoke" uses this to set event.target so resolving it once here turns invoke's
+                // per-segment backward scan which made dispatch O(path^2) into O(path). Indices
+                // keep this free of unrooted GC pointers: the targets stay reachable through the
+                // traced `self.path`.
+                let target_indices: SmallVec<[usize; EVENT_PATH_INLINE_CAPACITY]> = {
+                    let path = self.path.borrow();
+                    let mut current = 0;
+                    let mut indices = SmallVec::with_capacity(path.len());
+                    for (index, segment) in path.iter().enumerate() {
+                        if segment.shadow_adjusted_target.is_some() {
+                            current = index;
+                        }
+                        indices.push(current);
+                    }
+                    indices
+                };
+
+                // Step 6.13. For each struct in event’s path, in reverse order:
+                // Sanderling: skip the entire capture walk when no ancestor has a capture listener.
+                if any_capture_listener || legacy_type.is_some() {
+                    for (index, segment) in self.path.borrow().iter().enumerate().rev() {
+                        // Step 6.13.1. If struct’s shadow-adjusted target is non-null, then set event’s
+                        // eventPhase attribute to AT_TARGET.
+                        if segment.shadow_adjusted_target.is_some() {
+                            self.phase.set(EventPhase::AtTarget);
+                        }
+                        // Step 6.13.2. Otherwise, set event’s eventPhase attribute to CAPTURING_PHASE.
+                        else {
+                            self.phase.set(EventPhase::Capturing);
+                        }
+
+                        // Step 6.13.3. Invoke with struct, event, "capturing", and legacyOutputDidListenersThrowFlag if given.
+                        invoke(
+                            cx,
+                            segment,
+                            target_indices[index],
+                            self,
+                            &event_type,
+                            legacy_type.as_ref(),
+                            ListenerPhase::Capturing,
+                            timeline_window.as_deref(),
+                            legacy_output_did_listeners_throw,
+                        )
+                    }
+                }
+
+                // Step 6.14. For each struct in event’s path:
+                for (index, segment) in self.path.borrow().iter().enumerate() {
+                    // Step 6.14.1. If struct’s shadow-adjusted target is non-null, then set event’s
+                    // eventPhase attribute to AT_TARGET.
                     if segment.shadow_adjusted_target.is_some() {
-                        current = index;
+                        self.phase.set(EventPhase::AtTarget);
                     }
-                    indices.push(current);
-                }
-                indices
-            };
+                    // Step 6.14.2. Otherwise:
+                    else {
+                        // Step 6.14.2.1. If event’s bubbles attribute is false, then continue.
+                        if !self.bubbles.get() {
+                            continue;
+                        }
 
-            // Step 6.13. For each struct in event’s path, in reverse order:
-            for (index, segment) in self.path.borrow().iter().enumerate().rev() {
-                // Step 6.13.1. If struct’s shadow-adjusted target is non-null, then set event’s
-                // eventPhase attribute to AT_TARGET.
-                if segment.shadow_adjusted_target.is_some() {
-                    self.phase.set(EventPhase::AtTarget);
-                }
-                // Step 6.13.2. Otherwise, set event’s eventPhase attribute to CAPTURING_PHASE.
-                else {
-                    self.phase.set(EventPhase::Capturing);
-                }
-
-                // Step 6.13.3. Invoke with struct, event, "capturing", and legacyOutputDidListenersThrowFlag if given.
-                invoke(
-                    cx,
-                    segment,
-                    target_indices[index],
-                    self,
-                    ListenerPhase::Capturing,
-                    timeline_window.as_deref(),
-                    legacy_output_did_listeners_throw,
-                )
-            }
-
-            // Step 6.14. For each struct in event’s path:
-            for (index, segment) in self.path.borrow().iter().enumerate() {
-                // Step 6.14.1. If struct’s shadow-adjusted target is non-null, then set event’s
-                // eventPhase attribute to AT_TARGET.
-                if segment.shadow_adjusted_target.is_some() {
-                    self.phase.set(EventPhase::AtTarget);
-                }
-                // Step 6.14.2. Otherwise:
-                else {
-                    // Step 6.14.2.1. If event’s bubbles attribute is false, then continue.
-                    if !self.bubbles.get() {
-                        continue;
+                        // Step 6.14.2.2. Set event’s eventPhase attribute to BUBBLING_PHASE.
+                        self.phase.set(EventPhase::Bubbling);
                     }
 
-                    // Step 6.14.2.2. Set event’s eventPhase attribute to BUBBLING_PHASE.
-                    self.phase.set(EventPhase::Bubbling);
+                    // Step 6.14.3. Invoke with struct, event, "bubbling", and legacyOutputDidListenersThrowFlag if given.
+                    invoke(
+                        cx,
+                        segment,
+                        target_indices[index],
+                        self,
+                        &event_type,
+                        legacy_type.as_ref(),
+                        ListenerPhase::Bubbling,
+                        timeline_window.as_deref(),
+                        legacy_output_did_listeners_throw,
+                    );
                 }
-
-                // Step 6.14.3. Invoke with struct, event, "bubbling", and legacyOutputDidListenersThrowFlag if given.
-                invoke(
-                    cx,
-                    segment,
-                    target_indices[index],
-                    self,
-                    ListenerPhase::Bubbling,
-                    timeline_window.as_deref(),
-                    legacy_output_did_listeners_throw,
-                );
             }
         }
 
@@ -1342,12 +1395,28 @@ impl TaskOnce for SimpleEventTask {
     }
 }
 
+/// Sanderling: returns the legacy webkit-prefixed event name for trusted animation/transition
+/// events (DOM spec invoke Step 9.2), computed once per dispatch.
+fn legacy_event_type(event_type: &Atom) -> Option<Atom> {
+    Some(match *event_type {
+        atom!("animationend") => atom!("webkitAnimationEnd"),
+        atom!("animationiteration") => atom!("webkitAnimationIteration"),
+        atom!("animationstart") => atom!("webkitAnimationStart"),
+        atom!("transitionend") => atom!("webkitTransitionEnd"),
+        atom!("transitionrun") => atom!("webkitTransitionRun"),
+        _ => return None,
+    })
+}
+
 /// <https://dom.spec.whatwg.org/#concept-event-listener-invoke>
+#[expect(clippy::too_many_arguments)]
 fn invoke(
     cx: &mut JSContext,
     segment: &EventPathSegment,
     resolved_target_index: usize,
     event: &Event,
+    event_type: &Atom,
+    legacy_type: Option<&Atom>,
     phase: ListenerPhase,
     timeline_window: Option<&Window>,
     legacy_output_did_listeners_throw: Option<&Cell<bool>>,
@@ -1370,11 +1439,47 @@ fn invoke(
         return;
     }
 
+    // Sanderling: fast-reject targets without a matching listener for this phase before
+    // cloning and rooting `EventListeners`.
+    if !segment
+        .invocation_target
+        .has_listeners_for_phase(event_type, phase)
+    {
+        let Some(legacy_type) = legacy_type else {
+            return;
+        };
+        if segment.invocation_target.has_listeners_for(event_type) ||
+            !segment
+                .invocation_target
+                .has_listeners_for_phase(legacy_type, phase)
+        {
+            return;
+        }
+        event.current_target.set(Some(&segment.invocation_target));
+        // Sanderling: `listeners` only has those for the original type. As published, listeners for
+        // the old names were never called, and pop-ups that wait for one before they go stayed,
+        // invisible, and took all clicks.
+        rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(legacy_type));
+        *event.type_.borrow_mut() = legacy_type.clone();
+        inner_invoke(
+            cx,
+            event,
+            legacy_type,
+            &listeners,
+            phase,
+            segment.invocation_target_in_shadow_tree,
+            timeline_window,
+            legacy_output_did_listeners_throw,
+        );
+        *event.type_.borrow_mut() = event_type.clone();
+        return;
+    }
+
     // Step 5. Initialize event’s currentTarget attribute to struct’s invocation target.
     event.current_target.set(Some(&segment.invocation_target));
 
     // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_()));
+    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(event_type));
 
     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;
@@ -1384,6 +1489,7 @@ fn invoke(
     let found = inner_invoke(
         cx,
         event,
+        event_type,
         &listeners,
         phase,
         invocation_target_in_shadow_tree,
@@ -1392,32 +1498,16 @@ fn invoke(
     );
 
     // Step 9. If found is false and event’s isTrusted attribute is true:
-    if !found && event.is_trusted.get() {
-        // Step 9.1 Let originalEventType be event’s type attribute value.
-        let original_type = event.type_();
-
-        // Step 9.2 If event’s type attribute value is a match for any of the strings in the first column
-        // in the following table, set event’s type attribute value to the string in the second column on
-        // the same row as the matching string, and return otherwise.
-        let legacy_type = match event.type_() {
-            atom!("animationend") => atom!("webkitAnimationEnd"),
-            atom!("animationiteration") => atom!("webkitAnimationIteration"),
-            atom!("animationstart") => atom!("webkitAnimationStart"),
-            atom!("transitionend") => atom!("webkitTransitionEnd"),
-            atom!("transitionrun") => atom!("webkitTransitionRun"),
-            _ => return,
-        };
-        // Sanderling: `listeners` only has those for the original type. As published, listeners for
-        // the old names were never called, and pop-ups that wait for one before they go stayed,
-        // invisible, and took all clicks.
-        rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&legacy_type));
-        *event.type_.borrow_mut() = legacy_type;
+    if !found && let Some(legacy_type) = legacy_type {
+        rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(legacy_type));
+        *event.type_.borrow_mut() = legacy_type.clone();
 
         // Step 9.3 Inner invoke with event, listeners, phase, invocationTargetInShadowTree,
         // and legacyOutputDidListenersThrowFlag if given.
         inner_invoke(
             cx,
             event,
+            legacy_type,
             &listeners,
             phase,
             invocation_target_in_shadow_tree,
@@ -1426,14 +1516,16 @@ fn invoke(
         );
 
         // Step 9.4 Set event’s type attribute value to originalEventType.
-        *event.type_.borrow_mut() = original_type;
+        *event.type_.borrow_mut() = event_type.clone();
     }
 }
 
 /// <https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke>
+#[expect(clippy::too_many_arguments)]
 fn inner_invoke(
     cx: &mut JSContext,
     event: &Event,
+    event_type: &Atom,
     listeners: &EventListeners,
     phase: ListenerPhase,
     invocation_target_in_shadow_tree: bool,
@@ -1467,12 +1559,12 @@ fn inner_invoke(
         // Step 2.5 If listener’s once is true, then remove an event listener given event’s currentTarget
         // attribute value and listener.
         if listener.borrow().once() {
-            event_target.remove_listener(&event.type_(), listener);
+            event_target.remove_listener(event_type, listener);
         }
 
         rooted!(&in(cx) let compiled_listener = listener
             .borrow()
-            .get_compiled_listener(cx, &event_target, &event.type_())
+            .get_compiled_listener(cx, &event_target, event_type)
         );
         let Some(compiled_listener) = &*compiled_listener else {
             continue;

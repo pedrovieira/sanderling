@@ -305,14 +305,18 @@ impl<'a> Reader<'a> {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'#' | b'%')
                 });
                 // The value goes on until a space or `>`, whatever is in between.
-                if text.is_empty() || !self.rest.starts_with([' ', '\t', '\n', '\x0c', '>']) {
+                if text.is_empty() || !self.rest.starts_with([' ', '\t', '\n', '\x0c', '\r', '>']) {
                     return None;
                 }
                 value = Cow::Borrowed(text);
             }
-        } else if !self.rest.starts_with([' ', '\t', '\n', '>', '/']) {
+        } else if !self.rest.starts_with([' ', '\t', '\n', '\x0c', '\r', '>', '/']) {
             return None;
-        } else if self.rest.trim_start_matches([' ', '\t', '\n', '\x0c']).starts_with('=') {
+        } else if self
+            .rest
+            .trim_start_matches([' ', '\t', '\n', '\x0c', '\r'])
+            .starts_with('=')
+        {
             // `name = value` is allowed, but rare.
             return None;
         }
@@ -322,35 +326,56 @@ impl<'a> Reader<'a> {
 }
 
 fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c')
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
 }
 
-/// Replaces the most common character references. Gives up on others, and on characters that
-/// the full parser changes.
+/// Replaces the most common character references and normalizes CR/CRLF newlines per HTML5
+/// input stream preprocessing. Gives up on other references and on NUL.
 fn decode(text: &str) -> Option<Cow<'_, str>> {
     if !text.bytes().any(|byte| matches!(byte, b'&' | b'\0' | b'\r')) {
         return Some(Cow::Borrowed(text));
     }
-    if text.contains(['\0', '\r']) {
+    if text.as_bytes().contains(&b'\0') {
         return None;
     }
+    // Sanderling: single-pass CR/CRLF -> LF normalization + common character reference decoding.
     let mut decoded = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('&') {
-        let (before, reference) = rest.split_at(start);
-        decoded.push_str(before);
-        let end = reference.find(';')?;
-        decoded.push(match &reference[1..end] {
-            "amp" => '&',
-            "lt" => '<',
-            "gt" => '>',
-            "quot" => '"',
-            "apos" | "#39" | "#039" | "#x27" => '\'',
-            "nbsp" => '\u{a0}',
-            _ => return None,
-        });
-        rest = &reference[end + 1..];
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut segment_start = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                decoded.push_str(&text[segment_start..i]);
+                decoded.push('\n');
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                segment_start = i;
+            },
+            b'&' => {
+                decoded.push_str(&text[segment_start..i]);
+                let rest = &text[i + 1..];
+                let end = rest.find(';')?;
+                let ch = match &rest[..end] {
+                    "amp" => '&',
+                    "lt" => '<',
+                    "gt" => '>',
+                    "quot" => '"',
+                    "apos" | "#39" | "#039" | "#x27" => '\'',
+                    "nbsp" => '\u{a0}',
+                    _ => return None,
+                };
+                decoded.push(ch);
+                i += 1 + end + 1;
+                segment_start = i;
+            },
+            _ => {
+                i += 1;
+            },
+        }
     }
-    decoded.push_str(rest);
+    decoded.push_str(&text[segment_start..]);
     Some(Cow::Owned(decoded))
 }

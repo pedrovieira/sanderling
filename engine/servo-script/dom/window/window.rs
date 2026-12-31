@@ -103,7 +103,7 @@ use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::dom::OpaqueNode;
 use style::error_reporting::{ContextualParseError, ParseErrorReporter};
-use style::properties::PropertyId;
+use style::properties::{LonghandId, PropertyId};
 use style::properties::style_structs::Font;
 use style::selector_parser::{PseudoElement, SelectorParser};
 use style::str::HTML_SPACE_CHARACTERS;
@@ -563,6 +563,10 @@ pub(crate) struct Window {
 
     /// Added for Sanderling: see [`Window::report_visible_area`].
     first_rendering: Cell<Option<Instant>>,
+
+    /// Sanderling: set once [`VisibleArea::Complete`] has been reported so subsequent frames skip
+    /// visible-area checks and IPC reports.
+    reported_visible_area_complete: Cell<bool>,
 
     /// Added for Sanderling: `None` until only fonts or pictures were missing in a report, then
     /// whether nothing has waited for them yet. See `ScriptThread::wait_for_first_pictures`.
@@ -3101,7 +3105,11 @@ impl Window {
             selection.update_overlaps_document_selection_flags(cx.no_gc());
         }
 
-        document.make_late_shadow_trees(cx);
+        // Sanderling: only materialize late `<input>` UA shadow trees when the reflow needs box or
+        // fragment layout, not during pure style queries.
+        if reflow_goal_needs_layout(&reflow_goal) {
+            document.make_late_shadow_trees(cx);
+        }
         self.hide_what_is_new(cx.no_gc());
         let restyle_reason = document.restyle_reason(cx.no_gc());
         document.clear_restyle_reasons();
@@ -3324,7 +3332,7 @@ impl Window {
     /// complete, so that it can show it all at once and not piece by piece. Call this after each
     /// rendering. The painter does not wait long, so neither does this look for long.
     pub(crate) fn report_visible_area(&self, no_gc: &NoGC) {
-        if !self.is_top_level() {
+        if !self.is_top_level() || self.reported_visible_area_complete.get() {
             return;
         }
         let Some(first_rendering) = self.first_rendering.get() else {
@@ -3341,6 +3349,9 @@ impl Window {
                     self.is_visible_area_filled()))
         {
             self.wants_first_pictures.set(Some(true));
+        }
+        if visible_area == VisibleArea::Complete {
+            self.reported_visible_area_complete.set(true);
         }
         self.paint_api()
             .report_visible_area(self.webview_id(), self.pipeline_id(), visible_area);
@@ -3390,6 +3401,10 @@ impl Window {
             .any(|image| is_visible(&image.node))
         {
             return VisibleArea::WithoutPictures;
+        }
+        // Sanderling: O(1) fast path when no connected `<img>` in this document is loading.
+        if document.loading_images_count() == 0 {
+            return VisibleArea::Complete;
         }
         let are_images_missing = document
             .upcast::<Node>()
@@ -4881,6 +4896,7 @@ impl Window {
             script_window_proxies: ScriptThread::window_proxies(),
             has_pending_screenshot_readiness_request: Default::default(),
             first_rendering: Default::default(),
+            reported_visible_area_complete: Cell::new(false),
             wants_first_pictures: Default::default(),
             visual_viewport: Default::default(),
             weak_script_thread,
@@ -5119,6 +5135,63 @@ impl ParseErrorReporter for CSSErrorReporter {
             location.column,
             error.to_string(),
         ));
+    }
+}
+
+/// Sanderling: returns `false` for style-only queries that do not build box or fragment trees,
+/// matching `ReflowPhases::necessary` in `servo-layout`.
+fn reflow_goal_needs_layout(reflow_goal: &ReflowGoal) -> bool {
+    match reflow_goal {
+        ReflowGoal::LayoutQuery(query) => match query {
+            QueryMsg::StyleQuery |
+            QueryMsg::ResolvedFontStyleQuery |
+            QueryMsg::ResolvedStyleQuery(PropertyId::Custom(_)) => false,
+            QueryMsg::ResolvedStyleQuery(PropertyId::NonCustom(id)) => {
+                match id.longhand_or_shorthand() {
+                    Err(_) => false,
+                    Ok(longhand) => matches!(
+                        longhand,
+                        LonghandId::Top |
+                            LonghandId::Right |
+                            LonghandId::Bottom |
+                            LonghandId::Left |
+                            LonghandId::InsetBlockStart |
+                            LonghandId::InsetBlockEnd |
+                            LonghandId::InsetInlineStart |
+                            LonghandId::InsetInlineEnd |
+                            LonghandId::Transform |
+                            LonghandId::GridTemplateRows |
+                            LonghandId::GridTemplateColumns |
+                            LonghandId::Width |
+                            LonghandId::Height |
+                            LonghandId::InlineSize |
+                            LonghandId::BlockSize |
+                            LonghandId::MinWidth |
+                            LonghandId::MinHeight |
+                            LonghandId::MinInlineSize |
+                            LonghandId::MinBlockSize |
+                            LonghandId::MarginTop |
+                            LonghandId::MarginRight |
+                            LonghandId::MarginBottom |
+                            LonghandId::MarginLeft |
+                            LonghandId::MarginBlockStart |
+                            LonghandId::MarginBlockEnd |
+                            LonghandId::MarginInlineStart |
+                            LonghandId::MarginInlineEnd |
+                            LonghandId::PaddingTop |
+                            LonghandId::PaddingRight |
+                            LonghandId::PaddingBottom |
+                            LonghandId::PaddingLeft |
+                            LonghandId::PaddingBlockStart |
+                            LonghandId::PaddingBlockEnd |
+                            LonghandId::PaddingInlineStart |
+                            LonghandId::PaddingInlineEnd
+                    ),
+                }
+            },
+            _ => true,
+        },
+        ReflowGoal::UpdateScrollNode(..) | ReflowGoal::UpdateTheRendering => true,
     }
 }
 
