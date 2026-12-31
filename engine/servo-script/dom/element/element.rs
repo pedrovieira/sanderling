@@ -920,7 +920,8 @@ impl Element {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-directionality>
-    pub(crate) fn directionality(&self) -> String {
+    /// Sanderling: return `&'static str` to avoid heap allocation.
+    pub(crate) fn directionality(&self) -> &'static str {
         self.downcast::<HTMLElement>()
             .and_then(|html_element| html_element.directionality())
             .unwrap_or_else(|| {
@@ -3485,15 +3486,43 @@ impl Element {
     }
 
     pub(crate) fn register_current_id_and_name_attribute(&self, cx: &mut JSContext) {
-        if let Some(shadow_root) = self.containing_shadow_root() {
-            if let Some(ref id) = *self.id_attribute.borrow() {
-                shadow_root.register_element_id(self, id);
+        // Sanderling: fast-exit before shadow-root / document lookups when neither `id` nor
+        // `name` is set (true for the vast majority of DOM elements).
+        let id_borrow = self.id_attribute.borrow();
+        let has_name = self
+            .rare_data
+            .borrow()
+            .as_ref()
+            .is_some_and(|rd| rd.name_attribute.is_some());
+        if id_borrow.is_none() && !has_name {
+            return;
+        }
+
+        let in_shadow_root = {
+            let no_gc = cx.no_gc();
+            if let Some(shadow_root) = self.upcast::<Node>().containing_shadow_root_unrooted(no_gc)
+            {
+                if let Some(ref id) = *id_borrow {
+                    shadow_root.register_element_id(self, id);
+                }
+                true
+            } else {
+                false
             }
-        } else {
-            if let Some(ref id) = *self.id_attribute.borrow() {
-                self.owner_document().register_element_id(cx, self, id);
-            }
-            if let Some(ref name) = self.name_attribute() {
+        };
+        if in_shadow_root {
+            return;
+        }
+
+        if let Some(ref id) = *id_borrow {
+            self.owner_document().register_element_id(cx, self, id);
+        }
+        if has_name {
+            let rare_data = self.rare_data.borrow();
+            if let Some(ref name) = rare_data
+                .as_ref()
+                .and_then(|rd| rd.name_attribute.as_ref())
+            {
                 self.owner_document_unrooted(cx.no_gc())
                     .register_element_name(self, name);
             }
@@ -3501,21 +3530,49 @@ impl Element {
     }
 
     pub(crate) fn unregister_current_id_and_name_attribute(&self, cx: &mut JSContext) {
-        if let Some(shadow_root) = self.containing_shadow_root() {
-            // Only unregister the element id if the node was disconnected from it's
-            // shadow root (as opposed to the whole shadow tree being disconnected as a
-            // whole)
-            if self.upcast::<Node>().is_in_a_shadow_tree() {
-                return;
+        // Sanderling: if the node is still marked as in a shadow tree, the whole shadow tree is
+        // being disconnected (not disconnected from its shadow root), so skip immediately.
+        let node = self.upcast::<Node>();
+        if node.is_in_a_shadow_tree() {
+            return;
+        }
+
+        // Sanderling: fast-exit before shadow-root / document lookups when neither `id` nor
+        // `name` is set (true for the vast majority of DOM elements).
+        let id_borrow = self.id_attribute.borrow();
+        let has_name = self
+            .rare_data
+            .borrow()
+            .as_ref()
+            .is_some_and(|rd| rd.name_attribute.is_some());
+        if id_borrow.is_none() && !has_name {
+            return;
+        }
+
+        let in_shadow_root = {
+            let no_gc = cx.no_gc();
+            if let Some(shadow_root) = node.containing_shadow_root_unrooted(no_gc) {
+                if let Some(ref id) = *id_borrow {
+                    shadow_root.unregister_element_id(id);
+                }
+                true
+            } else {
+                false
             }
-            if let Some(ref id) = *self.id_attribute.borrow() {
-                shadow_root.unregister_element_id(id);
-            }
-        } else {
-            if let Some(ref id) = *self.id_attribute.borrow() {
-                self.owner_document().unregister_element_id(cx, id);
-            }
-            if let Some(ref name) = self.name_attribute() {
+        };
+        if in_shadow_root {
+            return;
+        }
+
+        if let Some(ref id) = *id_borrow {
+            self.owner_document().unregister_element_id(cx, id);
+        }
+        if has_name {
+            let rare_data = self.rare_data.borrow();
+            if let Some(ref name) = rare_data
+                .as_ref()
+                .and_then(|rd| rd.name_attribute.as_ref())
+            {
                 self.owner_document_unrooted(cx.no_gc())
                     .unregister_element_name(name);
             }

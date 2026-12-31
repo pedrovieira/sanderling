@@ -129,7 +129,7 @@ use crate::dom::node::nodelist::NodeList;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::raredata::NodeRareData;
-use crate::dom::servoparser::html::HtmlSerialize;
+use crate::dom::servoparser::html::{HtmlSerialize, serialize_html_fast};
 use crate::dom::servoparser::serialize_html_fragment;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::text::Text;
@@ -910,24 +910,23 @@ impl Node {
             .dispatch(cx, self.upcast::<EventTarget>(), false);
     }
 
-    pub(crate) fn parent_directionality(&self) -> String {
-        let mut current = self.GetParentNode();
+    /// Sanderling: walk ancestors unrooted without heap-allocating a `String`.
+    pub(crate) fn parent_directionality(&self) -> &'static str {
+        let mut current = &self.parent_node;
+        let mut result = None;
 
-        loop {
-            match current {
-                Some(node) => {
-                    if let Some(directionality) = node
-                        .downcast::<HTMLElement>()
-                        .and_then(|html_element| html_element.directionality())
-                    {
-                        return directionality;
-                    } else {
-                        current = node.GetParentNode();
-                    }
-                },
-                None => return "ltr".to_owned(),
+        while let Some(next_parent) = current.if_is_some(|node| {
+            result = node
+                .downcast::<HTMLElement>()
+                .and_then(|html_element| html_element.directionality());
+            &node.parent_node
+        }) {
+            if let Some(directionality) = result {
+                return directionality;
             }
+            current = next_parent;
         }
+        "ltr"
     }
 
     /// Implements the combination of:
@@ -4865,6 +4864,19 @@ impl Node {
             return DOMString::new();
         }
 
+        // Sanderling: zero-root direct-to-String HTML5 serializer; falls back to
+        // html5ever's HtmlSerializer for shadow roots, nested templates, weird namespaces,
+        // or deeply nested trees.
+        if let Some(serialized) = serialize_html_fast(
+            cx,
+            self,
+            &traversal_scope,
+            serialize_shadow_roots,
+            &shadow_roots,
+        ) {
+            return DOMString::from(serialized);
+        }
+
         let mut writer = Vec::with_capacity(64);
         let mut serializer = HtmlSerializer::new(
             &mut writer,
@@ -4950,7 +4962,8 @@ impl Node {
         &self,
         no_gc: &'a NoGC,
     ) -> Option<UnrootedDom<'a, Node>> {
-        if let Some(slot_element) = self.assigned_slot() {
+        // Sanderling: use unrooted `assigned_slot_unrooted` to avoid rooting `HTMLSlotElement`.
+        if let Some(slot_element) = self.assigned_slot_unrooted(no_gc) {
             // TODO(mrobinson): When traversing this is O(n²) against the number of
             // slotted nodes, which isn't ideal. We could track the index of each
             // slottable in the `<slot>` to fix this.
