@@ -1,0 +1,111 @@
+name: Validate the exact same-object packages with an independent stock test build
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/verify-identical-objects-p25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc814c5513e34ce88f1eb15756bf1b88374352f0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53011353922
+          name: linux-paired-control-p25
+          path: ordinary
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53011353922
+          name: linux-paired-order-p25
+          path: output
+      - name: Check both original packages and build a clean compiler wrapper
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = bc814c5513e34ce88f1eb15756bf1b88374352f0
+          mkdir -p target/profile
+          rustc -vV | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          rustc --edition 2024 -O -o target/profile/wrapper packaging/profile/wrapper.rs
+          xz -dc packaging/profile/linux.profdata.xz > target/profile/often.profdata
+          for dir in ordinary output; do
+            grep -qx bc814c5513e34ce88f1eb15756bf1b88374352f0 "$dir/revision.txt"
+            sha256sum -c "$dir/inputs.sha256"
+            (cd "$dir" && sha256sum -c builds.sha256)
+          done
+          cmp ordinary/pair.json output/pair.json
+          cmp ordinary/ordering.json output/ordering.json
+          echo '82fab4ea0dff5ad6d053de77f66a767512859e2b7af12c0117f9f003bbffb1ce  ordinary/sanderling' | sha256sum -c -
+          echo '2484a03ec125c2772c48b9ca8b710e2bef41731fa72ef77185f71b9ccaa64cee  output/sanderling' | sha256sum -c -
+      - name: Run the compiler and executor unit suites
+        run: cargo test --manifest-path js/crates/j8framework/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --lib
+      - name: Load preview resources and run the repository browser integration tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 3 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | sha256sum -c -
+          mkdir stock
+          tar -xJf "$name" -C stock
+          export RUSTC_WRAPPER="$PWD/target/profile/wrapper"
+          export PROFILE_USE="$PWD/target/profile/often.profdata"
+          cargo test --profile preview --locked --test agent --test line_clamp --test root_container --no-run --message-format=json > "$RUNNER_TEMP/test-builds.jsonl"
+          mapfile -t found < <(find stock -type f -name sanderling)
+          test "${#found[@]}" = 1
+          assets=$(dirname "${found[0]}")
+          cp -a "$assets/lists" target/preview/
+          if [ -d "$assets/extensions" ]; then cp -a "$assets/extensions" target/preview/; fi
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          records = [json.loads(s) for s in (Path(os.environ['RUNNER_TEMP']) / 'test-builds.jsonl').read_text().splitlines()]
+          tests = {r['target']['name']: r['executable'] for r in records if r.get('executable') and r['target']['kind'] == ['test']}
+          assert set(tests) == {'agent','line_clamp','root_container'}, tests
+          import shutil
+          Path("logs").mkdir()
+          for label in ["ordinary", "output"]:
+              shutil.copyfile(Path(label, "sanderling"), "target/preview/sanderling")
+              Path("target/preview/sanderling").chmod(0o755)
+              for name, exe in tests.items():
+                  run = subprocess.run([exe, '--test-threads=1'], capture_output=True, timeout=1200)
+                  Path('logs', label + '-' + name + '.log').write_bytes(run.stdout + run.stderr)
+                  found = re.findall(rb'test result: ok. ([1-9][0-9]*) passed; 0 failed;', run.stdout)
+                  if run.returncode or len(found) != 1:
+                      print((run.stdout + run.stderr)[-8000:].decode(errors='replace'))
+                      raise SystemExit(name + ' failed')
+                  print(name, found[0].decode(), 'passed', flush=True)
+          PY
+          cmp output/sanderling target/preview/sanderling
+          sha256sum -c output/inputs.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-paired-validation-logs
+          path: logs/
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-paired-control-p25
+          path: ordinary/
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-paired-order-p25
+          path: output/
+          retention-days: 14
+          if-no-files-found: error
