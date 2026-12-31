@@ -22,7 +22,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: harness
-          sparse-checkout: tools
+          sparse-checkout: |
+            tools
+            tests
+            metrics
+            pages
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
