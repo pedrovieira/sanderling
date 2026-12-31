@@ -277,6 +277,7 @@ const _: () = assert!(core::mem::offset_of!(JsStr<'static>, units) == 12);
 const _: () = assert!(JsStr::UNITS_OFFSET == 12);
 
 type Tail<'a> = &'a mut [MaybeUninit<u8>];
+const TEXT_BLOCK: usize = 16;
 
 impl<'scope> JsStr<'scope> {
     pub(crate) const UNITS_OFFSET: usize = core::mem::offset_of!(JsStr<'static>, units);
@@ -488,12 +489,33 @@ impl<'scope> JsStr<'scope> {
     pub(crate) const SHORT: usize = 64;
 
     pub(crate) fn alloc_known(mc: &Mutation<'scope>, s: &str, ascii: bool) -> ScopeLocal<'scope, Self> {
-        Self::text(mc, s, ascii, usize::MAX).unwrap_or_else(|StringTooLong| panic!("a string of {} bytes cannot be made", s.len()))
+        Self::from_text(mc, s, ascii, usize::MAX).unwrap_or_else(|StringTooLong| panic!("a string of {} bytes cannot be made", s.len()))
     }
 
     /// As [`JsStr::alloc`] for text a program built: refused past [`MAX_STRING_LENGTH`] code units or when the heap cannot hold it.
     pub(crate) fn try_alloc(mc: &Mutation<'scope>, s: &str) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
-        Self::text(mc, s, s.is_ascii(), MAX_STRING_LENGTH)
+        Self::from_text(mc, s, s.is_ascii(), MAX_STRING_LENGTH)
+    }
+
+    // Probe at most three disjoint blocks. A missed run only loses a chance
+    // to widen in bulk. Never scan the input just to choose a converter.
+    #[inline]
+    fn has_ascii_run(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        let n = bytes.len();
+        if n < 3 * TEXT_BLOCK {
+            return false;
+        }
+        let mid = (n - TEXT_BLOCK) / 2;
+        bytes[..TEXT_BLOCK].is_ascii() || bytes[n - TEXT_BLOCK..].is_ascii() || bytes[mid..mid + TEXT_BLOCK].is_ascii()
+    }
+
+    #[inline]
+    fn from_text(mc: &Mutation<'scope>, s: &str, ascii: bool, max_units: usize) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        if !ascii && Self::has_ascii_run(s) {
+            return Self::mixed_text(mc, s, max_units);
+        }
+        Self::text(mc, s, ascii, max_units)
     }
 
     fn text(mc: &Mutation<'scope>, s: &str, ascii: bool, max_units: usize) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
@@ -501,6 +523,49 @@ impl<'scope> JsStr<'scope> {
         Self::try_own(mc, s.len(), units, s.len(), false, max_units, |bytes, wide| {
             Self::write(bytes, s.as_bytes());
             Self::write_units(wide, s.encode_utf16());
+        })
+    }
+
+    // In valid UTF-8 every leading byte contributes one unit. A four-byte
+    // scalar needs one more for its surrogate pair. Count without decoding.
+    fn units_needed(s: &str) -> usize {
+        s.bytes().map(|b| usize::from(b & 0xc0 != 0x80) + usize::from(b >= 0xf0)).sum()
+    }
+
+    /// Fill the wide copy alongside the UTF-8 text. Mixed strings often
+    /// have long runs of ASCII that can widen together.
+    fn write_text(wide: Tail<'_>, mut s: &str) {
+        let mut out = wide.as_chunks_mut::<2>().0;
+        while !s.is_empty() {
+            if let Some(bytes) = s.as_bytes().first_chunk::<TEXT_BLOCK>()
+                && bytes.is_ascii()
+            {
+                let (run, rest) = out.split_at_mut(TEXT_BLOCK);
+                for (pair, &byte) in run.iter_mut().zip(bytes) {
+                    *pair = u16::from(byte).to_ne_bytes().map(MaybeUninit::new);
+                }
+                out = rest;
+                s = &s[TEXT_BLOCK..];
+            } else {
+                let (part, rest) = s.split_at(s.ceil_char_boundary(TEXT_BLOCK));
+                for unit in part.encode_utf16() {
+                    out[0] = unit.to_ne_bytes().map(MaybeUninit::new);
+                    out = &mut out[1..];
+                }
+                s = rest;
+            }
+        }
+        assert!(out.is_empty(), "all UTF-16 units must be initialized");
+    }
+
+    #[inline(never)]
+    fn mixed_text(mc: &Mutation<'scope>, s: &str, max_units: usize) -> Result<ScopeLocal<'scope, Self>, StringTooLong> {
+        let units = Self::units_needed(s);
+        Self::try_own(mc, s.len(), units, s.len(), false, max_units, |bytes, wide| {
+            Self::write(bytes, s.as_bytes());
+            if !wide.is_empty() {
+                Self::write_text(wide, s);
+            }
         })
     }
 
@@ -1005,6 +1070,71 @@ mod tests {
 
     fn ascii<'scope>(mc: &Mutation<'scope>, n: usize, byte: u8) -> crate::ScopeLocal<'scope, JsStr<'scope>> {
         JsStr::alloc_known(mc, core::str::from_utf8(&alloc::vec![byte; n]).expect("one ASCII byte"), true)
+    }
+
+    #[test]
+    fn mixed_text_matches_utf16_across_block_boundaries() {
+        with_heap(|mc| {
+            for offset in 0..=33 {
+                let text = "a".repeat(offset) + "\0\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}" + &"z".repeat(65 - offset);
+                let expected: alloc::vec::Vec<_> = text.encode_utf16().collect();
+                let made = JsStr::try_alloc(mc, &text).expect("short mixed text");
+                assert_eq!(made.as_str(), text);
+                assert_eq!(made.utf16_len(), expected.len());
+                assert_eq!(made.wide(), Some(expected.as_slice()));
+                assert!(!made.lone_surrogates());
+                let back = JsStr::try_alloc_units(mc, &expected).expect("short mixed units");
+                assert_eq!(back.as_str(), text);
+                assert_eq!(back.wide(), Some(expected.as_slice()));
+            }
+        });
+    }
+
+    #[test]
+    fn mixed_text_keeps_lone_surrogates_next_to_ascii_runs() {
+        with_heap(|mc| {
+            let mut units = alloc::vec![u16::from(b'a'); 64];
+            units[7..9].copy_from_slice(&[0xd83d, 0xdca1]);
+            units[24] = 0xd800;
+            units[41] = 0xdfff;
+            let made = JsStr::try_alloc_units(mc, &units).expect("short mixed units");
+            assert_eq!(made.as_str(), alloc::string::String::from_utf16_lossy(&units));
+            assert_eq!(made.wide(), Some(units.as_slice()));
+            assert!(made.lone_surrogates());
+        });
+    }
+
+    #[test]
+    fn mixed_text_obeys_exact_unit_limit() {
+        with_heap(|mc| {
+            for text in ["", "ASCII only", "é", "日本語", "Привет", "x\u{10000}", "0123456789abcde\u{10ffff}", "long input with an ASCII prefix and an astral scalar \u{10ffff}"] {
+                let count = text.encode_utf16().count();
+                let made = JsStr::from_text(mc, text, false, count).expect("exact unit count");
+                assert_eq!(made.unit_ascii(), text.is_ascii());
+                assert!(made.encode_utf16().eq(text.encode_utf16()));
+                if count > 0 {
+                    assert!(JsStr::from_text(mc, text, false, count - 1).is_err());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn mixed_text_probes_preserve_dense_and_mixed_inputs() {
+        with_heap(|mc| {
+            let dense = "あ\u{10ffff}".repeat(20);
+            let run = "a".repeat(40);
+            assert!(!JsStr::has_ascii_run(&dense));
+            assert!(!JsStr::has_ascii_run("tiny ASCII run と"));
+            for text in [run.clone() + &dense, dense.clone() + &run, dense.clone() + &run + &dense] {
+                assert!(JsStr::has_ascii_run(&text));
+                let made = JsStr::alloc(mc, &text);
+                assert_eq!(made.as_str(), text);
+                assert!(made.encode_utf16().eq(text.encode_utf16()));
+            }
+            let made = JsStr::try_alloc(mc, &dense).expect("dense text");
+            assert!(made.encode_utf16().eq(dense.encode_utf16()));
+        });
     }
 
     #[test]
