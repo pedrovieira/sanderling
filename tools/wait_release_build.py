@@ -1,0 +1,42 @@
+"""Wait for exact build artifacts or their successful build and integration receipts."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import time
+
+
+def get(endpoint):
+    result = subprocess.check_output(
+        ["gh", "api", "repos/sanderlingbrowser/sanderling/actions/" + endpoint], text=True)
+    return json.loads(result)
+
+
+def wait(data, mode, deadline):
+    run = str(data["run"])
+    while time.monotonic() < deadline:
+        receipt = get("runs/" + run)
+        if receipt["id"] != data["run"]:
+            raise ValueError("Wrong build receipt")
+        if receipt["status"] == "completed":
+            if receipt["conclusion"] != "success":
+                raise RuntimeError(f"Build {run} ended with {receipt['conclusion']}")
+            return
+        if mode == "artifact":
+            artifacts = get(f"runs/{run}/artifacts?per_page=100")["artifacts"]
+            if any(a["name"] == data["artifact"] and not a["expired"] for a in artifacts):
+                return
+        time.sleep(30)
+    raise TimeoutError(f"Build {run} did not reach {mode}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("study", type=Path)
+    parser.add_argument("mode", choices=["artifact", "complete"])
+    args = parser.parse_args()
+    deadline = time.monotonic() + 75 * 60
+    builds = json.loads(args.study.read_text())["builds"]
+    for name, data in builds.items():
+        if name != "W":
+            wait(data, args.mode, deadline)

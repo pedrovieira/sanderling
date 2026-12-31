@@ -45,29 +45,13 @@ jobs:
           assert cycles in (1, 2)
           blocks = [f"speed-{i}" for i in range(count * cycles)]
           blocks += [f"{page}-{i}" for page in ("pricing", "reports") for i in range(3 * cycles)]
-          waits = sorted({v["run"] for k, v in builds.items() if k != "W"})
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("blocks=" + json.dumps(blocks), file=out)
-              print("waits=" + " ".join(map(str, waits)), file=out)
           PY
-      - name: Wait for the candidate build receipts
+      - name: Wait for the candidate packages
         env:
-          RECEIPTS: ${{ steps.plan.outputs.waits }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          for run in $RECEIPTS; do
-            for ((i=0; i<110; i++)); do
-              read -r state conclusion head < <(gh api "repos/sanderlingbrowser/sanderling/actions/runs/$run" --jq '[.status,(.conclusion // "pending"),.head_sha] | @tsv')
-              if [[ "$state" == completed ]]; then
-                echo "Build $run at $head completed: $conclusion"
-                test "$conclusion" = success
-                break
-              fi
-              sleep 40
-            done
-            test "$state" = completed
-          done
+        run: python3 harness/tools/wait_release_build.py "harness/tools/$STUDY.json" artifact
       - &graphics
         name: Install runtime graphics libraries
         run: |
@@ -77,6 +61,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_release_variants.py harness/tools/"$STUDY".json prepare
+      - name: Require successful repository tests before scoring
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 harness/tools/wait_release_build.py "harness/tools/$STUDY.json" complete
       - id: bundle
         run: |
           tar -cf engines.tar engines
