@@ -78,7 +78,9 @@ def review(folder, name, workflow):
     check(edges == Counter({(a,b): 2*cycles for a in labels for b in labels if a != b}), "Carryover imbalance")
     effects = []
     for key in labels:
-        for reference in ("R", "W"):
+        references = ["R", "W", *spec.get("extra_references", {}).get(key, [])]
+        check(len(set(references)) == len(references) and set(references) <= set(labels), "Invalid reference")
+        for reference in references:
             if key == reference or key == "R":
                 continue
             for (group, metric), groups in samples.items():
