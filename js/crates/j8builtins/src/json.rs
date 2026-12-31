@@ -295,8 +295,11 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                 Some(b'}') => {
                     self.pos += 1;
                     let o = self.build(&pairs);
-                    pairs.clear();
-                    self.spare_pairs.push(pairs);
+                    // At the end of the input no later object can reuse the buffer.
+                    if self.pos < self.text.len() {
+                        pairs.clear();
+                        self.spare_pairs.push(pairs);
+                    }
                     return Ok(o.into());
                 }
                 _ => return Err(self.error("expected ',' or '}'")),
@@ -331,7 +334,12 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         if self.shapes.len() < SHAPES_CACHED
             && let Some(shape) = o.get().props().shape().filter(|s| s.len() == n)
         {
-            self.shapes.push(shape);
+            if self.pos < self.text.len() {
+                if self.shapes.is_empty() {
+                    self.shapes.reserve_exact(SHAPES_CACHED);
+                }
+                self.shapes.push(shape);
+            }
             // Bound the names kept beyond this parse, even for large user input.
             if n <= 16 && pairs.iter().all(|(key, _)| key.len() <= 64) {
                 last.set(Some(shape));
@@ -357,8 +365,10 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                 Some(b']') => {
                     self.pos += 1;
                     let o = self.a.array_from_slice(&items);
-                    items.clear();
-                    self.spare_items.push(items);
+                    if self.pos < self.text.len() {
+                        items.clear();
+                        self.spare_items.push(items);
+                    }
                     return Ok(o.into());
                 }
                 _ => return Err(self.error("expected ',' or ']'")),
@@ -1173,7 +1183,7 @@ impl Json {
         let text = a.to_string(args.at(0))?;
         a.work(text.len() / 4)?;
         let words = if text.len() < WORDS_FROM { Vec::new() } else { alloc::vec![None; WORDS_KEPT] };
-        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::with_capacity(SHAPES_CACHED), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words, lone: false };
+        let mut p = Parser { a, text: &text, pos: 0, shapes: Vec::new(), spare_pairs: Vec::new(), spare_items: Vec::new(), scratch: String::new(), words, lone: false };
         let v = p.value()?;
         if p.pos != text.len() {
             return Err(p.error("unexpected trailing input"));
