@@ -1,0 +1,30 @@
+name: Speedometer - check the interpreter's quota and debugger before the browser finishes linking
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/check-interpreter-cursor.yml]
+permissions:
+  contents: read
+jobs:
+  cursor:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc8b9e67c1233f4c06f8af1f5202dfb245ba0492
+          persist-credentials: false
+      - name: Compile the targeted test in the J8 workspace
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = bc8b9e67c1233f4c06f8af1f5202dfb245ba0492
+          cargo test --manifest-path js/Cargo.toml --release -p j8framework -p j8compiler -p j8executor --features j8framework/whole,hashbrown/default-hasher --test cursor --no-run --message-format=json > cursor-build.jsonl
+      - name: Run the same test executable through both dispatch modes
+        run: |
+          set -euo pipefail
+          path=$(jq -r 'select(.target.name == "cursor" and .executable != null) | .executable' cursor-build.jsonl)
+          test -x "$path"
+          for mode in 1 0; do
+            J8_TAIL_CALLS="$mode" "$path" --test-threads=1
+          done

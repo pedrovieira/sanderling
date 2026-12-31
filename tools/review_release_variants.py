@@ -1,0 +1,98 @@
+"""Replay each official action and estimate paired effects, treating the host as the sampling unit."""
+import argparse
+from collections import Counter, defaultdict
+from itertools import pairwise
+import json
+import math
+from pathlib import Path
+from statistics import mean, median, stdev
+
+from review_combined_calls import check, check_page, parse, read_zip, session
+
+
+def review(folder, name):
+    checked = read_zip(folder / f"{name}-checks.zip")
+    builds = parse(checked["builds.json"])
+    hashes, spec = builds["hashes"], builds["spec"]
+    labels = list(hashes)
+    samples = defaultdict(lambda: defaultdict(dict))
+    scores = defaultdict(list)
+    seen, hosts, positions, edges = {}, set(), [], Counter()
+    runs = set()
+    n = len(labels)
+    for group, count in (("speed", n), ("pricing", 3), ("reports", 3)):
+        for host in range(count):
+            block = f"{group}-{host}"
+            files = read_zip(folder / f"{name}-{block}.zip")
+            job = parse(files["job.json"])
+            check(job["block"] == block and job["hashes"] == hashes and job["spec"] == spec,
+                  f"Input mismatch {block}")
+            check(job["host"] not in hosts, f"Repeated machine {block}")
+            hosts.add(job["host"])
+            runs.add((job["sha"], job["run"]))
+            if group == "speed":
+                orders = parse(files["order.json"])
+                check(len(orders) == 2*n, f"Session count {block}")
+                first = []
+                for lap in (0, 1):
+                    batch = orders[n*lap:n*(lap+1)]
+                    sequence = [x["label"] for x in batch]
+                    check(Counter(sequence) == Counter(labels), f"Build coverage {block}")
+                    if lap == 0:
+                        first = sequence
+                    else:
+                        check(sequence == first[::-1], f"Reverse order {block}")
+                    positions.append(sequence)
+                    edges.update(pairwise(sequence))
+                    for pos, row in enumerate(batch, 1):
+                        k = row["label"]
+                        check(row["lap"] == lap, f"Wrong lap {block}")
+                        summary, _ = session(files, host, lap+1, pos, k, row, hashes[k], seen)
+                        scores[k].append(summary["score"])
+                        for metric in ("score", "early", "late"):
+                            samples[group, metric][host][lap, k] = summary[metric]
+            else:
+                order = labels[host:] + labels[:host]
+                rows = check_page(files, group, job["host"], "".join(order))
+                for key, v in rows.items():
+                    for metric in (("load_ms", "calls", "repeated") if group == "pricing" else ("load_ms", "metrics")):
+                        samples[group, metric][host][key] = v[metric]
+    check(len(runs) == 1, "Archives from different measurement runs")
+    check(all(Counter(col) == Counter(labels*2) for col in zip(*positions, strict=True)), "Position imbalance")
+    check(edges == Counter({(a,b): 2 for a in labels for b in labels if a != b}), "Carryover imbalance")
+    effects = []
+    for key in labels:
+        for reference in ("R", "W"):
+            if key == reference or key == "R":
+                continue
+            for (group, metric), groups in samples.items():
+                means, wins, total = [], 0, 0
+                for rows in groups.values():
+                    rounds = sorted({r for r, _ in rows})
+                    log_ratios = [math.log(rows[r, key] / rows[r, reference]) for r in rounds]
+                    means.append(mean(log_ratios))
+                    sign = 1 if group == "speed" else -1
+                    wins += sum(sign * ratio > 0 for ratio in log_ratios)
+                    total += len(rounds)
+                m = mean(means)
+                t = {3: 4.302652730, 4: 3.182446305, 5: 2.776445105}[len(means)]
+                half = t * stdev(means) / math.sqrt(len(means))
+                effects.append(dict(candidate=key, reference=reference, group=group, metric=metric,
+                                    pct=100*math.expm1(m), low=100*math.expm1(m-half), high=100*math.expm1(m+half),
+                                    wins=wins, pairs=total, hosts=len(means)))
+    return dict(run=list(runs)[0][1], sessions=len(seen), actions=580*len(seen), builds=builds,
+                medians={k: median(rows) for k,rows in scores.items()}, effects=effects)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("name")
+    parser.add_argument("out", type=Path)
+    args = parser.parse_args()
+    data = review(args.folder, args.name)
+    args.out.write_text(json.dumps(data, indent=2) + "\n", encoding="utf8")
+    print(data["actions"], "verified actions;", data["medians"])
+    for effect in data["effects"]:
+        if effect["metric"] not in ("early", "late"):
+            print("{candidate}/{reference} {group} {metric}: {pct:+.2f}% [{low:+.2f}, {high:+.2f}]".format(**effect))
