@@ -286,9 +286,13 @@ To see what a screen reader gets from a page, press F12 and enter `:a11y` in the
 
 ## Extensions
 
-Choose "Extensions" in the main menu, then add one from a file: a package from Chrome (`.crx`) or a ZIP file with the extension's files in it. Sanderling says what the extension may do and asks before it adds it. A click on a `.crx` file in the list of downloads does the same. On the same page you can switch extensions off and on, read what they may do, and remove them. Removing one deletes its settings and its data. Pages that are open get an extension's scripts once you load them again.
+Choose "Extensions" in the main menu. "Chrome Web Store" there opens the store. On the page of an extension, Sanderling shows a notice of its own, "Add this extension to Sanderling?", because the store's button works only in Chrome. "Add extension…" adds one from a file: a package from Chrome (`.crx`) or a ZIP file with the extension's files in it. Sanderling says what the extension may do and asks before it adds it. A click on a `.crx` file in the list of downloads does the same. On the same page you can switch extensions off and on, read what they may do, and remove them. Removing one deletes its settings and its data. Pages that are open get an extension's scripts once you load them again.
 
-A `.crx` file must have a valid signature, and a new version only takes the place of an old one if the same maker has signed it. ZIP files are not signed, so add only those that you trust. Extensions do not update by themselves yet.
+A `.crx` file must have a valid signature, and a new version only takes the place of an old one if the same maker has signed it. What comes from the Chrome Web Store must have the store's signature too. ZIP files are not signed, so add only those that you trust.
+
+Signed extensions update by themselves. Sanderling asks the Chrome Web Store, or the server that the extension names, every five hours, and "Check now" on the same page does it at once. The server learns which of its extensions you have, and their versions. A new version is used once the extension has nothing to do, or at the next start. If it wants to do more than the old one, you are asked first, and the old one stays until you agree. A switch turns the updates off.
+
+The store's answer also says which extensions Google has marked. Malware is switched off at once and stays off until the mark is gone. An extension that is marked as possibly unwanted, or as breaking the store's rules, is switched off once, and you can switch it on again. With updates turned off, this happens only when you press "Check now". Extensions from elsewhere are not covered.
 
 The same page lists the extensions that you have in Chrome and Brave. "Move" brings one over with its settings and everything it has saved, so that you stay signed in to it, and "Move all" brings all of a profile. What an extension keeps only in memory cannot come along: a password manager asks for its master password once. The other browser is only read, and keeps its copy. Both can be open meanwhile; if a file is in use, Sanderling asks you to close the other browser.
 
@@ -310,7 +314,7 @@ These parts work:
 - `chrome.runtime`, `storage`, `i18n`, `tabs`, `windows`, `alarms`, `commands`, `permissions` and `action`, for the most part. `src/extensions/calls.rs` has the list.
 - `chrome.proxy`, with fixed proxies and scripts, and `chrome.webRequest.onAuthRequired`, which can also answer when a proxy or a site asks for a password. `src/extensions/proxy.rs` says whose choice counts.
 - `chrome.webRequest`: all events, without the bodies of requests. With the permission `webRequestBlocking`, an extension can also stop, redirect and change requests. Unlike Chrome, this works for every extension that asks for it.
-- `chrome.declarativeNetRequest`: blocks, redirects and changes requests by an extension's rules. Changes to the headers of requests do not work yet.
+- `chrome.declarativeNetRequest`: blocks and redirects requests by an extension's rules, and changes the headers of responses. Changes to the headers of requests do not work yet.
 - `chrome.scripting`, and the functions of `chrome.tabs` that it took the place of: scripts and styles for open pages, and content scripts that are added while the browser runs.
 - `chrome.contextMenus`: entries in the right-click menu of a page. Those for an extension's button show when you click it with the right mouse button.
 - `chrome.notifications`: cards in the lower right corner of the window, with up to two buttons.
@@ -321,6 +325,10 @@ These parts work:
 - `chrome.webNavigation` and `chrome.offscreen`.
 - `chrome.sidePanel`: a page of the extension beside the web page, for the whole window or for one tab. A click on the extension's button opens it if the extension asks for that, and "Open side panel" in the button's menu does so for the others. Drag its edge to change the width. It is always on the right.
 - `chrome.downloads`, without pausing, without a choice of the folder, and without `onDeterminingFilename`. `open` shows the file in its folder, where it is up to you to open it.
+- `chrome.history`, except for the event `onVisitRemoved`, and `chrome.topSites` and `chrome.search`.
+- `chrome.identity.launchWebAuthFlow`: signing in at a site that sends you back to the extension. `getAuthToken`, which needs a Google account in the browser, does not work.
+- `chrome.browsingData`: deletes cookies, storage, databases, the cache, the history and the list of downloads. For single sites, or for a time, not all of them can be deleted, and the extension gets an error then.
+- Messages from websites to the extensions that name them in `externally_connectable`.
 - `chrome.idle`. On Windows it knows about the whole system, and whether the screen is locked. Elsewhere it only knows about Sanderling's own window.
 - `chrome.runtime.connectNative` and `sendNativeMessage`, for extensions with a companion program on your computer. See below.
 - Databases (`indexedDB`), and `navigator.locks` between an extension's own pages.
@@ -347,7 +355,7 @@ For makers of such programs: Sanderling reads the same files as Chrome, and firs
 
 ### What is missing
 
-`chrome.history` and `chrome.identity` do not work yet. Their functions are there, so that extensions start, but fail or do nothing. Sanderling names the parts of an extension that it does not support when it loads it.
+Extensions cannot record a tab or the screen, use the debugger (`chrome.debugger`), add their own developer tools, take a word in the address bar (`omnibox`), read text aloud (`chrome.tts`) or change groups of tabs. Some of these functions are there, so that extensions start, but give an error. Sanderling names the parts of an extension that it does not support when you add it. [sanderlingbrowser.com/extensions](https://sanderlingbrowser.com/extensions) lists which functions are there and which are missing, and how the 200 most used extensions did in tests on Linux.
 
 An extension's data is kept in the folder `extensions` of the data folder.
 
@@ -364,4 +372,4 @@ On its first start Sanderling offers to import from the default browser, if that
 
 On disk, cookies are encrypted with a key that Windows, the keychain of a Mac or the keyring on Linux looks after (`vault/README.md`). That does not protect them from other programs that you run, or from a page that breaks out of the engine and its sandbox.
 
-Passwords, open tabs and extensions are not imported.
+Passwords and open tabs are not imported. Extensions come over on a page of their own, see "Extensions" above.
