@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Independent confirmation of derived box stacking flags and pricing call times
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-box-stacking-confirm-p25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-box-stacking-confirm-p25
