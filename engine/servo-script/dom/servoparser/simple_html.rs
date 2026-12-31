@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use html5ever::{LocalName, local_name};
+use smallvec::SmallVec;
 
 /// Deeper markup than this is left to the full parser.
 const MAX_DEPTH: usize = 128;
@@ -37,8 +38,10 @@ pub(crate) enum Step<'a> {
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct SimpleHtml<'a> {
-    pub(crate) steps: Vec<Step<'a>>,
-    pub(crate) attributes: Vec<(&'a str, Cow<'a, str>)>,
+    // Sanderling: store steps and attributes inline for small/medium fragments (such as
+    // TipTap's `elementFromString` and TodoMVC rows) to avoid per-parse heap allocations.
+    pub(crate) steps: SmallVec<[Step<'a>; 16]>,
+    pub(crate) attributes: SmallVec<[(&'a str, Cow<'a, str>); 8]>,
     /// Sanderling: whether the markup contains a `<form>` element (requires checking that the
     /// fragment context has no inclusive `<form>` ancestor per HTML5 Step 11).
     pub(crate) has_form: bool,
@@ -79,6 +82,7 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
         "b" => (Kind::Phrasing, local_name!("b")),
         "bdi" => (Kind::Phrasing, local_name!("bdi")),
         "bdo" => (Kind::Phrasing, local_name!("bdo")),
+        "big" => (Kind::Phrasing, local_name!("big")),
         "canvas" => (Kind::Phrasing, local_name!("canvas")),
         "cite" => (Kind::Phrasing, local_name!("cite")),
         "code" => (Kind::Phrasing, local_name!("code")),
@@ -86,6 +90,7 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
         "del" => (Kind::Phrasing, local_name!("del")),
         "dfn" => (Kind::Phrasing, local_name!("dfn")),
         "em" => (Kind::Phrasing, local_name!("em")),
+        "font" => (Kind::Phrasing, local_name!("font")),
         "i" => (Kind::Phrasing, local_name!("i")),
         "ins" => (Kind::Phrasing, local_name!("ins")),
         "kbd" => (Kind::Phrasing, local_name!("kbd")),
@@ -101,16 +106,19 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
         "samp" => (Kind::Phrasing, local_name!("samp")),
         "small" => (Kind::Phrasing, local_name!("small")),
         "span" => (Kind::Phrasing, local_name!("span")),
+        "strike" => (Kind::Phrasing, local_name!("strike")),
         "strong" => (Kind::Phrasing, local_name!("strong")),
         "sub" => (Kind::Phrasing, local_name!("sub")),
         "sup" => (Kind::Phrasing, local_name!("sup")),
         "time" => (Kind::Phrasing, local_name!("time")),
+        "tt" => (Kind::Phrasing, local_name!("tt")),
         "u" => (Kind::Phrasing, local_name!("u")),
         "var" => (Kind::Phrasing, local_name!("var")),
         "video" => (Kind::Phrasing, local_name!("video")),
         "article" => (Kind::Block, local_name!("article")),
         "aside" => (Kind::Block, local_name!("aside")),
         "blockquote" => (Kind::Block, local_name!("blockquote")),
+        "center" => (Kind::Block, local_name!("center")),
         "details" => (Kind::Block, local_name!("details")),
         "dl" => (Kind::Block, local_name!("dl")),
         "fieldset" => (Kind::Block, local_name!("fieldset")),
@@ -144,6 +152,7 @@ fn kind_of(name: &str) -> Option<(Kind, LocalName)> {
         "form" => (Kind::Form, local_name!("form")),
         "button" => (Kind::Button, local_name!("button")),
         "a" => (Kind::Link, local_name!("a")),
+        "area" => (Kind::Void, local_name!("area")),
         "br" => (Kind::Void, local_name!("br")),
         "img" => (Kind::Void, local_name!("img")),
         "input" => (Kind::Void, local_name!("input")),
@@ -166,42 +175,49 @@ pub(crate) fn is_simple_context(name: &str) -> bool {
 /// Reads `html`, or returns `None` if it needs the full parser. Only for the content of an
 /// element for which [`is_simple_context`] is true.
 pub(crate) fn read(html: &str) -> Option<SimpleHtml<'_>> {
-    // Sanderling: pre-size output buffers from input length to avoid repeated Vec reallocations.
-    let mut reader = Reader {
-        rest: html,
-        open: Vec::new(),
-        output: SimpleHtml {
-            steps: Vec::with_capacity((html.len() / 12).clamp(2, 4096)),
-            attributes: Vec::with_capacity((html.len() / 32).min(1024)),
-            has_form: false,
-        },
-    };
-    while !reader.rest.is_empty() {
-        if let Some(rest) = reader.rest.strip_prefix("<!--") {
-            reader.rest = rest;
-            reader.comment()?;
-        } else if let Some(rest) = reader.rest.strip_prefix("</") {
-            reader.rest = rest;
-            reader.end_tag()?;
-        } else if let Some(rest) = reader.rest.strip_prefix('<') {
-            reader.rest = rest;
-            reader.start_tag()?;
-        } else {
-            let end = reader.rest.find('<').unwrap_or(reader.rest.len());
-            let text = decode(reader.take(end))?;
-            reader.output.steps.push(Step::Text(text));
+    // Sanderling: keep `open` stack and small outputs inline on the stack (zero heap
+    // allocations for typical small/medium fragments) and dispatch `<` in a single byte check.
+    let mut output = SimpleHtml::default();
+    let balanced = {
+        let mut reader = Reader {
+            rest: html,
+            open: SmallVec::new(),
+            output: &mut output,
+        };
+        while !reader.rest.is_empty() {
+            if let Some(after_lt) = reader.rest.strip_prefix('<') {
+                match after_lt.as_bytes().first() {
+                    Some(b'/') => {
+                        reader.rest = &after_lt[1..];
+                        reader.end_tag()?;
+                    },
+                    Some(b'!') => {
+                        reader.rest = after_lt.strip_prefix("!--")?;
+                        reader.comment()?;
+                    },
+                    _ => {
+                        reader.rest = after_lt;
+                        reader.start_tag()?;
+                    },
+                }
+            } else {
+                let end = reader.rest.find('<').unwrap_or(reader.rest.len());
+                let text = decode(reader.take(end))?;
+                reader.output.steps.push(Step::Text(text));
+            }
         }
-    }
-    reader.open.is_empty().then_some(reader.output)
+        reader.open.is_empty()
+    };
+    balanced.then_some(output)
 }
 
-struct Reader<'a> {
+struct Reader<'a, 'out> {
     rest: &'a str,
-    open: Vec<(&'a str, Kind)>,
-    output: SimpleHtml<'a>,
+    open: SmallVec<[(&'a str, Kind); 16]>,
+    output: &'out mut SimpleHtml<'a>,
 }
 
-impl<'a> Reader<'a> {
+impl<'a> Reader<'a, '_> {
     fn take(&mut self, length: usize) -> &'a str {
         let (taken, rest) = self.rest.split_at(length);
         self.rest = rest;
