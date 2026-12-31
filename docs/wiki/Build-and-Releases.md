@@ -40,7 +40,7 @@ What isn't in the record gets treated as seldom used. Generators weren't, and go
 
 ## Updates
 
-On Windows, the installed copy updates itself ([updater/](https://github.com/sanderlingbrowser/sanderling/blob/main/updater/README.md)). Every four hours it asks for one small file, the same for everybody, with no information about who asks. This file is signed with a key that isn't on any server. It names a version, its size and its hash. Only then is the package fetched and compared, unpacked next to the running version, and used at the next start.
+The copy from the Windows setup program updates itself, and since preview.27 the Mac app and the AppImage do too ([updater/](https://github.com/sanderlingbrowser/sanderling/blob/main/updater/README.md)). Every four hours it asks for one small file, the same for everybody, with no information about who asks. This file is signed with a key that isn't on any server. It names a version, its size and its hash. Only then is the package fetched and compared, unpacked next to the running version, and used at the next start.
 
 Some decisions in there:
 
@@ -49,7 +49,15 @@ Some decisions in there:
 - **A version that fails to start three times is given up**, and the one before comes back, unless that one is known to have a hole.
 - **There is a second key** in a drawer. If the first is lost, an update signed with the second replaces it. If both are lost, nobody can be reached any more. That is the one mistake in this project that couldn't be repaired.
 
-Copies on macOS and Linux, and from the zip, don't update themselves yet.
+### Replacing the program that runs
+
+On Windows a small launcher stands before the browser and picks the version. A Mac app and an AppImage are *one thing*, and nothing stands before them, so the browser does that part when it starts ([whole.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/updater/src/whole.rs)).
+
+The two differ in when they can be replaced. An AppImage can go right away: the old file exists until the program that uses it ends, even if its name now leads to another. A Mac app is a folder, from which the running browser starts processes for its pages. Those of another version wouldn't understand it. So the app is replaced when the browser ends, or at the next start if that didn't happen.
+
+In both cases the new version first has to run once and say its version. If the system is too old for it, it stops there, and the old one stays. The version before is kept until the new one has run for ten seconds.
+
+The zip and the other Linux packages don't update themselves.
 
 ## How a release happens
 
@@ -75,7 +83,6 @@ What these have in common is that the tests did what we thought of, on machines 
 
 ## What is left
 
-- **Updates for macOS and Linux.**
 - **Builds that others can reproduce** bit for bit. The signatures change the files, and paths are in there.
 - **A channel for finished versions** next to the one for previews.
 - **Public tests**: running the tests for pull requests in the public repository.

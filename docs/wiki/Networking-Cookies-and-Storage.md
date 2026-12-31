@@ -22,6 +22,10 @@ The system's proxy settings are followed on all systems, with exceptions, `ALL_P
 
 This came late, in preview.14. No test had shown that it was missing, since no test machine had a proxy.
 
+### Reading and deciding are apart
+
+Since preview.27, a locked-in process does the encryption, HTTP and unpacking, and the browser keeps the decisions. [Why the cut is there](Processes-and-Sandbox.md#helpers-that-know-one-thing).
+
 ## Cookies
 
 The rules follow Chromium, in detail, because sign-ins depend on the detail.
@@ -57,6 +61,20 @@ Cursors were the interesting part. The simple way is to read the whole range and
 
 Known gaps are in [engine/README.md](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/README.md).
 
+### Encrypted on disk
+
+Whoever has your cookies is signed in as you. Since preview.27, cookies, history, open tabs, cached files and what sites and extensions store are encrypted, with a key that the system looks after ([vault/](https://github.com/sanderlingbrowser/sanderling/blob/main/vault/README.md)). Settings, bookmarks and the names of folders aren't.
+
+Most of the work was in the questions around it.
+
+**Against whom?** Somebody who gets the files: from a stolen disk, a backup, a synchronized folder. *Not* against a program that you run yourself. On Windows and Linux it can ask the system for the key exactly as we do. No browser can change that alone, and we say so in the settings.
+
+**What if there is no place for a key?** Windows always has one, and a Mac has the keychain. A Linux desktop has a keyring, or doesn't. We could put the key in a file beside the data, and every checklist would be satisfied. It would only look like protection. So without a keyring nothing is encrypted, and the settings page tells you.
+
+**Which way of encrypting?** Small files get AES-256-GCM, which also notices changes. Databases are different, as they are written in the middle, page by page. A checksum for each page needs a place of its own, and then a power cut can leave the page new and its checksum old, and the page is lost. We chose what disks use, AES-256 in XTS mode. A file stays as long as it is, and a power cut does no more harm than before. The price is that XTS doesn't notice when somebody changes a file. The change shows only as 16 bytes of nonsense ([pages.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/vault/src/pages.rs)).
+
+**How does one go back?** An update that doesn't start is [taken back](Build-and-Releases.md#updates), and the older version has to be able to read the files. So one version must learn to *read* the new form before any version may *write* it. Each version that can read encrypted files notes itself, and encryption begins once all that are installed have done so ([sealing.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/sealing.rs)). For an installed copy on Windows, that is the update after preview.27. A fresh installation has nothing to go back to and encrypts from the start.
+
 ### Private windows
 
 A private window is a process of its own that isn't told where the profile is. We preferred that to a flag that each feature has to check: whoever forgets to think of private windows in new code gets an error, and not a trace on the disk. All storage is in memory there.
@@ -68,7 +86,7 @@ Sign-in windows ("Continue with …") need a surprising number of things to be e
 ## What is left
 
 - **HTTP/3.**
-- **Encrypting cookies on Linux.** On Windows they are encrypted with the user's account, and on a Mac with a key in the keychain, if Apple's certificate signed the app.
+- **Encryption on Linux without a keyring**, if there is an honest way.
 - **A password manager**, and passkeys on macOS.
 - **Permissions** that belong to a site and can be looked at and taken back in one place.
 - **Service workers and their cache**, for sites that work offline.

@@ -39,6 +39,14 @@ The full list is in [engine/README.md](https://github.com/sanderlingbrowser/sand
 | `foreignObject` | [Diagrams](Painting-and-Frame-Pacing.md#drawings-inside-pages) |
 | `aspect-ratio` in both directions | Logos and tiles without a width |
 
+preview.27 added the next row of large pieces: columns, `shape-outside`, scroll snapping and smooth scrolling, dragging things within a page, SVG's own animations, `@counter-style`, `:nth-child(… of …)`, `navigator.locks`, and shadows and filters in canvas. The limits of each are in the same list.
+
+### Columns
+
+Columns show how Servo's layout is built, because they need the one thing that it wasn't made for: a box in two places. [columns.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/flow/columns.rs) lays out the contents as one long column. Then it looks for places where they may be cut, between lines and between blocks, finds the smallest height that needs no more than the wanted number of columns, and moves the finished pieces over. A block that goes on in the next column is cut in two.
+
+That works after layout and not during it, so it is small and has clear limits. Tables, flexible boxes and grids stay in one piece.
+
 ### `:has()` and container queries
 
 Both break an assumption at the heart of style engines, that information flows down. With `.card:has(img)`, adding an image changes the style of an *ancestor*. With container queries, styles depend on layout, which depends on styles.
@@ -84,10 +92,10 @@ In the order of how often sites stumble over it, by our estimate:
 
 1. **Service workers.** Many web apps start without them, but offline use, push messages and some logins don't work.
 2. **Notifications, camera, microphone, video calls, location**, and permissions for sites in general.
-3. **Multi-column layout, scroll snapping, view transitions**, scroll timelines, `@counter-style`.
-4. **SVG's own animations** (`<animate>`) and scripts in SVG files.
-5. **Dragging things on a page.** Files can be dropped from outside. Nothing on a page can be picked up.
-6. **`:nth-child(… of …)`**, masks that refer to SVG elements, and a number of smaller selectors and properties.
+3. **View transitions** and scroll timelines.
+4. **Scripts in SVG files**, and animations in SVG files that are used as pictures.
+5. **Dragging out of a page**, into another frame, window or program, and dragging selected text.
+6. **Masks and clips that refer to SVG elements**, and a number of smaller selectors and properties.
 7. **A PDF viewer.**
 8. **Pasting formatted text** into editors that don't handle it themselves.
 

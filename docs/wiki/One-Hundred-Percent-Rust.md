@@ -84,5 +84,5 @@ People asked why the program is so large. The last thorough look, on the Windows
 ## What is left
 
 - **Linux video.** H.264, VP9 and AV1 are decoded by an installed FFmpeg. Rust decoders exist for some of these, none of which we have tested, and H.264 and AAC come with patents, so shipping a decoder isn't only a technical question.
-- **Windows' fonts** are read by DirectWrite, a system library.
+- **Windows' fonts** are found by DirectWrite, a system library. Since preview.27 we read the files [ourselves](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-fonts/platform/windows/design.rs), for speed: in the sandbox DirectWrite needs up to 0.4 seconds to open one, again in each process. [A tool](https://github.com/sanderlingbrowser/sanderling/blob/main/tools/fonts/src/main.rs) compares our numbers with its for all fonts of a computer.
 - **`unsafe` in the crates we took over** has never been counted or reviewed as a whole.

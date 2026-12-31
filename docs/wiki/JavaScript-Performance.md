@@ -58,6 +58,15 @@ In real pages that is less dramatic than it sounds. Over our 40 recorded pages, 
 
 The cause of the second one is instructive. An `async` function in our engine used to be a promise, a generator and a state object, with three trips through the queue of microtasks. Taking away one object gave nothing. Shortening the *path*, so that machine code starts, suspends and finishes such a function directly and jobs of one page run together, gave 30 %. What remains is copying the state out of the frame at each wait and back into it.
 
+## Speed that isn't in the engine
+
+In preview.27, Speedometer 3.1 was about 10 % faster than in preview.25 on our Linux machine, and about level on GitHub's Windows machines. Not much of that is about running JavaScript as such. Layout, styles and drawings in pages take less time, and much of it comes from [a pull request](https://github.com/sanderlingbrowser/sanderling/pull/20) by [@OmerWow](https://github.com/OmerWow). Some of the ideas in this version, which work elsewhere too:
+
+- **Don't do layout for a question about style.** `getComputedStyle` used to bring everything up to date. If the property doesn't depend on sizes, styles are enough.
+- **Threads only when there is work for them.** Stylo went to its pool for every change. Now it starts on the thread that asks and spreads out once a level of the tree has enough elements.
+- **Don't parse a drawing twice.** Icons that are equal share one parsed tree and one picture. A test page with 1,200 small drawings opens in less than half the time on a real Windows PC.
+- **No copies on the way to the painter.** A display list travels in the message itself and not through two channels made for each frame.
+
 ## What a mail client taught us
 
 Large web apps are where people feel our speed the most. On one PC, Gmail took about 55 seconds after opening until it was quiet. With preview.25 it is about 32, a mail opens in 0.27 seconds and not in 0.39, and a list that wasn't open before comes in 1.3 and not in 2.3. These are clock times from two runs each. It is still slower than in Chrome.

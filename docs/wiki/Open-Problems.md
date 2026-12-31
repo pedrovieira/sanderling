@@ -21,10 +21,13 @@ An object takes 112 bytes. On one large video site, there were 443,000 of them a
 A pulsing dot wakes the script thread 60 times a second. The compositor of other browsers knows the animation's curve and runs it alone. WebRender can animate properties by a key, which we [use from the page's side](Painting-and-Frame-Pacing.md#what-must-not-depend-on-the-page) already. What is missing is to hand over the whole curve and to get back the current value when a script asks.
 
 ### Fewer layouts
-Web apps ask for sizes in the middle of changing things, and each question means a layout. In Speedometer's news site tests, there are about 150 in each round. Layout is already limited to what has changed. But "what has changed" is coarse: a changed text invalidates the sizes of all its ancestors, although a box with fixed size could stop that.
+Web apps ask for sizes in the middle of changing things, and each question means a layout. In Speedometer's news site tests, there are about 150 in each round. preview.27 made each of them [cheaper](JavaScript-Performance.md#speed-that-isnt-in-the-engine), not fewer. Layout is already limited to what has changed. But "what has changed" is coarse: a changed text invalidates the sizes of all its ancestors, although a box with fixed size could stop that.
 
 ### Moving to a newer Servo
-About twenty-five crates, with changes in the most active files. The project hasn't done it yet. A tool that shows which of our changes touches which upstream change would help more than muscle. [The plan](Working-on-the-Servo-Fork.md)
+Twenty-six crates, with changes in the most active files. The project hasn't done it yet. A tool that shows which of our changes touches which upstream change would help more than muscle. [The plan](Working-on-the-Servo-Fork.md)
+
+### Drawing in a process of its own
+[It is written](Processes-and-Sandbox.md#helpers-that-know-one-thing) and off. Try it with `SANDERLING_DRAW_APART=1`. It hasn't been tried with real graphics cards, and what it costs per frame on them is the question to begin with.
 
 ## Medium
 
@@ -50,16 +53,13 @@ Ours got [11 of 48](WebGL-on-wgpu.md#pipelines-and-why-games-stutter). Rememberi
 The text of a script is in the network cache, in the engine and in the source of each function. Bodies of answers wait in buffers. A shared, immutable text across the three would save megabytes on each large site.
 
 ### Real printing
-Pages are printed [as pictures](Browser-Shell.md#printing-and-pdf). Layout in Servo knows fragments, since columns need them too. Pages of paper are another kind of column.
+Pages are printed [as pictures](Browser-Shell.md#printing-and-pdf). Layout in Servo knows fragments, and [columns](Web-Compatibility.md#columns) show how to cut them after layout. Pages of paper are another kind of column.
 
 ## Small, with a clear end
 
-- `:nth-child(… of …)`. Stylo can match it, as Firefox uses it. What is missing is the invalidation.
-- `@counter-style`.
 - `getAllRecords()` in IndexedDB, and `getAll()` with options.
 - `deleteDatabase()` should wait for other pages to close the database, and tell them.
 - Methods of SVG text beyond `getNumberOfChars`, `getComputedTextLength` and `getSubStringLength`.
-- `transform.baseVal` that can be changed.
 - Clips and masks in finding what is under the mouse in an inline SVG.
 - Fonts that were removed from `document.fonts` are still used.
 - `AudioWorklet` and `ScriptProcessorNode`. Without them, sound tools don't start.

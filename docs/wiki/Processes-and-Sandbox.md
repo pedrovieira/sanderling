@@ -2,7 +2,7 @@
 
 A browser runs programs from strangers all day. This page describes how we keep a page away from the computer and from other sites' data if it takes over the code that displays it.
 
-Two warnings. Nobody outside the project has reviewed any of this. And it is young: Windows has had the sandbox since the first preview, Linux and macOS since preview.5. [SECURITY.md](https://github.com/sanderlingbrowser/sanderling/blob/main/SECURITY.md) says what we advise against using the browser for. If you find a hole, please [report it privately](https://github.com/sanderlingbrowser/sanderling/security/advisories/new) and not in an issue, and not on this wiki.
+Two warnings. Nobody outside the project has reviewed any of this. And it is young: Windows has had the sandbox since the first preview, Linux and macOS since preview.5, and films, WebGL and the reading of what servers send have been locked in since preview.27. [SECURITY.md](https://github.com/sanderlingbrowser/sanderling/blob/main/SECURITY.md) says what we advise against using the browser for. If you find a hole, please [report it privately](https://github.com/sanderlingbrowser/sanderling/security/advisories/new) and not in an issue, and not on this wiki.
 
 ## Why Rust isn't enough
 
@@ -22,9 +22,9 @@ flowchart TB
     ui["Window, tabs, settings"]
     constellation["Constellation:<br>which page is where"]
     gateway{{"gateway.rs<br>is this process allowed to ask that?"}}
-    net["Network, cookies"]
+    net["Which requests there are,<br>cookies, cache, connecting"]
     store["Storage"]
-    paint["Drawing, WebGL, decoders"]
+    paint["Drawing the finished page"]
   end
   subgraph a["Locked in: pages of example.com"]
     pa["HTML, styles, layout, scripts"]
@@ -32,9 +32,17 @@ flowchart TB
   subgraph b["Locked in: pages of example.org"]
     pb["HTML, styles, layout, scripts"]
   end
+  subgraph helpers["Locked in: helpers"]
+    dec["Decoders, one process<br>for each page process"]
+    gl["WebGL"]
+    read["Encryption, HTTP,<br>unpacking"]
+  end
   pa -- messages --> gateway
   pb -- messages --> gateway
   gateway --> constellation & net & store & paint
+  pa -- samples --> dec
+  pb -- commands --> gl
+  net -- open socket --> read
 ```
 
 There is one process for each site, where a site is a registered domain, as in `example.com`. It parses, lays out and runs scripts. It can't open files, connect to anything, start programs, or see other processes. For everything else it sends a message to the browser.
@@ -71,6 +79,20 @@ For people who work on the engine, this has consequences:
 - **Claims about a click** are checked against clicks that the browser itself has passed on. [Pop-ups](Browser-Shell.md#pop-ups) and the clipboard rely on that.
 - **Handles and shared memory** go through the browser, which checks what they are. Memory that a page's process could still change or shrink is copied before use.
 
+## Helpers that know one thing
+
+A sandbox around pages leaves a question: what about everything that the *browser's* process does with foreign data? Until preview.27, that included decoding films, talking to the graphics driver for WebGL, and reading what servers send. Each of these now has a process of its own with as few rights as a page has. The interesting part is where to cut.
+
+**What servers send** ([servo-net/apart.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net/apart.rs)). The obvious cut is "the network" as a whole, which is what Chromium has. We cut elsewhere, between *reading* and *deciding*. The helper does the encryption, HTTP, WebSockets and unpacking, which is where foreign bytes meet complicated code. It can't connect to anything. It asks for each connection, and the browser looks up the name, applies the filters, connects, checks the certificate, and hands over an open socket, and only to a site for which it has a request. Cookies, redirects and the cache stay with the browser as well. So whoever takes over the helper has a parser without a network, and not a network without rules.
+
+**Decoders** ([remote.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/remote.rs)). Each page process has a decoder process of its own, so that two sites never meet in one. It starts with the first film and ends some time after the last. The page and its decoder talk to each other without the browser in between. The browser plays the sound, but decodes nothing. There is one exception: the decoders for VP9 and AV1 on Windows come from Microsoft's store and may refuse to run locked in. Then the browser's process still does it.
+
+**WebGL** ([servo-webgl/apart.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-webgl/apart.rs)). A graphics driver is a very large program that wasn't made for strangers. One process has it for all pages, from the first context to a while after the last. Pages send their commands there directly, and the browser only hears which pictures are finished.
+
+All three have the same rule, *nothing that comes from a helper is trusted*. A helper that dies takes its films, contexts or requests with it, and the next one that is needed starts a new process.
+
+**The finished page** is the one that is missing. WebRender reads display lists, images and fonts that pages have made, and hands the result to the driver. A process for that is written ([servo-paint/apart.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-paint/apart.rs)) and off unless you set `SANDERLING_DRAW_APART=1`. It is harder than the others because every frame of every page goes through it, so whatever it costs is paid 60 times a second or more.
+
 ## What it costs
 
 About 20 to 75 MB for each site, and at first a fifth of the loading time. Where did that go? One news site read `document.cookie` 174 times while loading. Within one process that is a lookup. Between two it is a question for which the page waits. The same was true for `localStorage`, the size of the screen, and fonts. An answer is now kept for the rest of the current task, during which it can't change for the page anyway. That left 30 questions, and the difference in loading time vanished in the noise: 3.47 s with the sandbox and 3.48 without.
@@ -105,7 +127,6 @@ None of this replaces a review by somebody else.
 
 ## What is left
 
-- **Drawing, video decoding and the network still run in the browser's process.** The README says this openly. It is the largest gap, and moving these into locked-in processes of their own is the first item on the [roadmap](Roadmap.md).
+- **Drawing the finished page still happens in the browser's process**, with the driver of the graphics card. The README says this openly. [The process for it](#helpers-that-know-one-thing) exists and isn't switched on.
 - **A review from outside**, and continuous fuzzing of everything that reads foreign data.
-- **Keeping secrets.** On Linux, saved cookies aren't encrypted on disk.
 - **A sandbox on ARM Linux** and older kernels hasn't been tested.

@@ -4,9 +4,9 @@ Being able to run Chromium's extensions was among the first requirements. It is 
 
 ## State
 
-On 28 December 2026 we tried the 200 most popular extensions of the Chrome Web Store on Linux with an earlier build. 30 worked, 17 worked in part, 51 didn't, 35 needed a program that wasn't there, and 67 couldn't be judged, mostly because they want an account. Some of the 51 have been repaired since. The next section but two has the reasons, which are more useful than the number.
+On 31 December 2026 we tried the 200 most used extensions of the Chrome Web Store on Linux. 23 did their job, 5 did it in part, and 10 didn't work. 38 need a program of their own on the computer. The other 124 start but couldn't be judged, mostly because they need an account or a server that our tests can't reach. Three days before, 30 worked, 17 did in part and 51 didn't, by a milder rule. Now only what we have seen doing its job counts as working. So the number that says most is the one of failures. [Below](#why-extensions-fail) are the reasons for the 51, which are more useful than any count.
 
-Extensions are installed from a folder, a `.zip` or a `.crx`. The store itself can't be used for installing yet.
+Extensions come from the Chrome Web Store, a folder, a `.zip` or a `.crx`.
 
 ## Content scripts and their own world
 
@@ -40,11 +40,23 @@ Of the 51 failures in December:
 | `window` or `localStorage` couldn't be replaced by the script | 5 |
 | Not found out | 3 |
 
-The second row was the lesson. An extension calls `chrome.something.onChanged.addListener()` at its start, for a feature that most users never touch. If `something` is undefined, the script ends there and nothing works. So, for every interface that we don't support, there should at least be an object that takes listeners and never calls them, and functions that refuse politely. Proxies and side panels are done since.
+The second row was the lesson. An extension calls `chrome.something.onChanged.addListener()` at its start, for a feature that most users never touch. If `something` is undefined, the script ends there and nothing works. So, for every interface that we don't support, there should at least be an object that takes listeners and never calls them, and functions that refuse politely.
+
+Signing in, side panels, proxies and `chrome.history` are done by now. Recording isn't.
 
 ## Files, and where they come from
 
 A `.crx` is signed. We check the signature, so the id of an extension is the true one, and also limit the size of what is unpacked. A signature from the store says that it came from there, not that it is harmless. Before installing, a window says in words what the extension may do.
+
+**From the store.** The button on the store's pages works only in Chrome. So on the page of an extension the browser shows [a notice of its own](https://github.com/sanderlingbrowser/sanderling/blob/main/src/browser/extension_store.rs), which no page can press.
+
+**Updates** ([updating.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/extensions/updating.rs)). An extension with a hole that never gets a new version is a danger, so they look for updates every five hours, as in Chrome. Three rules:
+
+- A new version must be signed for the same id. One from the store needs the store's own signature too, so a stolen key of the maker isn't enough.
+- If it wants to do more than the old one, it waits for you to say yes.
+- The store's answers also say which extensions turned out to be malware. Those are switched off.
+
+This has a price in privacy. The store's server, or that of the maker, learns which extensions you have. There is no way to ask for updates without that, so there is a switch.
 
 **No code from elsewhere.** Pages of extensions in the newer format (manifest version 3) run only scripts from the extension's own files, and no code from strings, whatever the extension asks for. Unlike Chrome, we still install one that asks for more. It just doesn't get it.
 
@@ -64,12 +76,9 @@ Stylesheets from an extension are "user stylesheets" in CSS terms. They have the
 
 In the order in which we would do it:
 
-1. **`chrome.identity`**, for signing in.
-2. **Automatic updates** of extensions. Without them, an extension with a hole keeps it. Whether the store's own install button should work is undecided.
-3. **`chrome.history`** and other data of the browser. Its functions are there, so that extensions start, but do nothing.
-4. **Recording** a tab, the screen or sound.
-5. **Request bodies** in `webRequest`, and changing request headers by rules.
-6. **More events for tabs and windows.** `chrome.windows.create` opens a tab and no window.
-7. **In content scripts:** `onclick` set by a script should belong to its world, and custom elements don't work there.
-8. **Real service workers**, together with those for pages.
-9. **A new round of the top 200**, on all three systems, with accounts for test purposes.
+1. **Recording** a tab, the screen or sound.
+2. **Request bodies** in `webRequest`, and changing request headers by rules.
+3. **Windows.** `chrome.windows.create` opens a tab.
+4. **In content scripts:** `onclick` set by a script should belong to its world, and custom elements don't work there.
+5. **Real service workers**, together with those for pages.
+6. **Accounts for tests**, so that the 124 can be judged, and the same round on Windows and macOS.
