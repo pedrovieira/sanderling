@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Exact Servo PR 20 head against Preview 25 and current PR 9
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-servo-pr20.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-servo-pr20

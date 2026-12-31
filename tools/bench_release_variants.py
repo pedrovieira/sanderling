@@ -21,8 +21,10 @@ OUT = Path("results")
 RELEASE = "sanderling-0.1.0-preview.25-linux-x64.tar.xz"
 RELEASE_SHA = "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e"
 STOCK = "2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79"
-PR = "a7205d81debfd2a96c7b0b5b8265705b32691c3393979b09f82a7f417dc0348c"
-W = "45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81"
+PR_CONTROLS = {
+    "45c4b10be6f8ce4ddcad5684e91c78c9f7a8ad81": "a7205d81debfd2a96c7b0b5b8265705b32691c3393979b09f82a7f417dc0348c",
+    "5ad306456edb9e5407ea2d3be5456102018d737c": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6",
+}
 
 
 def digest(path):
@@ -59,7 +61,7 @@ def prepare(spec, apps):
             if "sha256" in data:
                 check(digest(binary) == data["sha256"], f"Candidate binary mismatch {label}")
             if label == "W":
-                check(digest(binary) == PR and data["revision"] == W, "Unexpected PR control")
+                check(digest(binary) == PR_CONTROLS.get(data["revision"]), "Unexpected PR control")
             for name in ("inputs.sha256", "rust.txt", "builds.sha256", "revision.txt"):
                 shutil.copyfile(src / name, OUT / f"{label}-{name}")
             check("09a4ad6b65feb4e363c5625faf96a1e53db026b5" in (src / "rust.txt").read_text(),
@@ -87,7 +89,7 @@ def prepare(spec, apps):
 def measure(spec, apps, block):
     hashes = json.loads(Path("engines/hashes.json").read_text())
     check(hashes == {k: digest(v) for k, v in apps.items()}, "Transferred executables differ")
-    check(hashes["R"] == STOCK and hashes["W"] == PR, "Control executables differ")
+    check(hashes["R"] == STOCK and hashes["W"] == PR_CONTROLS.get(spec["builds"]["W"]["revision"]), "Control executables differ")
     keys = list(apps)
     save(OUT / "job.json", dict(block=block, sha=os.environ["GITHUB_SHA"], host=socket.gethostname(),
          image=os.environ["ImageVersion"], run=os.environ["GITHUB_RUN_ID"], hashes=hashes, spec=spec))
