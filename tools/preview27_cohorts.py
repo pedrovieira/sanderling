@@ -1,5 +1,6 @@
 """Pinned source and compatibility groups shared by capture and offline replay."""
 REVISIONS = {
+    "A": "dd8edb8c20e4f30c2d035167d7db294645b5600c",
     "Z": "106361c387ee038aa06339f42010da6879d7ff9a",
     "W": "5ad306456edb9e5407ea2d3be5456102018d737c",
     "V": "bc814c5513e34ce88f1eb15756bf1b88374352f0",

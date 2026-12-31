@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Compare PR 9 with final upstream Preview 27 and both published controls
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-pr9-final-preview27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-pr9-final-preview27
