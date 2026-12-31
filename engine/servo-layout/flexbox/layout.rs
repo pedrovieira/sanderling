@@ -393,6 +393,8 @@ impl FlexLineItem<'_> {
         // mutations can re-lay out in place and skip the parent flex container when outputs match.
         let ifc = &self.item.box_.independent_formatting_context;
         let is_in_flow_layout_root = self.layout_result.positioning_context.is_empty() &&
+            ifc.base.subtree_size() >= 2 &&
+            ifc.base.layout_root_failures() < 2 &&
             ifc.can_be_in_flow_layout_root();
         let containing_block_for_children_size = self.layout_result.containing_block_size;
         let block_size_policy = self.layout_result.layout_block_size_policy;

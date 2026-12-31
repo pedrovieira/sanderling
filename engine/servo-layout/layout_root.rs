@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::atomic::Ordering;
+
 use app_units::Au;
 use layout_api::LayoutDamage;
 use malloc_size_of_derive::MallocSizeOf;
@@ -25,7 +27,7 @@ use crate::fragment_tree::{
     BaseFragmentInfo, BoxFragment, Fragment, FragmentFlags, HoistedSharedFragment,
     PhysicalBoxSides,
 };
-use crate::geom::LogicalVec2;
+use crate::geom::{LogicalVec2, PhysicalPoint};
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
 use crate::sizing::{InlineContentSizesResult, LazySize, Size, SizeConstraint, Sizes};
@@ -162,9 +164,17 @@ impl InFlowLayoutRootInputs {
             return Err(());
         }
 
-        // Step 1: If the previous layout queried intrinsic inline content sizes on this IFC,
-        // recompute and verify they are unchanged.
-        if let Some(old_ics) = self.old_cached_inline_content_size {
+        // Step 1: If the previous layout queried intrinsic inline content sizes on this IFC
+        // and its outer inline content sizes depend on its contents, recompute and verify
+        // they are unchanged.
+        // Sanderling: skip when `outer_inline_content_sizes_depend_on_content` is false
+        // (e.g. extrinsic/fixed width), where content changes cannot alter outer inline sizes.
+        if context
+            .base
+            .outer_inline_content_sizes_depend_on_content
+            .load(Ordering::Relaxed) &&
+            let Some(old_ics) = self.old_cached_inline_content_size
+        {
             if old_ics.result.depends_on_block_constraints {
                 return Err(());
             }
@@ -255,12 +265,10 @@ impl InFlowLayoutRootInputs {
                 old_content_block_size,
                 ..
             } => {
-                if new_layout.content_block_size != *old_content_block_size ||
-                    (new_layout.depends_on_block_constraints &&
-                        self.containing_block_for_children_size
-                            .maybe_quirky_block_size !=
-                            SizeConstraint::default())
-                {
+                // Sanderling: speculative layout already ran with the exact saved
+                // `Definite(fixed)` block constraint and verified content size, baselines,
+                // and block-constraint dependence match.
+                if new_layout.content_block_size != *old_content_block_size {
                     return Err(());
                 }
             },
@@ -311,8 +319,38 @@ impl InFlowLayoutRootInputs {
 
         let new_box_fragment = new_box_fragment.into_arc();
         new_box_fragment.set_parent(old_box.parent());
+        clear_origin_generations_recursive(&new_box_fragment.children);
         shared_fragment.borrow_mut().fragment = Some(Fragment::Box(new_box_fragment));
         Ok(())
+    }
+}
+
+/// Sanderling: clear memoized `cumulative_origin_generation` on a newly installed `LayoutRoot`
+/// fragment subtree so any reused cached child/grandchild whose position shifted inside the
+/// `LayoutRoot` recomputes its cumulative origin lazily without bumping the page-wide
+/// `layout_generation` (preserving cached origins on all clean fragments outside the root).
+fn clear_origin_generations_recursive(children: &[Fragment]) {
+    for child in children {
+        match child {
+            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
+                box_fragment.set_cumulative_parent_content_origin(PhysicalPoint::zero(), 0);
+                clear_origin_generations_recursive(&box_fragment.children);
+            },
+            Fragment::Positioning(positioning_fragment) => {
+                positioning_fragment
+                    .set_cumulative_parent_content_origin(PhysicalPoint::zero(), 0);
+                clear_origin_generations_recursive(&positioning_fragment.children);
+            },
+            Fragment::LayoutRoot(layout_root_fragment) => {
+                let inner = layout_root_fragment.inner_box_fragment().clone();
+                inner.set_cumulative_parent_content_origin(PhysicalPoint::zero(), 0);
+                clear_origin_generations_recursive(&inner.children);
+            },
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
+            Fragment::Text(..) |
+            Fragment::Image(..) |
+            Fragment::IFrame(..) => {},
+        }
     }
 }
 
@@ -452,8 +490,12 @@ impl<'dom> TryFrom<ServoLayoutNode<'dom>> for LayoutRoot<'dom> {
             });
         }
 
-        // Sanderling: accept in-flow IndependentFormattingContext layout roots.
+        // Sanderling: accept in-flow IndependentFormattingContext layout roots, unless
+        // repeated recent speculative failures (`>= 2`) indicate this element mutates size often.
         let is_in_flow_layout_root = with_in_flow_layout_root_ifc(layout_box, |ifc| {
+            if ifc.base.layout_root_failures() >= 2 {
+                return false;
+            }
             let fragments = ifc.base.fragments();
             fragments.len() == 1 &&
                 matches!(fragments.first(), Some(Fragment::LayoutRoot(..))) &&
@@ -549,6 +591,51 @@ impl<'dom> LayoutRoot<'dom> {
         });
     }
 
+    /// Sanderling: whether this layout root is an in-flow scroll container whose
+    /// `scrollable_overflow_for_parent()` depends only on its own border box (so internal
+    /// updates that keep its outer size unchanged cannot alter ancestor or document overflow).
+    pub(crate) fn isolates_scrollable_overflow(&self) -> bool {
+        if self.kind != LayoutRootKind::InFlow {
+            return false;
+        }
+        let Some(inner_layout_data) = self.node.inner_layout_data() else {
+            return false;
+        };
+        let self_box = inner_layout_data.self_box.borrow();
+        let Some(layout_box) = &*self_box else {
+            return false;
+        };
+        with_in_flow_layout_root_ifc(layout_box, |ifc| {
+            matches!(
+                ifc.layout_root_layout_inputs.borrow().as_deref(),
+                Some(LayoutRootInputs::InFlow(inputs)) if inputs.establishes_scroll_container
+            )
+        })
+        .unwrap_or(false)
+    }
+
+    /// Sanderling: clear cached layout and inline content sizes on box-tree ancestors
+    /// (including anonymous boxes) strictly between this discarded layout root and `stop_at`.
+    pub(crate) fn forget_box_tree_ancestors_up_to(&self, stop_at: ServoLayoutNode<'dom>) {
+        let stop_ptr = stop_at.with_layout_box_base(|base| std::ptr::from_ref(base) as usize);
+        let mut current_box = self
+            .node
+            .with_layout_box_base(LayoutBoxBase::parent_box)
+            .flatten();
+        while let Some(layout_box) = current_box {
+            current_box = layout_box
+                .with_base(|base| {
+                    if stop_ptr == Some(std::ptr::from_ref(base) as usize) {
+                        None
+                    } else {
+                        base.forget_layout();
+                        base.parent_box()
+                    }
+                })
+                .flatten();
+        }
+    }
+
     pub(crate) fn try_layout(&self, layout_context: &LayoutContext) -> bool {
         let Some(inner_layout_data) = self.node.inner_layout_data() else {
             return false;
@@ -608,9 +695,19 @@ impl<'dom> LayoutRoot<'dom> {
 
                 // If an `Err` is returned here, that means that this layout root is no longer
                 // a viable layout root and a full fragment tree layout is necessary.
-                layout_inputs
+                let ok = layout_inputs
                     .layout(layout_context, formatting_context, &shared_fragment)
-                    .is_ok()
+                    .is_ok();
+                if ok {
+                    let new_box = match shared_fragment.borrow().fragment.as_ref() {
+                        Some(Fragment::Box(new_box)) => Some(new_box.clone()),
+                        _ => None,
+                    };
+                    if let Some(new_box) = new_box {
+                        clear_origin_generations_recursive(&new_box.children);
+                    }
+                }
+                ok
             },
             LayoutRootKind::InFlow => {
                 with_in_flow_layout_root_ifc(layout_box, |formatting_context| {
@@ -629,9 +726,17 @@ impl<'dom> LayoutRoot<'dom> {
                         return false;
                     };
 
-                    layout_inputs
-                        .layout(layout_context, formatting_context, &shared_fragment)
-                        .is_ok()
+                    match layout_inputs.layout(layout_context, formatting_context, &shared_fragment)
+                    {
+                        Ok(()) => {
+                            formatting_context.base.reset_layout_root_failures();
+                            true
+                        },
+                        Err(()) => {
+                            formatting_context.base.record_layout_root_failure();
+                            false
+                        },
+                    }
                 })
                 .unwrap_or(false)
             },

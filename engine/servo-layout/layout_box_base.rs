@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
@@ -68,6 +68,12 @@ pub(crate) struct LayoutBoxBase {
     /// This is used as a heuristic to know when to perform parallel layout.
     subtree_size: AtomicUsize,
 
+    /// Sanderling: consecutive speculative in-flow `LayoutRoot` failures (saturated at 4);
+    /// reset to 0 on success. When `>= 2`, `LayoutRoot::try_from` skips collecting this box
+    /// as an in-flow `LayoutRoot` to avoid paying 2x speculative work on size-mutating elements.
+    #[ignore_malloc_size_of = "Primitive atomic"]
+    layout_root_failures: AtomicU8,
+
     pub fragments: AtomicRefCell<Vec<Fragment>>,
     pub parent_box: Option<WeakLayoutBox>,
 }
@@ -85,6 +91,7 @@ impl LayoutBoxBase {
             cached_layout_result: AtomicRefCell::default(),
             cached_layout_result_dirty: AtomicBool::default(),
             subtree_size: AtomicUsize::default(),
+            layout_root_failures: AtomicU8::new(0),
             fragments: AtomicRefCell::default(),
             parent_box: None,
         }
@@ -98,6 +105,30 @@ impl LayoutBoxBase {
 
     pub(crate) fn subtree_size(&self) -> usize {
         self.subtree_size.load(Ordering::Relaxed)
+    }
+
+    /// Sanderling: consecutive speculative in-flow `LayoutRoot` failure count (saturated at 4).
+    #[inline]
+    pub(crate) fn layout_root_failures(&self) -> u8 {
+        self.layout_root_failures.load(Ordering::Relaxed)
+    }
+
+    /// Sanderling: record a speculative in-flow `LayoutRoot` failure (saturating at 4).
+    #[inline]
+    pub(crate) fn record_layout_root_failure(&self) {
+        let _ = self.layout_root_failures.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |count| (count < 4).then_some(count + 1),
+        );
+    }
+
+    /// Sanderling: reset consecutive speculative in-flow `LayoutRoot` failure count on success.
+    #[inline]
+    pub(crate) fn reset_layout_root_failures(&self) {
+        if self.layout_root_failures.load(Ordering::Relaxed) != 0 {
+            self.layout_root_failures.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Get the inline content sizes of a box tree node that extends this [`LayoutBoxBase`], fetch

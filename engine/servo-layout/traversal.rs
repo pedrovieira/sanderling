@@ -20,6 +20,7 @@ use crate::BoxTree;
 use crate::container_queries::{children_await_layout, has_to_await_layout, note_containers};
 use crate::context::LayoutContext;
 use crate::dom::{DOMLayoutData, NodeExt};
+use crate::layout_box_base::LayoutBoxBase;
 use crate::layout_root::LayoutRoot;
 
 pub struct RecalcStyle<'a> {
@@ -114,7 +115,11 @@ where
 
         let layout_element = dangerous_style_element.layout_element();
         let had_style_data = layout_element.style_data().is_some();
-        layout_element.initialize_style_and_layout_data::<DOMLayoutData>();
+        // Sanderling: style_data and layout_data are always initialized and cleared together,
+        // so skip the redundant initialization check on already-styled elements.
+        if !had_style_data {
+            layout_element.initialize_style_and_layout_data::<DOMLayoutData>();
+        }
         layout_element.ensure_presentational_hints();
 
         let mut element_data = dangerous_style_element.mutate_data().unwrap();
@@ -300,11 +305,13 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
 ) -> LayoutDamage {
     // First process damage below the dirty root, returning the damage that
     // should be propagated upward into the clean part of the tree.
+    let mut preserved_ics_above_layout_root = Vec::new();
     let layout_damage = compute_damage_and_rebuild_box_tree_below_dirty_root(
         layout_context,
         dirty_root,
         damage_from_environment,
         layout_roots,
+        &mut preserved_ics_above_layout_root,
     );
 
     // If there was no box tree at all at this point, a full box tree / fragment
@@ -353,8 +360,12 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     // In every other case, just return early.
     let needs_fragment_tree_rebuild = layout_damage.contains(LayoutDamage::Relayout);
     let needs_overflow_recalculation = layout_damage.contains(LayoutDamage::RecalculateOverflow);
-    if !needs_fragment_tree_rebuild && !needs_overflow_recalculation {
-        assert!(!layout_damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot));
+    let has_collected_layout_root =
+        layout_damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot);
+    if !needs_fragment_tree_rebuild &&
+        !needs_overflow_recalculation &&
+        !has_collected_layout_root
+    {
         return layout_damage;
     }
 
@@ -370,9 +381,10 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
             // any existing layout roots, but they may isolate upward flowing fragment
             // tree damage.
             incoming_layout_root_count: layout_roots.len(),
+            incoming_preserved_ics_count: 0,
         };
 
-        damage_for_parent = damage_set.apply_damage(layout_context, layout_roots);
+        damage_for_parent = damage_set.apply_damage(layout_context, layout_roots, None);
         maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
     }
 
@@ -384,6 +396,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     node: ServoLayoutNode<'dom>,
     damage_from_parent: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
+    preserved_ics_above_layout_root: &mut Vec<ServoLayoutNode<'dom>>,
 ) -> LayoutDamage {
     // Don't do any kind of damage propagation or box tree construction for non-Element
     // nodes, such as text and comments.
@@ -435,6 +448,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         on_element: element_damage,
         from_children: LayoutDamage::empty(),
         incoming_layout_root_count: layout_roots.len(),
+        incoming_preserved_ics_count: preserved_ics_above_layout_root.len(),
     };
 
     // Depending on the incoming damage, it can be isolated, meaning that some damage
@@ -447,11 +461,16 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         has_dirty_descendants,
         damage_for_children,
         layout_roots,
+        preserved_ics_above_layout_root,
     );
 
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
     // and propagate resulting damage to ancestors.
-    damage_set.apply_damage(layout_context, layout_roots)
+    damage_set.apply_damage(
+        layout_context,
+        layout_roots,
+        Some(preserved_ics_above_layout_root),
+    )
 }
 
 enum BoxDamageAction<'a> {
@@ -476,6 +495,7 @@ pub(crate) struct ElementDamageSet<'a> {
     pub on_element: LayoutDamage,
     pub from_children: LayoutDamage,
     pub incoming_layout_root_count: usize,
+    pub incoming_preserved_ics_count: usize,
 }
 
 impl<'a> ElementDamageSet<'a> {
@@ -516,6 +536,7 @@ impl<'a> ElementDamageSet<'a> {
         has_dirty_descendants: bool,
         damage_for_children: LayoutDamage,
         layout_roots: &mut Vec<LayoutRoot<'a>>,
+        preserved_ics_above_layout_root: &mut Vec<ServoLayoutNode<'a>>,
     ) {
         // Propagate damage into children, but only if:
         //  1. There is a descendant that was dirty / possibly restyled.
@@ -536,6 +557,7 @@ impl<'a> ElementDamageSet<'a> {
                         child,
                         damage_for_children,
                         layout_roots,
+                        preserved_ics_above_layout_root,
                     );
                 }
             }
@@ -545,9 +567,10 @@ impl<'a> ElementDamageSet<'a> {
     /// Given the damage from this element, the parent, and children, determine what action to
     /// take for this element's boxes and return the damage that should be propagated to parents.
     fn apply_damage(
-        self,
+        mut self,
         layout_context: &LayoutContext<'_>,
         layout_roots: &mut Vec<LayoutRoot<'a>>,
+        preserved_ics_above_layout_root: Option<&mut Vec<ServoLayoutNode<'a>>>,
     ) -> LayoutDamage {
         let only_layout_mode_damage =
             (self.from_parent | self.on_element | self.from_children).only_layout_modes();
@@ -558,8 +581,9 @@ impl<'a> ElementDamageSet<'a> {
         };
 
         // This removes any dirty layout roots from descendants.
+        let incoming_layout_root_count = self.incoming_layout_root_count;
         let discard_any_descendant_layout_roots = |layout_roots: &mut Vec<LayoutRoot>| {
-            layout_roots.truncate(self.incoming_layout_root_count);
+            layout_roots.truncate(incoming_layout_root_count);
         };
 
         let action = self.box_damage_action();
@@ -567,6 +591,9 @@ impl<'a> ElementDamageSet<'a> {
         let damage_for_parent = match action {
             BoxDamageAction::TryRebuild => {
                 discard_any_descendant_layout_roots(layout_roots);
+                if let Some(preserved) = preserved_ics_above_layout_root {
+                    preserved.truncate(self.incoming_preserved_ics_count);
+                }
 
                 // Sanderling: if this node is a valid `LayoutRoot` whose own outer style/box did
                 // not change (only its children/contents need rebuilding), rebuild its internal
@@ -587,10 +614,21 @@ impl<'a> ElementDamageSet<'a> {
                 {
                     if let Some((layout_root, saved_fragment)) = layout_root_for_rebuild {
                         layout_root.restore_after_in_place_rebuild(saved_fragment);
+                        let isolates_overflow =
+                            !self.on_element.contains(LayoutDamage::RecalculateOverflow) &&
+                                layout_root.isolates_scrollable_overflow();
                         layout_roots.push(layout_root);
-                        LayoutDamage::RecalculateOverflow |
-                            LayoutDamage::DescendantCollectedAsLayoutRoot |
-                            LayoutDamage::RecomputeInlineContentSizes
+                        // Sanderling: do not propagate `RecomputeInlineContentSizes` up through
+                        // clean ancestors — `InFlowLayoutRootInputs::layout` verifies
+                        // `old_cached_inline_content_size` unchanged (and fallback/discard paths
+                        // forget ancestor caches). Omit `RecalculateOverflow` when this in-flow
+                        // scroll container isolates child overflow from ancestors.
+                        let overflow_damage = if isolates_overflow {
+                            LayoutDamage::RebuildStackingContextTree
+                        } else {
+                            LayoutDamage::RecalculateOverflow
+                        };
+                        overflow_damage | LayoutDamage::DescendantCollectedAsLayoutRoot
                     } else {
                         // In this case, we have rebuilt the box tree from this point and we do not
                         // have to propagate rebuild box tree damage up the tree any further.
@@ -612,6 +650,9 @@ impl<'a> ElementDamageSet<'a> {
                 // boxes for the node and ensure that the appropriate rebuild-type damage
                 // propagates up the tree.
                 discard_any_descendant_layout_roots(layout_roots);
+                if let Some(preserved) = preserved_ics_above_layout_root {
+                    preserved.truncate(self.incoming_preserved_ics_count);
+                }
                 invalidate_for_rebuild()
             },
             BoxDamageAction::InvalidateFragmentTreeBelowLayoutRoot => {
@@ -619,6 +660,23 @@ impl<'a> ElementDamageSet<'a> {
                 // to run fragment tree layout in this subtree due to an ancestor, this node, or a
                 // descendant changing style. In that case, we ask the `LayoutBoxBase` to clear
                 // any cached information that cannot be used.
+                // Sanderling: if descendant `LayoutRoot`s are discarded here, forget any
+                // inline-content-size caches preserved above them and propagate
+                // `RecomputeInlineContentSizes`.
+                if layout_roots.len() > self.incoming_layout_root_count {
+                    for root in &layout_roots[self.incoming_layout_root_count..] {
+                        root.forget_box_tree_ancestors_up_to(self.node);
+                    }
+                    if let Some(preserved) = preserved_ics_above_layout_root {
+                        for node in preserved.drain(self.incoming_preserved_ics_count..) {
+                            node.with_layout_box_base_including_pseudos(
+                                LayoutBoxBase::forget_layout,
+                            );
+                        }
+                    }
+                    self.from_children
+                        .insert(LayoutDamage::RecomputeInlineContentSizes);
+                }
                 discard_any_descendant_layout_roots(layout_roots);
 
                 let mut damage_for_parent =
@@ -656,10 +714,31 @@ impl<'a> ElementDamageSet<'a> {
                 // `invalidate_caches` clears it so in-flow layout roots can verify it unchanged.
                 layout_root.snapshot_inline_content_size();
 
+                // Sanderling: if this outer `LayoutRoot` subsumes descendant `LayoutRoot`s,
+                // forget preserved inline-content-size caches on intermediate nodes between
+                // them and this root, and ensure this root clears its own cached inline size.
+                if layout_roots.len() > self.incoming_layout_root_count {
+                    for root in &layout_roots[self.incoming_layout_root_count..] {
+                        root.forget_box_tree_ancestors_up_to(self.node);
+                    }
+                    if let Some(preserved) = preserved_ics_above_layout_root {
+                        for node in preserved.drain(self.incoming_preserved_ics_count..) {
+                            node.with_layout_box_base_including_pseudos(
+                                LayoutBoxBase::forget_layout,
+                            );
+                        }
+                    }
+                    self.from_children
+                        .insert(LayoutDamage::RecomputeInlineContentSizes);
+                }
+
                 // This removes any dirty layout roots from descendants and then adds this
                 // node as a dirty layout root. As this node itself as a dirty layout
                 // root, it subsumes all dirty descendant layout roots.
                 discard_any_descendant_layout_roots(layout_roots);
+                let isolates_overflow =
+                    !self.on_element.contains(LayoutDamage::RecalculateOverflow) &&
+                        layout_root.isolates_scrollable_overflow();
                 layout_roots.push(layout_root);
 
                 self.node.with_layout_box_base_including_pseudos(|base| {
@@ -667,25 +746,42 @@ impl<'a> ElementDamageSet<'a> {
                     base.clear_scrollable_overflow_all_on_fragments();
                     base.mark_fragments_as_descendants_changed();
                 });
-                LayoutDamage::RecalculateOverflow |
-                    LayoutDamage::DescendantCollectedAsLayoutRoot |
-                    LayoutDamage::RecomputeInlineContentSizes
+                let overflow_damage = if isolates_overflow {
+                    LayoutDamage::RebuildStackingContextTree
+                } else {
+                    LayoutDamage::RecalculateOverflow
+                };
+                overflow_damage | LayoutDamage::DescendantCollectedAsLayoutRoot
             },
             BoxDamageAction::InvalidateFragmentTreeAboveLayoutRoot => {
                 // Damage propagation works exactly the same at the point the layout root is collected
                 // and above it. Layout caches are invalidated and damage is adjusted, maybe limited
                 // inline content size recalculation.
-                let mut damage_for_parent = LayoutDamage::RecalculateOverflow |
-                    LayoutDamage::DescendantCollectedAsLayoutRoot;
+                let needs_overflow = (self.on_element | self.from_children)
+                    .contains(LayoutDamage::RecalculateOverflow);
+                let mut damage_for_parent = if needs_overflow {
+                    LayoutDamage::RecalculateOverflow
+                } else {
+                    LayoutDamage::RebuildStackingContextTree
+                } | LayoutDamage::DescendantCollectedAsLayoutRoot;
 
+                let preserved_ics = self.on_element.is_empty() &&
+                    !self
+                        .from_children
+                        .contains(LayoutDamage::RecomputeInlineContentSizes);
                 let mut inline_size_depends_on_content = false;
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     inline_size_depends_on_content |= base.invalidate_caches(&self);
-                    // Sanderling: clear ancestor scrollable overflow so in-place layout root
-                    // updates recompute parent scrollable overflow on demand.
-                    base.clear_scrollable_overflow_all_on_fragments();
+                    if needs_overflow {
+                        // Sanderling: clear ancestor scrollable overflow so in-place layout root
+                        // updates recompute parent scrollable overflow on demand.
+                        base.clear_scrollable_overflow_all_on_fragments();
+                    }
                     base.mark_fragments_as_descendants_changed();
                 });
+                if preserved_ics && let Some(preserved) = preserved_ics_above_layout_root {
+                    preserved.push(self.node);
+                }
                 self.adjust_inline_content_size_damage(
                     &mut damage_for_parent,
                     inline_size_depends_on_content,

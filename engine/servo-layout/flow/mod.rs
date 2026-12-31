@@ -1508,14 +1508,20 @@ impl IndependentFormattingContext {
         .with_baselines(layout_baselines)
         .with_block_level_layout_info(block_margins_collapsed_with_children, None);
 
-        let root_inputs = (!has_inline_parent && self.can_be_in_flow_layout_root()).then(|| {
+        // Sanderling: skip grid containers here (avoids deep-cloning `containing_block.style`),
+        // trivial single-node leaves (`subtree_size() < 2`), and boxes backed off after
+        // repeated speculative failures (`layout_root_failures() >= 2`).
+        let root_inputs = (!has_inline_parent &&
+            !self.is_grid() &&
+            self.base.subtree_size() >= 2 &&
+            self.base.layout_root_failures() < 2 &&
+            self.can_be_in_flow_layout_root())
+        .then(|| {
             let style = &self.base.style;
             InFlowLayoutRootInputs {
                 containing_block_for_children_size: containing_block_for_children.size,
                 containing_block_size: containing_block.size.clone(),
-                containing_block_style: self
-                    .is_grid()
-                    .then(|| ServoArc::new(containing_block.style.clone())),
+                containing_block_style: None,
                 preferred_aspect_ratio,
                 block_size_policy: InFlowBlockSizePolicy::Deferred {
                     sizes: block_sizes,

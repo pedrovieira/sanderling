@@ -145,6 +145,10 @@ pub(super) struct TaffyContainerContext<'a> {
     /// Sanderling: whether each child's `PerformLayout` result depended on block constraints.
     child_depends_on_block_constraints: Vec<bool>,
 
+    /// Sanderling: whether any child's inline content sizes depended on block constraints
+    /// during horizontal `ComputeSize`.
+    child_inline_content_sizes_depend_on_block_constraints: bool,
+
     /// Sanderling: whether Taffy measured intrinsic vertical `ComputeSize` for each child.
     child_measured_intrinsic_block_size: Vec<bool>,
 
@@ -261,13 +265,17 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
             // This also changes boxes inside of a subgrid that may have been laid out ahead.
             self.look_ahead.discard_full_layouts(|_| true);
             self.look_ahead.measured.clear();
-            return compute_child_layout(
+            let child_layout = compute_child_layout(
                 &mut self.items_of_subgrids[index].borrow_mut(),
                 self.layout_context,
                 self.content_box_size_override,
                 inputs,
-            )
-            .output;
+            );
+            if measures_width {
+                self.child_inline_content_sizes_depend_on_block_constraints |=
+                    child_layout.depends_on_block_constraints;
+            }
+            return child_layout.output;
         }
         if inputs.run_mode == RunMode::ComputeSize &&
             inputs.axis == RequestedAxis::Vertical &&
@@ -299,6 +307,10 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 )
             },
         };
+        if measures_width {
+            self.child_inline_content_sizes_depend_on_block_constraints |=
+                depends_on_block_constraints;
+        }
         if inputs.run_mode == RunMode::PerformLayout {
             self.look_ahead.finished[index] = true;
             self.child_specific_layout_infos[index] = specific_layout_info;
@@ -583,6 +595,12 @@ fn compute_child_layout(
                 .map_or_else(SizeConstraint::default, SizeConstraint::Definite);
 
             // Compute inline size
+            let mut ics_depends_on_block_constraints = !style.writing_mode.is_horizontal() ||
+                (preferred_aspect_ratio.is_some() &&
+                    style_block_sizing_depends_on_block_constraints(
+                        style,
+                        containing_block.style.writing_mode,
+                    ));
             let inline_size = content_box_known_dimensions.width.unwrap_or_else(|| {
                 let constraint_space =
                     ConstraintSpace::new(tentative_block_size, style, preferred_aspect_ratio);
@@ -590,6 +608,7 @@ fn compute_child_layout(
                 // TODO: pass min- and max- size
                 let result =
                     independent_context.inline_content_sizes(layout_context, &constraint_space);
+                ics_depends_on_block_constraints |= result.depends_on_block_constraints;
                 let adjusted_available_space = inputs
                     .available_space
                     .width
@@ -610,6 +629,7 @@ fn compute_child_layout(
 
             // Return early if only inline content sizes are requested
             if inputs.run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal {
+                depends_on_block_constraints = ics_depends_on_block_constraints;
                 return taffy::LayoutOutput::from_outer_size(taffy::Size {
                     width: inline_size + pb_sum.inline,
                     // If RequestedAxis is Horizontal then height will be ignored.
@@ -857,6 +877,7 @@ impl TaffyContainerContext<'_> {
             self.look_ahead =
                 LookAhead::new(self.layout_context, self.source_child_nodes.len());
             self.child_depends_on_block_constraints.fill(false);
+            self.child_inline_content_sizes_depend_on_block_constraints = false;
             self.child_measured_intrinsic_block_size.fill(false);
             for slot in &mut self.child_in_flow_layout_records {
                 *slot = None;
@@ -976,6 +997,7 @@ impl TaffyContainer {
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
             child_depends_on_block_constraints: vec![false; self.children.len()],
+            child_inline_content_sizes_depend_on_block_constraints: false,
             child_measured_intrinsic_block_size: Vec::new(),
             child_in_flow_layout_records: Vec::new(),
             look_ahead: LookAhead::new(layout_context, self.children.len()),
@@ -1026,7 +1048,7 @@ impl ComputeInlineContentSizes for TaffyContainer {
     fn compute_inline_content_sizes(
         &self,
         layout_context: &LayoutContext,
-        _constraint_space: &ConstraintSpace,
+        constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
         let style = &self.style;
 
@@ -1068,6 +1090,7 @@ impl ComputeInlineContentSizes for TaffyContainer {
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
             child_depends_on_block_constraints: vec![false; self.children.len()],
+            child_inline_content_sizes_depend_on_block_constraints: false,
             child_measured_intrinsic_block_size: Vec::new(),
             child_in_flow_layout_records: Vec::new(),
             look_ahead: LookAhead::new(layout_context, self.children.len()),
@@ -1100,17 +1123,26 @@ impl ComputeInlineContentSizes for TaffyContainer {
             .padding_border_margin(containing_block)
             .padding_border_sums;
 
+        // Sanderling: compute accurate block-constraint dependence for grid inline content sizes
+        // instead of hardcoding `true` (which blocked in-flow `LayoutRoot` verification and
+        // inline-content-size caching across block constraint changes).
+        let has_aspect_ratio = constraint_space.preferred_aspect_ratio.is_some() ||
+            !matches!(style.get_position().aspect_ratio.ratio, PreferredRatio::None);
+        let has_subgrid =
+            grid_context.inherited_tracks.is_some() || !grid_context.items_of_subgrids.is_empty();
+        let depends_on_block_constraints = grid_context
+            .child_inline_content_sizes_depend_on_block_constraints ||
+            has_aspect_ratio ||
+            has_subgrid ||
+            !style.writing_mode.is_horizontal() ||
+            !constraint_space.style.writing_mode.is_horizontal();
+
         InlineContentSizesResult {
             sizes: ContentSizes {
                 max_content: Au::from_f32_px(max_content_output.size.width) - pb_sums.inline,
                 min_content: Au::from_f32_px(min_content_output.size.width) - pb_sums.inline,
             },
-
-            // TODO: determine this accurately
-            //
-            // "true" is a safe default as it will prevent Servo from performing optimizations based
-            // on the assumption that the node's size does not depend on block constraints.
-            depends_on_block_constraints: true,
+            depends_on_block_constraints,
         }
     }
 }
@@ -1134,6 +1166,7 @@ impl TaffyContainer {
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
             child_depends_on_block_constraints: vec![false; self.children.len()],
+            child_inline_content_sizes_depend_on_block_constraints: false,
             child_measured_intrinsic_block_size: vec![false; self.children.len()],
             child_in_flow_layout_records: (0..self.children.len()).map(|_| None).collect(),
             look_ahead: LookAhead::new(layout_context, self.children.len()),
@@ -1319,12 +1352,16 @@ impl TaffyContainer {
 
                         // Sanderling: wrap eligible non-subgrid in-flow grid items as
                         // `Fragment::LayoutRoot` so inner mutations can re-lay out in place
-                        // without laying out sibling grid items when outputs match.
+                        // without laying out sibling grid items when outputs match. Skip trivial
+                        // single-node leaves (`subtree_size() < 2`) and boxes backed off after
+                        // repeated speculative failures.
                         let child_in_flow_record =
                             container_ctx.child_in_flow_layout_records[child_id].take();
                         let is_in_flow_layout_root = container_ctx.inherited_tracks.is_none() &&
                             !child_is_subgrid &&
                             child.positioning_context.is_empty() &&
+                            independent_box.base.subtree_size() >= 2 &&
+                            independent_box.base.layout_root_failures() < 2 &&
                             independent_box.can_be_in_flow_layout_root() &&
                             child_in_flow_record.is_some();
 

@@ -284,6 +284,10 @@ pub struct LayoutThread {
     // image data, or an error if the image cache failed to load/decode the image.
     resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, StyleImage>>>,
 
+    /// Sanderling: reusable `Arc<ImageResolver>` cached across reflows to avoid per-reflow
+    /// heap allocation and `ImmutableOrigin`/`Arc` clones on style-only and forced-query flushes.
+    cached_image_resolver: Option<Arc<ImageResolver>>,
+
     /// The executors for paint worklets.
     registered_painters: RegisteredPaintersImpl,
 
@@ -354,8 +358,10 @@ impl Drop for LayoutThread {
         let (keys, instance_keys) = self
             .font_context
             .collect_unused_webrender_resources(true /* all */);
-        self.paint_api
-            .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys)
+        if !keys.is_empty() || !instance_keys.is_empty() {
+            self.paint_api
+                .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
+        }
     }
 }
 
@@ -1133,6 +1139,7 @@ impl LayoutThread {
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
+            cached_image_resolver: None,
             debug: opts::get().debug.clone(),
             previously_highlighted_dom_node: Cell::new(None),
             top_layer: Default::default(),
@@ -1352,16 +1359,31 @@ impl LayoutThread {
             return self.maybe_clear_layout_trees_and_send_empty_display_list(&reflow_request);
         };
 
-        let image_resolver = Arc::new(ImageResolver {
-            origin: reflow_request.origin.clone(),
-            image_cache: self.image_cache.clone(),
-            resolved_images_cache: self.resolved_images_cache.clone(),
-            pending_images: Mutex::default(),
-            pending_rasterization_images: Mutex::default(),
-            pending_svg_elements_for_serialization: Mutex::default(),
-            animating_images: reflow_request.animating_images.clone(),
-            animation_timeline_value: reflow_request.animation_timeline_value,
-        });
+        // Sanderling: reuse the cached `Arc<ImageResolver>` across reflows to avoid per-reflow
+        // allocation and `origin`/`image_cache`/`resolved_images_cache` cloning.
+        let image_resolver = {
+            if let Some(resolver) = self.cached_image_resolver.as_mut().and_then(Arc::get_mut) {
+                if resolver.origin != reflow_request.origin {
+                    resolver.origin = reflow_request.origin.clone();
+                }
+                if !Arc::ptr_eq(&resolver.animating_images, &reflow_request.animating_images) {
+                    resolver.animating_images = reflow_request.animating_images.clone();
+                }
+                resolver.animation_timeline_value = reflow_request.animation_timeline_value;
+            } else {
+                self.cached_image_resolver = Some(Arc::new(ImageResolver {
+                    origin: reflow_request.origin.clone(),
+                    image_cache: self.image_cache.clone(),
+                    resolved_images_cache: self.resolved_images_cache.clone(),
+                    pending_images: Mutex::default(),
+                    pending_rasterization_images: Mutex::default(),
+                    pending_svg_elements_for_serialization: Mutex::default(),
+                    animating_images: reflow_request.animating_images.clone(),
+                    animation_timeline_value: reflow_request.animation_timeline_value,
+                }));
+            }
+            self.cached_image_resolver.as_ref().unwrap().clone()
+        };
         let mut reflow_statistics = Default::default();
 
         let mut reflow_accessibility = std::mem::take(&mut reflow_request.accessibility);
@@ -1584,10 +1606,6 @@ impl LayoutThread {
             ua_or_user: &shared_locks.ua_or_user.read(),
         };
 
-        let rayon_pool = STYLE_THREAD_POOL.lock();
-        let rayon_pool = rayon_pool.pool();
-        let rayon_pool = rayon_pool.as_ref();
-
         let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
 
         let mut device_has_changed = false;
@@ -1628,18 +1646,26 @@ impl LayoutThread {
                 let snapshot_setter = snapshot_setter
                     .as_ref()
                     .expect("SnapshotSetter should exist when restyle is Some.");
+                // Sanderling: check shadow-root presence once so both `:has()` and
+                // `:host-context()` take their ~2ns bypass when the document has none.
+                let document_has_shadow_roots = document.shadow_roots().next().is_some();
                 let has_affected = has_selector::invalidate_before_restyle(
                     &self.stylist,
                     dangerous_root_element,
+                    document_has_shadow_roots,
                     &snapshot_setter.elements_with_snapshot,
                     &snapshot_map,
                     restyle,
                 );
-                let host_context_affected = host_context::invalidate_before_restyle(
-                    document,
-                    &snapshot_setter.elements_with_snapshot,
-                    &snapshot_map,
-                );
+                let host_context_affected = if document_has_shadow_roots {
+                    host_context::invalidate_before_restyle(
+                        document,
+                        &snapshot_setter.elements_with_snapshot,
+                        &snapshot_map,
+                    )
+                } else {
+                    false
+                };
                 has_affected || host_context_affected
             };
         }
@@ -1659,6 +1685,19 @@ impl LayoutThread {
                 .borrow_mut()
                 .clone_from(&reflow_request.new_top_layer);
         }
+
+        // Sanderling: avoid locking the global `STYLE_THREAD_POOL` mutex on incremental
+        // style-only flushes (`ReflowPhases::empty()` after initial styling) where layout is
+        // deferred and small dirty subtrees run sequentially on the calling thread.
+        let is_style_only =
+            !necessary_phases.contains(ReflowPhases::Layout) && !self.has_containers.get();
+        let need_rayon_pool = !is_style_only ||
+            !self.has_styled_once.get() ||
+            have_stylesheets_affected ||
+            device_has_changed;
+        let rayon_pool_guard = need_rayon_pool.then(|| STYLE_THREAD_POOL.lock());
+        let rayon_pool_read = rayon_pool_guard.as_ref().map(|guard| guard.pool());
+        let rayon_pool = rayon_pool_read.as_ref().and_then(|pool| (**pool).as_ref());
 
         let layout_context = LayoutContext {
             fades: Fades::default(),
@@ -1702,8 +1741,6 @@ impl LayoutThread {
                 original_dirty_root = dangerous_root_element;
             }
 
-            let is_style_only =
-                !necessary_phases.contains(ReflowPhases::Layout) && !self.has_containers.get();
             let recalc_style_traversal = RecalcStyle::new(&layout_context, is_style_only);
             let token = {
                 let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
@@ -1741,7 +1778,7 @@ impl LayoutThread {
                     if had_damage || device_has_changed || self.box_tree.borrow().is_none() {
                         self.has_pending_layout_damage.set(true);
                     }
-                    collect_unused_rules(layout_context.style_context.stylist.rule_tree());
+                    // Sanderling: skip rule-tree GC on style-only deferred flushes.
                     return (
                         ReflowPhasesRun::DeferredLayout,
                         IFrameSizes::default(),
@@ -1756,7 +1793,9 @@ impl LayoutThread {
                     self.pending_device_damage.set(true);
                     self.has_pending_layout_damage.set(true);
                 }
-                collect_unused_rules(layout_context.style_context.stylist.rule_tree());
+                if necessary_phases.contains(ReflowPhases::Layout) {
+                    collect_unused_rules(layout_context.style_context.stylist.rule_tree());
+                }
                 return (
                     ReflowPhasesRun::empty(),
                     IFrameSizes::default(),
@@ -1894,7 +1933,10 @@ impl LayoutThread {
                 .iter()
                 .all(|layout_root| layout_root.try_layout(&layout_context))
             {
-                self.bump_layout_generation();
+                // Sanderling: do NOT bump `layout_generation` here — no fragment outside the
+                // succeeded `LayoutRoot`(s) moved, and `LayoutRoot::try_layout` clears
+                // `cumulative_origin_generation` only on each newly installed `LayoutRoot`
+                // subtree (O(subtree) instead of invalidating every clean fragment on the page).
                 return (
                     ReflowPhasesRun::RanLayout,
                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),
@@ -2338,8 +2380,14 @@ impl LayoutThread {
         let (keys, instance_keys) = self
             .font_context
             .collect_unused_webrender_resources(false /* all */);
-        self.paint_api
-            .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
+        // Sanderling: skip empty font-resource removal IPC when nothing was retired.
+        if !keys.is_empty() || !instance_keys.is_empty() {
+            self.paint_api.remove_unused_font_resources(
+                self.webview_id.into(),
+                keys,
+                instance_keys,
+            );
+        }
         self.last_display_list_was_empty.set(false);
         self.have_ever_generated_display_list.set(true);
         self.need_new_display_list.set(false);
