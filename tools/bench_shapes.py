@@ -16,6 +16,7 @@ from bench_windows import applications
 
 
 CASES = [
+    ("j8-native-calls.js", "native calls ok"),
     ("j8-same-value.js", "same value ok"),
     ("j8-array-slices.js", "slice ok"),
     ("j8-host-frames.js", "host frames ok"),
