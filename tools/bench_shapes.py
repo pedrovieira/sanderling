@@ -16,6 +16,7 @@ from bench_windows import applications
 
 
 CASES = [
+    ("j8-same-value.js", "same value ok"),
     ("j8-array-slices.js", "slice ok"),
     ("j8-host-frames.js", "host frames ok"),
     ("j8-weighted-calls.js", "frames ok"),
@@ -134,8 +135,8 @@ def verify_apps(builds):
 
 
 if __name__ == "__main__":
-    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"], ["--geometry"]):
-        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF", "--dispatch": "RJPF", "--host": "RJPF", "--arrays": "RJPF", "--geometry": "RJPF"}[sys.argv[1]]
+    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"], ["--geometry"], ["--runtime"]):
+        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF", "--dispatch": "RJPF", "--host": "RJPF", "--arrays": "RJPF", "--geometry": "RJPF", "--runtime": "RJPF"}[sys.argv[1]]
         verify_apps({k: Path("engines")/k/"sanderling" for k in keys})
     elif sys.platform == "win32":
         verify_apps(applications())
