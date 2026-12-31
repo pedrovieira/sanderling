@@ -154,7 +154,7 @@ impl Again {
     fn take_given(&mut self, key: Key) -> Option<Functions> {
         let Given { bytes, scripts } = self.given.as_mut()?;
         let (_, place) = scripts.swap_remove(scripts.iter().position(|(of, _)| *of == key)?);
-        let all = Kept::parse((**bytes).as_ref().get(place)?)?;
+        let all = Kept::parse((**bytes).as_ref().get(place)?, true)?;
         let mut functions = Functions { all: Some(all), ..Functions::default() };
         functions.hold();
         Some(functions)
@@ -171,7 +171,7 @@ impl Again {
         for (&key, loads) in order {
             let mut functions = loads.kept.functions();
             functions.new = false;
-            let functions = functions.write(most.saturating_sub(all.len() + Self::HEAD));
+            let functions = functions.write(most.saturating_sub(all.len() + Self::HEAD), true);
             Self::add(&mut all, most, key, &functions);
         }
         // The next page may be one that loads these. None if there is only the mark of the build, as when all noted code is gone.
@@ -296,17 +296,22 @@ impl Functions {
     }
 
     /// The functions that are still there and were called not too long ago, for [`Kept::parse`], as far as `most` bytes last.
-    fn write(&self, most: usize) -> Vec<u8> {
+    /// Only page code sent to another process carries call masks.
+    fn write(&self, most: usize, transfer: bool) -> Vec<u8> {
         let mut order: Vec<_> = self.all.iter().flatten().filter(|(_, f)| f.age < Kept::OLD).collect();
         order.sort_unstable_by_key(|&(digest, f)| (f.age, *digest));
         let mut bytes = Vec::new();
         for (digest, f) in order {
             let Some(memory) = f.memory.get() else { continue };
-            if bytes.len() + 45 + 4 * f.entries.len() + 36 * f.merged.len() + f.size > most {
+            let header = if transfer { 47 } else { 45 };
+            if bytes.len() + header + 4 * f.entries.len() + 36 * f.merged.len() + f.size > most {
                 break;
             }
             bytes.extend_from_slice(digest);
             bytes.push(f.age + 1);
+            if transfer {
+                bytes.extend_from_slice(&f.portable_mask.to_le_bytes());
+            }
             for n in [f.entries.len(), f.merged.len(), f.size] {
                 bytes.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
             }
@@ -355,6 +360,7 @@ struct Function {
     at: usize,
     size: usize,
     entries: Box<[u32]>,
+    portable_mask: u16,
     /// The functions merged into it: the instruction that calls, and the digest of the bytecode.
     merged: Box<[(u32, Digest)]>,
     /// How often the file was written since a run called it.
@@ -386,7 +392,10 @@ impl Kept {
     /// The machine code of `source`, and the instructions it can be entered at, which are at `at` in `memory`, for the next run. It has the
     /// functions `merged` in it, as the sites from number `first`.
     #[expect(clippy::too_many_arguments, reason = "the parts of a function's machine code")]
-    pub(crate) fn keep(&self, source: &Source, entries: &[u32], first: usize, merged: &[Merged<'_>], memory: &Arc<Executable>, at: usize, size: usize) {
+    pub(crate) fn keep(&self, source: &Source, entries: &[u32], portable_mask: u16, first: usize, merged: &[Merged<'_>], memory: &Arc<Executable>, at: usize, size: usize) {
+        if self.file.is_some() && portable_mask != 0 {
+            return;
+        }
         // No function has that digest, so that nothing is merged at those before.
         let before = std::iter::repeat_n((u32::MAX, [0; 32]), first);
         let merged = before.chain(merged.iter().map(|Merged { called, .. }| (called.pc, digest(&called.source.code, called.source.nature())))).collect();
@@ -403,7 +412,7 @@ impl Kept {
             }
         }
         let memory = if *loose { Held::Noted(Arc::downgrade(memory)) } else { Held::Kept(Arc::clone(memory)) };
-        if let Some(before) = all.insert(digest, Function { memory, at, size, entries: entries.into(), merged, age: 0 })
+        if let Some(before) = all.insert(digest, Function { memory, at, size, entries: entries.into(), portable_mask, merged, age: 0 })
             && self.file.is_none()
         {
             *sum -= before.size;
@@ -417,7 +426,7 @@ impl Kept {
         if functions.all.is_none() || !core::mem::take(&mut functions.new) {
             return Ok(());
         }
-        let bytes = functions.write(Self::MOST);
+        let bytes = functions.write(Self::MOST, false);
         drop(functions);
         let Some(mark) = mark(&bytes) else { return Ok(()) };
         if let Some(folder) = file.parent() {
@@ -438,16 +447,22 @@ impl Kept {
         if mark(bytes)? != *marked {
             return None;
         }
-        Self::parse(bytes)
+        Self::parse(bytes, false)
     }
 
     /// What [`Functions::write`] wrote.
-    fn parse(bytes: &[u8]) -> Option<HashMap<Digest, Function>> {
+    fn parse(bytes: &[u8], transfer: bool) -> Option<HashMap<Digest, Function>> {
         let mut found = Vec::new();
         let mut rest = bytes;
         while !rest.is_empty() {
             let (digest, after) = rest.split_first_chunk::<32>()?;
             let (&age, after) = after.split_first()?;
+            let (portable_mask, after) = if transfer {
+                let (mask, rest) = after.split_first_chunk::<2>()?;
+                (u16::from_le_bytes(*mask), rest)
+            } else {
+                (0, after)
+            };
             let (entries, after) = number(after)?;
             let (merged, after) = number(after)?;
             let (size, after) = number(after)?;
@@ -455,13 +470,13 @@ impl Kept {
             let (merged, after) = after.split_at_checked(merged.checked_mul(36)?)?;
             let (code, after) = after.split_at_checked(size)?;
             let merged = merged.as_chunks::<36>().0.iter().map(|m| Some((number(m)?.0 as u32, *m.last_chunk::<32>()?))).collect::<Option<Box<[_]>>>()?;
-            found.push((*digest, age, entries.as_chunks::<4>().0.iter().map(|n| u32::from_le_bytes(*n)).collect::<Box<[u32]>>(), merged, code));
+            found.push((*digest, age, entries.as_chunks::<4>().0.iter().map(|n| u32::from_le_bytes(*n)).collect::<Box<[u32]>>(), merged, code, portable_mask));
             rest = after;
         }
         let memory = Arc::new(Executable::new(&found.iter().map(|f| f.4).collect::<Vec<_>>())?);
         let mut at = 0;
-        let functions = found.into_iter().map(|(digest, age, entries, merged, code)| {
-            let function = Function { memory: Held::Kept(Arc::clone(&memory)), at, size: code.len(), entries, merged, age };
+        let functions = found.into_iter().map(|(digest, age, entries, merged, code, portable_mask)| {
+            let function = Function { memory: Held::Kept(Arc::clone(&memory)), at, size: code.len(), entries, portable_mask, merged, age };
             at += code.len().next_multiple_of(Executable::ALIGN);
             (digest, function)
         });
@@ -481,7 +496,7 @@ impl Shelf for Kept {
         let memory = function.memory.get()?;
         let sites = function.merged.iter().map(|&(pc, merged)| Site::later(pc, Arc::new(move |code: &Code, nature| digest(code, nature) == merged))).collect();
         // SAFETY: a program that is the same one made it for the same bytecode, see `mark` and `digest`.
-        unsafe { Machine::new(crate::launcher()?, memory.base() + function.at, &function.entries, sites, Box::new(memory)) }
+        unsafe { Machine::with_portable_calls(crate::launcher()?, memory.base() + function.at, &function.entries, sites, function.portable_mask, Box::new(memory)) }
     }
 
     fn lasts(&self) -> bool {
@@ -544,6 +559,7 @@ fn build() -> Option<&'static Digest> {
     static BUILD: OnceLock<Option<Digest>> = OnceLock::new();
     let make = || {
         let mut all = Sha256::new();
+        all.update(b"portable-call-mask-v3");
         // The code between compiled functions and the rest: how the compiler makes it, and which places it knows.
         all.update(crate::launcher_code()?.1.bytes());
         let own = [shelf as fn(&'static str, &'static ScriptText) -> _ as usize, mark as fn(_) -> _ as usize, give as fn(_) -> _ as usize];

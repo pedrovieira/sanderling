@@ -1218,6 +1218,10 @@ pub struct Script<'a> {
     seeker: SigRef,
     /// See [`MachineJob::calls`].
     calls: &'a (usize, Vec<(u32, u32)>),
+    /// Bits of outer calls that actually emitted a local Direct lookup.
+    portable_mask: u16,
+    /// Constants filled in after the last portable site is known.
+    portable_checks: Vec<Value>,
     /// Of what [`MachineCtx::CAREFUL`] is.
     careful: SigRef,
     find: SigRef,
@@ -1381,6 +1385,8 @@ impl<'a> Script<'a> {
             caller,
             seeker,
             calls: &job.calls,
+            portable_mask: 0,
+            portable_checks: Vec::new(),
             careful,
             find,
             answer,
@@ -1394,7 +1400,7 @@ impl<'a> Script<'a> {
     }
 
     /// The instructions the code can be entered at.
-    pub fn run(mut self) -> Option<(Box<[u32]>, Marks)> {
+    pub fn run(mut self) -> Option<(Box<[u32]>, Marks, u16)> {
         let which = self.b.block_params(self.b.current_block()?)[1];
         let entries: Vec<usize> = self.shape.entries.iter().copied().collect();
         let (called, others) = (self.block(), self.cold());
@@ -1420,8 +1426,15 @@ impl<'a> Script<'a> {
         let nothing = self.bits(ValueBits::UNDEFINED);
         self.b.ins().return_(&[leave, nothing]);
         self.b.seal_all_blocks();
+        // A cache entry with a different set of slots must take the ordinary
+        // call at every site. Fill in the exact mask before any optimization.
+        for check in self.portable_checks {
+            let ValueDef::Result(inst, 0) = self.b.func.dfg.value_def(check) else { return None };
+            let InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } = &mut self.b.func.dfg.insts[inst] else { return None };
+            *imm = i64::from(self.portable_mask).into();
+        }
         self.b.finalize(self.target);
-        Some((entries.into_iter().map(|pc| u32::try_from(pc).ok()).collect::<Option<_>>()?, self.marks))
+        Some((entries.into_iter().map(|pc| u32::try_from(pc).ok()).collect::<Option<_>>()?, self.marks, self.portable_mask))
     }
 
     /// Fills the registers of the function, which was just called: all but the first two and the parameters it was given.
@@ -5706,6 +5719,29 @@ impl<'a> Script<'a> {
                 let call = self.bits((self.calls.0 + at * Direct::SIZE) as u64);
                 let call = self.b.ins().call_indirect(self.seeker, to, &[self.ctx, call]);
                 self.returned(call, w.b(), ret);
+            }
+            None if let Some(bit) = self.source.portable_call(self.pc).filter(|&bit| self.which == 0 && self.inner.is_none() && bit > self.portable_mask) => {
+                // Outer bytecode is emitted in increasing pc order. Keep only
+                // the selected records, in the order of the set bits.
+                let slot = self.portable_mask.count_ones() as usize;
+                self.portable_mask |= bit;
+                let table = self.load(I64, self.prepared, CallLayout::PORTABLE_CALLS);
+                let (other, done) = (self.cold(), self.block());
+                let mask = self.b.ins().uload16(I32, MemFlagsData::trusted(), self.prepared, offset(CallLayout::PORTABLE_MASK));
+                let expected = self.b.ins().iconst(I32, 0);
+                self.portable_checks.push(expected);
+                let same = self.b.ins().icmp(IntCC::Equal, mask, expected);
+                self.need(same, other);
+                self.need(table, other);
+                let call = self.b.ins().iadd_imm_s(table, i64::from(offset(slot * Direct::SIZE)));
+                let to = self.of_context(I64, MachineCtx::DIRECT);
+                let call = self.b.ins().call_indirect(self.seeker, to, &[self.ctx, call]);
+                self.returned(call, w.b(), ret);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(other);
+                self.call_window(MachineCtx::CALL, w.b(), w.a(), ret);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             None => self.call_window(MachineCtx::CALL, w.b(), w.a(), ret),
         }

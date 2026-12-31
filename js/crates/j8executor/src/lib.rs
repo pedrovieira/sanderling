@@ -148,6 +148,10 @@ struct ExecutionData {
     /// The handlers record type histories. Only a tier reads them, so the handlers start without and an executor with
     /// a tier rewrites them before it interprets the code ([`ExecutionData::record_types`]).
     records: Cell<bool>,
+    /// Bits published after installing the local call records. Zero means none.
+    portable_mask: Cell<u16>,
+    /// Local record array used by portable code. Zero selects the ordinary call.
+    portable_calls: Cell<usize>,
 }
 
 impl ExecutionData {
@@ -239,6 +243,8 @@ impl ExecutionData {
             armed: OnceCell::new(),
             handlers: code.insns.iter().map(|&w| Cell::new(interp::HandlerIndex::of(w, false))).collect(),
             records: Cell::new(false),
+            portable_mask: Cell::new(0),
+            portable_calls: Cell::new(0),
             heat: machine::Heat::default(),
         }
     }

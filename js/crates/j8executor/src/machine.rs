@@ -918,6 +918,8 @@ pub struct Machine {
     /// By instruction: by which number it is entered there, or [`Machine::NO_ENTRY`].
     entries: Box<[u16]>,
     sites: Box<[Site]>,
+    /// Bits of the ordinary calls with local records, in bytecode order.
+    portable_mask: u16,
     #[expect(dead_code, reason = "held, not read")]
     memory: Box<dyn core::any::Any + Send + Sync>,
 }
@@ -941,12 +943,27 @@ impl Machine {
     /// # Safety
     /// `enter` is machine code in `memory` that keeps to what is said above, for `launcher`.
     pub unsafe fn new(launcher: &'static Launcher, enter: usize, entries: &[u32], sites: Box<[Site]>, memory: Box<dyn core::any::Any + Send + Sync>) -> Option<Self> {
+        Self::assemble(launcher, enter, entries, sites, 0, memory)
+    }
+
+    /// As [`Self::new`], with a mask of the call records used by this code.
+    ///
+    /// # Safety
+    /// In addition to the contract of [`Self::new`], each set bit must name a
+    /// call in Direct::portable. Code indexes the records in bytecode order
+    /// and checks the complete mask before using the array.
+    /// A missing base or mismatched record order takes the ordinary call.
+    pub unsafe fn with_portable_calls(launcher: &'static Launcher, enter: usize, entries: &[u32], sites: Box<[Site]>, portable_mask: u16, memory: Box<dyn core::any::Any + Send + Sync>) -> Option<Self> {
+        Self::assemble(launcher, enter, entries, sites, portable_mask, memory)
+    }
+
+    fn assemble(launcher: &'static Launcher, enter: usize, entries: &[u32], sites: Box<[Site]>, portable_mask: u16, memory: Box<dyn core::any::Any + Send + Sync>) -> Option<Self> {
         let enter = Enter(core::num::NonZeroUsize::new(enter)?);
         let mut numbers = alloc::vec![Self::NO_ENTRY; *entries.last()? as usize + 1];
         for (number, &pc) in (1..Self::NO_ENTRY).zip(entries) {
             numbers[pc as usize] = number;
         }
-        (entries.len() < usize::from(Self::NO_ENTRY)).then(|| Self { enter, launcher, entries: numbers.into(), sites, memory })
+        (entries.len() < usize::from(Self::NO_ENTRY)).then(|| Self { enter, launcher, entries: numbers.into(), sites, portable_mask, memory })
     }
 }
 
@@ -1112,6 +1129,8 @@ impl CallLayout {
     pub const GLOBALS: usize = core::mem::offset_of!(ExecutionData, globals) + Table::<ic::GlobalIc>::START;
     pub const IMAGES: usize = core::mem::offset_of!(ExecutionData, images) + Table::<j8framework::Image>::START;
     pub const SITES: usize = core::mem::offset_of!(ExecutionData, heat) + core::mem::offset_of!(Heat, sites);
+    pub const PORTABLE_MASK: usize = core::mem::offset_of!(ExecutionData, portable_mask);
+    pub const PORTABLE_CALLS: usize = core::mem::offset_of!(ExecutionData, portable_calls);
 
     /// Of a [`Callee`], one of a table with so many: its place there is the code of the function, shifted by one and by the other of these and combined.
     pub const CALLEE: usize = size_of::<Callee>();
@@ -1241,6 +1260,14 @@ impl Direct {
     pub const SIZE: usize = size_of::<Self>();
     /// So many others are looked at before it is taken to be a call of many functions.
     pub const MANY: u16 = 16;
+
+    const PORTABLE: bool = cfg!(all(target_pointer_width = "64", target_endian = "little", any(target_arch = "x86_64", target_arch = "aarch64")));
+
+    /// Give each ordinary call a fixed bit. This ordering is also used when
+    /// the same bytecode runs with different feedback on another page.
+    fn portable(code: &Code) -> impl Iterator<Item = (u32, Insn)> + '_ {
+        (0..).zip(code.insns.iter().copied()).filter(|(_, w)| matches!(w.op(), Some(Op::Call | Op::CallNamed))).take(u16::BITS as usize)
+    }
 
     fn new(pc: u32, w: Insn) -> Self {
         let (win, argc) = (w.b(), w.a());
@@ -1471,6 +1498,8 @@ pub struct Source {
     names: Box<[(u32, crate::lookups::Name)]>,
     /// The calls that so far went to one native function, by instruction.
     natives: Box<[(u32, ic::Likely)]>,
+    /// Calls to a single script function and their bits in the portable mask.
+    portable: Box<[(u32, u16)]>,
     /// By place among the property instructions: the number of the name of each that ran, or 0; none if the machine code is for other runs too.
     numbers: Box<[u32]>,
     /// The instructions that have not run, sorted.
@@ -1542,6 +1571,14 @@ impl Source {
             idle: prepared.calls.get().into_iter().flatten().filter(|(_, seen)| seen.seen() == ic::CallSeen::None).map(|(pc, _)| *pc).collect(),
             names: if trusts { Self::names(exe, loaded) } else { Box::default() },
             natives: prepared.calls.get().into_iter().flatten().filter_map(|(pc, seen)| Some((*pc, seen.likely()?))).collect(),
+            portable: if Direct::PORTABLE && !trusts && !prepared.heat.is_made() && exe.shelf_of(loaded).is_some_and(|s| !s.lasts()) {
+                Direct::portable(loaded.bytecode())
+                    .enumerate()
+                    .filter_map(|(slot, (pc, _))| matches!(prepared.call_ic(pc as usize)?.seen(), ic::CallSeen::Function(_)).then_some((pc, 1u16 << slot)))
+                    .collect()
+            } else {
+                Box::default()
+            },
             numbers: if trusts { prepared.names.iter().map(|name| name.get().0).collect() } else { Box::default() },
             unrun: prepared.unrun().collect(),
         }
@@ -1645,6 +1682,12 @@ impl Source {
     /// What the call at `pc`, so far always the same method of a map or set, only looks up.
     pub fn asks(&self, pc: usize) -> Option<j8framework::Asks> {
         self.native(pc).map(|likely| likely.asks).filter(|&asks| asks != j8framework::Asks::Nothing)
+    }
+
+    /// The bit for this call in a fresh portable compilation, if eligible.
+    pub fn portable_call(&self, pc: usize) -> Option<u16> {
+        let pc = u32::try_from(pc).ok()?;
+        self.portable.binary_search_by_key(&pc, |&(at, _)| at).ok().map(|i| self.portable[i].1)
     }
 
     /// The native function that the call at `pc` has always been of.
@@ -1892,7 +1935,7 @@ impl Heat {
                 && !old.entries.is_empty()
             {
                 // The numbers of the newer one's sites come after these.
-                let rest = Machine { enter: old.enter, launcher: old.launcher, entries: Box::default(), sites: old.sites.iter().map(Site::again).collect(), memory: Box::new(()) };
+                let rest = Machine { enter: old.enter, launcher: old.launcher, entries: Box::default(), sites: old.sites.iter().map(Site::again).collect(), portable_mask: 0, memory: Box::new(()) };
                 let new = OnceBox::default();
                 new.get_or_init(|| Some(rest));
                 *made = Arc::new(new);
@@ -2228,6 +2271,41 @@ impl Executor<'_> {
             && matches!(*prepared.heat.stage.borrow(), Stage::Interpreted)
     }
 
+    /// Called only on adoption, with the exact mask emitted by the compiler.
+    /// Replacement disables the lookup and retains any outstanding frame notes.
+    fn install_portable_calls(&self, prepared: &ExecutionData, mask: u16) {
+        // Only the first machine may populate the array. If another
+        // version ever arrives, force generic calls for both versions. Keep
+        // earlier records alive for frames that still refer to them.
+        if prepared.heat.is_made() {
+            prepared.portable_mask.set(0);
+            prepared.portable_calls.set(0);
+            return;
+        }
+        let count = mask.count_ones() as usize;
+        let total = self.callees.directs.get().saturating_add(count);
+        // Limit this optimization to one MiB of records per executor. Count
+        // ordinary direct calls too, including ones awaiting reclamation.
+        if !Direct::PORTABLE || count == 0 || total > (1 << 20) / Direct::SIZE {
+            return;
+        }
+        let records: Vec<_> = Direct::portable(&prepared.code)
+            .enumerate()
+            .filter(|(bit, _)| mask & (1u16 << *bit) != 0)
+            .map(|(_, (pc, w))| Direct::new(pc, w))
+            .collect();
+        if records.len() != count {
+            return;
+        }
+        let calls: Arc<[Direct]> = records.into();
+        let base = calls.as_ptr().expose_provenance();
+        self.callees.directs.set(total);
+        self.callees.calls.borrow_mut().push(Arc::clone(&calls));
+        prepared.heat.calls.borrow_mut().push(calls);
+        prepared.portable_calls.set(base);
+        prepared.portable_mask.set(mask);
+    }
+
     /// Has the function compiled.
     fn ask(&self, loaded: &Loaded, prepared: &ExecutionData) {
         let heat = &prepared.heat;
@@ -2327,6 +2405,9 @@ impl Executor<'_> {
             }
             Some(None) => Stage::Never,
             Some(Some(machine)) => {
+                if machine.portable_mask != 0 || prepared.portable_mask.get() != 0 {
+                    self.install_portable_calls(prepared, machine.portable_mask);
+                }
                 let entries = machine.entries.iter().copied().chain(core::iter::repeat(Machine::NO_ENTRY));
                 for ((handler, entry), &w) in prepared.handlers.iter().zip(entries).zip(&loaded.bytecode().insns) {
                     if entry != Machine::NO_ENTRY {

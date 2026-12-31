@@ -129,15 +129,15 @@ impl Tier for Cranelift {
         let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
         let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.script(isa, &job)).flatten() {
-            Some((code, entries)) => {
+            Some((code, entries, portable_mask)) => {
                 let size = code.len();
                 batch.add([code, Vec::new()], move |at, memory| {
                     if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
-                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
+                        shelf.keep(&job.source, &entries, portable_mask, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
                     }
                     let sites = script::merged(&job).iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), m.up)).collect();
                     // SAFETY: the code is a function of that kind, and `Script` keeps to the rules.
-                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }));
+                    job.install(launcher().and_then(|launcher| unsafe { Machine::with_portable_calls(launcher, at[0], &entries, sites, portable_mask, Box::new(memory)) }));
                 });
             }
             None => job.install(None),
@@ -428,10 +428,10 @@ impl Compiler {
     }
 
     /// The machine code of a function of JavaScript, and the instructions it can be entered at.
-    fn script(&mut self, isa: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>)> {
+    fn script(&mut self, isa: &OwnedTargetIsa, job: &MachineJob) -> Option<(Vec<u8>, Box<[u32]>, u16)> {
         let mut context = Context::new();
         let entries = script::Script::new(&mut context.func, &mut self.frontend, job, convention(isa), isa.frontend_config()).and_then(script::Script::run);
-        let Some((entries, marks)) = entries else {
+        let Some((entries, marks, portable_mask)) = entries else {
             // It may have been left in the middle of a function.
             self.frontend = FunctionBuilderContext::new();
             return None;
@@ -442,7 +442,7 @@ impl Compiler {
         whole::whole(&mut context.func, counts);
         tidy::tidy(&mut context.func);
         tidy::unload(&mut context.func);
-        Some((Self::finish(isa, &mut context)?, entries))
+        Some((Self::finish(isa, &mut context)?, entries, portable_mask))
     }
 
     fn finish(isa: &OwnedTargetIsa, context: &mut Context) -> Option<Vec<u8>> {
