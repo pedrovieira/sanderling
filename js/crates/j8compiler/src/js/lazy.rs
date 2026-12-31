@@ -202,15 +202,23 @@ impl core::fmt::Debug for Stub {
 
 impl Deferred for Stub {
     fn compile(&self) -> Unit {
-        let text = self.around.shared.text.read();
-        let src = Source { text: &text, file: &self.around.shared.file };
         let mut state = self.around.shared.state();
         // SAFETY: the lock is held for as long as this is used.
         let made = unsafe { &mut *self.made.get() };
+        if let Some(cached) = made.as_deref() {
+            // Sanderling: avoid locking/unpacking `ScriptText` when bytecode is already cached.
+            return Unit { functions: cached.to_vec() };
+        }
+        let text = self.around.shared.text.read();
+        let src = Source { text: &text, file: &self.around.shared.file };
         let trees = state.made;
-        let unit = Unit { functions: made.get_or_insert_with(|| Box::new(self.compile_now(&src, &mut state).functions.into())).to_vec() };
+        let unit = self.compile_now(&src, &mut state);
+        // Sanderling: return the freshly compiled `Vec<Function>` directly and clone once into
+        // `Table::from_slice` instead of moving into `Table` and `.to_vec()`-ing back out.
+        *made = Some(Box::new(Table::from_slice(&unit.functions)));
         let new = state.trees.last().filter(|t| t.id >= trees && t.whole.is_none()).map(|t| (t.id, t.alloc.used_bytes()));
         drop(state);
+        drop(text);
         if let Some((id, bytes)) = new {
             Late::add(&self.around.shared, id, bytes);
         }

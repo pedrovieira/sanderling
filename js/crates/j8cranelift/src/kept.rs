@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::vec::Vec;
 
 use j8bytecode::{Code, Constant};
@@ -47,8 +48,9 @@ pub fn keep(folder: PathBuf, scheme: &str) {
     LIBRARY.get_or_init(|| Library { folder, scheme: scheme.to_string(), shelves: Mutex::default() });
 }
 
-/// The machine code of scripts that pages load again and again while the program runs: those of a site have most of their scripts in common. Of a
-/// script that was loaded once nothing is kept, see [`shelf`]. What is made from the second time on is.
+/// The machine code of scripts that pages load: those of a site (and installed extensions in
+/// sandboxed content processes) are kept from the first visit on so reloads and restarts reuse
+/// compiled code immediately.
 #[derive(Default)]
 struct Again {
     scripts: HashMap<Key, Loads>,
@@ -59,6 +61,10 @@ struct Again {
     /// How many scripts were loaded.
     clock: u64,
 }
+
+/// Sanderling: fast-path flag set by [`take_later`] so `Kept::find` can hydrate scripts compiled
+/// during spare-process warmup (before `take_later` arrived) without locking `AGAIN` on every lookup.
+static HAS_ASK: AtomicBool = AtomicBool::new(false);
 
 /// What [`give`] gave in another process.
 pub type Bytes = Box<dyn AsRef<[u8]> + Send + Sync>;
@@ -97,16 +103,15 @@ impl Given {
 
 struct Loads {
     kept: Arc<Kept>,
-    /// Whether there was a second one.
-    again: bool,
     last: u64,
 }
 
 impl Again {
     /// So many scripts are remembered. Those that were not loaded for the longest time go.
     const MOST: usize = 512;
-    /// And so many of them with machine code.
-    const KEPT: usize = 64;
+    /// And so many of them with compiled machine code.
+    // Sanderling: raised from 64 to 128 since 1st-visit scripts now record compiled functions.
+    const KEPT: usize = 128;
     /// All that machine code takes no more than this, once the next script with some is loaded.
     const SIZE: usize = 32 << 20;
     /// Shorter ones hardly have functions that are worth it.
@@ -120,34 +125,71 @@ impl Again {
         AGAIN.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Sanderling: fetches any machine code offered via [`take_later`] and hydrates shelves that
+    /// were already registered before `take_later` ran (e.g. extension content scripts precompiled
+    /// during spare-process startup).
+    fn hydrate_from_ask(&mut self) {
+        let Some(ask) = self.ask.take() else {
+            HAS_ASK.store(false, Ordering::Release);
+            return;
+        };
+        HAS_ASK.store(false, Ordering::Release);
+        self.given = ask().map(Given::new);
+        if self.given.is_none() {
+            return;
+        }
+        let existing: Vec<Key> = self.scripts.keys().copied().collect();
+        for existing_key in existing {
+            if let Some(parsed) = self.take_given(existing_key)
+                && let Some(loads) = self.scripts.get(&existing_key)
+            {
+                let mut functions = loads.kept.functions();
+                let all = functions.all.get_or_insert_with(HashMap::new);
+                if let Some(parsed_all) = parsed.all {
+                    for (digest, func) in parsed_all {
+                        all.entry(digest).or_insert(func);
+                    }
+                }
+                functions.hold();
+            }
+        }
+    }
+
     fn load(&mut self, key: Key) -> Arc<Kept> {
         self.clock += 1;
         let last = self.clock;
-        if let Some(ask) = self.ask.take() {
-            self.given = ask().map(Given::new);
-        }
-        if let Some(functions) = self.take_given(key) {
-            self.scripts.insert(key, Loads { kept: Arc::new(Kept { file: None, functions: Mutex::new(functions) }), again: true, last });
-        }
+        self.hydrate_from_ask();
         if let Some(loads) = self.scripts.get_mut(&key) {
             loads.last = last;
-            if !core::mem::replace(&mut loads.again, true) {
-                loads.kept.functions().hold();
-            }
             let kept = Arc::clone(&loads.kept);
-            self.make_room(Self::KEPT, |loads| loads.again);
-            while self.size() > Self::SIZE {
-                self.make_room(0, |loads| loads.again && loads.kept.functions().size > 0);
-            }
+            self.evict_excess();
             return kept;
         }
-        for loads in self.scripts.values().filter(|loads| !loads.again) {
-            loads.kept.functions().forget_gone();
-        }
-        let kept = Arc::new(Kept::for_now());
-        self.scripts.insert(key, Loads { kept: Arc::clone(&kept), again: false, last });
-        self.make_room(Self::MOST, |_| true);
+        // Sanderling: lift the 1st-visit `loose` gate so hot functions compiled on a site's or
+        // extension's first visit are recorded into `Again` and persisted via `code_store`.
+        let kept = if let Some(functions) = self.take_given(key) {
+            Arc::new(Kept { file: None, functions: Mutex::new(functions) })
+        } else {
+            Arc::new(Kept::for_now())
+        };
+        self.scripts.insert(key, Loads { kept: Arc::clone(&kept), last });
+        self.evict_excess();
         kept
+    }
+
+    fn evict_excess(&mut self) {
+        // Sanderling: evict scripts with zero compiled code before evicting scripts holding code.
+        if self.scripts.len() > Self::MOST
+            && !self.make_room(0, |loads| loads.kept.functions().size == 0)
+        {
+            self.make_room(Self::MOST, |_| true);
+        }
+        self.make_room(Self::KEPT, |loads| loads.kept.functions().size > 0);
+        while self.size() > Self::SIZE {
+            if !self.make_room(0, |loads| loads.kept.functions().size > 0) {
+                break;
+            }
+        }
     }
 
     /// The functions of a script that is loaded for the first time here, if another process made some.
@@ -193,43 +235,50 @@ impl Again {
     /// Of all memory with the code of these scripts. One function keeps what was made at the same time, for other scripts too.
     fn size(&self) -> usize {
         let mut memories = HashMap::new();
-        for kept in self.scripts.values().filter(|loads| loads.again).map(|loads| &loads.kept) {
+        for kept in self.scripts.values().map(|loads| &loads.kept) {
             memories.extend(&kept.functions().memories);
         }
         memories.values().sum()
     }
 
-    /// Leaves `most` of those that `counts` is so for.
-    fn make_room(&mut self, most: usize, counts: impl Fn(&Loads) -> bool) {
+    /// Leaves `most` of those that `counts` is so for. Returns whether an entry was removed.
+    fn make_room(&mut self, most: usize, counts: impl Fn(&Loads) -> bool) -> bool {
         if self.scripts.values().filter(|loads| counts(loads)).count() > most
             && let Some(oldest) = self.scripts.iter().filter(|(_, loads)| counts(loads)).min_by_key(|(_, loads)| loads.last).map(|(&key, _)| key)
         {
             self.scripts.remove(&oldest);
+            return true;
         }
+        false
     }
 }
 
 /// The code of the scripts that belong together with `text` from `address`, if it is to be kept.
 pub fn shelf(address: &str, text: &ScriptText) -> Option<Arc<Kept>> {
-    if ["https://", "http://"].iter().any(|scheme| address.starts_with(scheme)) {
+    // Sanderling: when direct file storage (`LIBRARY`) is configured (e.g. single-process mode),
+    // keep matching-scheme scripts (such as `chrome-extension://`) in their own file as before.
+    if let Some(library) = LIBRARY.get()
+        && let Some(host) = address.strip_prefix(&library.scheme).and_then(|rest| rest.split('/').next())
+    {
+        // It becomes the name of a file.
+        if !(1..=64).contains(&host.len()) || !host.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let mut shelves = library.shelves.lock().unwrap_or_else(PoisonError::into_inner);
+        let new = || Arc::new(Kept::new(library.folder.join(host).with_extension("code")));
+        return Some(Arc::clone(shelves.entry(host.to_string()).or_insert_with(new)));
+    }
+    // Sanderling: route `http://`, `https://`, and (in sandboxed multiprocess mode where `LIBRARY`
+    // is unset) `chrome-extension://` scripts through `Again` / IPC `code_store` from the 1st visit.
+    if ["https://", "http://", "chrome-extension://"].iter().any(|scheme| address.starts_with(scheme)) {
         if text.len() < Again::SHORT {
             return None;
         }
         let mut hash = FxHasher::default();
         hash.write(text.read().as_bytes());
-        // Code that is to be kept takes nothing for granted, and so it is slower, until it was seen to run often enough for better one. A first visit is not
-        // to pay for a second one: scripts that load for the first time get what is made for their page alone.
-        return Some(Again::get().load((hash.finish(), text.len()))).filter(|kept| !kept.functions().loose);
+        return Some(Again::get().load((hash.finish(), text.len())));
     }
-    let library = LIBRARY.get()?;
-    let host = address.strip_prefix(&library.scheme)?.split('/').next()?;
-    // It becomes the name of a file.
-    if !(1..=64).contains(&host.len()) || !host.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return None;
-    }
-    let mut shelves = library.shelves.lock().unwrap_or_else(PoisonError::into_inner);
-    let new = || Arc::new(Kept::new(library.folder.join(host).with_extension("code")));
-    Some(Arc::clone(shelves.entry(host.to_string()).or_insert_with(new)))
+    None
 }
 
 /// Writes what is new to the files. This also happens each time there was nothing to compile for a while.
@@ -245,7 +294,7 @@ pub fn save() {
 /// The machine code that this process has of the scripts of pages, in at most `most` bytes, for [`take_later`] in another process of the same program. What was used
 /// last comes first. None if there is nothing new since the last time.
 ///
-/// Of a script that was loaded once there is none. Another build of the program takes none of it.
+/// Another build of the program takes none of it.
 pub fn give(most: usize) -> Option<Vec<u8>> {
     Again::get().give(most)
 }
@@ -256,7 +305,9 @@ pub fn give(most: usize) -> Option<Vec<u8>> {
 /// # Safety
 /// It is machine code, which this process will run: it is from the same program on the same machine, and nobody changed it or does so now.
 pub unsafe fn take_later(ask: Ask) {
-    Again::get().ask = Some(ask);
+    let mut again = Again::get();
+    again.ask = Some(ask);
+    HAS_ASK.store(true, Ordering::Release);
 }
 
 /// The machine code of the functions that belong together, by the digest of their bytecode.
@@ -276,23 +327,18 @@ struct Functions {
     size: usize,
     /// Where it is, and how much is there, if there is no file.
     memories: HashMap<usize, usize>,
-    /// Whether the code is only noted, for a script that was loaded once.
-    loose: bool,
 }
 
 impl Functions {
-    /// Keeps what was only noted, if it is still there.
+    /// Accounts for the executable memory held by all parsed functions.
     fn hold(&mut self) {
-        self.loose = false;
         self.size = 0;
+        self.memories.clear();
         let Self { all: Some(all), size, memories, .. } = self else { return };
-        all.retain(|_, function| {
-            let Some(memory) = function.memory.get() else { return false };
+        for function in all.values() {
             *size += function.size;
-            memories.insert(memory.base(), memory.bytes().len());
-            function.memory = Held::Kept(memory);
-            true
-        });
+            memories.insert(function.memory.base(), function.memory.bytes().len());
+        }
     }
 
     /// The functions that are still there and were called not too long ago, for [`Kept::parse`], as far as `most` bytes last.
@@ -301,7 +347,6 @@ impl Functions {
         order.sort_unstable_by_key(|&(digest, f)| (f.age, *digest));
         let mut bytes = Vec::new();
         for (digest, f) in order {
-            let Some(memory) = f.memory.get() else { continue };
             if bytes.len() + 45 + 4 * f.entries.len() + 36 * f.merged.len() + f.size > most {
                 break;
             }
@@ -315,42 +360,14 @@ impl Functions {
                 bytes.extend_from_slice(&pc.to_le_bytes());
                 bytes.extend_from_slice(digest);
             }
-            bytes.extend_from_slice(&memory.bytes()[f.at..f.at + f.size]);
+            bytes.extend_from_slice(&f.memory.bytes()[f.at..f.at + f.size]);
         }
         bytes
-    }
-
-    /// Forgets what was noted and is gone with its page.
-    fn forget_gone(&mut self) {
-        let Self { all: Some(all), size, .. } = self else { return };
-        all.retain(|_, function| {
-            let is_there = function.memory.get().is_some();
-            if !is_there {
-                *size -= function.size;
-            }
-            is_there
-        });
-    }
-}
-
-/// The memory with a function's machine code.
-enum Held {
-    Kept(Arc<Executable>),
-    /// It goes with the last page that runs it.
-    Noted(Weak<Executable>),
-}
-
-impl Held {
-    fn get(&self) -> Option<Arc<Executable>> {
-        match self {
-            Self::Kept(memory) => Some(Arc::clone(memory)),
-            Self::Noted(memory) => memory.upgrade(),
-        }
     }
 }
 
 struct Function {
-    memory: Held,
+    memory: Arc<Executable>,
     /// Where in `memory`.
     at: usize,
     size: usize,
@@ -366,7 +383,9 @@ impl Kept {
     const MOST: usize = 16 << 20;
 
     /// All that is made of one script of a page.
-    const MOST_FOR_NOW: usize = 4 << 20;
+    // Sanderling: raised from 4 MiB to 16 MiB to match `MOST` and `code_store::MOST_FOR_A_SITE`
+    // for large single-bundle apps like Gmail.
+    const MOST_FOR_NOW: usize = 16 << 20;
 
     /// The file loses functions that so many writers of it did not call.
     const OLD: u8 = 8;
@@ -376,7 +395,7 @@ impl Kept {
     }
 
     fn for_now() -> Self {
-        Self { file: None, functions: Mutex::new(Functions { all: Some(HashMap::new()), loose: true, ..Functions::default() }) }
+        Self { file: None, functions: Mutex::new(Functions { all: Some(HashMap::new()), ..Functions::default() }) }
     }
 
     fn functions(&self) -> MutexGuard<'_, Functions> {
@@ -392,18 +411,15 @@ impl Kept {
         let merged = before.chain(merged.iter().map(|Merged { called, .. }| (called.pc, digest(&called.source.code, called.source.nature())))).collect();
         let digest = digest(&source.code, source.nature());
         let mut functions = self.functions();
-        let Functions { all: Some(all), new, size: sum, memories, loose } = &mut *functions else { return };
+        let Functions { all: Some(all), new, size: sum, memories } = &mut *functions else { return };
         if self.file.is_none() {
             if *sum + size > Self::MOST_FOR_NOW {
                 return;
             }
             *sum += size;
-            if !*loose {
-                memories.insert(memory.base(), memory.bytes().len());
-            }
+            memories.insert(memory.base(), memory.bytes().len());
         }
-        let memory = if *loose { Held::Noted(Arc::downgrade(memory)) } else { Held::Kept(Arc::clone(memory)) };
-        if let Some(before) = all.insert(digest, Function { memory, at, size, entries: entries.into(), merged, age: 0 })
+        if let Some(before) = all.insert(digest, Function { memory: Arc::clone(memory), at, size, entries: entries.into(), merged, age: 0 })
             && self.file.is_none()
         {
             *sum -= before.size;
@@ -461,7 +477,7 @@ impl Kept {
         let memory = Arc::new(Executable::new(&found.iter().map(|f| f.4).collect::<Vec<_>>())?);
         let mut at = 0;
         let functions = found.into_iter().map(|(digest, age, entries, merged, code)| {
-            let function = Function { memory: Held::Kept(Arc::clone(&memory)), at, size: code.len(), entries, merged, age };
+            let function = Function { memory: Arc::clone(&memory), at, size: code.len(), entries, merged, age };
             at += code.len().next_multiple_of(Executable::ALIGN);
             (digest, function)
         });
@@ -471,14 +487,15 @@ impl Kept {
 
 impl Shelf for Kept {
     fn find(&self, code: &Code, nature: Nature) -> Option<Machine> {
-        let mut functions = self.functions();
-        if functions.loose {
-            return None;
+        // Sanderling: hydrate precompiled shelves if `take_later` arrived after they were created.
+        if self.file.is_none() && HAS_ASK.load(Ordering::Acquire) {
+            Again::get().hydrate_from_ask();
         }
+        let mut functions = self.functions();
         let all = functions.all.get_or_insert_with(|| self.file.as_deref().and_then(Self::read).unwrap_or_default());
         let function = all.get_mut(&digest(code, nature)).filter(|f| f.entries.is_sorted() && f.entries.last().is_some_and(|&last| (last as usize) < code.insns.len()))?;
         function.age = 0;
-        let memory = function.memory.get()?;
+        let memory = Arc::clone(&function.memory);
         let sites = function.merged.iter().map(|&(pc, merged)| Site::later(pc, Arc::new(move |code: &Code, nature| digest(code, nature) == merged))).collect();
         // SAFETY: a program that is the same one made it for the same bytecode, see `mark` and `digest`.
         unsafe { Machine::new(crate::launcher()?, memory.base() + function.at, &function.entries, sites, Box::new(memory)) }

@@ -2099,7 +2099,8 @@ impl Executor<'_> {
     }
 
     /// So many times hot, a function is compiled whatever patience there is left for others: one long loop would take all of it, in the interpreter.
-    const ENOUGH: u8 = 8;
+    // Sanderling: lowered from 8 to 4 so hot cold-load functions leave the interpreter sooner.
+    const ENOUGH: u8 = 4;
 
     /// Takes a function that is hot a step further. Functions whose machine code lasts are compiled after half the calls and without
     /// patience: it is for the next time as well.
@@ -2113,7 +2114,9 @@ impl Executor<'_> {
         if matches!(*heat.stage.borrow(), Stage::New) {
             let machine = self.shelf_of(loaded).and_then(|shelf| shelf.find(loaded.bytecode(), loaded.nature()));
             /// So often a function runs before it gets the machine code that was kept, for what better one is to go by.
-            const LEARN: u32 = 16;
+            // Sanderling: collect 1 call/turn of IC and call feedback for potential Tier-2 upgrade,
+            // then switch to cached native code immediately on the next call/turn.
+            const LEARN: u32 = 1;
             let found = machine.is_some();
             if found {
                 let made = Arc::new(OnceBox::default());
@@ -2136,7 +2139,11 @@ impl Executor<'_> {
                 heat.count.set(1 + self.last_look() + early);
                 return heat.seen.set(heat.count.get());
             }
-        } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded)) {
+        } else if matches!(*heat.stage.borrow(), Stage::Interpreted)
+            && let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded))
+        {
+            // Sanderling: only gate uncompiled (`Stage::Interpreted`) functions behind `patience`
+            // so cached `shelf` / already-asked machine code (`Stage::Asked`) installs immediately.
             heat.count.set(0);
             heat.waits.set(heat.waits.get() + 1);
             return self.patience.set(left);

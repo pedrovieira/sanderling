@@ -13,7 +13,8 @@ use crate::{Erased, GcCell, GcSlot, IsoCell, Mutation, Property, ScopeLocal, Slo
 
 const LINEAR: usize = 8;
 
-const INDEX_AFTER: u32 = 4;
+// Sanderling: build the hash index on the 2nd lookup instead of after 4 O(N) linear scans.
+const INDEX_AFTER: u32 = 1;
 
 const MAX_FAST: usize = 256;
 
@@ -163,8 +164,36 @@ impl Index {
     }
 }
 
+/// Sanderling: inline 0/1-child representation for shape transitions before promoting to a
+/// `HashTable`, since most JS object shapes form linear chains with a single outgoing transition.
+enum Transitions<'scope> {
+    Empty,
+    One(Transition<'scope>),
+    Many(hashbrown::HashTable<Transition<'scope>>),
+}
+
+impl<'scope> Transitions<'scope> {
+    #[inline]
+    fn find(&self, key: &str, attrs: Attrs) -> Option<&Transition<'scope>> {
+        match self {
+            Self::Empty => None,
+            Self::One(t) => (t.1 == attrs && *t.0 == *key).then_some(t),
+            Self::Many(table) => table.find(transition_hash(key, attrs), |(k, a, ..)| *a == attrs && **k == *key),
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(table) => table.capacity(),
+        }
+    }
+}
+
 pub struct ShapeSide<'scope> {
-    transitions: AtomicRefCell<hashbrown::HashTable<Transition<'scope>>>,
+    transitions: AtomicRefCell<Transitions<'scope>>,
     index: OnceBox<Index>,
     /// The prototype that the shape is the root for. Whoever has an object of a shape that comes from it has that too: nobody else is to keep it.
     proto: OnceBox<Weak<'scope, crate::ObjectBrand>>,
@@ -454,7 +483,7 @@ impl<'scope> Shape<'scope> {
         if let Some(s) = self.side() {
             return s;
         }
-        let s = mc.alloc(ShapeSide { transitions: AtomicRefCell::new(hashbrown::HashTable::new()), index: OnceBox::default(), proto: OnceBox::default() });
+        let s = mc.alloc(ShapeSide { transitions: AtomicRefCell::new(Transitions::Empty), index: OnceBox::default(), proto: OnceBox::default() });
         self.side.set(mc.gc_scope(), Some(s));
         ScopeLocal::get(s)
     }
@@ -473,7 +502,26 @@ impl<'scope> Shape<'scope> {
         {
             return side.index.get_or_init(|| Index::of(0..self.len(), |i| self.key(i))).find(key, |i| self.key(i));
         }
-        self.keys().position(|(k, _)| k == key)
+        // Sanderling: hoist `ends`/`text` once and pre-check key length (plus first/last byte)
+        // before comparing string contents so mismatched lengths never touch `text` or `attr_bytes`.
+        let ends = self.ends();
+        let text = self.text();
+        let key_bytes = key.as_bytes();
+        let key_len = key_bytes.len();
+        let mut start = 0usize;
+        for (i, &end_u32) in ends.iter().enumerate() {
+            let end = end_u32 as usize;
+            if end - start == key_len
+                && (key_len == 0
+                    || (text[start] == key_bytes[0]
+                        && text[end - 1] == key_bytes[key_len - 1]
+                        && &text[start..end] == key_bytes))
+            {
+                return Some(i);
+            }
+            start = end;
+        }
+        None
     }
 
     pub fn key(&self, i: usize) -> &str {
@@ -560,7 +608,7 @@ impl<'scope> Shape<'scope> {
             }
             let (key, attrs) = (self.key(at.len()), self.attrs(at.len()));
             let ts = at.side()?.transitions.borrow();
-            let next = ts.find(transition_hash(key, attrs), |(k, a, ..)| *a == attrs && **k == *key)?;
+            let next = ts.find(key, attrs)?;
             (!next.2.is_cleared()).then_some(next.3)
         })
     }
@@ -604,24 +652,73 @@ impl<'scope> Shape<'scope> {
     const OPEN: Attrs = Attrs(u8::MAX - 3);
 
     fn next(&self, mc: &Mutation<'scope>, key: &str, attrs: Attrs, make: impl FnOnce() -> ShapeRef<'scope>) -> ShapeRef<'scope> {
-        let mut ts = self.side_or_new(mc).transitions.borrow_mut();
-        let hash = transition_hash(key, attrs);
-        if let Ok(found) = ts.find_entry(hash, |(k, a, ..)| *a == attrs && **k == *key) {
-            if let Some(child) = mc.upgrade(&found.get().2) {
+        // Sanderling: probe transitions under a shared read borrow first so cache hits never take `borrow_mut()`.
+        if let Some(side) = self.side() {
+            let ts = side.transitions.borrow();
+            if let Some(found) = ts.find(key, attrs)
+                && let Some(child) = mc.upgrade(&found.2)
+            {
                 return child.get().handle(mc);
             }
-            found.remove();
         }
-        // Only grow when every slot is live. Churn can then reuse the existing capacity.
-        if ts.len() == ts.capacity() {
-            ts.retain(|(_, _, weak, _)| !weak.is_cleared());
-            // Those that went leave marks, which would count as taken.
-            ts.shrink_to_fit(|(k, a, ..)| transition_hash(k, *a));
+        let mut ts = self.side_or_new(mc).transitions.borrow_mut();
+        match &mut *ts {
+            Transitions::Empty => {
+                let child = make();
+                let next = (SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()), ShapeKey::from(child));
+                *ts = Transitions::One(next);
+                child
+            }
+            Transitions::One(existing) => {
+                if existing.1 == attrs && *existing.0 == *key {
+                    if let Some(child) = mc.upgrade(&existing.2) {
+                        return child.get().handle(mc);
+                    }
+                    let child = make();
+                    *existing = (SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()), ShapeKey::from(child));
+                    return child;
+                }
+                if existing.2.is_cleared() {
+                    let child = make();
+                    *existing = (SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()), ShapeKey::from(child));
+                    return child;
+                }
+                let child = make();
+                let next = (SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()), ShapeKey::from(child));
+                let Transitions::One(prev) = core::mem::replace(&mut *ts, Transitions::Empty) else { unreachable!() };
+                let mut table = hashbrown::HashTable::with_capacity(4);
+                let prev_hash = transition_hash(&prev.0, prev.1);
+                table.insert_unique(prev_hash, prev, |(k, a, ..)| transition_hash(k, *a));
+                let next_hash = transition_hash(key, attrs);
+                table.insert_unique(next_hash, next, |(k, a, ..)| transition_hash(k, *a));
+                *ts = Transitions::Many(table);
+                child
+            }
+            Transitions::Many(table) => {
+                let hash = transition_hash(key, attrs);
+                if let Ok(found) = table.find_entry(hash, |(k, a, ..)| *a == attrs && **k == *key) {
+                    if let Some(child) = mc.upgrade(&found.get().2) {
+                        return child.get().handle(mc);
+                    }
+                    found.remove();
+                }
+                // Only grow when every slot is live. Churn can then reuse the existing capacity.
+                if table.len() == table.capacity() {
+                    let before = table.len();
+                    table.retain(|(_, _, weak, _)| !weak.is_cleared());
+                    // Sanderling: do NOT call `shrink_to_fit()` right before inserting; `insert_unique`
+                    // rehashes in-place with zero allocation when `retain` freed >= half the table.
+                    // Only shrink if massively oversized after pruning, preserving room for the incoming entry.
+                    if table.len() < before && table.len() * 8 < before && before > 16 {
+                        table.shrink_to(table.len() + 1, |(k, a, ..)| transition_hash(k, *a));
+                    }
+                }
+                let child = make();
+                let next = (SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()), ShapeKey::from(child));
+                table.insert_unique(hash, next, |(k, a, ..)| transition_hash(k, *a));
+                child
+            }
         }
-        let child = make();
-        let next = (SmallStr::from(key), attrs, mc.weak::<ShapeBrand>(child.get()), ShapeKey::from(child));
-        ts.insert_unique(hash, next, |(k, a, ..)| transition_hash(k, *a));
-        child
     }
 }
 
@@ -808,12 +905,39 @@ impl<'scope> Props<'scope> {
         Self { store: GcSlot::from(store), ..Self::default() }
     }
 
-    fn dict_cell(&self) -> Option<&'scope GcCell<'scope, Dict<'scope>>> {
+    /// Sanderling: resolves dictionary storage when `self.shape.get()` is already known to be `None`.
+    #[inline]
+    fn dict_cell_unshaped(&self) -> Option<&'scope GcCell<'scope, Dict<'scope>>> {
+        if self.inline[0].get().bits() != Self::DICT {
+            return None;
+        }
         // SAFETY: that is what is there, see `with_dict`.
-        let of = |all: ScopeLocal<'scope, Erased>| unsafe { ScopeLocal::<GcCell<'scope, Dict<'scope>>>::from_raw(all.as_ptr().cast()) };
-        if self.is_dict() { self.store.get().map(|all| of(all).get()) } else { None }
+        self.store.get().map(|all| unsafe { ScopeLocal::<GcCell<'scope, Dict<'scope>>>::from_raw(all.as_ptr().cast()) }.get())
     }
 
+    #[inline]
+    fn dict_cell(&self) -> Option<&'scope GcCell<'scope, Dict<'scope>>> {
+        if self.shape.get().is_some() {
+            return None;
+        }
+        self.dict_cell_unshaped()
+    }
+
+    #[inline]
+    fn store_non_dict(&self) -> Option<Store<'scope>> {
+        debug_assert!(!self.is_dict(), "a dictionary stores a GcCell<Dict>, not a Store");
+        self.store.get().map(|g| unsafe { Store::from_gc(g) })
+    }
+
+    #[inline]
+    fn cell_non_dict(&self, i: usize) -> Option<&ValueCell<'scope>> {
+        match i.checked_sub(INLINE) {
+            None => Some(&self.inline[i]),
+            Some(k) => self.store_non_dict()?.cell(k),
+        }
+    }
+
+    #[inline]
     fn store(&self) -> Option<Store<'scope>> {
         if self.is_dict() { None } else { self.store.get().map(|g| unsafe { Store::from_gc(g) }) }
     }
@@ -848,7 +972,7 @@ impl<'scope> Props<'scope> {
 
     /// Where the value of property `i` is, if this has a shape or no properties: there it stays until the shape is another or a collection moves it.
     pub fn place(&self, i: usize) -> Option<*const ValueCell<'scope>> {
-        if self.is_dict() { None } else { self.cell(i).map(core::ptr::from_ref) }
+        if self.is_dict() { None } else { self.cell_non_dict(i).map(core::ptr::from_ref) }
     }
 
     #[inline]
@@ -876,37 +1000,42 @@ impl<'scope> Props<'scope> {
         self.shape.get().is_none() && self.inline[0].get().bits() == Self::DICT
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        match self.dict_cell() {
-            Some(d) => d.borrow().len(),
-            None => self.shape_ref().map_or(0, Shape::len),
+        // Sanderling: load `shape` once on the common shaped fast path instead of probing `dict_cell` first.
+        if let Some(shape) = self.shape_ref() {
+            return shape.len();
         }
+        self.dict_cell_unshaped().map_or(0, |d| d.borrow().len())
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// All places of properties are below this. In a dictionary there may be more of them than properties: only [`Self::position`] tells which are in use.
+    #[inline]
     pub(crate) fn places(&self) -> usize {
-        match self.dict_cell() {
-            Some(d) => d.borrow().keys.len(),
-            None => self.len(),
+        if let Some(shape) = self.shape_ref() {
+            return shape.len();
         }
+        self.dict_cell_unshaped().map_or(0, |d| d.borrow().keys.len())
     }
 
+    #[inline]
     pub fn position(&self, key: &str) -> Option<usize> {
-        match self.dict_cell() {
-            Some(d) => d.borrow().find(key),
-            None => self.shape_ref()?.find(key),
+        if let Some(shape) = self.shape_ref() {
+            return shape.find(key);
         }
+        self.dict_cell_unshaped()?.borrow().find(key)
     }
 
     pub fn key(&self, i: usize) -> SmallStr {
-        match self.dict_cell() {
-            Some(d) => SmallStr::from(Dict::name(&d.borrow().keys, i)),
-            None => SmallStr::from(self.shape_ref().expect("a property's shape").key(i)),
+        if let Some(shape) = self.shape_ref() {
+            return SmallStr::from(shape.key(i));
         }
+        SmallStr::from(Dict::name(&self.dict_cell_unshaped().expect("a property's storage").borrow().keys, i))
     }
 
     /// If the properties are in a dictionary, a number for it: as long as that is the same, a property stays at its [`Self::position`]. Whoever has the
@@ -950,17 +1079,18 @@ impl<'scope> Props<'scope> {
         })
     }
 
+    #[inline]
     pub fn attrs(&self, i: usize) -> Attrs {
-        match self.dict_cell() {
-            Some(d) => d.borrow().attrs(i),
-            None => self.shape_ref().expect("a property's shape").attrs(i),
+        if let Some(shape) = self.shape_ref() {
+            return shape.attrs(i);
         }
+        self.dict_cell_unshaped().expect("a property's storage").borrow().attrs(i)
     }
 
     #[inline]
     pub fn read_data(&self, i: usize) -> Option<Value<'scope>> {
         debug_assert!(!self.is_dict(), "a dictionary has its values by name");
-        let v = self.cell(i)?.get();
+        let v = self.cell_non_dict(i)?.get();
         v.is_plain_slot().then_some(v)
     }
 
@@ -971,7 +1101,7 @@ impl<'scope> Props<'scope> {
         debug_assert!(!self.is_dict(), "a dictionary has its values by name");
         let v = match i.checked_sub(INLINE) {
             None => self.inline[i].get(),
-            Some(k) => self.store()?.leaf_get(k)?,
+            Some(k) => self.store_non_dict()?.leaf_get(k)?,
         };
         v.is_plain_slot().then_some(v)
     }
@@ -979,7 +1109,7 @@ impl<'scope> Props<'scope> {
     #[inline]
     pub fn write_data(&self, mc: &Mutation<'scope>, i: usize, v: Value<'scope>) -> bool {
         debug_assert!(!self.is_dict(), "a dictionary has its values by name");
-        let Some(c) = self.cell(i) else { return false };
+        let Some(c) = self.cell_non_dict(i) else { return false };
         if c.get().as_accessor().is_some() {
             return false;
         }
@@ -994,7 +1124,7 @@ impl<'scope> Props<'scope> {
         debug_assert!(!self.is_dict(), "a dictionary has its values by name");
         let cell = match i.checked_sub(INLINE) {
             None => Some(&self.inline[i]),
-            Some(k) => self.store().and_then(|store| store.near_cell(k)),
+            Some(k) => self.store_non_dict().and_then(|store| store.near_cell(k)),
         };
         let Some(cell) = cell.filter(|cell| cell.get().is_plain_slot()) else { return false };
         cell.set(mc, v);
@@ -1006,7 +1136,7 @@ impl<'scope> Props<'scope> {
         if self.is_dict() {
             return None;
         }
-        Some(self.cell(i).map_or(Value::Undefined, ValueCell::get))
+        Some(self.cell_non_dict(i).map_or(Value::Undefined, ValueCell::get))
     }
 
     #[inline]
@@ -1021,7 +1151,7 @@ impl<'scope> Props<'scope> {
                 None => self.inline[usize::from(i)].get(),
                 Some(k) => {
                     if !loaded {
-                        store = self.store();
+                        store = self.store_non_dict();
                         loaded = true;
                     }
                     let Some(cell) = store.and_then(|s| s.cell(k)) else { return false };
@@ -1037,44 +1167,74 @@ impl<'scope> Props<'scope> {
 
     #[inline]
     pub fn slot(&self, i: usize) -> Slot<'scope> {
-        match self.dict_cell() {
+        if self.shape.get().is_some() {
+            return Slot::decode(self.cell_non_dict(i).map_or(Value::Undefined, ValueCell::get));
+        }
+        match self.dict_cell_unshaped() {
             Some(d) => d.borrow().slot(i),
-            None => Slot::decode(self.cell(i).map_or(Value::Undefined, ValueCell::get)),
-        }
-    }
-
-    pub fn get(&self, i: usize) -> Property<'scope> {
-        if let Some(d) = self.dict_cell() {
-            return d.borrow().property(i);
-        }
-        Property::from((self.slot(i), self.attrs(i)))
-    }
-
-    pub fn lookup(&self, key: &str) -> Option<(usize, Property<'scope>)> {
-        match self.dict_cell() {
-            Some(d) => {
-                let d = d.borrow();
-                d.find(key).map(|i| (i, d.property(i)))
-            }
-            None => self.shape_ref()?.find(key).map(|i| (i, self.get(i))),
+            None => Slot::decode(self.cell_non_dict(i).map_or(Value::Undefined, ValueCell::get)),
         }
     }
 
     #[inline]
+    pub fn get(&self, i: usize) -> Property<'scope> {
+        if let Some(shape) = self.shape_ref() {
+            let slot = Slot::decode(self.cell_non_dict(i).map_or(Value::Undefined, ValueCell::get));
+            return Property::from((slot, shape.attrs(i)));
+        }
+        self.dict_cell_unshaped().expect("a property's storage").borrow().property(i)
+    }
+
+    #[inline]
+    pub fn lookup(&self, key: &str) -> Option<(usize, Property<'scope>)> {
+        // Sanderling: single shape load on lookup instead of repeated `dict_cell` / `shape_ref` checks.
+        if let Some(shape) = self.shape_ref() {
+            let i = shape.find(key)?;
+            let slot = Slot::decode(self.cell_non_dict(i).map_or(Value::Undefined, ValueCell::get));
+            return Some((i, Property::from((slot, shape.attrs(i)))));
+        }
+        let d = self.dict_cell_unshaped()?.borrow();
+        d.find(key).map(|i| (i, d.property(i)))
+    }
+
+    #[inline]
     pub fn set_slot(&self, mc: &Mutation<'scope>, i: usize, slot: Slot<'scope>) {
-        match self.dict_cell() {
-            Some(d) => d.borrow_mut(mc).slots[i].set(mc, slot.encode(mc)),
-            None => {
-                if let Some(c) = self.cell(i) {
-                    c.set(mc, slot.encode(mc));
-                }
-            }
+        if self.shape.get().is_none()
+            && let Some(d) = self.dict_cell_unshaped()
+        {
+            return d.borrow_mut(mc).slots[i].set(mc, slot.encode(mc));
+        }
+        if let Some(c) = self.cell_non_dict(i) {
+            c.set(mc, slot.encode(mc));
         }
     }
 
     /// Goes over the keys, in the order they were added, but for those of private fields.
     pub fn each_key(&self, mut each: impl FnMut(&str, Attrs)) {
         self.each_place(|_, k, a| each(k, a));
+    }
+
+    /// Sanderling: iterates visible keys in insertion order, stopping early if `each` returns `false`,
+    /// without touching dictionary value slots.
+    pub fn try_each_key(&self, mut each: impl FnMut(&str, Attrs) -> bool) -> bool {
+        if let Some(shape) = self.shape_ref() {
+            for i in 0..shape.len() {
+                let a = shape.attrs(i);
+                if !a.hidden() && !each(shape.key(i), a) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if let Some(d) = self.dict_cell_unshaped() {
+            let d = d.borrow();
+            for (k, a) in d.keys.iter().flatten() {
+                if !a.hidden() && !each(k, *a) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// As [`Self::each_key`], with the number of each property. Those of private fields are left out.
@@ -1086,9 +1246,11 @@ impl<'scope> Props<'scope> {
             }
             at += 1;
         };
-        match self.dict_cell() {
-            Some(d) => d.borrow().all().for_each(|(k, a, _)| each(k, a)),
-            None => self.shape_ref().into_iter().flat_map(Shape::keys).for_each(|(k, a)| each(k, a)),
+        if let Some(shape) = self.shape_ref() {
+            shape.keys().for_each(|(k, a)| each(k, a));
+        } else if let Some(d) = self.dict_cell_unshaped() {
+            // Sanderling: iterate `d.keys` directly without decoding every `ValueCell` slot.
+            d.borrow().keys.iter().flatten().for_each(|(k, a)| each(k, *a));
         }
     }
 
@@ -1126,18 +1288,18 @@ impl<'scope> Props<'scope> {
     /// Whether all properties are sealed, or frozen.
     pub(crate) fn is_closed(&self, frozen: bool) -> bool {
         let closed = |attrs: Attrs| attrs.hidden() || !attrs.configurable() && !(frozen && attrs.writable());
-        match self.dict_cell() {
-            Some(d) => d.borrow().all().all(|(_, attrs, _)| closed(attrs)),
-            None => self.shape_ref().is_none_or(|s| s.attr_bytes().iter().all(|&a| closed(Attrs(a)))),
+        if let Some(shape) = self.shape_ref() {
+            return shape.attr_bytes().iter().all(|&a| closed(Attrs(a)));
         }
+        self.dict_cell_unshaped().is_none_or(|d| d.borrow().keys.iter().flatten().all(|(_, attrs)| closed(*attrs)))
     }
 
     /// Whether any property is enumerable.
     pub fn any_enumerable(&self) -> bool {
-        match self.dict_cell() {
-            Some(d) => d.borrow().all().any(|(_, a, _)| a.enumerable()),
-            None => self.shape_ref().is_some_and(|s| s.attr_bytes().iter().any(|&a| Attrs(a).enumerable())),
+        if let Some(shape) = self.shape_ref() {
+            return shape.attr_bytes().iter().any(|&a| Attrs(a).enumerable());
         }
+        self.dict_cell_unshaped().is_some_and(|d| d.borrow().keys.iter().flatten().any(|(_, a)| a.enumerable()))
     }
 
     /// All properties but private fields.

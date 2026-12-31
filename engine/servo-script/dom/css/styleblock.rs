@@ -5,6 +5,7 @@
 //! Sanderling: the stylesheet of a `<style>`, which was part of `HTMLStyleElement` in Servo. The
 //! `<style>` of SVG has the same, and its rules count for the whole page too.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,6 +21,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::csp::{CspReporting, InlineCheckType};
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheetcontentscache::{
@@ -31,6 +33,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element, ElementCreator};
 use crate::dom::medialist::MediaList;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::text::Text;
 
 /// `element` is always the `<style>` that this belongs to.
 #[derive(JSTraceable, MallocSizeOf)]
@@ -177,45 +180,79 @@ impl StyleBlock {
             return;
         }
 
-        // Step 5: If the Should element's inline behavior be blocked by Content Security Policy? algorithm
-        // returns "Blocked" when executed upon the style element, "style",
-        // and the style element's child text content, then return. [CSP]
-        let doc = element.owner_document();
-        let global = &element.owner_global();
-        if global.call_on_csp_list(|csp_list| {
-            csp_list.should_elements_inline_type_behavior_be_blocked(
-                cx,
-                global,
+        let (shared_lock, mq, cache_key, contents) = {
+            // Sanderling: build the `<style>` text once instead of concatenating twice (for CSP
+            // and for CSS parsing), borrowing directly from a single `Text` child when possible
+            // to avoid allocating and copying large inline stylesheets.
+            let first_child = node.GetFirstChild();
+            let single_text_child = first_child.as_ref().and_then(|first| {
+                if first.GetNextSibling().is_none() {
+                    first.downcast::<Text>().map(DomRoot::from_ref)
+                } else {
+                    None
+                }
+            });
+            let single_text_guard = single_text_child
+                .as_ref()
+                .map(|text| text.upcast::<CharacterData>().data());
+            let mut has_nested_children = false;
+            let child_text: Cow<'_, str> = if let Some(ref guard) = single_text_guard {
+                Cow::Borrowed(guard.as_str())
+            } else if first_child.is_none() {
+                Cow::Borrowed("")
+            } else {
+                let mut content = String::new();
+                for child in node.children() {
+                    if let Some(text) = child.downcast::<Text>() {
+                        content.push_str(&text.upcast::<CharacterData>().data());
+                    } else if child.GetFirstChild().is_some() {
+                        has_nested_children = true;
+                    }
+                }
+                Cow::Owned(content)
+            };
+
+            // Step 5: If the Should element's inline behavior be blocked by Content Security Policy? algorithm
+            // returns "Blocked" when executed upon the style element, "style",
+            // and the style element's child text content, then return. [CSP]
+            let doc = element.owner_document();
+            let global = &element.owner_global();
+            if global.call_on_csp_list(|csp_list| {
+                csp_list.should_elements_inline_type_behavior_be_blocked(
+                    cx,
+                    global,
+                    element,
+                    InlineCheckType::Style,
+                    &child_text,
+                    doc.get_current_parser_line(),
+                )
+            }) {
+                return;
+            }
+
+            // Step 6. Create a CSS style sheet with the following properties:
+            let descendant_text = has_nested_children.then(|| node.descendant_text_content());
+            let descendant_text_view = descendant_text.as_ref().map(|text| text.str());
+            let css_text: &str = descendant_text_view.as_deref().unwrap_or(&child_text);
+            let shared_lock = node.owner_doc().style_shared_author_lock().clone();
+            let mq = Arc::new(shared_lock.wrap(Self::create_media_list(
                 element,
-                InlineCheckType::Style,
-                &node.child_text_content().str(),
-                doc.get_current_parser_line(),
-            )
-        }) {
-            return;
-        }
+                &element.get_string_attribute(&local_name!("media")).str(),
+            )));
 
-        // Step 6. Create a CSS style sheet with the following properties:
-        let data = node
-            .GetTextContent()
-            .expect("Element.textContent must be a string");
-        let shared_lock = node.owner_doc().style_shared_author_lock().clone();
-        let mq = Arc::new(shared_lock.wrap(Self::create_media_list(
-            element,
-            &element.get_string_attribute(&local_name!("media")).str(),
-        )));
-
-        // For duplicate style sheets with identical content, `StylesheetContents` can be reused
-        // to avoid reedundant parsing of the style sheets. Additionally, the cache hit rate of
-        // stylo's `CascadeDataCache` can now be significantly improved. When shared `StylesheetContents`
-        // is modified, copy-on-write will occur, see `CSSStyleSheet::will_modify`.
-        let (cache_key, contents) = StylesheetContentsCache::get_or_insert_with(
-            &data.str(),
-            &shared_lock,
-            UrlExtraData(doc.base_url().get_arc()),
-            doc.quirks_mode(),
-            element,
-        );
+            // For duplicate style sheets with identical content, `StylesheetContents` can be reused
+            // to avoid reedundant parsing of the style sheets. Additionally, the cache hit rate of
+            // stylo's `CascadeDataCache` can now be significantly improved. When shared `StylesheetContents`
+            // is modified, copy-on-write will occur, see `CSSStyleSheet::will_modify`.
+            let (cache_key, contents) = StylesheetContentsCache::get_or_insert_with(
+                css_text,
+                &shared_lock,
+                UrlExtraData(doc.base_url().get_arc()),
+                doc.quirks_mode(),
+                element,
+            );
+            (shared_lock, mq, cache_key, contents)
+        };
 
         let sheet = Arc::new(Stylesheet {
             contents: shared_lock.wrap(contents),

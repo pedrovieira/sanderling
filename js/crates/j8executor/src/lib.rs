@@ -3,6 +3,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::TypeId;
@@ -1173,6 +1174,92 @@ impl Executor<'_> {
     }
 }
 
+/// Sanderling: maximum approximate AST memory retained across script turns so async callbacks
+/// (Promises, XHRs, timers) can emit bytecode from Tree 0 without re-parsing JS source text.
+/// Dropped immediately on full GC, `shrink()`, memory pressure, or `Executor` drop.
+const MAX_RETAINED_TREE_BYTES: usize = 64 << 20;
+
+/// Sanderling: approximate oxc AST bytes per source byte (see `arena_for` in `j8compiler`)
+/// with a floor for small scripts so tiny inline scripts cannot accumulate unboundedly.
+const TREE_BYTES_PER_SOURCE_BYTE: usize = 8;
+const MIN_RETAINED_TREE_BYTES: usize = 4 << 10;
+
+struct FreshTree {
+    main: FuncId,
+    deferred: Arc<dyn j8bytecode::Deferred>,
+    estimated_bytes: usize,
+}
+
+#[derive(Default)]
+struct FreshTrees {
+    /// Scripts whose top-level `main` has not run yet (never evicted before first execution).
+    pending: Vec<FreshTree>,
+    /// Scripts whose `main` has already run, retained in FIFO order up to [`MAX_RETAINED_TREE_BYTES`].
+    retained: VecDeque<FreshTree>,
+    retained_bytes: usize,
+}
+
+impl FreshTrees {
+    fn estimate_bytes(text_len: usize) -> usize {
+        text_len.saturating_mul(TREE_BYTES_PER_SOURCE_BYTE).max(MIN_RETAINED_TREE_BYTES)
+    }
+
+    fn push_pending(&mut self, main: FuncId, deferred: Arc<dyn j8bytecode::Deferred>, text_len: usize) {
+        self.pending.push(FreshTree {
+            main,
+            deferred,
+            estimated_bytes: Self::estimate_bytes(text_len),
+        });
+    }
+
+    /// Moves `entry` into the bounded FIFO retention queue and appends any evicted entries
+    /// (plus `entry` itself if it alone exceeds the budget) to `to_release`.
+    fn retain_or_evict(&mut self, entry: FreshTree, to_release: &mut Vec<Arc<dyn j8bytecode::Deferred>>) {
+        if entry.estimated_bytes > MAX_RETAINED_TREE_BYTES {
+            to_release.push(entry.deferred);
+            return;
+        }
+        // Sanderling: if the same script (`Shared` / `Stub`) is already retained (e.g. reloaded
+        // in the same runtime), refresh its FIFO position without double-counting its AST bytes.
+        let addr = Arc::as_ptr(&entry.deferred).cast::<()>();
+        if let Some(pos) = self.retained.iter().position(|e| Arc::as_ptr(&e.deferred).cast::<()>() == addr) {
+            if let Some(existing) = self.retained.remove(pos) {
+                self.retained.push_back(existing);
+            }
+            return;
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(entry.estimated_bytes);
+        self.retained.push_back(entry);
+        while self.retained_bytes > MAX_RETAINED_TREE_BYTES {
+            let Some(oldest) = self.retained.pop_front() else {
+                self.retained_bytes = 0;
+                break;
+            };
+            self.retained_bytes = self.retained_bytes.saturating_sub(oldest.estimated_bytes);
+            to_release.push(oldest.deferred);
+        }
+    }
+
+    fn take_retained(&mut self, to_release: &mut Vec<Arc<dyn j8bytecode::Deferred>>) {
+        self.retained_bytes = 0;
+        to_release.extend(self.retained.drain(..).map(|e| e.deferred));
+    }
+}
+
+impl Drop for FreshTrees {
+    fn drop(&mut self) {
+        // Sanderling: ensure any retained ASTs are released when the executor is dropped,
+        // even if a script cache (`Scripts` / `SharedScript`) still holds `Arc<Stub>`.
+        self.retained_bytes = 0;
+        for entry in self.retained.drain(..) {
+            entry.deferred.release();
+        }
+        for entry in self.pending.drain(..) {
+            entry.deferred.release();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Executor<'p> {
     code: SegVec<(j8framework::Weak<'p, LoadedBrand>, Code)>,
@@ -1209,8 +1296,9 @@ pub struct Executor<'p> {
     /// The scripts that made others by `eval`, if the embedder has an import hook.
     origins: RefCell<alloc::collections::BTreeMap<u32, u32>>,
     evals: RefCell<evals::Evals>,
-    /// The scripts with functions left for their first call that have not run yet.
-    fresh: RefCell<Vec<(FuncId, Arc<dyn j8bytecode::Deferred>)>>,
+    /// Scripts with functions left for their first call: pending first execution or retained
+    /// under [`MAX_RETAINED_TREE_BYTES`] across async turns until GC / shrink.
+    fresh: RefCell<FreshTrees>,
     /// How an embedder that loads modules itself takes part in them.
     pub module_hooks: Cell<ModuleHooks>,
     /// What an embedder without an event loop runs when it asks for an interrupt.
@@ -1378,24 +1466,58 @@ impl Executor<'_> {
         let base = self.next_function();
         let waiting = unit.functions.iter().find(|f| f.waits()).and_then(|f| f.deferred.clone());
         let shelf = self.wasm_tier.as_ref().and_then(|t| t.shelf(file, &text));
+        let text_len = text.len();
         self.load_functions(mc, base, base, unit.functions, Arc::new(source::Script::new(text, shelf)));
         let main = FuncId(base + CodeUnit::MAIN);
         if let Some(deferred) = waiting {
-            self.fresh.borrow_mut().push((main, deferred));
+            self.fresh.borrow_mut().push_pending(main, deferred, text_len);
         }
         main
     }
 
-    /// Nothing runs: the scripts that have run call few of their other functions now, so what helps to compile those goes.
+    /// Sanderling: moves finished scripts from `pending` into the bounded 64 MiB AST retention
+    /// queue (`FreshTrees::retained`), evicting oldest retained trees FIFO when over budget and
+    /// immediately releasing trees of scripts collected before ever running.
     fn forget_trees(&self) {
-        self.fresh.borrow_mut().retain(|(main, deferred)| match self.live_function(*main) {
-            Some(loaded) if loaded.prepared.get().is_none() => true,
-            // It has run, or never will. Others of its functions may still be there.
-            _ => {
-                deferred.release();
-                false
+        let mut to_release = Vec::new();
+        {
+            let mut fresh = self.fresh.borrow_mut();
+            let pending = core::mem::take(&mut fresh.pending);
+            for entry in pending {
+                match self.live_function(entry.main) {
+                    Some(loaded) if loaded.prepared.get().is_none() => fresh.pending.push(entry),
+                    Some(_) => fresh.retain_or_evict(entry, &mut to_release),
+                    // Never ran and already collected: drop Tree 0 right away.
+                    None => to_release.push(entry.deferred),
+                }
             }
-        });
+        }
+        for deferred in to_release {
+            deferred.release();
+        }
+    }
+
+    /// Sanderling: drops all retained parsed ASTs (and optionally prunes dead pending entries)
+    /// on full GC, `shrink()`, memory pressure, or `forget_code()`.
+    fn release_retained_trees(&self, prune_dead_pending: bool) {
+        let mut to_release = Vec::new();
+        {
+            let mut fresh = self.fresh.borrow_mut();
+            fresh.take_retained(&mut to_release);
+            if prune_dead_pending && !fresh.pending.is_empty() {
+                let pending = core::mem::take(&mut fresh.pending);
+                for entry in pending {
+                    if self.live_function(entry.main).is_some() {
+                        fresh.pending.push(entry);
+                    } else {
+                        to_release.push(entry.deferred);
+                    }
+                }
+            }
+        }
+        for deferred in to_release {
+            deferred.release();
+        }
     }
 
     fn next_function(&self) -> u32 {
@@ -1457,6 +1579,8 @@ impl Executor<'_> {
         if self.tier.is_some() || self.debug.is_some() {
             return;
         }
+        // Sanderling: drop any retained ASTs whenever code is forgotten (host shrink GC or `forget-code`).
+        self.release_retained_trees(false);
         self.lookups.forget();
         self.bindings.forget();
         // SAFETY: nothing runs.
@@ -2634,7 +2758,7 @@ impl Executor<'_> {
         let r = self.run_out(a, st, &mut b, Ok(Flow::Turn));
         self.active.0.set(running.outer);
         if !matches!(r, Ok(None)) {
-            if running.outer.is_none() && !self.fresh.borrow().is_empty() {
+            if running.outer.is_none() && !self.fresh.borrow().pending.is_empty() {
                 self.forget_trees();
             }
             // To test that functions can be compiled again.
@@ -2895,6 +3019,11 @@ impl Executor<'_> {
         let used = self.hold_roots(a, &values);
         let answers = a.stop.take_reclaim();
         let full = a.stop.take_full_collect() | (what == Collecting::All) | a.heap_limit_pending() | answers.is_some();
+        if what == Collecting::Shrink || full {
+            // Sanderling: drop all retained parsed ASTs on full GC, `shrink()`, or memory pressure
+            // so resting memory after page load settles is completely unchanged.
+            self.release_retained_trees(false);
+        }
         let collected = if what == Collecting::Shrink {
             unsafe { a.mc.shrink_here() };
             true
@@ -2934,6 +3063,10 @@ impl Executor<'_> {
         a.recheck_heap_limit();
         if collected {
             a.settle_heap_room(answers.is_some());
+            if what == Collecting::Shrink || full {
+                // Sanderling: prune any pending scripts whose `main` was collected before running.
+                self.release_retained_trees(true);
+            }
         }
         for answer in answers.into_iter().flatten() {
             answer();
@@ -4627,5 +4760,94 @@ impl<'p> Executor<'p> {
                 return Ok(g);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fresh_trees_tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct CountingDeferred {
+        releases: Arc<AtomicUsize>,
+    }
+
+    impl j8bytecode::Deferred for CountingDeferred {
+        fn compile(&self) -> CodeUnit {
+            CodeUnit::default()
+        }
+
+        fn release(&self) {
+            self.releases.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn entry(id: u32, text_len: usize) -> (FreshTree, Arc<AtomicUsize>) {
+        let releases = Arc::new(AtomicUsize::new(0));
+        let deferred: Arc<dyn j8bytecode::Deferred> = Arc::new(CountingDeferred { releases: Arc::clone(&releases) });
+        (FreshTree { main: FuncId(id), deferred, estimated_bytes: FreshTrees::estimate_bytes(text_len) }, releases)
+    }
+
+    #[test]
+    fn retains_within_budget_and_evicts_fifo() {
+        let mut trees = FreshTrees::default();
+        let mut to_release = Vec::new();
+        // Each 4 MiB source estimates to 32 MiB AST; two fit exactly in the 64 MiB budget.
+        let (a, rel_a) = entry(1, 4 << 20);
+        let (b, rel_b) = entry(2, 4 << 20);
+        let (c, rel_c) = entry(3, 1 << 20);
+        trees.retain_or_evict(a, &mut to_release);
+        trees.retain_or_evict(b, &mut to_release);
+        assert!(to_release.is_empty());
+        assert_eq!(trees.retained_bytes, 64 << 20);
+
+        // Adding a 3rd script (8 MiB estimated) exceeds 64 MiB and evicts oldest (`a`).
+        trees.retain_or_evict(c, &mut to_release);
+        assert_eq!(to_release.len(), 1);
+        for d in to_release.drain(..) {
+            d.release();
+        }
+        assert_eq!(rel_a.load(Ordering::Relaxed), 1);
+        assert_eq!(rel_b.load(Ordering::Relaxed), 0);
+        assert_eq!(rel_c.load(Ordering::Relaxed), 0);
+        assert_eq!(trees.retained_bytes, 40 << 20);
+
+        // Oversized single script (> 64 MiB estimated) is released immediately without evicting existing entries.
+        let (huge, rel_huge) = entry(4, 9 << 20);
+        trees.retain_or_evict(huge, &mut to_release);
+        for d in to_release.drain(..) {
+            d.release();
+        }
+        assert_eq!(rel_huge.load(Ordering::Relaxed), 1);
+        assert_eq!(rel_b.load(Ordering::Relaxed), 0);
+        assert_eq!(rel_c.load(Ordering::Relaxed), 0);
+
+        // Dropping `FreshTrees` releases all remaining retained trees.
+        drop(trees);
+        assert_eq!(rel_b.load(Ordering::Relaxed), 1);
+        assert_eq!(rel_c.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn deduplicates_reloaded_script_and_clears_on_take_retained() {
+        let mut trees = FreshTrees::default();
+        let mut to_release = Vec::new();
+        let releases = Arc::new(AtomicUsize::new(0));
+        let deferred: Arc<dyn j8bytecode::Deferred> = Arc::new(CountingDeferred { releases: Arc::clone(&releases) });
+        let bytes = FreshTrees::estimate_bytes(1 << 20);
+        trees.retain_or_evict(FreshTree { main: FuncId(1), deferred: Arc::clone(&deferred), estimated_bytes: bytes }, &mut to_release);
+        trees.retain_or_evict(FreshTree { main: FuncId(2), deferred, estimated_bytes: bytes }, &mut to_release);
+        assert!(to_release.is_empty());
+        assert_eq!(trees.retained.len(), 1);
+        assert_eq!(trees.retained_bytes, bytes);
+
+        trees.take_retained(&mut to_release);
+        assert!(trees.retained.is_empty());
+        assert_eq!(trees.retained_bytes, 0);
+        assert_eq!(to_release.len(), 1);
+        to_release.pop().expect("one retained entry").release();
+        assert_eq!(releases.load(Ordering::Relaxed), 1);
     }
 }

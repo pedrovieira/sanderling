@@ -368,7 +368,15 @@ impl Rights {
         let mut known = self.known.write();
         // An empty page that nobody made runs no scripts.
         let is_empty = is_blank && script_origin(load).is_none();
-        known.code.is_barred |= is_sandboxed || !is_empty && !is_untouched(&origin);
+        // Sanderling: pages belonging to this process's own installed extension are local and
+        // untouched by the network, so they may participate in machine-code caching.
+        let is_own_extension = matches!(
+            &origin,
+            ImmutableOrigin::Tuple(scheme, host, _)
+                if scheme == EXTENSION_SCHEME && self.is_extension(Some(&host.to_string()))
+        );
+        known.code.is_barred |=
+            is_sandboxed || !is_empty && !is_untouched(&origin) && !is_own_extension;
         // The kind of the process says all about extensions and files.
         if matches!(&origin, ImmutableOrigin::Tuple(scheme, ..) if matches!(&**scheme, "http" | "https")) &&
             let Some(site) = site(&origin)
@@ -392,16 +400,27 @@ impl Rights {
         self.known.write().code.is_barred = true;
     }
 
-    /// The site whose machine code the process may have and leave. One that had pages of a second
-    /// site, or any that are not to be trusted with it, gets nothing for the rest of its time.
-    fn code_site(&self) -> Option<Host> {
+    /// The site or installed extension whose machine code the process may have and leave. One that
+    /// had pages of a second site, or any that are not to be trusted with it, gets nothing for the
+    /// rest of its time.
+    fn code_site(&self) -> Option<code_store::CodeKey> {
         let known = self.known.read();
-        let mut sites = known.sites.iter();
-        let site = sites.next().filter(|_| sites.next().is_none())?;
-        let is_barred = known.code.is_barred ||
-            !known.sandboxed_sites.is_empty() ||
-            doubted_sites::has(site);
-        (self.kind == Kind::Web && !is_barred).then(|| site.clone())
+        if known.code.is_barred || !known.sandboxed_sites.is_empty() {
+            return None;
+        }
+        match &self.kind {
+            Kind::Web => {
+                let mut sites = known.sites.iter();
+                let site = sites.next().filter(|_| sites.next().is_none())?;
+                (!doubted_sites::has(site)).then(|| code_store::CodeKey::Site(site.clone()))
+            },
+            // Sanderling: scope extension machine code strictly to the verified extension id of
+            // this `Kind::Extension` process.
+            Kind::Extension(id) if !id.is_empty() && known.sites.is_empty() => {
+                Some(code_store::CodeKey::Extension(id.clone()))
+            },
+            _ => None,
+        }
     }
 
     fn store_code(&self, code: &[u8]) {
@@ -428,7 +447,19 @@ impl Rights {
     pub(crate) fn note_crash(&self) {
         let known = self.known.read();
         if known.code.is_given {
-            known.sites.iter().cloned().for_each(code_store::distrust);
+            match &self.kind {
+                Kind::Web => {
+                    known
+                        .sites
+                        .iter()
+                        .cloned()
+                        .for_each(|site| code_store::distrust(code_store::CodeKey::Site(site)));
+                },
+                Kind::Extension(id) if !id.is_empty() => {
+                    code_store::distrust(code_store::CodeKey::Extension(id.clone()));
+                },
+                _ => {},
+            }
         }
     }
 
@@ -1305,6 +1336,36 @@ mod tests {
         assert!(site(&doubted).is_some());
         doubted_sites::note("www.doubted.test");
         assert_eq!(site(&doubted), None);
+        // Sanderling: extension processes get machine code scoped to their own verified id.
+        let ext = process_at("chrome-extension://extalpha/background.html");
+        assert_eq!(site(&ext).as_deref(), Some("chrome-extension://extalpha"));
+        let ext_private = process_at("chrome-extension://extalpha/background.html");
+        ext_private.store_no_code();
+        assert_eq!(site(&ext_private), None);
+        assert_eq!(
+            with("chrome-extension://extalpha/bg.html", load("https://a.com/")),
+            None
+        );
+    }
+
+    #[test]
+    fn machine_code_stays_with_its_extension() {
+        let [first, second, other] = [
+            "chrome-extension://extone/bg.html",
+            "chrome-extension://extone/popup.html",
+            "chrome-extension://exttwo/bg.html",
+        ]
+        .map(process_at);
+        assert!(first.stored_code().is_none());
+        first.store_code(&[9, 8]);
+        assert_eq!(*second.stored_code().unwrap(), [9, 8]);
+        assert!(other.stored_code().is_none());
+        second.note_crash();
+        assert!(
+            process_at("chrome-extension://extone/bg.html")
+                .stored_code()
+                .is_none()
+        );
     }
 
     #[test]

@@ -77,6 +77,11 @@ pub struct Context<'scope> {
     /// What `typeof` gives, as in `Scope::TYPE_NAMES`: constants with the same text are the same string.
     pub type_names: alloc::vec::Vec<crate::JsString<'scope>>,
     pub empty: crate::JsString<'scope>,
+    /// Sanderling: pre-allocated GC handles for `empty`, `chars`, and `TYPE_NAMES` so `constant_string`
+    /// shares a single handle entry across all functions instead of claiming a new handle per constant slot.
+    pub(crate) empty_handle: crate::Handle<'scope, crate::JsStr<'scope>>,
+    pub(crate) char_handles: alloc::vec::Vec<crate::Handle<'scope, crate::JsStr<'scope>>>,
+    pub(crate) type_name_handles: alloc::vec::Vec<crate::Handle<'scope, crate::JsStr<'scope>>>,
     pub number_proto: JsObject<'scope>,
     pub boolean_proto: JsObject<'scope>,
     pub error_protos: [JsObject<'scope>; ErrorKind::ALL.len()],
@@ -205,13 +210,28 @@ pub struct KnownShapes {
     arguments: [[AtomicUsize; Self::ARGUMENTS]; 2],
     /// The bits of numbers and the addresses of their texts.
     numbers: [(AtomicU64, AtomicUsize); Self::NUMBERS],
-    /// The addresses of short ASCII texts that were put together, by their bytes.
-    texts: [AtomicUsize; Self::TEXTS],
+    /// Sanderling: 4096-slot 2-way set-associative cache (2048 sets × 2 ways) of short ASCII texts
+    /// by their bytes, preventing direct-mapped thrashing of hot property names.
+    texts: [[AtomicUsize; 2]; Self::TEXT_SETS],
+    /// Sanderling: 2-way set-associative cache of GC `Handle` IDs for short ASCII constant strings,
+    /// avoiding duplicate handle allocations across functions in `constant_string` / `kept_name`.
+    const_handles: [[AtomicUsize; 2]; Self::CONST_HANDLES],
 }
 
 impl Default for KnownShapes {
     fn default() -> Self {
-        Self { generation: AtomicU64::new(0), endless: Default::default(), quiet: AtomicUsize::new(0), next: Default::default(), constructor: Default::default(), arguments: Default::default(), names: [const { [const { AtomicUsize::new(0) }; 2] }; Self::NAMES], numbers: [const { (AtomicU64::new(0), AtomicUsize::new(0)) }; Self::NUMBERS], texts: [const { AtomicUsize::new(0) }; Self::TEXTS] }
+        Self {
+            generation: AtomicU64::new(0),
+            endless: Default::default(),
+            quiet: AtomicUsize::new(0),
+            next: Default::default(),
+            constructor: Default::default(),
+            arguments: Default::default(),
+            names: [const { [const { AtomicUsize::new(0) }; 2] }; Self::NAMES],
+            numbers: [const { (AtomicU64::new(0), AtomicUsize::new(0)) }; Self::NUMBERS],
+            texts: [const { [const { AtomicUsize::new(0) }; 2] }; Self::TEXT_SETS],
+            const_handles: [const { [const { AtomicUsize::new(0) }; 2] }; Self::CONST_HANDLES],
+        }
     }
 }
 
@@ -222,16 +242,30 @@ impl KnownShapes {
     const NAMES: usize = 1024;
     const ARGUMENTS: usize = 8;
     const NUMBERS: usize = 256;
-    const TEXTS: usize = 1024;
+    const TEXT_SETS: usize = 2048;
+    const CONST_HANDLES: usize = 512;
 
     /// Forgets all if there was a collection since.
     #[inline]
     fn renew(&self, mc: &Mutation<'_>) {
         if self.generation.load(Ordering::Relaxed) != mc.generation() {
-            self.generation.store(mc.generation(), Ordering::Relaxed);
-            self.endless.iter().chain(&self.texts).chain([&self.quiet, &self.next[0], &self.constructor[0]]).chain(self.arguments.iter().flatten()).chain(self.names.iter().map(|[shape, _]| shape)).for_each(|shape| shape.store(0, Ordering::Relaxed));
-            self.numbers.iter().for_each(|(_, text)| text.store(0, Ordering::Relaxed));
+            self.renew_slow(mc);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn renew_slow(&self, mc: &Mutation<'_>) {
+        self.generation.store(mc.generation(), Ordering::Relaxed);
+        self.endless
+            .iter()
+            .chain(self.texts.iter().flatten())
+            .chain(self.const_handles.iter().flatten())
+            .chain([&self.quiet, &self.next[0], &self.constructor[0]])
+            .chain(self.arguments.iter().flatten())
+            .chain(self.names.iter().map(|[shape, _]| shape))
+            .for_each(|shape| shape.store(0, Ordering::Relaxed));
+        self.numbers.iter().for_each(|(_, text)| text.store(0, Ordering::Relaxed));
     }
 
     /// Whether the prototypes `first` and up have the shapes for which `holds` was true the last time; else asks it, and keeps them if it is.
@@ -319,30 +353,85 @@ impl KnownShapes {
         made
     }
 
+    #[inline]
+    fn text_hash(text: &str) -> u64 {
+        let mut parts = text.as_bytes().chunks_exact(8);
+        let mix = |hash: u64, part: u64| (hash.rotate_left(5) ^ part).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let hash = parts.by_ref().fold(text.len() as u64, |hash, part| mix(hash, part.try_into().map_or(0, u64::from_le_bytes)));
+        mix(hash, parts.remainder().iter().fold(0, |rest, &b| rest << 8 | u64::from(b)))
+    }
+
     /// The string with these ASCII characters, at most [`crate::JsStr::SHORT`] of them: the same one as the last time, so that what is known about names by
     /// their addresses is found for a text put together anew, too.
     #[inline]
     pub(crate) fn text<'scope>(&self, mc: &Mutation<'scope>, text: &str) -> crate::JsString<'scope> {
         debug_assert!(text.is_ascii() && text.len() <= crate::JsStr::SHORT, "a short ASCII text");
         self.renew(mc);
-        let mut parts = text.as_bytes().chunks_exact(8);
-        let mix = |hash: u64, part: u64| (hash.rotate_left(5) ^ part).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let hash = parts.by_ref().fold(text.len() as u64, |hash, part| mix(hash, part.try_into().map_or(0, u64::from_le_bytes)));
-        let hash = mix(hash, parts.remainder().iter().fold(0, |rest, &b| rest << 8 | u64::from(b)));
-        let place = &self.texts[(hash >> 54) as usize % Self::TEXTS];
-        let at = place.load(Ordering::Relaxed);
-        if at != 0 {
+        let hash = Self::text_hash(text);
+        let [slot0, slot1] = &self.texts[((hash >> 53) as usize) & (Self::TEXT_SETS - 1)];
+        let at0 = slot0.load(Ordering::Relaxed);
+        if at0 != 0 {
             // SAFETY: as in `names`.
-            let known: crate::JsString<'scope> = unsafe { crate::gc_from_raw(core::ptr::with_exposed_provenance(at)) };
+            let known: crate::JsString<'scope> = unsafe { crate::gc_from_raw(core::ptr::with_exposed_provenance(at0)) };
             if known.as_bytes() == text.as_bytes() {
+                return known;
+            }
+        }
+        let at1 = slot1.load(Ordering::Relaxed);
+        if at1 != 0 {
+            // SAFETY: as in `names`.
+            let known: crate::JsString<'scope> = unsafe { crate::gc_from_raw(core::ptr::with_exposed_provenance(at1)) };
+            if known.as_bytes() == text.as_bytes() {
+                // Sanderling: promote way-1 hit to MRU way 0 so hot keys survive collisions.
+                slot1.store(at0, Ordering::Relaxed);
+                slot0.store(at1, Ordering::Relaxed);
                 return known;
             }
         }
         let made = crate::JsStr::alloc_known(mc, text, true);
         // To make it may have taken a collection.
         self.renew(mc);
-        place.store(made.as_ptr().expose_provenance(), Ordering::Relaxed);
+        let prev0 = slot0.load(Ordering::Relaxed);
+        slot1.store(prev0, Ordering::Relaxed);
+        slot0.store(made.as_ptr().expose_provenance(), Ordering::Relaxed);
         made
+    }
+
+    /// Sanderling: 2-way set-associative handle cache for short ASCII constant strings so multiple
+    /// functions share a single GC `Handle` entry and `JsStr` instead of claiming duplicate handles.
+    #[inline]
+    pub(crate) fn const_handle<'scope>(&self, mc: &Mutation<'scope>, text: &str) -> (crate::Handle<'scope, crate::JsStr<'scope>>, crate::JsString<'scope>) {
+        debug_assert!(text.is_ascii() && text.len() <= crate::JsStr::SHORT, "a short ASCII text");
+        self.renew(mc);
+        let hash = Self::text_hash(text);
+        let [slot0, slot1] = &self.const_handles[((hash >> 55) as usize) & (Self::CONST_HANDLES - 1)];
+        let id0 = slot0.load(Ordering::Relaxed);
+        if id0 != 0 {
+            // SAFETY: handle id was recorded after the last collection (`renew` clears on collection).
+            let h: crate::Handle<'scope, crate::JsStr<'scope>> = unsafe { crate::Handle::from_id(id0) };
+            let known = h.get();
+            if known.as_bytes() == text.as_bytes() {
+                return (h, known);
+            }
+        }
+        let id1 = slot1.load(Ordering::Relaxed);
+        if id1 != 0 {
+            // SAFETY: as above.
+            let h: crate::Handle<'scope, crate::JsStr<'scope>> = unsafe { crate::Handle::from_id(id1) };
+            let known = h.get();
+            if known.as_bytes() == text.as_bytes() {
+                slot1.store(id0, Ordering::Relaxed);
+                slot0.store(id1, Ordering::Relaxed);
+                return (h, known);
+            }
+        }
+        let s = self.text(mc, text);
+        let h = mc.gc_scope().handle_to(s);
+        self.renew(mc);
+        let prev0 = slot0.load(Ordering::Relaxed);
+        slot1.store(prev0, Ordering::Relaxed);
+        slot0.store(h.id(), Ordering::Relaxed);
+        (h, s)
     }
 
     fn place(&self, shape: usize) -> &[AtomicUsize; 2] {
@@ -552,6 +641,12 @@ impl<'scope> Context<'scope> {
         let array_proto = derived(object_proto);
         object_proto.get().watch();
         array_proto.get().watch();
+        let chars: alloc::vec::Vec<_> = (0u8..128).map(|c| crate::JsStr::alloc_known(mc, alloc::string::String::from(char::from(c)).as_str(), true)).collect();
+        let char_handles: alloc::vec::Vec<_> = chars.iter().map(|&s| mc.gc_scope().handle_to(s)).collect();
+        let type_names: alloc::vec::Vec<_> = crate::Scope::TYPE_NAMES.iter().chain(&crate::Scope::OBJECT_TEXTS).map(|s| crate::JsStr::alloc_known(mc, s, true)).collect();
+        let type_name_handles: alloc::vec::Vec<_> = type_names[..crate::Scope::TYPE_NAMES.len()].iter().map(|&s| mc.gc_scope().handle_to(s)).collect();
+        let empty = crate::JsStr::alloc_known(mc, "", true);
+        let empty_handle = mc.gc_scope().handle_to(empty);
         Self {
             date_proto: derived(object_proto),
             weak_ref_proto: derived(object_proto),
@@ -655,9 +750,12 @@ impl<'scope> Context<'scope> {
             function_proto,
             array_proto,
             string_proto: derived(object_proto),
-            chars: (0u8..128).map(|c| crate::JsStr::alloc_known(mc, alloc::string::String::from(char::from(c)).as_str(), true)).collect(),
-            type_names: crate::Scope::TYPE_NAMES.iter().chain(&crate::Scope::OBJECT_TEXTS).map(|s| crate::JsStr::alloc_known(mc, s, true)).collect(),
-            empty: crate::JsStr::alloc_known(mc, "", true),
+            chars,
+            type_names,
+            empty,
+            empty_handle,
+            char_handles,
+            type_name_handles,
             number_proto: derived(object_proto),
             boolean_proto: derived(object_proto),
             error_protos,

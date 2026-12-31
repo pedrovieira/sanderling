@@ -3171,6 +3171,8 @@ impl App {
             .collect();
         self.windows.clear();
         drop(shared);
+        // Sanderling: flush any pending async machine-code disk writes before exit.
+        servo::flush_code_store();
         drop(canvases);
     }
 }
@@ -3469,6 +3471,9 @@ fn start_engine(
     }
     if private::is_private() || !settings.machine_code.unwrap_or(true) {
         servo::turn_off_stored_machine_code();
+    } else if let Some(data) = &data {
+        // Sanderling: persist per-site and extension machine code under `<data>/code/{sites,ext}`.
+        servo::set_code_store_folder(data.join("code"));
     }
     let preferences = Preferences {
         network_http_disk_cache: disk_cache.unwrap_or_default().to_owned(),

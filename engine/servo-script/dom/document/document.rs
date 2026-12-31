@@ -3244,10 +3244,9 @@ impl Document {
                 // (before `LoadStatus::Complete`) when no scripts are pending so pages and embedders
                 // observe them on load; defer heavy bundles (> 32 KiB, e.g. multi-MB extensions) or
                 // busy documents until post-load idle so they never block SPA hydration.
-                const HEAVY_DOCUMENT_IDLE_BYTES: usize = 32 * 1024;
                 let idle_bytes = window.matching_script_bytes(UserScriptRunAt::DocumentIdle);
                 let run_idle_now = idle_bytes > 0 &&
-                    idle_bytes <= HEAVY_DOCUMENT_IDLE_BYTES &&
+                    idle_bytes <= Document::HEAVY_DOCUMENT_IDLE_BYTES &&
                     !document.has_pending_parsing_blocking_script() &&
                     document.deferred_scripts.is_empty() &&
                     document.has_finished_all_asap_scripts();
@@ -3269,7 +3268,7 @@ impl Document {
 
                 // Sanderling: schedule deferred `UserScriptRunAt::DocumentIdle` user scripts once
                 // the document settles after `load`.
-                if !run_idle_now {
+                if !run_idle_now && idle_bytes > 0 {
                     document.schedule_document_idle_after_load();
                 }
             }));
@@ -3298,6 +3297,11 @@ impl Document {
         self.completely_loaded.get()
     }
 
+    /// Sanderling: total `DocumentIdle` user-script source size above which we defer execution
+    /// past `load` and initial `about:blank` iframe creation until post-load idle so heavy
+    /// extension bundles (e.g. multi-MB password managers) never stall SPA hydration.
+    pub(crate) const HEAVY_DOCUMENT_IDLE_BYTES: usize = 32 * 1024;
+
     /// Sanderling: runs `UserScriptRunAt::DocumentIdle` user scripts at most once while the
     /// document is still fully active and its window is alive.
     pub(crate) fn run_document_idle_user_scripts(&self, cx: &mut JSContext) {
@@ -3316,20 +3320,31 @@ impl Document {
     /// Sanderling: schedules a fallback timer from `DOMContentLoaded` so `DocumentIdle` user
     /// scripts still run even if a slow subresource delays `window.onload`.
     fn schedule_document_idle_fallback(&self) {
-        /// Maximum time after `DOMContentLoaded` before `DocumentIdle` scripts run anyway.
-        const DOCUMENT_IDLE_FALLBACK_MS: i64 = 3500;
+        /// Maximum time after `DOMContentLoaded` before lightweight `DocumentIdle` scripts run.
+        const LIGHT_DOCUMENT_IDLE_FALLBACK_MS: i64 = 2500;
+        /// Maximum time after `DOMContentLoaded` before heavy (> 32 KiB) `DocumentIdle` scripts
+        /// run, giving SPAs room to finish hydrating before multi-MB content scripts execute.
+        const HEAVY_DOCUMENT_IDLE_FALLBACK_MS: i64 = 8000;
 
         if self.document_idle_scripts_ran.get() ||
             !self.is_fully_active() ||
             !self.window.is_alive() ||
-            self.window_detached() ||
-            !self.window.has_scripts_to_run(UserScriptRunAt::DocumentIdle)
+            self.window_detached()
         {
             return;
         }
+        let idle_bytes = self.window.matching_script_bytes(UserScriptRunAt::DocumentIdle);
+        if idle_bytes == 0 {
+            return;
+        }
+        let fallback_ms = if idle_bytes > Self::HEAVY_DOCUMENT_IDLE_BYTES {
+            HEAVY_DOCUMENT_IDLE_FALLBACK_MS
+        } else {
+            LIGHT_DOCUMENT_IDLE_FALLBACK_MS
+        };
         self.window.as_global_scope().run_steps_after_a_timeout(
             DOMString::from_static("sanderling-document-idle-fallback"),
-            DOCUMENT_IDLE_FALLBACK_MS,
+            fallback_ms,
             move |cx, global| {
                 if let Some(window) = global.downcast::<Window>() {
                     window.Document().run_document_idle_user_scripts(cx);
@@ -3338,19 +3353,68 @@ impl Document {
         );
     }
 
-    /// Sanderling: schedules `DocumentIdle` user scripts shortly after `load`, yielding briefly
-    /// while post-load scripts/restyles/fetches settle up to a bounded cap.
-    fn schedule_document_idle_after_load(&self) {
-        /// Fast-path delay after `load` on quiet documents.
-        const DOCUMENT_IDLE_INITIAL_DELAY_MS: i64 = 50;
-        self.schedule_document_idle_poll(DOCUMENT_IDLE_INITIAL_DELAY_MS, 0);
+    /// Sanderling: schedules `DocumentIdle` user scripts shortly after `load` (or initial
+    /// `about:blank` iframe creation for heavy bundles), yielding while post-load scripts,
+    /// restyles, DOM mutations, fetches, or the top-level document settle up to a bounded cap.
+    pub(crate) fn schedule_document_idle_after_load(&self) {
+        /// Fast-path delay after `load` for lightweight deferred scripts.
+        const LIGHT_DOCUMENT_IDLE_INITIAL_DELAY_MS: i64 = 50;
+        /// Initial settle delay for heavy (> 32 KiB) `DocumentIdle` bundles.
+        const HEAVY_DOCUMENT_IDLE_INITIAL_DELAY_MS: i64 = 150;
+        const LIGHT_DOCUMENT_IDLE_FETCH_AGE_MS: u64 = 1500;
+        const HEAVY_DOCUMENT_IDLE_FETCH_AGE_MS: u64 = 4000;
+
+        if self.document_idle_scripts_ran.get() ||
+            !self.is_fully_active() ||
+            !self.window.is_alive() ||
+            self.window_detached()
+        {
+            return;
+        }
+        let idle_bytes = self.window.matching_script_bytes(UserScriptRunAt::DocumentIdle);
+        if idle_bytes == 0 {
+            return;
+        }
+        let is_heavy = idle_bytes > Self::HEAVY_DOCUMENT_IDLE_BYTES;
+        let initial_delay_ms = if is_heavy {
+            HEAVY_DOCUMENT_IDLE_INITIAL_DELAY_MS
+        } else {
+            LIGHT_DOCUMENT_IDLE_INITIAL_DELAY_MS
+        };
+        let fetch_age_ms = if is_heavy {
+            HEAVY_DOCUMENT_IDLE_FETCH_AGE_MS
+        } else {
+            LIGHT_DOCUMENT_IDLE_FETCH_AGE_MS
+        };
+        let (dom_version, fetches_asked, _) = self.document_idle_activity_snapshot(fetch_age_ms);
+        self.schedule_document_idle_poll(
+            initial_delay_ms,
+            0,
+            is_heavy,
+            0,
+            (dom_version, fetches_asked),
+        );
     }
 
-    fn schedule_document_idle_poll(&self, delay_ms: i64, elapsed_ms: i64) {
+    fn schedule_document_idle_poll(
+        &self,
+        delay_ms: i64,
+        elapsed_ms: i64,
+        is_heavy: bool,
+        quiet_ticks: u8,
+        prev_activity: (u64, u64),
+    ) {
         /// Re-check interval while post-load scripts/fetches/restyles are active.
-        const DOCUMENT_IDLE_POLL_INTERVAL_MS: i64 = 100;
+        const LIGHT_DOCUMENT_IDLE_POLL_INTERVAL_MS: i64 = 100;
+        const HEAVY_DOCUMENT_IDLE_POLL_INTERVAL_MS: i64 = 150;
         /// Hard upper bound after `load` so persistent connections cannot delay idle forever.
-        const DOCUMENT_IDLE_POST_LOAD_CAP_MS: i64 = 1500;
+        const LIGHT_DOCUMENT_IDLE_POST_LOAD_CAP_MS: i64 = 1500;
+        const HEAVY_DOCUMENT_IDLE_POST_LOAD_CAP_MS: i64 = 6500;
+        /// Fetch-age cutoff so long-lived push/streaming requests do not appear busy forever.
+        const LIGHT_DOCUMENT_IDLE_FETCH_AGE_MS: u64 = 1500;
+        const HEAVY_DOCUMENT_IDLE_FETCH_AGE_MS: u64 = 4000;
+        /// Consecutive quiet poll ticks required for heavy (> 32 KiB) bundles (2 x 150ms = 300ms).
+        const HEAVY_DOCUMENT_IDLE_REQUIRED_QUIET_TICKS: u8 = 2;
 
         if self.document_idle_scripts_ran.get() ||
             !self.is_fully_active() ||
@@ -3360,6 +3424,27 @@ impl Document {
         {
             return;
         }
+        let poll_interval_ms = if is_heavy {
+            HEAVY_DOCUMENT_IDLE_POLL_INTERVAL_MS
+        } else {
+            LIGHT_DOCUMENT_IDLE_POLL_INTERVAL_MS
+        };
+        let post_load_cap_ms = if is_heavy {
+            HEAVY_DOCUMENT_IDLE_POST_LOAD_CAP_MS
+        } else {
+            LIGHT_DOCUMENT_IDLE_POST_LOAD_CAP_MS
+        };
+        let fetch_age_ms = if is_heavy {
+            HEAVY_DOCUMENT_IDLE_FETCH_AGE_MS
+        } else {
+            LIGHT_DOCUMENT_IDLE_FETCH_AGE_MS
+        };
+        let required_quiet_ticks = if is_heavy {
+            HEAVY_DOCUMENT_IDLE_REQUIRED_QUIET_TICKS
+        } else {
+            1
+        };
+
         // Sanderling: distinct ordering identifier per poll step avoids colliding with
         // `OneshotTimers`'s head-removal after completion when rescheduling from inside the callback.
         let ordering_id = DOMString::from(format!("sanderling-document-idle-poll-{elapsed_ms}"));
@@ -3379,36 +3464,72 @@ impl Document {
                 {
                     return;
                 }
-                if next_elapsed_ms < DOCUMENT_IDLE_POST_LOAD_CAP_MS &&
-                    document.is_busy_for_document_idle(DOCUMENT_IDLE_POST_LOAD_CAP_MS as u64)
-                {
-                    document.schedule_document_idle_poll(
-                        DOCUMENT_IDLE_POLL_INTERVAL_MS,
-                        next_elapsed_ms,
-                    );
-                } else {
+                if next_elapsed_ms >= post_load_cap_ms {
                     document.run_document_idle_user_scripts(cx);
+                    return;
+                }
+                let (dom_version, fetches_asked, is_busy) =
+                    document.document_idle_activity_snapshot(fetch_age_ms);
+                let had_recent_activity = is_heavy &&
+                    (dom_version != prev_activity.0 || fetches_asked != prev_activity.1);
+                let next_quiet_ticks = if is_busy || had_recent_activity {
+                    0
+                } else {
+                    quiet_ticks.saturating_add(1)
+                };
+                if next_quiet_ticks >= required_quiet_ticks {
+                    document.run_document_idle_user_scripts(cx);
+                } else {
+                    document.schedule_document_idle_poll(
+                        poll_interval_ms,
+                        next_elapsed_ms,
+                        is_heavy,
+                        next_quiet_ticks,
+                        (dom_version, fetches_asked),
+                    );
                 }
             },
         );
     }
 
-    /// Sanderling: whether post-load activity (dynamic loads, scripts, restyles, or recent
-    /// non-persistent fetches) suggests yielding before running `DocumentIdle` user scripts.
-    fn is_busy_for_document_idle(&self, max_fetch_age_ms: u64) -> bool {
-        if self.loader().is_blocked() ||
+    /// Sanderling: whether this document itself has pending loads, scripts, stylesheets, or
+    /// restyles that suggest yielding before running `DocumentIdle` user scripts.
+    fn is_self_busy_for_document_idle(&self) -> bool {
+        self.loader().is_blocked() ||
             self.has_pending_parsing_blocking_script() ||
             !self.deferred_scripts.is_empty() ||
             !self.has_finished_all_asap_scripts() ||
+            self.has_a_stylesheet_that_is_blocking_scripts() ||
             self.needs_restyle_any()
+    }
+
+    /// Sanderling: snapshots monotonic activity counters `(dom_tree_version, fetches_asked)` and
+    /// whether this document, its same-process top-level document (when called on a subframe), or
+    /// recent non-persistent tab fetches are currently busy.
+    fn document_idle_activity_snapshot(&self, max_fetch_age_ms: u64) -> (u64, u64, bool) {
+        let mut dom_version = self.dom_tree_version();
+        let mut is_busy = self.is_self_busy_for_document_idle();
+        if !self.window.is_top_level() &&
+            let Some(top_doc) = self
+                .window
+                .top_level_document_if_local()
+                .filter(|doc| !std::ptr::eq(&**doc, self))
         {
-            return true;
+            dom_version = dom_version.wrapping_add(top_doc.dom_tree_version());
+            if (!top_doc.is_initial_about_blank() && !top_doc.completely_loaded()) ||
+                top_doc.is_self_busy_for_document_idle()
+            {
+                is_busy = true;
+            }
         }
-        let (_, running) = net_traits::count_awaited_fetches(
+        let (fetches_asked, running) = net_traits::count_awaited_fetches(
             self.webview_id(),
             Duration::from_millis(max_fetch_age_ms),
         );
-        running > 0
+        if running > 0 {
+            is_busy = true;
+        }
+        (dom_version, fetches_asked, is_busy)
     }
 
     pub(crate) fn start_the_end_loading_phase(&self) {

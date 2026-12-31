@@ -3,70 +3,110 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::Hasher;
 use std::rc::Rc;
 
+use rustc_hash::{FxHashMap, FxHasher};
 use servo_arc::Arc as ServoArc;
 use style::context::QuirksMode;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::{AllowImportRules, CssRule, Origin, StylesheetContents, UrlExtraData};
-use stylo_atoms::Atom;
 
 use crate::css::stylesheet_loader::ElementStylesheetLoader;
 use crate::dom::element::Element;
 use crate::dom::node::NodeTraits;
 
-const MAX_LENGTH_OF_TEXT_INSERTED_INTO_TABLE: usize = 1024;
 const UNIQUE_OWNED: usize = 2;
 
-/// Using [`Atom`] as a cache key to avoid inefficient string content comparison. Although
-/// the [`Atom`] is already based on reference counting, an extra [`Rc`] is introduced
-/// to trace how many [`style::stylesheets::Stylesheet`]s of style elements are sharing
-/// same [`StylesheetContents`], based on the following considerations:
-/// * The reference count within [`Atom`] is dedicated to lifecycle management and is not
-///   suitable for tracking the number of [`StylesheetContents`]s owners.
-/// * The reference count within [`Atom`] is not publicly acessible.
-#[derive(Clone, Eq, Hash, MallocSizeOf, PartialEq)]
-pub(crate) struct StylesheetContentsCacheKey {
-    #[conditional_malloc_size_of]
-    stylesheet_text: Rc<Atom>,
-    base_url: Atom,
+/// Sanderling: computes two orthogonal 64-bit hashes plus exact byte length for `text` without
+/// allocating `String`s or interning into the global `Atom` table. The primary lane uses
+/// `FxHasher` and the secondary lane uses a word-wise 64-bit FNV-1a mixer with Murmur3 `fmix64`
+/// avalanche, giving ~128-bit collision resistance at memory-bandwidth speed.
+fn hash_str_pair(text: &str) -> (u64, u64, usize) {
+    let bytes = text.as_bytes();
+    let mut primary = FxHasher::default();
+    primary.write(bytes);
+
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut secondary = FNV_OFFSET ^ (bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        secondary ^= word;
+        secondary = secondary.wrapping_mul(FNV_PRIME).rotate_left(13);
+    }
+    for &byte in chunks.remainder() {
+        secondary ^= u64::from(byte);
+        secondary = secondary.wrapping_mul(FNV_PRIME);
+    }
+    secondary ^= secondary >> 33;
+    secondary = secondary.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    secondary ^= secondary >> 33;
+    secondary = secondary.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    secondary ^= secondary >> 33;
+
+    (primary.finish(), secondary, bytes.len())
+}
+
+/// Sanderling: allocation-free lookup identity for [`StylesheetContentsCache`], replacing
+/// `DefaultHasher` (SipHash), decimal `String` formatting, `Atom` table interning, and temporary
+/// `Rc` allocations on every `<style>` cache probe.
+#[derive(Clone, Copy, Eq, Hash, MallocSizeOf, PartialEq)]
+struct StylesheetContentsCacheId {
+    text_hash_primary: u64,
+    text_hash_secondary: u64,
+    text_len: usize,
+    url_hash_primary: u64,
+    url_hash_secondary: u64,
+    url_len: usize,
     #[ignore_malloc_size_of = "defined in style crate"]
     quirks_mode: QuirksMode,
 }
 
-impl StylesheetContentsCacheKey {
+impl StylesheetContentsCacheId {
     fn new(stylesheet_text: &str, base_url: &str, quirks_mode: QuirksMode) -> Self {
-        // The stylesheet text may be quite lengthy, exceeding hundreds of kilobytes.
-        // Instead of directly inserting such a huge string into AtomicString table,
-        // take its hash value and use that. (This is not a cryptographic hash, so a
-        // page could cause collisions if it wanted to.)
-        let contents_atom = if stylesheet_text.len() > MAX_LENGTH_OF_TEXT_INSERTED_INTO_TABLE {
-            let mut hasher = DefaultHasher::new();
-            stylesheet_text.hash(&mut hasher);
-            Atom::from(hasher.finish().to_string().as_str())
-        } else {
-            Atom::from(stylesheet_text)
-        };
-
+        let (text_hash_primary, text_hash_secondary, text_len) = hash_str_pair(stylesheet_text);
+        let (url_hash_primary, url_hash_secondary, url_len) = hash_str_pair(base_url);
         Self {
-            stylesheet_text: Rc::new(contents_atom),
-            base_url: Atom::from(base_url),
+            text_hash_primary,
+            text_hash_secondary,
+            text_len,
+            url_hash_primary,
+            url_hash_secondary,
+            url_len,
             quirks_mode,
         }
+    }
+}
+
+/// Tracks how many [`style::stylesheets::Stylesheet`]s of style elements are sharing the same
+/// [`StylesheetContents`] via [`Rc::strong_count`], while keeping cache lookups allocation-free.
+#[derive(Clone, Eq, Hash, MallocSizeOf, PartialEq)]
+pub(crate) struct StylesheetContentsCacheKey {
+    #[conditional_malloc_size_of]
+    id: Rc<StylesheetContentsCacheId>,
+}
+
+impl StylesheetContentsCacheKey {
+    fn new(id: StylesheetContentsCacheId) -> Self {
+        Self { id: Rc::new(id) }
     }
 
     pub(crate) fn is_uniquely_owned(&self) -> bool {
         // The cache itself already holds one reference.
-        Rc::strong_count(&self.stylesheet_text) <= UNIQUE_OWNED
+        Rc::strong_count(&self.id) <= UNIQUE_OWNED
     }
 }
 
 thread_local! {
-    static STYLESHEETCONTENTS_CACHE: RefCell<HashMap<StylesheetContentsCacheKey, ServoArc<StylesheetContents>>> =
-       RefCell::default();
+    static STYLESHEETCONTENTS_CACHE: RefCell<
+        FxHashMap<
+            StylesheetContentsCacheId,
+            (StylesheetContentsCacheKey, ServoArc<StylesheetContents>),
+        >,
+    > = RefCell::default();
 }
 
 pub(crate) struct StylesheetContentsCache;
@@ -90,18 +130,15 @@ impl StylesheetContentsCache {
         Option<StylesheetContentsCacheKey>,
         ServoArc<StylesheetContents>,
     ) {
-        let cache_key =
-            StylesheetContentsCacheKey::new(stylesheet_text, url_data.as_str(), quirks_mode);
+        let cache_id =
+            StylesheetContentsCacheId::new(stylesheet_text, url_data.as_str(), quirks_mode);
         STYLESHEETCONTENTS_CACHE.with_borrow_mut(|stylesheetcontents_cache| {
-            let entry = stylesheetcontents_cache.entry(cache_key);
-            match entry {
+            match stylesheetcontents_cache.entry(cache_id) {
                 Entry::Occupied(occupied_entry) => {
-                    // Use a copy of the cache key from `Entry` instead of the newly created one above
-                    // to correctly update and track to owner count of `StylesheetContents`.
-                    (
-                        Some(occupied_entry.key().clone()),
-                        occupied_entry.get().clone(),
-                    )
+                    // Use a copy of the cache key from `Entry` to track the owner count of
+                    // `StylesheetContents` without allocating a new `Rc`.
+                    let (owner_key, contents) = occupied_entry.get();
+                    (Some(owner_key.clone()), contents.clone())
                 },
                 Entry::Vacant(vacant_entry) => {
                     let contents = {
@@ -119,10 +156,9 @@ impl StylesheetContentsCache {
                         )
                     };
                     if Self::contents_can_be_cached(&contents, shared_lock) {
-                        let occupied_entry = vacant_entry.insert_entry(contents.clone());
-                        // Use a copy of the cache key from `Entry` instead of the newly created one above
-                        // to correctly update and track to owner count of `StylesheetContents`.
-                        (Some(occupied_entry.key().clone()), contents)
+                        let cache_key = StylesheetContentsCacheKey::new(cache_id);
+                        vacant_entry.insert((cache_key.clone(), contents.clone()));
+                        (Some(cache_key), contents)
                     } else {
                         (None, contents)
                     }
@@ -133,7 +169,7 @@ impl StylesheetContentsCache {
 
     pub(crate) fn remove(cache_key: StylesheetContentsCacheKey) {
         STYLESHEETCONTENTS_CACHE.with_borrow_mut(|stylesheetcontents_cache| {
-            stylesheetcontents_cache.remove(&cache_key)
+            stylesheetcontents_cache.remove(&*cache_key.id);
         });
     }
 }
