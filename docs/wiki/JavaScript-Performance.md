@@ -60,7 +60,7 @@ The cause of the second one is instructive. An `async` function in our engine us
 
 ## Speed that isn't in the engine
 
-In preview.27, Speedometer 3.1 was about 10 % faster than in preview.25 on our Linux machine, and about level on GitHub's Windows machines. Not much of that is about running JavaScript as such. Layout, styles and drawings in pages take less time, and much of it comes from [a pull request](https://github.com/sanderlingbrowser/sanderling/pull/20) by [@OmerWow](https://github.com/OmerWow). Some of the ideas in this version, which work elsewhere too:
+In preview.27, Speedometer 3.1 was about 10 % faster than in preview.25 on our Linux machine, and about level on GitHub's Windows machines. Not much of that is about running JavaScript as such. Layout, styles and drawings in pages take less time, and much of it comes from [pull request 20](https://github.com/sanderlingbrowser/sanderling/pull/20). Some of the ideas in this version, which work elsewhere too:
 
 - **Don't do layout for a question about style.** `getComputedStyle` used to bring everything up to date. If the property doesn't depend on sizes, styles are enough.
 - **Threads only when there is work for them.** Stylo went to its pool for every change. Now it starts on the thread that asks and spreads out once a level of the tree has enough elements.
