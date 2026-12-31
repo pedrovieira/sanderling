@@ -1247,7 +1247,7 @@ impl BlockLevelBox {
     ) -> FragmentAndLogicalRect {
         let fragment = match self {
             BlockLevelBox::SameFormattingContextBlock(same_formatting_context_block) => {
-                same_formatting_context_block
+                let (fragment, is_in_flow_layout_root) = same_formatting_context_block
                     .layout_in_flow_non_replaced_block_level_cached(
                         layout_context,
                         positioning_context,
@@ -1256,8 +1256,14 @@ impl BlockLevelBox {
                         collapsible_with_parent_start_margin,
                         ignore_block_margins_for_stretch,
                         has_inline_parent,
-                    )
-                    .map_fragment(Fragment::Box)
+                    );
+                fragment.map_fragment(|box_fragment| {
+                    if is_in_flow_layout_root {
+                        Fragment::LayoutRoot(LayoutRootFragment::new_in_flow(box_fragment))
+                    } else {
+                        Fragment::Box(box_fragment)
+                    }
+                })
             },
             BlockLevelBox::Independent(independent) => {
                 let pc_len_before = positioning_context.len();
@@ -2510,7 +2516,7 @@ impl<'container> PlacementState<'container> {
                     block_margins_collapsed_with_children: fragment_block_margins,
                 } = *box_fragment
                     .block_level_layout_info
-                    .clone()
+                    .as_deref()
                     .expect("A block-level fragment should have a BlockLevelLayoutInfo.");
                 let mut fragment_block_size = LogicalVec2::from_physical_size(
                     &box_fragment.border_rect().size,

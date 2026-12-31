@@ -415,6 +415,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
     root_node: ServoLayoutNode<'dom>,
     damage_from_environment: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
+    external_sct_events: &mut usize,
 ) -> LayoutDamage {
     // First process damage below the dirty root, returning the damage that
     // should be propagated upward into the clean part of the tree.
@@ -425,6 +426,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
         damage_from_environment,
         layout_roots,
         &mut preserved_ics_above_layout_root,
+        external_sct_events,
     );
 
     // If there was no box tree at all at this point, a full box tree / fragment
@@ -442,6 +444,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
         dirty_root,
         layout_damage,
         layout_roots,
+        external_sct_events,
     );
 
     // We could not find a place in the middle of the tree to run box tree reconstruction,
@@ -460,6 +463,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
     dirty_root: ServoLayoutNode<'dom>,
     layout_damage: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
+    external_sct_events: &mut usize,
 ) -> LayoutDamage {
     // Cases where propagating damage up the tree is necessary:
     //
@@ -497,7 +501,8 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
             incoming_preserved_ics_count: 0,
         };
 
-        damage_for_parent = damage_set.apply_damage(layout_context, layout_roots, None);
+        damage_for_parent =
+            damage_set.apply_damage(layout_context, layout_roots, None, external_sct_events);
         maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
     }
 
@@ -510,6 +515,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     damage_from_parent: LayoutDamage,
     layout_roots: &mut Vec<LayoutRoot<'dom>>,
     preserved_ics_above_layout_root: &mut Vec<ServoLayoutNode<'dom>>,
+    external_sct_events: &mut usize,
 ) -> LayoutDamage {
     // Don't do any kind of damage propagation or box tree construction for non-Element
     // nodes, such as text and comments.
@@ -543,6 +549,11 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         if !element_damage.is_empty() {
             layout_context.fades.note_damage(node.opaque());
         }
+        if element_damage.contains(LayoutDamage::RebuildStackingContextTree) &&
+            !element_damage.contains(LayoutDamage::Relayout)
+        {
+            *external_sct_events += 1;
+        }
         node.unset_all_boxes();
         return element_damage | damage_from_parent;
     }
@@ -575,6 +586,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         damage_for_children,
         layout_roots,
         preserved_ics_above_layout_root,
+        external_sct_events,
     );
 
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
@@ -583,6 +595,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         layout_context,
         layout_roots,
         Some(preserved_ics_above_layout_root),
+        external_sct_events,
     )
 }
 
@@ -650,6 +663,7 @@ impl<'a> ElementDamageSet<'a> {
         damage_for_children: LayoutDamage,
         layout_roots: &mut Vec<LayoutRoot<'a>>,
         preserved_ics_above_layout_root: &mut Vec<ServoLayoutNode<'a>>,
+        external_sct_events: &mut usize,
     ) {
         // Propagate damage into children, but only if:
         //  1. There is a descendant that was dirty / possibly restyled.
@@ -671,6 +685,7 @@ impl<'a> ElementDamageSet<'a> {
                         damage_for_children,
                         layout_roots,
                         preserved_ics_above_layout_root,
+                        external_sct_events,
                     );
                 }
             }
@@ -684,6 +699,7 @@ impl<'a> ElementDamageSet<'a> {
         layout_context: &LayoutContext<'_>,
         layout_roots: &mut Vec<LayoutRoot<'a>>,
         preserved_ics_above_layout_root: Option<&mut Vec<ServoLayoutNode<'a>>>,
+        external_sct_events: &mut usize,
     ) -> LayoutDamage {
         let only_layout_mode_damage =
             (self.from_parent | self.on_element | self.from_children).only_layout_modes();
@@ -714,6 +730,7 @@ impl<'a> ElementDamageSet<'a> {
                 // `LayoutRoot` instead of propagating `Relayout` to the entire page.
                 let layout_root_for_rebuild = if !self.from_parent.contains(LayoutDamage::Relayout) &&
                     let Ok(layout_root) = LayoutRoot::try_from(self.node) &&
+                    layout_root.supports_in_place_rebuild() &&
                     layout_root.can_collect_with_element_damage(self.on_element)
                 {
                     layout_root.prepare_for_in_place_rebuild()
@@ -726,6 +743,12 @@ impl<'a> ElementDamageSet<'a> {
                     .rebuild_box_tree_from_independent_formatting_context(layout_context)
                 {
                     if let Some((layout_root, saved_fragment)) = layout_root_for_rebuild {
+                        if self
+                            .on_element
+                            .contains(LayoutDamage::RebuildStackingContextTree)
+                        {
+                            *external_sct_events += 1;
+                        }
                         layout_root.restore_after_in_place_rebuild(saved_fragment);
                         let isolates_overflow =
                             !self.on_element.contains(LayoutDamage::RecalculateOverflow) &&
@@ -848,6 +871,12 @@ impl<'a> ElementDamageSet<'a> {
                 // This removes any dirty layout roots from descendants and then adds this
                 // node as a dirty layout root. As this node itself as a dirty layout
                 // root, it subsumes all dirty descendant layout roots.
+                if self
+                    .on_element
+                    .contains(LayoutDamage::RebuildStackingContextTree)
+                {
+                    *external_sct_events += 1;
+                }
                 discard_any_descendant_layout_roots(layout_roots);
                 let isolates_overflow =
                     !self.on_element.contains(LayoutDamage::RecalculateOverflow) &&
@@ -870,6 +899,12 @@ impl<'a> ElementDamageSet<'a> {
                 // Damage propagation works exactly the same at the point the layout root is collected
                 // and above it. Layout caches are invalidated and damage is adjusted, maybe limited
                 // inline content size recalculation.
+                if self
+                    .on_element
+                    .contains(LayoutDamage::RebuildStackingContextTree)
+                {
+                    *external_sct_events += 1;
+                }
                 let needs_overflow = (self.on_element | self.from_children)
                     .contains(LayoutDamage::RecalculateOverflow);
                 let mut damage_for_parent = if needs_overflow {
@@ -906,12 +941,26 @@ impl<'a> ElementDamageSet<'a> {
                 // In this case the node's fragments are preserved, but it or one of its descendants
                 // had scrollable overflow damage, which means that scrollable overflow should be
                 // cleared. This causes it to be recalculated the next time it's queried.
+                if self
+                    .on_element
+                    .contains(LayoutDamage::RebuildStackingContextTree)
+                {
+                    *external_sct_events += 1;
+                }
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     base.clear_scrollable_overflow_all_on_fragments();
                 });
                 only_layout_mode_damage
             },
-            BoxDamageAction::None => only_layout_mode_damage,
+            BoxDamageAction::None => {
+                if self
+                    .on_element
+                    .contains(LayoutDamage::RebuildStackingContextTree)
+                {
+                    *external_sct_events += 1;
+                }
+                only_layout_mode_damage
+            },
         };
 
         // If this element's boxes are preserved and its style has changed, whether or not

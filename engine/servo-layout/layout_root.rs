@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use app_units::Au;
@@ -9,6 +10,7 @@ use layout_api::LayoutDamage;
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
+use servo_base::id::ScrollTreeNodeId;
 use style::Zero;
 use style::logical_geometry::{LogicalAxis, WritingMode};
 use style::properties::ComputedValues;
@@ -24,8 +26,8 @@ use crate::flow::BlockLevelBox;
 use crate::flow::inline::InlineItem;
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
-    BaseFragmentInfo, BoxFragment, Fragment, FragmentFlags, HoistedSharedFragment,
-    PhysicalBoxSides,
+    BaseFragmentInfo, BoxFragment, BoxStyleFlags, Fragment, FragmentFlags, FragmentStatus,
+    HoistedSharedFragment, PhysicalBoxSides,
 };
 use crate::geom::{LogicalVec2, PhysicalPoint};
 use crate::layout_box_base::LayoutBoxBase;
@@ -33,6 +35,20 @@ use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
 use crate::sizing::{InlineContentSizesResult, LazySize, Size, SizeConstraint, Sizes};
 use crate::style_ext::{AspectRatio, ComputedValuesExt};
 use crate::taffy::TaffyItemBoxInner;
+
+/// Sanderling: outcome of attempting to speculatively re-lay out a [`LayoutRoot`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LayoutRootAttemptResult {
+    Failed,
+    Succeeded {
+        /// Whether the existing `StackingContextTree` remains completely valid after installing
+        /// the replacement fragment (no stacking context, spatial node, clip, or overflow
+        /// topology changes occurred inside this root).
+        sct_clean: bool,
+        /// Whether `scrollable_overflow_for_parent()` did not change.
+        overflow_for_parent_unchanged: bool,
+    },
+}
 
 /// Sanderling: stored on `IndependentFormattingContext::layout_root_layout_inputs` whenever
 /// the box produced a `Fragment::LayoutRoot` (either out-of-flow abspos/fixed or in-flow).
@@ -127,7 +143,9 @@ impl InFlowLayoutRootInputs {
         layout_context: &LayoutContext,
         context: &IndependentFormattingContext,
         shared_fragment: &ArcRefCell<HoistedSharedFragment>,
-    ) -> Result<(), ()> {
+        layout_generation: u64,
+        can_reuse_sct: bool,
+    ) -> Result<LayoutRootAttemptResult, ()> {
         let old_box = {
             let shared = shared_fragment.borrow();
             match shared.fragment.as_ref() {
@@ -317,11 +335,270 @@ impl InFlowLayoutRootInputs {
             return Err(());
         }
 
-        let new_box_fragment = new_box_fragment.into_arc();
-        new_box_fragment.set_parent(old_box.parent());
+        Ok(commit_in_flow_layout_root_fragment(
+            &old_box,
+            new_box_fragment,
+            shared_fragment,
+            layout_generation,
+            can_reuse_sct,
+        ))
+    }
+}
+
+/// Sanderling: install a verified replacement in-flow `LayoutRoot` [`BoxFragment`] into its
+/// shared handle. When `can_reuse_sct` is true and neither the old nor new subtree alters the
+/// `StackingContextTree` topology (no stacking contexts/containers, reference frames, clips,
+/// scroll/sticky nodes, placeholders, or parent-observable overflow changes), copies the
+/// existing spatial/clip metadata and pre-warms cumulative origins on the new subtree so the
+/// caller can skip rebuilding the full-page `StackingContextTree`.
+pub(crate) fn commit_in_flow_layout_root_fragment(
+    old_box: &Arc<BoxFragment>,
+    new_box_fragment: BoxFragment,
+    shared_fragment: &ArcRefCell<HoistedSharedFragment>,
+    layout_generation: u64,
+    can_reuse_sct: bool,
+) -> LayoutRootAttemptResult {
+    let new_box_fragment = new_box_fragment.into_arc();
+    new_box_fragment.set_parent(old_box.parent());
+
+    let sct_clean = can_reuse_sct &&
+        try_reuse_sct_metadata(old_box, &new_box_fragment, layout_generation);
+    if !sct_clean {
         clear_origin_generations_recursive(&new_box_fragment.children);
-        shared_fragment.borrow_mut().fragment = Some(Fragment::Box(new_box_fragment));
-        Ok(())
+    }
+
+    shared_fragment.borrow_mut().fragment = Some(Fragment::Box(new_box_fragment));
+    LayoutRootAttemptResult::Succeeded {
+        sct_clean,
+        overflow_for_parent_unchanged: sct_clean,
+    }
+}
+
+/// Sanderling: verify that replacing `old_box` with `new_box` leaves the existing
+/// `StackingContextTree` completely valid, and if so, propagate spatial node IDs, clip/scroll
+/// IDs, and cumulative parent content origins onto `new_box` and its descendants.
+fn try_reuse_sct_metadata(
+    old_box: &Arc<BoxFragment>,
+    new_box: &Arc<BoxFragment>,
+    layout_generation: u64,
+) -> bool {
+    let self_disqualifying = BoxStyleFlags::ESTABLISHES_SC |
+        BoxStyleFlags::IS_STACKING_CONTAINER |
+        BoxStyleFlags::IS_ABS_POS |
+        BoxStyleFlags::IS_FIXED_POS |
+        BoxStyleFlags::HAS_EFFECTIVE_TRANSFORM |
+        BoxStyleFlags::HAS_PERSPECTIVE |
+        BoxStyleFlags::IN_TOP_LAYER;
+
+    if old_box.base.flags.contains(FragmentFlags::IS_COLLAPSED) ||
+        new_box.base.flags.contains(FragmentFlags::IS_COLLAPSED)
+    {
+        return false;
+    }
+
+    let old_sf = old_box.ensure_style_flags();
+    let new_sf = new_box.ensure_style_flags();
+    if old_sf.intersects(self_disqualifying) || new_sf.intersects(self_disqualifying) {
+        return false;
+    }
+
+    let Some(parent_spatial_node) = old_box.spatial_tree_node() else {
+        return false;
+    };
+    if old_box.cumulative_origin_generation() != layout_generation {
+        return false;
+    }
+
+    let old_has_non_vis_overflow = old_sf.contains(BoxStyleFlags::HAS_NON_VIS_OVERFLOW);
+    let new_has_non_vis_overflow = new_sf.contains(BoxStyleFlags::HAS_NON_VIS_OVERFLOW);
+    if old_has_non_vis_overflow != new_has_non_vis_overflow {
+        return false;
+    }
+
+    let old_is_scroll_container = old_sf.contains(BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER);
+    let new_is_scroll_container = new_sf.contains(BoxStyleFlags::ESTABLISHES_SCROLL_CONTAINER);
+    if old_is_scroll_container != new_is_scroll_container {
+        return false;
+    }
+
+    let (child_spatial_node, copied_clip_id, copied_scroll_id) = if !old_has_non_vis_overflow {
+        if old_box.generated_clip_id().is_some() ||
+            old_box.generated_scroll_tree_node_id().is_some()
+        {
+            return false;
+        }
+        if new_box.scrollable_overflow_for_parent() != old_box.scrollable_overflow_for_parent() {
+            return false;
+        }
+        (parent_spatial_node, None, None)
+    } else {
+        // Sanderling: if the LayoutRoot's own style was repaired (for example `border-radius`
+        // or `overflow-clip-margin`), rebuild SCT so `ClipStore` reflects any clip change.
+        if old_box.base.status() == FragmentStatus::StyleChanged {
+            return false;
+        }
+        let Some(clip_id) = old_box.generated_clip_id() else {
+            return false;
+        };
+        if old_is_scroll_container {
+            let Some(scroll_id) = old_box.generated_scroll_tree_node_id() else {
+                return false;
+            };
+            if new_box.with_style().scrollable_overflow() !=
+                old_box.with_style().scrollable_overflow()
+            {
+                return false;
+            }
+            (scroll_id, Some(clip_id), Some(scroll_id))
+        } else {
+            if old_box.generated_scroll_tree_node_id().is_some() {
+                return false;
+            }
+            if new_box.scrollable_overflow_for_parent() != old_box.scrollable_overflow_for_parent()
+            {
+                return false;
+            }
+            (parent_spatial_node, Some(clip_id), None)
+        }
+    };
+
+    if !fragments_are_sct_clean(&old_box.children) || !fragments_are_sct_clean(&new_box.children) {
+        return false;
+    }
+
+    let old_cumulative_origin = old_box.cached_cumulative_parent_content_origin();
+    new_box.spatial_tree_node.set(Some(parent_spatial_node));
+    if let Some(clip_id) = copied_clip_id {
+        new_box.set_generated_clip_id(clip_id);
+    }
+    if let Some(scroll_id) = copied_scroll_id {
+        new_box.set_generated_scroll_tree_node_id(scroll_id);
+    }
+    new_box.set_cumulative_parent_content_origin(old_cumulative_origin, layout_generation);
+
+    let child_origin = old_cumulative_origin + new_box.content_rect().origin.to_vector();
+    propagate_sct_metadata(
+        &new_box.children,
+        child_origin,
+        child_spatial_node,
+        layout_generation,
+    );
+    true
+}
+
+/// Sanderling: verify that no fragment in `children` creates or references a stacking context,
+/// stacking container, reference frame, clip, scroll/sticky node, or hoisted placeholder.
+fn fragments_are_sct_clean(children: &[Fragment]) -> bool {
+    let disqualifying = BoxStyleFlags::ESTABLISHES_SC |
+        BoxStyleFlags::IS_STACKING_CONTAINER |
+        BoxStyleFlags::IS_ABS_POS |
+        BoxStyleFlags::IS_FIXED_POS |
+        BoxStyleFlags::HAS_EFFECTIVE_TRANSFORM |
+        BoxStyleFlags::HAS_PERSPECTIVE |
+        BoxStyleFlags::HAS_NON_VIS_OVERFLOW |
+        BoxStyleFlags::IN_TOP_LAYER;
+
+    for child in children {
+        match child {
+            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
+                if box_fragment.base.flags.contains(FragmentFlags::IS_COLLAPSED) ||
+                    box_fragment.ensure_style_flags().intersects(disqualifying) ||
+                    box_fragment.generated_clip_id().is_some() ||
+                    box_fragment.generated_scroll_tree_node_id().is_some() ||
+                    box_fragment.resolved_sticky_insets().is_some()
+                {
+                    return false;
+                }
+                if !fragments_are_sct_clean(&box_fragment.children) {
+                    return false;
+                }
+            },
+            Fragment::LayoutRoot(layout_root_fragment) => {
+                let inner = layout_root_fragment.inner_box_fragment();
+                if inner.base.flags.contains(FragmentFlags::IS_COLLAPSED) ||
+                    inner.ensure_style_flags().intersects(disqualifying) ||
+                    inner.generated_clip_id().is_some() ||
+                    inner.generated_scroll_tree_node_id().is_some() ||
+                    inner.resolved_sticky_insets().is_some()
+                {
+                    return false;
+                }
+                if !fragments_are_sct_clean(&inner.children) {
+                    return false;
+                }
+            },
+            Fragment::Positioning(positioning_fragment) => {
+                if !fragments_are_sct_clean(&positioning_fragment.children) {
+                    return false;
+                }
+            },
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) => return false,
+            Fragment::Text(..) | Fragment::Image(..) | Fragment::IFrame(..) => {},
+        }
+    }
+    true
+}
+
+/// Sanderling: populate `spatial_tree_node` and `cumulative_parent_content_origin` on a
+/// clean-topology `LayoutRoot` replacement subtree, matching `StackingContextTree::new`.
+fn propagate_sct_metadata(
+    children: &[Fragment],
+    parent_origin: PhysicalPoint<Au>,
+    spatial_node: ScrollTreeNodeId,
+    layout_generation: u64,
+) {
+    for child in children {
+        match child {
+            Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
+                box_fragment.spatial_tree_node.set(Some(spatial_node));
+                box_fragment.set_cumulative_parent_content_origin(parent_origin, layout_generation);
+                if !box_fragment.children.is_empty() {
+                    let next_origin =
+                        parent_origin + box_fragment.content_rect().origin.to_vector();
+                    propagate_sct_metadata(
+                        &box_fragment.children,
+                        next_origin,
+                        spatial_node,
+                        layout_generation,
+                    );
+                }
+            },
+            Fragment::Positioning(positioning_fragment) => {
+                positioning_fragment
+                    .spatial_tree_node
+                    .set(Some(spatial_node));
+                positioning_fragment
+                    .set_cumulative_parent_content_origin(parent_origin, layout_generation);
+                if !positioning_fragment.children.is_empty() {
+                    let next_origin =
+                        parent_origin + positioning_fragment.base.rect().origin.to_vector();
+                    propagate_sct_metadata(
+                        &positioning_fragment.children,
+                        next_origin,
+                        spatial_node,
+                        layout_generation,
+                    );
+                }
+            },
+            Fragment::LayoutRoot(layout_root_fragment) => {
+                let inner = layout_root_fragment.inner_box_fragment();
+                inner.spatial_tree_node.set(Some(spatial_node));
+                inner.set_cumulative_parent_content_origin(parent_origin, layout_generation);
+                if !inner.children.is_empty() {
+                    let next_origin = parent_origin + inner.content_rect().origin.to_vector();
+                    propagate_sct_metadata(
+                        &inner.children,
+                        next_origin,
+                        spatial_node,
+                        layout_generation,
+                    );
+                }
+            },
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
+            Fragment::Text(..) |
+            Fragment::Image(..) |
+            Fragment::IFrame(..) => {},
+        }
     }
 }
 
@@ -333,7 +610,9 @@ fn clear_origin_generations_recursive(children: &[Fragment]) {
     for child in children {
         match child {
             Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
-                box_fragment.set_cumulative_parent_content_origin(PhysicalPoint::zero(), 0);
+                if box_fragment.cumulative_origin_generation() != 0 {
+                    box_fragment.set_cumulative_parent_content_origin(PhysicalPoint::zero(), 0);
+                }
                 clear_origin_generations_recursive(&box_fragment.children);
             },
             Fragment::Positioning(positioning_fragment) => {
@@ -342,8 +621,10 @@ fn clear_origin_generations_recursive(children: &[Fragment]) {
                 clear_origin_generations_recursive(&positioning_fragment.children);
             },
             Fragment::LayoutRoot(layout_root_fragment) => {
-                let inner = layout_root_fragment.inner_box_fragment().clone();
-                inner.set_cumulative_parent_content_origin(PhysicalPoint::zero(), 0);
+                let inner = layout_root_fragment.inner_box_fragment();
+                if inner.cumulative_origin_generation() != 0 {
+                    inner.set_cumulative_parent_content_origin(PhysicalPoint::zero(), 0);
+                }
                 clear_origin_generations_recursive(&inner.children);
             },
             Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
@@ -358,6 +639,7 @@ fn clear_origin_generations_recursive(children: &[Fragment]) {
 enum LayoutRootKind {
     AbsPos,
     InFlow,
+    SameFormattingContextBlock,
 }
 
 fn with_in_flow_layout_root_ifc<T>(
@@ -506,13 +788,39 @@ impl<'dom> TryFrom<ServoLayoutNode<'dom>> for LayoutRoot<'dom> {
         })
         .unwrap_or(false);
 
-        if !is_in_flow_layout_root {
+        if is_in_flow_layout_root {
+            return Ok(Self {
+                node,
+                kind: LayoutRootKind::InFlow,
+            });
+        }
+
+        // Sanderling: accept eligible in-flow `SameFormattingContextBlock` layout roots
+        // with `layout_root_failures() < 2` backoff.
+        let is_sfcb_layout_root = match layout_box {
+            LayoutBox::BlockLevel(block_level) => match &*block_level.borrow() {
+                BlockLevelBox::SameFormattingContextBlock(block) => {
+                    if block.base.layout_root_failures() >= 2 {
+                        false
+                    } else {
+                        let fragments = block.base.fragments();
+                        fragments.len() == 1 &&
+                            matches!(fragments.first(), Some(Fragment::LayoutRoot(..))) &&
+                            block.layout_root_inputs.borrow().is_some()
+                    }
+                },
+                _ => false,
+            },
+            _ => false,
+        };
+
+        if !is_sfcb_layout_root {
             return Err(());
         }
 
         Ok(Self {
             node,
-            kind: LayoutRootKind::InFlow,
+            kind: LayoutRootKind::SameFormattingContextBlock,
         })
     }
 }
@@ -523,17 +831,23 @@ impl<'dom> LayoutRoot<'dom> {
     pub(crate) fn can_collect_with_element_damage(&self, on_element: LayoutDamage) -> bool {
         match self.kind {
             LayoutRootKind::AbsPos => !on_element.contains(LayoutDamage::BoxDamage),
-            LayoutRootKind::InFlow => {
+            LayoutRootKind::InFlow | LayoutRootKind::SameFormattingContextBlock => {
                 !on_element.contains(LayoutDamage::BoxDamage) &&
                     !on_element.contains(LayoutDamage::Relayout)
             },
         }
     }
 
-    /// Sanderling: snapshot `cached_inline_content_size` into `InFlowLayoutRootInputs` before
+    /// Sanderling: whether `rebuild_box_tree_from_independent_formatting_context` can rebuild
+    /// this layout root's internal box tree in-place (`SameFormattingContextBlock` cannot).
+    pub(crate) fn supports_in_place_rebuild(&self) -> bool {
+        self.kind != LayoutRootKind::SameFormattingContextBlock
+    }
+
+    /// Sanderling: snapshot `cached_inline_content_size` into in-flow layout root inputs before
     /// damage propagation clears it so speculative re-layout can verify it unchanged.
     pub(crate) fn snapshot_inline_content_size(&self) {
-        if self.kind != LayoutRootKind::InFlow {
+        if self.kind == LayoutRootKind::AbsPos {
             return;
         }
         let Some(inner_layout_data) = self.node.inner_layout_data() else {
@@ -543,22 +857,51 @@ impl<'dom> LayoutRoot<'dom> {
         let Some(layout_box) = &*self_box else {
             return;
         };
-        with_in_flow_layout_root_ifc(layout_box, |ifc| {
-            let snapshot = ifc.base.cached_inline_content_size.borrow().as_deref().map(
-                |&(maybe_quirky_block_size, has_quirky_block_size, result)| {
-                    CachedInlineContentSizeSnapshot {
-                        maybe_quirky_block_size,
-                        has_quirky_block_size,
-                        result,
+        match self.kind {
+            LayoutRootKind::InFlow => {
+                with_in_flow_layout_root_ifc(layout_box, |ifc| {
+                    let snapshot = ifc.base.cached_inline_content_size.borrow().as_deref().map(
+                        |&(maybe_quirky_block_size, has_quirky_block_size, result)| {
+                            CachedInlineContentSizeSnapshot {
+                                maybe_quirky_block_size,
+                                has_quirky_block_size,
+                                result,
+                            }
+                        },
+                    );
+                    if let Some(LayoutRootInputs::InFlow(inputs)) =
+                        ifc.layout_root_layout_inputs.borrow_mut().as_deref_mut()
+                    {
+                        inputs.old_cached_inline_content_size = snapshot;
                     }
-                },
-            );
-            if let Some(LayoutRootInputs::InFlow(inputs)) =
-                ifc.layout_root_layout_inputs.borrow_mut().as_deref_mut()
-            {
-                inputs.old_cached_inline_content_size = snapshot;
-            }
-        });
+                });
+            },
+            LayoutRootKind::SameFormattingContextBlock => {
+                if let LayoutBox::BlockLevel(block_level) = layout_box &&
+                    let BlockLevelBox::SameFormattingContextBlock(block) = &*block_level.borrow()
+                {
+                    let snapshot =
+                        block
+                            .base
+                            .cached_inline_content_size
+                            .borrow()
+                            .as_deref()
+                            .map(
+                                |&(maybe_quirky_block_size, has_quirky_block_size, result)| {
+                                    CachedInlineContentSizeSnapshot {
+                                        maybe_quirky_block_size,
+                                        has_quirky_block_size,
+                                        result,
+                                    }
+                                },
+                            );
+                    if let Some(inputs) = block.layout_root_inputs.borrow_mut().as_deref_mut() {
+                        inputs.old_cached_inline_content_size = snapshot;
+                    }
+                }
+            },
+            LayoutRootKind::AbsPos => {},
+        }
     }
 
     /// Sanderling: snapshot inline content sizes and save the existing `Fragment::LayoutRoot`
@@ -636,16 +979,21 @@ impl<'dom> LayoutRoot<'dom> {
         }
     }
 
-    pub(crate) fn try_layout(&self, layout_context: &LayoutContext) -> bool {
+    pub(crate) fn try_layout(
+        &self,
+        layout_context: &LayoutContext,
+        layout_generation: u64,
+        can_reuse_sct: bool,
+    ) -> LayoutRootAttemptResult {
         let Some(inner_layout_data) = self.node.inner_layout_data() else {
-            return false;
+            return LayoutRootAttemptResult::Failed;
         };
         let layout_box = inner_layout_data.self_box.clone();
         drop(inner_layout_data);
 
         let layout_box = layout_box.borrow();
         let Some(layout_box) = &*layout_box else {
-            return false;
+            return LayoutRootAttemptResult::Failed;
         };
 
         match self.kind {
@@ -655,7 +1003,7 @@ impl<'dom> LayoutRoot<'dom> {
                         BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(positioned_box) => {
                             positioned_box.clone()
                         },
-                        _ => return false,
+                        _ => return LayoutRootAttemptResult::Failed,
                     },
                     LayoutBox::InlineLevel(InlineItem::OutOfFlowAbsolutelyPositionedBox(
                         positioned_box,
@@ -665,17 +1013,17 @@ impl<'dom> LayoutRoot<'dom> {
                         FlexLevelBox::OutOfFlowAbsolutelyPositionedBox(positioned_box) => {
                             positioned_box.clone()
                         },
-                        _ => return false,
+                        _ => return LayoutRootAttemptResult::Failed,
                     },
                     LayoutBox::TaffyItemBox(taffy_item_box) => {
                         match &taffy_item_box.borrow().taffy_level_box {
                             TaffyItemBoxInner::OutOfFlowAbsolutelyPositionedBox(positioned_box) => {
                                 positioned_box.clone()
                             },
-                            _ => return false,
+                            _ => return LayoutRootAttemptResult::Failed,
                         }
                     },
-                    _ => return false,
+                    _ => return LayoutRootAttemptResult::Failed,
                 };
 
                 let positioned_box = positioned_box.borrow();
@@ -683,14 +1031,14 @@ impl<'dom> LayoutRoot<'dom> {
                 let shared_fragment = {
                     let fragments = formatting_context.base.fragments();
                     let Some(Fragment::LayoutRoot(layout_root_fragment)) = fragments.first() else {
-                        return false;
+                        return LayoutRootAttemptResult::Failed;
                     };
                     layout_root_fragment.fragment.clone()
                 };
 
                 let layout_inputs = formatting_context.layout_root_layout_inputs.borrow();
                 let Some(LayoutRootInputs::AbsPos(layout_inputs)) = layout_inputs.as_deref() else {
-                    return false;
+                    return LayoutRootAttemptResult::Failed;
                 };
 
                 // If an `Err` is returned here, that means that this layout root is no longer
@@ -706,8 +1054,16 @@ impl<'dom> LayoutRoot<'dom> {
                     if let Some(new_box) = new_box {
                         clear_origin_generations_recursive(&new_box.children);
                     }
+                    // Sanderling: abspos/fixed boxes establish a StackingContext/StackingContainer
+                    // whose `StackingContextFragments::Fragment` holds the old `Arc<BoxFragment>`,
+                    // so always rebuild `StackingContextTree` for `AbsPos` layout roots.
+                    LayoutRootAttemptResult::Succeeded {
+                        sct_clean: false,
+                        overflow_for_parent_unchanged: false,
+                    }
+                } else {
+                    LayoutRootAttemptResult::Failed
                 }
-                ok
             },
             LayoutRootKind::InFlow => {
                 with_in_flow_layout_root_ifc(layout_box, |formatting_context| {
@@ -715,7 +1071,7 @@ impl<'dom> LayoutRoot<'dom> {
                         let fragments = formatting_context.base.fragments();
                         let Some(Fragment::LayoutRoot(layout_root_fragment)) = fragments.first()
                         else {
-                            return false;
+                            return LayoutRootAttemptResult::Failed;
                         };
                         layout_root_fragment.fragment.clone()
                     };
@@ -723,22 +1079,65 @@ impl<'dom> LayoutRoot<'dom> {
                     let layout_inputs = formatting_context.layout_root_layout_inputs.borrow();
                     let Some(LayoutRootInputs::InFlow(layout_inputs)) = layout_inputs.as_deref()
                     else {
-                        return false;
+                        return LayoutRootAttemptResult::Failed;
                     };
 
-                    match layout_inputs.layout(layout_context, formatting_context, &shared_fragment)
-                    {
-                        Ok(()) => {
+                    match layout_inputs.layout(
+                        layout_context,
+                        formatting_context,
+                        &shared_fragment,
+                        layout_generation,
+                        can_reuse_sct,
+                    ) {
+                        Ok(result) => {
                             formatting_context.base.reset_layout_root_failures();
-                            true
+                            result
                         },
                         Err(()) => {
                             formatting_context.base.record_layout_root_failure();
-                            false
+                            LayoutRootAttemptResult::Failed
                         },
                     }
                 })
-                .unwrap_or(false)
+                .unwrap_or(LayoutRootAttemptResult::Failed)
+            },
+            LayoutRootKind::SameFormattingContextBlock => {
+                let LayoutBox::BlockLevel(block_level) = layout_box else {
+                    return LayoutRootAttemptResult::Failed;
+                };
+                let block_level = block_level.borrow();
+                let BlockLevelBox::SameFormattingContextBlock(block) = &*block_level else {
+                    return LayoutRootAttemptResult::Failed;
+                };
+                let shared_fragment = {
+                    let fragments = block.base.fragments();
+                    let Some(Fragment::LayoutRoot(layout_root_fragment)) = fragments.first() else {
+                        return LayoutRootAttemptResult::Failed;
+                    };
+                    layout_root_fragment.fragment.clone()
+                };
+
+                let layout_inputs = block.layout_root_inputs.borrow();
+                let Some(layout_inputs) = layout_inputs.as_deref() else {
+                    return LayoutRootAttemptResult::Failed;
+                };
+
+                match block.layout_as_in_flow_layout_root(
+                    layout_inputs,
+                    layout_context,
+                    &shared_fragment,
+                    layout_generation,
+                    can_reuse_sct,
+                ) {
+                    Ok(result) => {
+                        block.base.reset_layout_root_failures();
+                        result
+                    },
+                    Err(()) => {
+                        block.base.record_layout_root_failure();
+                        LayoutRootAttemptResult::Failed
+                    },
+                }
             },
         }
     }

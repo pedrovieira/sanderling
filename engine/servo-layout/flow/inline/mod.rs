@@ -2276,8 +2276,19 @@ impl InlineFormattingContext {
         is_single_line_text_input: bool,
         starting_bidi_level: Level,
     ) -> Self {
-        // This is to prevent a double borrow.
-        let text_content: String = builder.text_segments.into_iter().collect();
+        // Sanderling: move single text segment directly without reallocating/copying `String`.
+        let text_content: String = match builder.text_segments.len() {
+            0 => String::new(),
+            1 => builder.text_segments.pop().unwrap(),
+            _ => {
+                let total_len: usize = builder.text_segments.iter().map(String::len).sum();
+                let mut combined = String::with_capacity(total_len);
+                for segment in builder.text_segments {
+                    combined.push_str(&segment);
+                }
+                combined
+            },
+        };
 
         let bidi_levels = BidiLevels {
             info: builder
@@ -2290,15 +2301,12 @@ impl InlineFormattingContext {
             .last()
             .expect("Should have at least one SharedInlineStyle for the root of an IFC")
             .clone();
-        let (word_break, line_break, lang) = {
-            let styles = shared_inline_styles.style.borrow();
-            let text_style = styles.get_inherited_text();
-            (
-                text_style.word_break,
-                text_style.line_break,
-                styles.get_font()._x_lang.clone(),
-            )
+        let root_style = shared_inline_styles.style.borrow().clone();
+        let (word_break, line_break) = {
+            let text_style = root_style.get_inherited_text();
+            (text_style.word_break, text_style.line_break)
         };
+        let root_font_style = root_style.get_font();
 
         let mut options = LineBreakOptions::default();
 
@@ -2322,8 +2330,27 @@ impl InlineFormattingContext {
 
         // Enable Chinese/Japanese line breaking behavior when this inline formatting context
         // has a Japanese or Chinese language set.
-        let content_locale = LanguageIdentifier::try_from_locale_bytes(lang.0.as_bytes()).ok();
+        // Sanderling: `content_locale` has no effect on pure-ASCII text or empty language tags,
+        // so skip `LanguageIdentifier` parsing on the common ASCII/default-lang path.
+        let content_locale = (!text_content.is_ascii() && !root_font_style._x_lang.0.is_empty())
+            .then(|| {
+                LanguageIdentifier::try_from_locale_bytes(root_font_style._x_lang.0.as_bytes()).ok()
+            })
+            .flatten();
         options.content_locale = content_locale.as_ref();
+
+        // Sanderling: resolve the root `FontGroup` and `default_font` once and reuse them for
+        // `TextRun`s and `InlineBox`es that inherit the same `Arc<Font>` pointer.
+        let root_font_group = layout_context
+            .font_context
+            .font_group(root_style.clone_font());
+        let default_font = root_font_group.first(&layout_context.font_context);
+        if default_font.is_none() {
+            log::warn!(
+                "Could not find font for style: {:?}",
+                root_style.clone_font()
+            );
+        }
 
         let mut shaping_queue = ShapingQueue::new(&text_content, options);
         for item in &mut builder.inline_items {
@@ -2334,6 +2361,8 @@ impl InlineFormattingContext {
                         &text_content,
                         layout_context,
                         &bidi_levels,
+                        root_font_style,
+                        &root_font_group,
                     );
                     for entry in shaping_queue_entries.into_iter() {
                         shaping_queue.push(entry);
@@ -2341,7 +2370,11 @@ impl InlineFormattingContext {
                 },
                 InlineItem::StartInlineBox(inline_box) => {
                     let inline_box = &mut *inline_box.borrow_mut();
-                    if let Some(font) = get_font_for_first_font_for_style(
+                    if std::ptr::eq(inline_box.base.style.get_font(), root_font_style) {
+                        if let Some(font) = &default_font {
+                            inline_box.default_font = Some(font.clone());
+                        }
+                    } else if let Some(font) = get_font_for_first_font_for_style(
                         &inline_box.base.style,
                         &layout_context.font_context,
                     ) {
@@ -2368,11 +2401,7 @@ impl InlineFormattingContext {
         }
 
         shaping_queue.flush();
-
-        let default_font = get_font_for_first_font_for_style(
-            &shared_inline_styles.style.borrow(),
-            &layout_context.font_context,
-        );
+        drop(shaping_queue);
 
         let has_right_to_left_content = bidi_levels.info.as_ref().is_some_and(BidiInfo::has_rtl);
         builder

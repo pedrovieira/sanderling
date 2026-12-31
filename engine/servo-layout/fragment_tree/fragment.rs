@@ -120,14 +120,14 @@ impl<T> WithLogicalRect<T> {
     }
 }
 
-#[derive(Clone, MallocSizeOf)]
+#[derive(Clone, Copy, Eq, MallocSizeOf, PartialEq)]
 pub(crate) struct CollapsedBlockMargins {
     pub collapsed_through: bool,
     pub start: CollapsedMargin,
     pub end: CollapsedMargin,
 }
 
-#[derive(Clone, Copy, Debug, MallocSizeOf)]
+#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq)]
 pub(crate) struct CollapsedMargin {
     max_positive: Au,
     min_negative: Au,
@@ -240,13 +240,28 @@ impl Fragment {
         })
     }
 
+    /// Sanderling: whether this fragment variant participates in weak parent back-pointers
+    /// for lazy cumulative parent content origin resolution.
+    #[inline]
+    pub(crate) fn needs_parent_link(&self) -> bool {
+        matches!(
+            self,
+            Fragment::LayoutRoot(..) |
+                Fragment::Box(..) |
+                Fragment::Float(..) |
+                Fragment::Positioning(..)
+        )
+    }
+
     /// Sanderling: wire the weak parent link on child fragments that participate in
     /// cumulative parent content origin resolution. Ignores placeholders because hoisted
     /// abspos boxes live in their containing block's `children` (or `root_fragments`).
     pub(crate) fn set_parent(&self, parent: &FragmentParent) {
         match self {
             Fragment::LayoutRoot(layout_root_fragment) => {
-                layout_root_fragment.inner().set_parent(parent);
+                layout_root_fragment
+                    .inner_box_fragment()
+                    .set_parent(parent.clone());
             },
             Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
                 box_fragment.set_parent(parent.clone());

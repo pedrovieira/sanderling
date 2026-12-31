@@ -113,7 +113,7 @@ pub(crate) enum SpecificLayoutInfo {
     TableWrapper,
 }
 
-#[derive(Clone, MallocSizeOf)]
+#[derive(Clone, Copy, MallocSizeOf)]
 pub(crate) struct BlockLevelLayoutInfo {
     /// When the `clear` property is not set to `none`, it may introduce clearance.
     /// Clearance is some extra spacing that is added above the top margin,
@@ -338,12 +338,18 @@ impl BoxFragment {
 
     /// Sanderling: wrap this [`BoxFragment`] in an [`Arc`] and wire weak parent
     /// back-pointers on all direct child fragments for O(depth) lazy origin resolution.
+    /// Lazily downgrades `arc` only when a child actually participates in parent links,
+    /// avoiding atomic weak-count traffic on inline boxes containing only text fragments.
     pub(crate) fn into_arc(self) -> Arc<Self> {
         let arc = Arc::new(self);
         if !arc.children.is_empty() {
-            let parent = FragmentParent::Box(Arc::downgrade(&arc));
+            let mut parent: Option<FragmentParent> = None;
             for child in &arc.children {
-                child.set_parent(&parent);
+                if child.needs_parent_link() {
+                    let parent =
+                        parent.get_or_insert_with(|| FragmentParent::Box(Arc::downgrade(&arc)));
+                    child.set_parent(parent);
+                }
             }
         }
         arc
@@ -785,6 +791,16 @@ impl BoxFragment {
     pub(crate) fn clear_scrollable_overflow(&self) {
         self.scrollable_overflow_is_up_to_date
             .store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn cumulative_origin_generation(&self) -> u64 {
+        self.cumulative_origin_generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn cached_cumulative_parent_content_origin(&self) -> PhysicalPoint<Au> {
+        self.cumulative_parent_content_origin.get()
     }
 
     #[inline]

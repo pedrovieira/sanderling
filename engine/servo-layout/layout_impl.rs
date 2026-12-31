@@ -107,6 +107,7 @@ use crate::dom::NodeExt;
 use crate::fades::{Fades, FadingFragment, Names};
 use crate::fragment_tree::Fragment;
 use crate::layout_box_base::LayoutBoxBase;
+use crate::layout_root::LayoutRootAttemptResult;
 use crate::moves::{self, Move, MovingNodes};
 use crate::numbering::{CurrentNumbering, Numbering};
 use crate::query::{
@@ -1984,8 +1985,10 @@ impl LayoutThread {
             LayoutDamage::empty()
         };
 
+        let was_needing_new_stacking_context_tree = self.need_new_stacking_context_tree.get();
         let mut box_tree = self.box_tree.borrow_mut();
         let mut layout_roots = Vec::new();
+        let mut external_sct_events = 0usize;
         let damage = {
             let box_tree = &mut *box_tree;
             compute_damage_and_rebuild_box_tree(
@@ -1995,6 +1998,7 @@ impl LayoutThread {
                 root_node,
                 damage_from_environment,
                 &mut layout_roots,
+                &mut external_sct_events,
             )
         };
 
@@ -2028,17 +2032,17 @@ impl LayoutThread {
         };
 
         if !damage.contains(LayoutDamage::Relayout) && self.fragment_tree.borrow().is_some() {
-            if damage.contains(LayoutDamage::RecalculateOverflow) {
-                assert!(self.need_new_display_list.get());
-                assert!(self.need_new_stacking_context_tree.get());
-                self.fragment_tree
-                    .borrow()
-                    .as_ref()
-                    .expect("Should always have a FragmentTree when layout unnecessary")
-                    .clear_scrollable_overflow();
-            }
-
             if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
+                if damage.contains(LayoutDamage::RecalculateOverflow) {
+                    assert!(self.need_new_display_list.get());
+                    assert!(self.need_new_stacking_context_tree.get());
+                    self.fragment_tree
+                        .borrow()
+                        .as_ref()
+                        .expect("Should always have a FragmentTree when layout unnecessary")
+                        .clear_scrollable_overflow();
+                }
+
                 collect_unused_rules_and_prune_caches(
                     layout_context.style_context.stylist.rule_tree(),
                     style_scratch,
@@ -2056,19 +2060,71 @@ impl LayoutThread {
                 insert_accessibility_damage_if_necessary(layout_root.node());
             }
 
-            if layout_roots
-                .iter()
-                .all(|layout_root| layout_root.try_layout(&layout_context))
-            {
+            let layout_generation = self.layout_generation.get();
+            let can_reuse_sct = !was_needing_new_stacking_context_tree &&
+                external_sct_events == 0 &&
+                self.stacking_context_tree.borrow().is_some();
+            let mut all_succeeded = true;
+            let mut all_sct_clean = can_reuse_sct;
+            let mut all_overflow_for_parent_unchanged = can_reuse_sct;
+            for layout_root in &layout_roots {
+                match layout_root.try_layout(&layout_context, layout_generation, all_sct_clean) {
+                    LayoutRootAttemptResult::Succeeded {
+                        sct_clean,
+                        overflow_for_parent_unchanged,
+                    } => {
+                        all_sct_clean &= sct_clean;
+                        all_overflow_for_parent_unchanged &= overflow_for_parent_unchanged;
+                    },
+                    LayoutRootAttemptResult::Failed => {
+                        all_succeeded = false;
+                        break;
+                    },
+                }
+            }
+
+            if all_succeeded {
+                if damage.contains(LayoutDamage::RecalculateOverflow) &&
+                    !all_overflow_for_parent_unchanged
+                {
+                    assert!(self.need_new_display_list.get());
+                    assert!(self.need_new_stacking_context_tree.get());
+                    self.fragment_tree
+                        .borrow()
+                        .as_ref()
+                        .expect("Should always have a FragmentTree when layout unnecessary")
+                        .clear_scrollable_overflow();
+                }
+
+                if all_sct_clean {
+                    // Sanderling: every succeeded `LayoutRoot` verified clean stacking-context,
+                    // spatial, clip, and overflow topology and updated its subtree's spatial and
+                    // cumulative-origin metadata in-place, so bypass full `StackingContextTree::new`.
+                    self.need_new_stacking_context_tree.set(false);
+                    if let Some(stacking_context_tree) =
+                        self.stacking_context_tree.borrow_mut().as_mut()
+                    {
+                        stacking_context_tree.may_have_repaired_styles = true;
+                    }
+                }
+
                 // Sanderling: do NOT bump `layout_generation` here — no fragment outside the
-                // succeeded `LayoutRoot`(s) moved, and `LayoutRoot::try_layout` clears
-                // `cumulative_origin_generation` only on each newly installed `LayoutRoot`
+                // succeeded `LayoutRoot`(s) moved, and `LayoutRoot::try_layout` clears or
+                // updates `cumulative_origin_generation` only on each newly installed `LayoutRoot`
                 // subtree (O(subtree) instead of invalidating every clean fragment on the page).
                 return (
                     ReflowPhasesRun::RanLayout,
                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),
                     changed_web_fonts,
                 );
+            }
+
+            if damage.contains(LayoutDamage::RecalculateOverflow) {
+                self.fragment_tree
+                    .borrow()
+                    .as_ref()
+                    .expect("Should always have a FragmentTree when layout unnecessary")
+                    .clear_scrollable_overflow();
             }
 
             // LayoutRoot layout has failed and now the layout root and descendants may have
