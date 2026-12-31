@@ -2,7 +2,7 @@ name: Speedometer 3.1 - Threaded interpreter vs Preview 25 and PR 9
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/measure-linux-interpreter25.yml]
+    paths: [.github/workflows/measure-linux-interpreter25.yml, tools/linux-interpreter25.json]
 permissions:
   contents: read
   actions: read
