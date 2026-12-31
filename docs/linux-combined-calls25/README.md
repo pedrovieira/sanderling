@@ -1,6 +1,6 @@
 # Native calls and layout traversal on Preview 25
 
-Combining the two changes cut warmed pricing time by **12.88%** against Preview 25. Against the published head of PR #9 the difference was **0.23% faster**, with a 95% interval from 3.32% faster to 2.95% slower. Neither the pricing page load nor report aggregation showed a clear gain against that PR. The changes stay on the experiment branch. [Hosted comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/52942692173)
+Warmed pricing calls took **12.88% less time** on the combined build than on Preview 25. The PR's inlining change alone cut the same time by **12.52%** when built on Preview 25. Against the published head of PR #9 the combined build took **0.23% less time**, with a 95% interval from 3.32% faster to 2.95% slower. Neither the pricing page load nor report aggregation showed a clear gain against that PR. The changes stay on the experiment branch. [Hosted comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/52942692173)
 
 The combined build scored a median **7.511** across its twelve Speedometer 3.1 sessions. Its best two-run host median was **9.172**. The table gives the geometric mean of within-round changes on the same host. A positive score change is faster. A negative time change is faster.
 
