@@ -8,17 +8,50 @@ use windows_sys::Win32::Graphics::OpenGL::*;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use super::{Known, Tell};
+
 pub struct Context {
     window: HWND,
     surface: HDC,
     context: HGLRC,
 }
 
+/// From `WGL_ARB_create_context`.
+const MAJOR_VERSION: i32 = 0x2091;
+const MINOR_VERSION: i32 = 0x2092;
+const PROFILE_MASK: i32 = 0x9126;
+const CORE_PROFILE: i32 = 1;
+
 impl Context {
+    /// Changes to a context with what pages need. Only one that exists can tell how to make it.
+    /// Without a driver, Windows has OpenGL 1.1.
+    unsafe fn use_core(&mut self) -> Result<(), String> {
+        type Create = unsafe extern "system" fn(HDC, HGLRC, *const i32) -> HGLRC;
+        // SAFETY: the function has this signature, and the list ends with a zero.
+        unsafe {
+            let create = wglGetProcAddress(c"wglCreateContextAttribsARB".as_ptr().cast())
+                .ok_or("There is no driver for OpenGL")?;
+            let create = std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(create);
+            let wanted =
+                [MAJOR_VERSION, 3, MINOR_VERSION, 2, PROFILE_MASK, CORE_PROFILE, 0];
+            let core = create(self.surface, std::ptr::null_mut(), wanted.as_ptr());
+            if core.is_null() {
+                return Err("The driver does not have OpenGL 3.2".into());
+            }
+            let old = std::mem::replace(&mut self.context, core);
+            if wglMakeCurrent(self.surface, core) == 0 {
+                return Err(format!("wglMakeCurrent: {}", std::io::Error::last_os_error()));
+            }
+            wglDeleteContext(old);
+        }
+        Ok(())
+    }
+
     /// Makes a context and makes it current.
     pub fn new() -> Result<Self, String> {
         let failed = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
-        let class: Vec<u16> = "SanderlingShareTest\0".encode_utf16().collect();
+        let class: Vec<u16> = "SanderlingPages\0".encode_utf16().collect();
+        // SAFETY: all strings end with a zero, and what is made is checked before it is used.
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
             let description = WNDCLASSW {
@@ -68,7 +101,21 @@ impl Context {
             if this.context.is_null() || wglMakeCurrent(this.surface, this.context) == 0 {
                 return Err(failed("wglMakeCurrent"));
             }
+            this.use_core()?;
             Ok(this)
+        }
+    }
+
+    /// The driver has no way to be given shaders that it has compiled before.
+    pub fn use_shaders(&self, known: Known, tell: Tell) -> Option<(Known, Tell)> {
+        Some((known, tell))
+    }
+
+    /// Makes it the one that functions of OpenGL work with on this thread.
+    pub fn make_current(&self) {
+        // SAFETY: both exist, and only this thread has them.
+        if unsafe { wglMakeCurrent(self.surface, self.context) } == 0 {
+            log::error!("wglMakeCurrent: {}", std::io::Error::last_os_error());
         }
     }
 
@@ -76,6 +123,7 @@ impl Context {
         let Ok(name) = CString::new(name) else {
             return std::ptr::null();
         };
+        // SAFETY: the names end with a zero, and a context is current.
         unsafe {
             // Only functions that are newer than OpenGL 1.1 come from the driver. For others some
             // drivers answer with small numbers instead of null.
@@ -95,6 +143,7 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
+        // SAFETY: nothing uses them any more.
         unsafe {
             wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
             if !self.context.is_null() {

@@ -96,12 +96,27 @@ pub(crate) struct NaturalSizes {
 }
 
 impl NaturalSizes {
+    /// Added for Sanderling: with the CSS `zoom` of the element.
+    fn zoomed(self, node: ServoLayoutNode<'_>, context: &LayoutContext) -> Self {
+        let zoom = node.style(&context.style_context).effective_zoom;
+        if zoom.is_one() {
+            return self;
+        }
+        let zoomed = |length: Au| Au::from_f32_px(zoom.zoom(length.to_f32_px()));
+        Self {
+            width: self.width.map(zoomed),
+            height: self.height.map(zoomed),
+            ratio: self.ratio,
+        }
+    }
+
     /// Sanderling: the sizes of an image in a stylesheet. An SVG file may only have a ratio.
     pub(crate) fn of_image(image: &Image, width: f32, height: f32) -> Self {
         let mut sizes = Self::from_width_and_height(width, height);
         if let Image::Vector(image) = image {
             sizes.width = sizes.width.filter(|_| image.has_width);
             sizes.height = sizes.height.filter(|_| image.has_height);
+            sizes.ratio = sizes.ratio.filter(|_| image.has_ratio);
         }
         sizes
     }
@@ -210,10 +225,15 @@ impl ReplacedContents {
                 if let Some(content_image) = Self::from_content_property(node, context) {
                     return Some(content_image);
                 }
-                (
-                    ReplacedContentKind::Image(image_info),
-                    NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
-                )
+                let natural_size = match &image_info.image {
+                    Some(image) => NaturalSizes::of_image(
+                        image,
+                        natural_size_in_dots.width as f32,
+                        natural_size_in_dots.height as f32,
+                    ),
+                    None => NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
+                };
+                (ReplacedContentKind::Image(image_info), natural_size)
             } else if let Some((canvas_info, natural_size_in_dots)) = node.as_canvas() {
                 (
                     ReplacedContentKind::Canvas(canvas_info),
@@ -249,6 +269,7 @@ impl ReplacedContents {
             }
         };
 
+        let natural_size = natural_size.zoomed(node, context);
         if let ReplacedContentKind::Image(ImageInfo {
             image: Some(Image::Raster(ref image)),
             ..
@@ -328,9 +349,9 @@ impl ReplacedContents {
     fn from_content_property(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Option<Self> {
         // If the `content` property is a single image URL, non-replaced boxes
         // and images get replaced with the given image.
-        if let Content::Items(GenericContentItems { items, .. }) =
+        if let Content::Items(GenericContentItems { items, alt_start }) =
             node.style(&context.style_context).get_content() &&
-            let [GenericContentItem::Image(image)] = items.as_slice()
+            let [GenericContentItem::Image(image)] = &items[..*alt_start]
         {
             // Invalid images are treated as zero-sized.
             let mut replaced_contents = Self::from_image(node, context, image)
@@ -384,7 +405,7 @@ impl ReplacedContents {
             is_content_replacement: false,
             selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
-            natural_size: NaturalSizes::from_width_and_height(width, height),
+            natural_size: NaturalSizes::from_width_and_height(width, height).zoomed(node, context),
             foreign_objects: None,
         })
     }

@@ -209,6 +209,12 @@ impl LayoutBoxBase {
         *self.cached_inline_content_size.borrow_mut() = None;
     }
 
+    /// Sanderling: the same for the layout alone, after its fragments have been cut up.
+    pub(crate) fn forget_layout_but_not_sizes(&self) {
+        self.cached_layout_result_dirty
+            .store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
         self.style = new_style.clone();
         for fragment in self.fragments.borrow().iter() {

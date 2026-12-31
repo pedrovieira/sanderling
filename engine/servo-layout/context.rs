@@ -188,6 +188,9 @@ pub(crate) struct ImageResolver {
 
     /// The current animation timeline value used to properly initialize animating images.
     pub animation_timeline_value: f64,
+
+    /// Sanderling: how many device pixels a CSS pixel has.
+    pub device_pixel_ratio: f32,
 }
 
 impl Drop for ImageResolver {
@@ -342,7 +345,7 @@ impl ImageResolver {
     ) -> Option<RasterImage> {
         match self
             .image_cache
-            .rasterize_vector_image(image_id, size, svg_id)
+            .rasterize_vector_image(image_id, size, self.device_pixel_ratio, svg_id)
         {
             RasterizationResult::Image(raster_image) => Some(raster_image),
             RasterizationResult::PendingRasterization => {

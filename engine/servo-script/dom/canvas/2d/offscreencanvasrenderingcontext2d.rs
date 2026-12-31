@@ -13,7 +13,7 @@ use crate::canvas_context::{CanvasContext, HTMLCanvasElementOrOffscreenCanvas};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
     CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
     CanvasRenderingContext2DMethods, CanvasRenderingContext2DSettings, CanvasTextAlign,
-    CanvasTextBaseline,
+    CanvasFontKerning, CanvasTextBaseline, ImageSmoothingQuality,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::OffscreenCanvasRenderingContext2DBinding::OffscreenCanvasRenderingContext2DMethods;
@@ -112,6 +112,72 @@ impl CanvasContext for OffscreenCanvasRenderingContext2D {
 impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
     for OffscreenCanvasRenderingContext2D
 {
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    fn ImageSmoothingQuality(&self) -> ImageSmoothingQuality {
+        self.context.ImageSmoothingQuality()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    fn SetImageSmoothingQuality(&self, value: ImageSmoothingQuality) {
+        self.context.SetImageSmoothingQuality(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-iscontextlost>
+    fn IsContextLost(&self) -> bool {
+        false
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createconicgradient>
+    fn CreateConicGradient(
+        &self,
+        cx: &mut JSContext,
+        angle: Finite<f64>,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> DomRoot<CanvasGradient> {
+        self.context.CreateConicGradient(cx, angle, x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    fn IsPointInStroke(&self, x: f64, y: f64) -> bool {
+        self.context.IsPointInStroke(x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    fn IsPointInStroke_(&self, path: &Path2D, x: f64, y: f64) -> bool {
+        self.context.IsPointInStroke_(path, x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    fn LetterSpacing(&self) -> DOMString {
+        self.context.LetterSpacing()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    fn SetLetterSpacing(&self, value: DOMString) {
+        self.context.SetLetterSpacing(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    fn WordSpacing(&self) -> DOMString {
+        self.context.WordSpacing()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    fn SetWordSpacing(&self, value: DOMString) {
+        self.context.SetWordSpacing(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
+    fn FontKerning(&self) -> CanvasFontKerning {
+        self.context.FontKerning()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
+    fn SetFontKerning(&self, value: CanvasFontKerning) {
+        self.context.SetFontKerning(value)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-canvas-getcontextattributes>
     fn GetContextAttributes(&self) -> CanvasRenderingContext2DSettings {
         // The getContextAttributes() method steps are to return «[ "alpha" → this's alpha,
@@ -141,6 +207,16 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokerect>
     fn StrokeRect(&self, x: f64, y: f64, width: f64, height: f64) {
         self.context.StrokeRect(x, y, width, height);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    fn Filter(&self) -> DOMString {
+        self.context.Filter()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    fn SetFilter(&self, value: DOMString) {
+        self.context.SetFilter(value)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-shadowoffsetx>

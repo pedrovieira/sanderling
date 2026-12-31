@@ -23,17 +23,137 @@ use std::process;
 ))]
 use gaol::profile::{Operation, PathPattern, Profile};
 use serde::{Deserialize, Serialize};
+use servo_base::generic_channel::{self, GenericReceiver};
 use servo_config::opts::Opts;
 use servo_config::prefs::Preferences;
 
 use crate::event_loop::NewScriptEventLoopProcessInfo;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 
+/// Sanderling: the first argument of a process with decoders.
+pub const DECODER_PROCESS: &str = "--decoder-process";
+
+/// Sanderling: the first argument of the process with WebGL.
+pub const GRAPHICS_PROCESS: &str = "--graphics-process";
+
+/// Sanderling: the first argument of a process that draws pages.
+pub const DRAWING_PROCESS: &str = "--drawing-process";
+
+/// Sanderling: the first argument of the process that reads what servers send.
+pub const NETWORK_PROCESS: &str = "--network-process";
+
+/// Sanderling: waits until the process has ended.
+struct Ended(crate::process_manager::Process);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.wait();
+    }
+}
+
+/// Sanderling: starts a process with decoders. It ends with the result.
+pub fn start_decoders() -> Option<sanderling_media::Decoders> {
+    let (sender, jobs) = generic_channel::channel()?;
+    let process = start_helper(|opts, prefs| {
+        UnprivilegedContent::Decoders(DecodersContent { opts, prefs, jobs })
+    })?;
+    let process = Box::new(process);
+    Some(sanderling_media::Decoders { jobs: sender, process })
+}
+
+/// Sanderling: starts a process with WebGL. Whoever drops the result waits for its end.
+#[cfg(feature = "webgl")]
+pub fn start_graphics(content: webgl::apart::Content) -> Option<Box<dyn Send>> {
+    start_helper(|opts, prefs| {
+        UnprivilegedContent::Graphics(GraphicsContent { opts, prefs, content })
+    })
+    .map(|process| Box::new(process) as _)
+}
+
+/// Sanderling: starts a process that draws pages. Whoever drops the result waits for its end.
+#[cfg(feature = "webgl")]
+pub fn start_drawing(content: paint::apart::Content) -> Option<Box<dyn Send>> {
+    start_helper(|opts, prefs| {
+        UnprivilegedContent::Drawing(DrawingContent { opts, prefs, content })
+    })
+    .map(|process| Box::new(process) as _)
+}
+
+/// Sanderling: starts the process that reads what servers send, and returns its number as well.
+pub fn start_network(content: net::apart::Content) -> Option<(Box<dyn Send>, u32)> {
+    let process = start_helper(|opts, prefs| {
+        UnprivilegedContent::Network(NetworkContent { opts, prefs, content })
+    })?;
+    let number = process.0.pid();
+    Some((Box::new(process), number))
+}
+
+fn start_helper(
+    content: impl FnOnce(Opts, Box<Preferences>) -> UnprivilegedContent,
+) -> Option<Ended> {
+    let content = content(
+        (*servo_config::opts::get()).clone(),
+        Box::new(servo_config::prefs::get().clone()),
+    );
+    let argument = content.argument();
+    match spawn_multiprocess(content) {
+        Ok(process) => Some(Ended(process)),
+        Err(error) => {
+            log::error!("Could not start a process ({argument}): {error}");
+            None
+        },
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[expect(clippy::large_enum_variant)]
 pub enum UnprivilegedContent {
     ScriptEventLoop(NewScriptEventLoopProcessInfo),
     ServiceWorker(ServiceWorkerUnprivilegedContent),
+    /// Sanderling: no pages, but the decoders for the films and the sound of one page process.
+    Decoders(DecodersContent),
+    /// Sanderling: no pages, but WebGL for all of them.
+    #[cfg(feature = "webgl")]
+    Graphics(GraphicsContent),
+    /// Sanderling: no pages, but what one window shows of them.
+    #[cfg(feature = "webgl")]
+    Drawing(DrawingContent),
+    /// Sanderling: no pages, but what servers send to all of them.
+    Network(NetworkContent),
+}
+
+/// Sanderling: all that the process for the network gets.
+#[derive(Deserialize, Serialize)]
+pub struct NetworkContent {
+    pub opts: Opts,
+    pub prefs: Box<Preferences>,
+    pub content: net::apart::Content,
+}
+
+/// Sanderling: all that the process with WebGL gets.
+#[cfg(feature = "webgl")]
+#[derive(Deserialize, Serialize)]
+pub struct GraphicsContent {
+    pub opts: Opts,
+    pub prefs: Box<Preferences>,
+    pub content: webgl::apart::Content,
+}
+
+/// Sanderling: all that a process that draws pages gets.
+#[cfg(feature = "webgl")]
+#[derive(Deserialize, Serialize)]
+pub struct DrawingContent {
+    pub opts: Opts,
+    pub prefs: Box<Preferences>,
+    pub content: paint::apart::Content,
+}
+
+/// Sanderling: all that a process with decoders gets.
+#[derive(Deserialize, Serialize)]
+pub struct DecodersContent {
+    pub opts: Opts,
+    pub prefs: Box<Preferences>,
+    pub jobs: GenericReceiver<sanderling_media::Job>,
 }
 
 impl UnprivilegedContent {
@@ -41,6 +161,12 @@ impl UnprivilegedContent {
         match self {
             UnprivilegedContent::ScriptEventLoop(content) => content.opts.clone(),
             UnprivilegedContent::ServiceWorker(content) => content.opts.clone(),
+            UnprivilegedContent::Decoders(content) => content.opts.clone(),
+            #[cfg(feature = "webgl")]
+            UnprivilegedContent::Graphics(content) => content.opts.clone(),
+            #[cfg(feature = "webgl")]
+            UnprivilegedContent::Drawing(content) => content.opts.clone(),
+            UnprivilegedContent::Network(content) => content.opts.clone(),
         }
     }
 
@@ -48,6 +174,50 @@ impl UnprivilegedContent {
         match self {
             UnprivilegedContent::ScriptEventLoop(content) => &content.prefs,
             UnprivilegedContent::ServiceWorker(content) => &content.prefs,
+            UnprivilegedContent::Decoders(content) => &content.prefs,
+            #[cfg(feature = "webgl")]
+            UnprivilegedContent::Graphics(content) => &content.prefs,
+            #[cfg(feature = "webgl")]
+            UnprivilegedContent::Drawing(content) => &content.prefs,
+            UnprivilegedContent::Network(content) => &content.prefs,
+        }
+    }
+
+    /// Sanderling: which other variables the new process gets, if the user has set them.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn variables(&self) -> &'static [&'static str] {
+        match self {
+            // Where the driver is and which one, and switches for tests.
+            #[cfg(feature = "webgl")]
+            UnprivilegedContent::Graphics(_) | UnprivilegedContent::Drawing(_) => &[
+                "LIBGL_ALWAYS_SOFTWARE",
+                "GALLIUM_DRIVER",
+                "__EGL_VENDOR_LIBRARY_FILENAMES",
+                "VK_DRIVER_FILES",
+                "VK_ICD_FILENAMES",
+                "VK_LOADER_DRIVERS_SELECT",
+                "MESA_VK_DEVICE_SELECT",
+                "DRI_PRIME",
+                "__NV_PRIME_RENDER_OFFLOAD",
+                "SANDERLING_WEBGL_COPY",
+                "SANDERLING_WEBGL_FORESIGHT",
+            ],
+            _ => &[],
+        }
+    }
+
+    /// Sanderling: tells the new process what it is for, before it gets this. The sandbox depends
+    /// on it.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn argument(&self) -> &'static str {
+        match self {
+            UnprivilegedContent::Decoders(_) => DECODER_PROCESS,
+            #[cfg(feature = "webgl")]
+            UnprivilegedContent::Graphics(_) => GRAPHICS_PROCESS,
+            #[cfg(feature = "webgl")]
+            UnprivilegedContent::Drawing(_) => DRAWING_PROCESS,
+            UnprivilegedContent::Network(_) => NETWORK_PROCESS,
+            _ => "--content-process",
         }
     }
 }
@@ -179,16 +349,25 @@ pub fn spawn_multiprocess(
     let content_end = link.content_end();
     let environment: Vec<_> = ["RUST_BACKTRACE", "RUST_LOG", "SANDERLING_SLOW_STEPS"]
         .into_iter()
+        .chain(content.variables().iter().copied())
         .filter_map(|name| Some((name.into(), env::var_os(name)?)))
         .chain(place())
         .collect();
     let child = sanderling_sandbox::spawn(
         &content_program(),
-        &["--content-process", &(content_end as usize).to_string()],
+        &[content.argument(), &(content_end as usize).to_string()],
         &environment,
         &[content_end],
         sanderling_sandbox::error_output(),
-        sanderling_sandbox::Policy::default(),
+        match content {
+            UnprivilegedContent::Decoders(_) => sanderling_sandbox::Policy::for_decoders(),
+            #[cfg(feature = "webgl")]
+            UnprivilegedContent::Graphics(_) | UnprivilegedContent::Drawing(_) => {
+                sanderling_sandbox::Policy::for_graphics()
+            },
+            UnprivilegedContent::Network(_) => sanderling_sandbox::Policy::for_network(),
+            _ => sanderling_sandbox::Policy::default(),
+        },
         |process| link.serve(process.try_clone()?),
     );
     note_sandbox(child.as_ref().err());
@@ -212,9 +391,10 @@ pub fn spawn_multiprocess(
     // Programs can have secrets in their environment. A page must not find them there.
     let environment = ["RUST_BACKTRACE", "RUST_LOG", "LD_LIBRARY_PATH", "LD_PRELOAD"]
         .into_iter()
+        .chain(content.variables().iter().copied())
         .filter_map(|name| Some((name.into(), env::var_os(name)?)))
         .chain(place());
-    let arguments = ["--content-process", &token];
+    let arguments = [content.argument(), &token];
     let errors = sanderling_sandbox::error_output();
     #[cfg(target_os = "linux")]
     let mut process = {
@@ -236,9 +416,11 @@ pub fn spawn_multiprocess(
             sanderling_sandbox::spawn(&content_program(), &arguments, &environment, errors)?;
         crate::process_manager::Process::Confined(child)
     };
-    let (_receiver, answer) = server
-        .accept()
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let is_connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    answer_for_the_dead(process.pid(), token.clone(), is_connected.clone())?;
+    let answer = server.accept();
+    is_connected.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (_receiver, answer) = answer.map_err(|error| std::io::Error::other(error.to_string()))?;
     note_sandbox(answer.as_ref().err());
     match answer {
         Ok(sender) => sender.send(content)?,
@@ -248,6 +430,37 @@ pub fn spawn_multiprocess(
         },
     }
     Ok(process)
+}
+
+/// Sanderling: a process that ends before it has connected would keep the browser waiting for ever.
+/// This connects in its place and says so.
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "macos"))]
+fn answer_for_the_dead(
+    process: u32,
+    token: String,
+    is_connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use ipc_channel::ipc::IpcSender;
+
+    std::thread::Builder::new()
+        .name("ProcessStart".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            while !is_connected.load(Ordering::Relaxed) {
+                if sanderling_sandbox::has_ended(process) && !is_connected.load(Ordering::Relaxed) {
+                    let sender = IpcSender::<Result<IpcSender<UnprivilegedContent>, String>>::connect(token);
+                    if let Ok(sender) = sender {
+                        let _ = sender.send(Err("The process ended at once".to_owned()));
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+        .map(drop)
 }
 
 #[cfg(any(

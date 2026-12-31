@@ -133,7 +133,11 @@ impl StorageThreads {
             .web_storage_thread
             .send(WebStorageThreadMsg::Forget(sender, sites.clone()));
         let is_forgotten = receiver.recv().unwrap_or(false);
+        self.forget_databases(sites) && is_forgotten
+    }
 
+    /// Sanderling: the same for their databases and caches only.
+    pub fn forget_databases(&self, sites: &Sites) -> bool {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self
             .cache_storage_thread
@@ -148,7 +152,7 @@ impl StorageThreads {
                 sender,
                 sites.clone(),
             )));
-        receiver.recv().unwrap_or(false) && is_forgotten
+        receiver.recv().unwrap_or(false)
     }
 }
 

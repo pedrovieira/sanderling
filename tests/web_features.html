@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>What pages expect of a browser</title>
+<style>
+    body { margin: 0 }
+    #tall { height: 3000px; position: relative }
+    #mark { position: absolute; top: 1000px; height: 20px; width: 20px; scroll-margin-top: 30px }
+    #row { width: 100px; height: 40px; overflow: auto; display: flex; scroll-snap-type: x mandatory }
+    #row div { flex: none; width: 100px; height: 20px; scroll-snap-align: start }
+</style>
+<div id="place"></div>
+<div id="row"><div></div><div></div><div></div></div>
+<div id="tall"><div id="mark"></div></div>
+<svg id="svg" viewBox="1 2 30 40" width="60" height="80"><g id="g" class="a" transform="translate(1 2) rotate(90 5 5)"><polygon id="shape" points="0,0 10,0 10,10"/></g></svg>
+<script>
+    // Chromium answers the same, but for the sign of wheelDelta, for matrices of SVG, for the commas
+    // in lists of points, and for a pixel where lines and shadows are rounded.
+    const wrong = [];
+    const once = async (name, ask, right) => {
+        let found;
+        try { found = await ask(); } catch (error) { found = `E ${error}`; }
+        found = JSON.stringify(found);
+        right = JSON.stringify(right);
+        if (found != right) wrong.push(`${name}: ${found} instead of ${right}`);
+    };
+    const make = (html) => {
+        place.innerHTML = html;
+        return place.firstElementChild;
+    };
+    const event = (target, name) => new Promise((resolve, reject) => {
+        target.addEventListener(name, resolve, { once: true });
+        setTimeout(reject, 5000, `no ${name}`);
+    });
+    const picture = (draw) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 40;
+        const context = canvas.getContext("2d");
+        draw(context);
+        return (x, y) => [...context.getImageData(x, y, 1, 1).data];
+    };
+
+    const run = async () => {
+        await once("draggable", () => ["<img>", "<a href=x>", "<a>", "<div draggable=true>"].map(html => make(html).draggable), [true, true, false, true]);
+        await once("spellcheck", () => { const outer = make("<div spellcheck=false><p><b spellcheck>"); return [outer.spellcheck, outer.firstChild.spellcheck, outer.querySelector("b").spellcheck, document.body.spellcheck]; }, [false, false, true, true]);
+        await once("autocapitalize", () => { const form = make("<form autocapitalize=words><input><p autocapitalize=off></p></form>"); return [form.firstChild.autocapitalize, form.lastChild.autocapitalize, document.body.autocapitalize]; }, ["words", "none", ""]);
+        await once("enterKeyHint", () => { const input = make("<input enterkeyhint=Go>"); const first = input.enterKeyHint; input.enterKeyHint = "x"; return [first, input.enterKeyHint, input.getAttribute("enterkeyhint")]; }, ["go", "", "x"]);
+        await once("autocomplete", () => ["EMAIL", "home  tel", "nonsense", "off"].map(value => make(`<input autocomplete="${value}">`).autocomplete), ["email", "home tel", "", "off"]);
+        await once("lists", () => { const list = make("<ol reversed start=5 type=a><li type=i>"); return [list.reversed, list.start, list.type, list.firstChild.type, make("<ol>").start]; }, [true, 5, "a", "i", 1]);
+        await once("links", () => { const link = make("<a download=name ping=/x>"); return [link.download, link.ping]; }, ["name", "/x"]);
+        await once("pictures", () => { const image = make("<img decoding=ASYNC fetchpriority=high style='display:block;width:5px;height:5px;margin:7px'>"); return [image.decoding, image.fetchPriority, image.x, new Image().decoding, new Image().x]; }, ["async", "high", 7, "auto", 0]);
+        await once("frames", () => { const frame = make("<iframe allow=fullscreen scrolling=no marginwidth=1>"); return [frame.allow, frame.scrolling, frame.marginWidth]; }, ["fullscreen", "no", "1"]);
+        await once("cells", () => { const cell = make("<table><th scope=COL headers=a abbr=b>").querySelector("th"); return [cell.scope, cell.headers, cell.abbr]; }, ["col", "a", "b"]);
+        await once("video", () => { const video = document.createElement("video"); video.playsInline = true; return video.outerHTML; }, '<video playsinline=""></video>');
+        await once("wheel", () => { const wheel = new WheelEvent("wheel", { deltaY: 5 }); return [wheel.wheelDelta, wheel.wheelDeltaY, wheel.wheelDeltaX]; }, [-5, -5, 0]);
+        await once("empty addresses in the history", () => { const before = location.href; history.replaceState(null, "", "#x"); history.replaceState(null, "", ""); const kept = location.hash; history.replaceState(null, "", before); return kept; }, "#x");
+        await once("names", () => { const frame = make("<embed>"); frame.name = "n"; frame.setAttribute("name", "m"); return [frame.name, document.getElementsByName("m").length]; }, ["m", 1]);
+        await once("place of a click in text", () => { make("<p style='margin:0;font:20px monospace'>abcdef"); const found = document.caretPositionFromPoint(26, 10); return [found.offsetNode.data, found.offset, found.getClientRect().height > 10]; }, ["abcdef", 2, true]);
+        await once("capture handlers", () => ["ongotpointercapture" in place, "onlostpointercapture" in place], [true, true]);
+
+        await once("import into a document without a window", () => { const other = document.implementation.createHTMLDocument(); try { other.importNode(place, { customElementRegistry: customElements }); } catch (error) { return error.name; } }, "NotSupportedError");
+
+        await once("class of a drawing", () => { const before = g.className.baseVal; g.className.baseVal = "b c"; return [before, g.getAttribute("class"), g.classList.contains("c")]; }, ["a", "b c", true]);
+        await once("viewBox", () => { const box = svg.viewBox.baseVal; const before = [box.x, box.y, box.width, box.height]; box.x = 9; return [before, svg.getAttribute("viewBox"), svg.viewBox.baseVal === box]; }, [[1, 2, 30, 40], "9 2 30 40", true]);
+        await once("transforms", () => {
+            const list = g.transform.baseVal;
+            const found = [list.numberOfItems, list.getItem(0).type, list.getItem(1).type, list.getItem(1).angle, list.getItem(0) === list.getItem(0)];
+            list.getItem(0).setTranslate(7, 8);
+            found.push(g.getAttribute("transform"));
+            const added = svg.createSVGTransform();
+            added.setScale(2, 3);
+            list.insertItemBefore(added, 0);
+            list.removeItem(2);
+            found.push(g.getAttribute("transform"));
+            g.setAttribute("transform", "scale(4)");
+            found.push(list.length, list.getItem(0).matrix.a, added.type);
+            list.initialize(svg.createSVGTransformFromMatrix(new DOMMatrix([1, 0, 0, 1, 5, 6])));
+            found.push(g.getAttribute("transform"), list.consolidate().matrix.e);
+            return found;
+        }, [2, 2, 4, 90, true, "translate(7 8) rotate(90 5 5)", "scale(2 3) translate(7 8)", 1, 4, 3, "matrix(1 0 0 1 5 6)", 5]);
+        await once("points", () => { const point = svg.createSVGPoint(); point.x = 3; point.y = 4; shape.points.appendItem(point); shape.points.removeItem(0); return [shape.points.numberOfItems, shape.points.getItem(0).x, shape.getAttribute("points")]; }, [3, 10, "10,0 10,10 3,4"]);
+        await once("element in a drawing", () => [svg.getElementById("shape") === shape, svg.getElementById("place")], [true, null]);
+
+        const red = [255, 0, 0, 255], green = [0, 128, 0, 255], nothing = [0, 0, 0, 0];
+        await once("shadow of a rectangle", () => { const at = picture(c => { c.shadowColor = "red"; c.shadowOffsetX = 20; c.fillStyle = "green"; c.fillRect(0, 0, 10, 10); }); return [at(5, 5), at(25, 5), at(15, 5)]; }, [green, red, nothing]);
+        await once("shadow of a path", () => { const at = picture(c => { c.shadowColor = "red"; c.shadowOffsetY = 20; c.fillStyle = "green"; c.scale(2, 2); c.beginPath(); c.arc(5, 5, 4, 0, 7); c.fill(); }); return [at(10, 10), at(10, 30)]; }, [green, red]);
+        await once("blurred shadow", () => { const at = picture(c => { c.shadowColor = "red"; c.shadowBlur = 8; c.fillStyle = "green"; c.fillRect(10, 10, 20, 20); }); const [r, , , a] = at(8, 20); return [at(20, 20), r > 100, a > 40 && a < 140, at(20, 8)[3] == a, at(31, 20)[3] == a, at(0, 0)]; }, [green, true, true, true, true, nothing]);
+        await once("shadow of a picture", () => { const at = picture(c => { const other = document.createElement("canvas"); other.width = other.height = 10; const o = other.getContext("2d"); o.fillStyle = "green"; o.fillRect(0, 0, 10, 10); c.shadowColor = "red"; c.shadowOffsetX = 20; c.drawImage(other, 0, 0); }); return [at(5, 5), at(25, 5)]; }, [green, red]);
+        await once("shadow outside of the picture", () => { const at = picture(c => { c.shadowColor = "red"; c.shadowOffsetX = 100; c.fillStyle = "green"; c.fillRect(-90, 0, 10, 10); }); return at(15, 5); }, red);
+        await once("gradient around a point", () => { const at = picture(c => { const gradient = c.createConicGradient(0, 20, 20); gradient.addColorStop(0, "red"); gradient.addColorStop(0.5, "red"); gradient.addColorStop(0.5, "green"); gradient.addColorStop(1, "green"); c.fillStyle = gradient; c.fillRect(0, 0, 40, 40); }); return [at(20, 30), at(20, 10)]; }, [red, green]);
+        await once("spacing of text", () => { const c = document.createElement("canvas").getContext("2d"); const width = c.measureText("abcd").width; c.letterSpacing = "5px"; const spaced = c.measureText("abcd").width; c.letterSpacing = "nonsense"; return [Math.round(spaced - width), c.letterSpacing, c.wordSpacing, c.fontKerning]; }, [20, "5px", "0px", "auto"]);
+        await once("points on a line", () => { const c = document.createElement("canvas").getContext("2d"); c.lineWidth = 4; c.moveTo(0, 10); c.lineTo(50, 10); return [c.isPointInStroke(20, 11), c.isPointInStroke(20, 13)]; }, [true, false]);
+
+        await once("scrollTo keeps the other direction", () => { scrollTo({ top: 50, behavior: "instant" }); scrollTo({ left: 0, behavior: "instant" }); return scrollY; }, 50);
+        await once("space above", () => { mark.scrollIntoView(); return Math.round(mark.getBoundingClientRect().top); }, 30);
+        await once("smooth", async () => { scrollTo({ top: 0, behavior: "instant" }); await event(document, "scrollend"); const end = event(document, "scrollend"); scrollTo({ top: 600, behavior: "smooth" }); const start = scrollY; await end; return [start < 600, scrollY]; }, [true, 600]);
+        await once("snapping", () => { row.scrollTo({ left: 130, behavior: "instant" }); const near = row.scrollLeft; row.scrollTo({ left: 160, behavior: "instant" }); return [near, row.scrollLeft]; }, [100, 200]);
+        const inColumns = (style, html) => { const box = make(`<div style="position:relative;width:320px;column-gap:10px;font:10px/10px sans-serif;${style}">${html.replaceAll("<b>", "<b style='display:inline-block;height:10px;vertical-align:top'>")}</div>`); return [box, ...[...box.querySelectorAll("b")].map(at => { const place = at.getBoundingClientRect(), from = box.getBoundingClientRect(); return [Math.round(place.x - from.x), Math.round(place.y - from.y)].join(" "); })]; };
+        const lines = count => Array(count).fill("<b>x</b>").join("<br>");
+        await once("lines in columns", () => { const [box, ...at] = inColumns("column-count:3", lines(6)); return [at, box.offsetHeight]; }, [["0 0", "0 10", "110 0", "110 10", "220 0", "220 10"], 20]);
+        await once("as many columns as fit", () => { const [box, ...at] = inColumns("column-width:150px", "<p style='margin:0'><b>x</b><p style='margin:0'><b>x</b><p style='margin:0'><b>x</b>"); return [at, box.offsetHeight]; }, [["0 0", "0 10", "165 0"], 20]);
+        await once("a block in two columns", () => { const [box, ...at] = inColumns("column-count:2", `<div style="padding:5px;border:1px solid">${lines(8)}</div>`); const parts = [...box.firstElementChild.getClientRects()].map(part => [part.width, part.height]); return [at[0], at[4], box.offsetHeight, parts]; }, ["6 6", "171 0", 46, [[155, 46], [155, 46]]]);
+        await once("blocks in one piece", () => { const [box, ...at] = inColumns("column-count:2", `<div style="break-inside:avoid">${lines(3)}</div><div style="break-inside:avoid">${lines(4)}</div>`); return [at[0], at[3], box.offsetHeight]; }, ["0 0", "165 0", 40]);
+        await once("across all columns", () => { const [box, ...at] = inColumns("column-count:2", `<div>${lines(4)}</div><h2 style="column-span:all;margin:0;font:inherit"><b>x</b></h2><div>${lines(4)}</div>`); return [at[2], at[4], at[5], at[7], box.offsetHeight, box.children[1].offsetWidth]; }, ["165 0", "0 20", "0 30", "165 30", 50, 320]);
+        await once("more columns than there is room for", () => { const [box, ...at] = inColumns("column-count:2;height:20px;column-fill:auto", lines(6)); return [at[4], box.offsetHeight, box.scrollWidth]; }, ["330 0", 20, 485]);
+        await once("a break that was asked for", () => { const [box, ...at] = inColumns("column-count:3", "<div><b>x</b></div><div style='break-before:column'><b>x</b></div><div><b>x</b></div>"); return at; }, ["0 0", "110 0", "220 0"]);
+        await once("columns laid out again", () => { const [box] = inColumns("column-count:2", `<div>${lines(4)}</div>`); const last = [...box.querySelectorAll("b")].pop(); const height = box.offsetHeight; box.style.columnCount = 1; const alone = box.offsetHeight; box.style.columnCount = 2; const two = box.offsetHeight; box.firstElementChild.append(document.createElement("br"), "y", document.createElement("br"), "y"); return [height, alone, two, box.offsetHeight]; }, [20, 40, 20, 30]);
+        await once("zoom", () => { const box = make("<div style='zoom:2;width:50px;height:20px;padding:5px;font:10px/10px sans-serif;overflow:auto'><canvas width=30 height=40 style='display:block'></canvas></div>"); box.scrollTop = 5; const { width } = box.getBoundingClientRect(); return [width, box.offsetWidth, box.clientHeight, box.scrollHeight, box.scrollTop, getComputedStyle(box).width, getComputedStyle(box).lineHeight, box.firstChild.getBoundingClientRect().width, box.currentCSSZoom]; }, [120, 60, 30, 50, 5, "50px", "10px", 60, 2]);
+        const settled = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        await once("a snapped item that moves", async () => { row.scrollTo({ left: 100, behavior: "instant" }); await settled(); row.firstElementChild.style.width = "150px"; await settled(); const moved = row.scrollLeft; row.firstElementChild.style.width = ""; await settled(); return [moved, row.scrollLeft]; }, [150, 100]);
+        await once("the same smooth scroll again and again", async () => { scrollTo({ top: 0, behavior: "instant" }); const end = event(document, "scrollend"); const timer = setInterval(() => scrollTo({ top: 700, behavior: "smooth" }), 5); await new Promise(done => setTimeout(done, 1500)); clearInterval(timer); return scrollY; }, 700);
+        await once("from right to left", () => { const box = make("<div dir=rtl style='margin:8px;width:100px;height:50px;overflow:auto'><div style='width:300px;height:10px'>"); box.scrollTo(-1000, 0); const far = box.scrollLeft; box.scrollTo(1000, 0); return [far, box.scrollLeft]; }, [-200, 0]);
+        await once("smooth in a box in a box", async () => {
+            const outer = make("<div style='height:100px;overflow:auto;position:relative'><div style='height:300px'></div><div style='height:100px;overflow:auto;position:relative'><div style='height:400px'></div><p style='height:20px;margin:0'></p><div style='height:400px'></div></div><div style='height:400px'></div></div>");
+            const inner = outer.children[1];
+            inner.children[1].scrollIntoView({ behavior: "smooth" });
+            await new Promise(done => setTimeout(done, 1000));
+            return [inner.scrollTop, outer.scrollTop];
+        }, [400, 300]);
+        await once("links into the page", () => { const events = []; history.replaceState("before", ""); const note = found => events.push(found.type, found.state); addEventListener("popstate", note); location.hash = "nowhere"; removeEventListener("popstate", note); return [events, history.state]; }, [["popstate", null], null]);
+        await once("scrollRestoration", () => { const before = history.scrollRestoration; history.scrollRestoration = "manual"; const after = history.scrollRestoration; history.scrollRestoration = "auto"; return [before, after]; }, ["auto", "manual"]);
+        await once("back to where it was", async () => {
+            scrollTo({ top: 300, behavior: "instant" });
+            history.pushState(1, "", "#one");
+            scrollTo({ top: 900, behavior: "instant" });
+            const back = event(window, "popstate");
+            history.back();
+            await back;
+            await new Promise(requestAnimationFrame);
+            return scrollY;
+        }, 300);
+        await once("clicks beside a shape", () => { const box = make("<div style='position:fixed;z-index:1;left:0;top:0;width:100px;height:100px;clip-path:polygon(0 0,100% 0,0 100%)'></div>"); return [[20, 20], [80, 80]].map(place => document.elementFromPoint(...place) === box); }, [true, false]);
+        await once("text along shapes", () => {
+            const start = float => { const box = make(`<div style='width:200px;font:10px/20px monospace;margin:0'><div style='width:100px;height:100px;${float}'></div>${"<b>x</b> ".repeat(60)}`); const { left, right, top } = box.getBoundingClientRect(); const rows = {}; for (const word of box.querySelectorAll("b")) { const place = word.getBoundingClientRect(); const row = rows[Math.floor((place.top - top) / 20)] ??= [Infinity, 0]; row[0] = Math.min(row[0], place.left - left); row[1] = Math.max(row[1], place.right - left); } return [0, 2, 4, 5].map(row => rows[row].map(Math.round)); };
+            const first = start("float:left;shape-outside:polygon(0 0,100% 0,0 100%)").map(([left]) => left);
+            const wide = start("float:left;shape-outside:polygon(0 0,100% 0,0 100%);shape-margin:10px").map(([left]) => left);
+            const round = start("float:left;border-radius:50%;shape-outside:border-box").map(([left]) => left);
+            const other = start("float:right;shape-outside:polygon(100% 0,100% 100%,0 100%)").map(([, right]) => right <= 200);
+            return [first, wide.map((left, row) => row < 3 ? left > first[row] || left === 100 : left), round[1], round[0] < 100 && round[0] > 80, other];
+        }, [[100, 60, 20, 0], [true, true, true, 0], 100, true, [true, true, true, true]]);
+        await once("the place of the text cursor", () => { const text = make("<p style='margin:0;font:20px monospace'>abc").firstChild; const range = document.createRange(); range.setStart(text, 2); const place = range.getBoundingClientRect(); return [place.width, place.height > 10, place.left > 20]; }, [0, true, true]);
+        await once("animations of stylesheets", async () => {
+            const style = document.createElement("style");
+            style.textContent = "@keyframes one { from { opacity: 0 } 50% { opacity: .25; width: 40px } to { opacity: 1 } } @keyframes two { to { height: 9px } } #moves { width: 20px; height: 5px } #moves.on { animation: one 10s 2s both, two 80ms } #moves.wide { width: 60px; transition: width 1s linear }";
+            document.head.append(style);
+            const box = make("<div id=moves>");
+            const none = box.getAnimations().length;
+            box.className = "on";
+            const [one, two, more] = box.getAnimations();
+            const names = [one.animationName, two.animationName, more, one instanceof CSSAnimation, one === document.getAnimations()[0], one.effect.target === box];
+            const { delay, duration, fill } = one.effect.getTiming();
+            const frames = one.effect.getKeyframes().map(frame => [frame.offset, frame.opacity]);
+            const ended = await two.finished === two;
+            const left = box.getAnimations().length;
+            one.pause();
+            one.currentTime = 7000;
+            const half = getComputedStyle(box).opacity;
+            const ends = event(box, "animationend");
+            one.finish();
+            await ends;
+            const { playState } = one;
+            const cancelled = [];
+            one.currentTime = 100;
+            one.finished.catch(error => cancelled.push(error.name));
+            const cancels = event(one, "cancel");
+            box.className = "";
+            box.getAnimations();
+            await cancels;
+            cancelled.push(one.playState);
+            box.className = "wide";
+            const [wide] = box.getAnimations();
+            wide.pause();
+            wide.currentTime = 500;
+            const middle = getComputedStyle(box).width;
+            wide.finish();
+            await wide.finished;
+            const last = [wide.transitionProperty, wide instanceof CSSTransition, middle, getComputedStyle(box).width, box.getAnimations().length];
+            style.remove();
+            return [none, names, [delay, duration, fill], frames, ended, left, half, playState, cancelled, last];
+        }, [0, ["one", "two", null, true, true, true], [2000, 10000, "both"], [[0, "0"], [0.5, "0.25"], [1, "1"]], true, 1, "0.25", "finished", ["AbortError", "idle"], ["width", true, "40px", "60px", 0]]);
+        await once("list styles of the page", () => {
+            const style = document.createElement("style");
+            style.textContent = `@counter-style thumbs { system: cyclic; symbols: "ab" "cde"; suffix: "" }
+                @counter-style steps { system: fixed 3; symbols: x yy zzz }
+                @counter-style wide { system: extends decimal; pad: 5 "0"; negative: "(" ")"; range: -9 99 }
+                @counter-style dice { system: additive; additive-symbols: 6 "six", 1 "i"; fallback: steps }
+                @counter-style loop { system: extends pool; prefix: "-" } @counter-style pool { system: extends loop }
+                #said b::before { content: counter(n, var(--style)); font: 20px monospace }`;
+            document.head.append(style);
+            const box = make("<div id=said><b></b><br><i style='font:20px monospace'></i></div>");
+            const says = (name, value, text) => {
+                box.firstChild.style.cssText = `counter-reset: n ${value}`;
+                style.sheet.cssRules[6].style.setProperty("content", `counter(n, ${name})`);
+                box.lastChild.textContent = text;
+                return Math.abs(box.firstChild.getBoundingClientRect().width - box.lastChild.getBoundingClientRect().width) < .1 || `${name} ${value}`;
+            };
+            const found = [says("thumbs", 2, "cde"), says("thumbs", 0, "cde"), says("steps", 5, "zzz"), says("steps", 6, "6"), says("wide", 7, "00007"), says("wide", -7, "(007)"), says("wide", 100, "100"), says("dice", 8, "sixii"), says("loop", 12, "12"), says("decimal-leading-zero", 5, "05")];
+            const rule = style.sheet.cssRules[0];
+            const before = [rule instanceof CSSCounterStyleRule, rule.name, rule.system, rule.symbols];
+            rule.symbols = '"abcdef"';
+            rule.system = "fixed";
+            const changed = says("thumbs", 2, "abcdef");
+            style.remove();
+            return [found.filter(right => right !== true), before, rule.system, changed];
+        }, [[], [true, "thumbs", "cyclic", '"ab" "cde"'], "cyclic", true]);
+        await once("lines from right to left", () => {
+            const places = (style, html) => { const box = make(`<p style="width:200px;margin:0;font:10px/20px sans-serif;${style}">${html.replaceAll("<i", "<i style='display:inline-block;width:10px'")}</p>`), from = box.getBoundingClientRect(); return [...box.querySelectorAll("i,span")].flatMap(at => { const { left, right } = at.getBoundingClientRect(); return [left - from.left, right - from.left].map(Math.round); }); };
+            return [
+                places("direction:rtl", "<span style='padding-right:30px'><i></i><i></i></span><i></i>"),
+                places("direction:rtl", "<i></i><span style='padding-right:30px'><i></i><b style='border-left:5px solid'><i></i></b></span>"),
+                places("direction:rtl;unicode-bidi:bidi-override", "<i></i>ab<i></i>").slice(0, 2),
+                places("direction:rtl;unicode-bidi:plaintext", "<i></i>ab").slice(0, 2),
+                places("unicode-bidi:plaintext", "<i></i>\u05d0").slice(0, 2),
+            ];
+        }, [[150, 200, 160, 170, 150, 160, 140, 150], [190, 200, 135, 190, 150, 160, 140, 150], [190, 200], [0, 10], [190, 200]]);
+        await once("SVG files without a size", async () => {
+            const file = attributes => `<img src="data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' ${attributes}><rect width='100%' height='100%' fill='lime'/><rect x='50%' y='50%' width='10' height='10' fill='blue'/></svg>`)}">`;
+            const box = make(`<div style="width:500px;line-height:0">${["viewBox='0 0 24 24'", "", "width='40'", "height='40'", "width='100%' height='100%' viewBox='0 0 24 12'"].map(file).join("")}</div>`);
+            const images = [...box.children];
+            await Promise.all(images.map(image => image.decode()));
+            return images.map(image => [image.offsetWidth, image.offsetHeight, image.naturalWidth, image.naturalHeight].join());
+        }, ["500,500,150,150", "300,150,300,150", "40,150,40,150", "300,40,300,40", "500,250,300,150"]);
+        await once("files of a DataTransfer", () => { const data = new DataTransfer(); const { files, items } = data; items.add(new File(["a"], "a.txt")); items.add(new File(["b"], "b.txt")); const before = files.length; items.remove(0); const name = files[0].name; items.clear(); return [before, name, files.length, data.files === files]; }, [2, "b.txt", 0, true]);
+        await once("the animation of an event", async () => { const box = make("<div style='opacity:0;transition:opacity 5s'></div>"); getComputedStyle(box).opacity; const run = event(box, "transitionrun"); box.style.opacity = 1; const { animation } = await run; const own = new AnimationEvent("x", { animation: null }); return [animation === box.getAnimations()[0], animation?.transitionProperty, own.animation]; }, [true, "opacity", null]);
+        await once("text and shapes in drawings", () => {
+            const box = make(`<svg width=100 height=100 transform="translate(10 20)" style="margin:0"><text y=50 font-size=20 font-family="No Such Font">abc</text><path d="M20 60H60V80 Z L 5" fill=none stroke=red stroke-width=10 /></svg>`);
+            const [text, path] = box.children;
+            box.scrollIntoView({ block: "center", behavior: "instant" });
+            const place = box.getBoundingClientRect();
+            const hit = (x, y) => document.elementFromPoint(place.x + x, place.y + y)?.localName;
+            return [text.getBBox().width > 15, hit(5, 45), getComputedStyle(box).transform, path.getTotalLength() > 100, hit(63, 57), hit(68, 60)];
+        }, [true, "text", "matrix(1, 0, 0, 1, 10, 20)", true, "path", "svg"]);
+        await once("zoomed borders", () => { const box = make("<div style='zoom:2;border:solid;width:10px'></div>"); return [getComputedStyle(box).borderLeftWidth, box.getBoundingClientRect().width]; }, ["3px", 32]);
+        await once("moving parts of drawings", async () => {
+            const box = make(`<svg width=200 height=100 viewBox="0 0 200 100">
+                <circle id=ball cx=10 cy=10 r=4 fill=red><animate id=first attributeName=cx values="10;30;50" dur=2s fill=freeze />
+                    <animate attributeName=r by=2 begin="first.end+0.5s" dur=1s fill=freeze />
+                    <animate attributeName=fill to=blue dur=2s /></circle>
+                <rect id=plate width=10 height=10><animateTransform attributeName=transform type=rotate values="0 5 5;360 5 5" dur=4s repeatCount=indefinite />
+                    <animateTransform attributeName=transform type=translate by=20 dur=4s additive=sum />
+                    <set attributeName=opacity to=.5 begin=1s dur=1s /></rect>
+                <g id=rider><rect width=2 height=2 /><animateMotion path="M0 0H40V40" rotate=auto dur=2s /></g>
+                <path id=line d="M0 0L10 10"><animate attributeName=stroke-width values="1;9" keySplines=".5 0 .5 1" calcMode=spline dur=2s />
+                    <animate attributeName=display begin=late.click to=none dur=1s /></path><g id=late />
+                <rect id=called width=5 height=5><animate attributeName=width begin=indefinite from=5 to=25 dur=1s fill=freeze /></rect></svg>`);
+            const svg = box;
+            const get = id => box.querySelector("#" + id);
+            const round = value => Math.round(value * 100) / 100;
+            const matrix = element => { const m = element.getCTM(); return [m.a, m.b, m.e, m.f].map(round).join(" "); };
+            const style = (id, name) => getComputedStyle(get(id))[name];
+            svg.pauseAnimations();
+            const seen = [];
+            for (const time of [0, 0.5, 1, 1.5, 3, 5]) {
+                svg.setCurrentTime(time);
+                const ball = get("ball").getBBox();
+                seen.push([round(ball.x + ball.width / 2), round(ball.width / 2), style("ball", "fill"), matrix(get("plate")), style("plate", "opacity"), matrix(get("rider")), round(parseFloat(style("line", "strokeWidth")))]);
+            }
+            const paused = [svg.animationsPaused(), svg.getCurrentTime(), get("ball").cx.baseVal.value, get("ball").cx.animVal.value];
+            const calls = [];
+            const called = get("called").firstChild;
+            for (const name of ["beginEvent", "endEvent"]) called.addEventListener(name, () => calls.push(name));
+            const ended = new Promise(resolve => called.onend = resolve);
+            svg.unpauseAnimations();
+            called.beginElement();
+            await ended;
+            return [seen, paused, calls, get("called").getBBox().width, called.targetElement === get("called"), called instanceof SVGAnimationElement, called.getSimpleDuration()];
+        }, [[[10, 4, "rgb(255, 0, 0)", "1 0 0 0", "1", "1 0 0 0", 1], [20, 4, "rgb(191, 0, 64)", "0.71 0.71 6.77 -0.3", "1", "1 0 20 0", 1.85], [30, 4, "rgb(128, 0, 128)", "0 1 10 5", "0.5", "1 0 40 0", 5], [40, 4, "rgb(64, 0, 191)", "-0.71 0.71 6.77 10.3", "0.5", "0 1 40 20", 8.15], [50, 5, "rgb(255, 0, 0)", "0 -1 0 -5", "1", "1 0 0 0", 1], [50, 6, "rgb(255, 0, 0)", "0 1 10 0", "1", "1 0 0 0", 1]], [true, 5, 10, 50], ["beginEvent", "endEvent"], 25, true, true, 1]);
+        window.answer = wrong.join("\n") || "ok";
+    };
+    window.onload = run;
+</script>

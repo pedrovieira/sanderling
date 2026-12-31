@@ -11,6 +11,7 @@ mod layout_image;
 pub(crate) mod location;
 pub(crate) mod screen;
 pub(crate) mod screenorientation;
+pub(crate) mod scrolling;
 pub(crate) mod scrolling_box;
 pub(crate) mod useractivation;
 #[allow(clippy::module_inception, reason = "The interface name is Window")]

@@ -23,3 +23,8 @@ partial interface HTMLVideoElement {
   [Pref="media_testing_enabled"]
   attribute EventHandler onpostershown;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLVideoElement {
+  [CEReactions] attribute boolean playsInline;
+};

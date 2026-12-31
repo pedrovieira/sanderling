@@ -7,7 +7,6 @@ use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 use euclid::default::Size2D;
-use paint_api::rendering_context::RenderingContext;
 use paint_api::{ExternalImageSource, WebRenderExternalImageApi};
 use rustc_hash::FxHashMap;
 use sanderling_picture::{Front, Importer};
@@ -28,7 +27,7 @@ pub type SharedImporter = Rc<RefCell<Option<Importer>>>;
 
 /// Bridge between the webrender::ExternalImage callbacks and the pictures of WebGL.
 pub struct WebGLExternalImages {
-    rendering_context: Rc<dyn RenderingContext>,
+    make_importer: Box<dyn Fn() -> Importer>,
     fronts: WebGLFronts,
     importer: SharedImporter,
     /// What WebRender is reading.
@@ -37,12 +36,12 @@ pub struct WebGLExternalImages {
 
 impl WebGLExternalImages {
     pub fn new(
-        rendering_context: Rc<dyn RenderingContext>,
+        make_importer: Box<dyn Fn() -> Importer>,
         fronts: WebGLFronts,
         importer: SharedImporter,
     ) -> Self {
         Self {
-            rendering_context,
+            make_importer,
             fronts,
             importer,
             locked: FxHashMap::default(),
@@ -61,12 +60,7 @@ impl WebRenderExternalImageApi for WebGLExternalImages {
         }
         let front = self.fronts.read().get(&WebGLContextId(id)).cloned();
         let mut importer = self.importer.borrow_mut();
-        let importer = importer.get_or_insert_with(|| {
-            let context = &self.rendering_context;
-            Importer::new(context.glow_gl_api(), &|name| {
-                context.get_proc_address(name)
-            })
-        });
+        let importer = importer.get_or_insert_with(&self.make_importer);
         // Texture 0 is black, as a canvas without transparency has to be until something is drawn.
         let has_alpha = front.as_ref().is_none_or(|front| front.alpha);
         let Some((front, (texture, size))) = front.and_then(|front| {

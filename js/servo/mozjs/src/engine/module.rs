@@ -129,6 +129,7 @@ pub(crate) unsafe fn made_module(cx: &Cx, file: &str, made: Made) -> *mut root::
     let Made { text, info, .. } = made;
     let info = info.expect("compiled as a module");
     let (index, main) = (*cx.executor).create_compiled_module(cx.scope(), file, text, unit, info);
+    cx.note_script(main, debug::ScriptKind::Module);
     let n = cx.scope().modules()[index as usize].info.requests.len();
     new_module(cx, index, Some(cx.add_script(main)), n)
 }

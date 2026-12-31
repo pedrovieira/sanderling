@@ -19,7 +19,7 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::node::{Node, NodeTraits};
-use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgelement::{SVGElement, drawn_attribute};
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 /// What a percentage is relative to.
@@ -100,6 +100,8 @@ pub(crate) struct SVGLength {
     name: LocalName,
     direction: SVGLengthDirection,
     default: &'static str,
+    /// Whether this is what animations make of the attribute. That cannot be written.
+    is_animated: bool,
 }
 
 impl SVGLength {
@@ -109,6 +111,7 @@ impl SVGLength {
         name: LocalName,
         direction: SVGLengthDirection,
         default: &'static str,
+        is_animated: bool,
     ) -> DomRoot<SVGLength> {
         reflect_dom_object(
             cx,
@@ -118,21 +121,31 @@ impl SVGLength {
                 name,
                 direction,
                 default,
+                is_animated,
             }),
             &*element.owner_window(),
         )
     }
 
     fn length(&self) -> Length {
-        self.element
-            .upcast::<Element>()
-            .get_attribute_string_value(&self.name)
+        let element = self.element.upcast::<Element>();
+        let value = if self.is_animated {
+            drawn_attribute(element, &self.name)
+        } else {
+            element
+                .get_attribute_string_value(&self.name)
+                .map(|value| value.to_string())
+        };
+        value
             .and_then(|value| Length::parse(&value))
             .or_else(|| Length::parse(self.default))
             .expect("The default is a length")
     }
 
     fn set_length(&self, cx: &mut JSContext, length: Length) {
+        if self.is_animated {
+            return;
+        }
         let element = self.element.upcast::<Element>();
         let value = element.parse_attribute(&ns!(), &self.name, DOMString::from(length.write()));
         element.set_attribute(cx, &self.name, value);

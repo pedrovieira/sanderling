@@ -108,6 +108,17 @@ const SCRIPT: &str = r#"
             await load("content.js"), await inWorker, attempt(() => String(new WebAssembly.Module(empty))),
         ].join();
     };
+    // The same in the older way, which some libraries still use.
+    const asked = (path) => new Promise((done) => {
+        const request = new XMLHttpRequest();
+        request.onloadend = () => done(`${request.status},${request.responseURL.replace(site, "")},${request.responseText}`);
+        request.open("POST", site + path);
+        request.setRequestHeader("content-type", "application/json");
+        request.send("{}");
+    });
+    // What a site answers that the extension has no permission for.
+    const elsewhere = async (path) =>
+        (await fetch(site.replace("127.0.0.1", "localhost") + path)).text().catch((error) => error.name);
     const redirected = async (path) => {
         const response = await fetch(site + path);
         return [response.url.replace(site, ""), response.redirected, await response.text()].join();
@@ -130,11 +141,20 @@ fn serve() -> String {
                     "/from" => "302 Found\r\nLocation: /to",
                     _ => "200 OK",
                 };
+                let origin = request.lines().find_map(|line| line.strip_prefix("Origin: "));
+                // This one tells whoever asks who that is, and lets them read it.
+                let (access, body) = match origin {
+                    Some(origin) if path == "/open" => (
+                        format!("Access-Control-Allow-Origin: {origin}\r\n"),
+                        origin,
+                    ),
+                    _ => (String::new(), path),
+                };
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {first}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{path}",
-                    path.len()
+                     {access}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
             });
         }
@@ -432,6 +452,13 @@ fn what_a_permission_gave_ends_with_it() {
     // The address that an answer came from.
     assert_eq!(browser.text(&own, "redirected('from')"), "to,true,/to");
     assert_eq!(browser.text(&own, "redirected('to')"), "to,false,/to");
+    assert_eq!(browser.text(&own, "asked('to')"), "200,to,/to");
+
+    // Other sites decide themselves, and hear which extension asks.
+    let address = format!("chrome-extension://{id}");
+    assert_eq!(browser.text(&own, "elsewhere('open')"), address);
+    let refused = browser.text(&own, "elsewhere('to')");
+    assert!(refused.contains("CORS"), "{refused}");
 
     extensions.stop();
     drop(browser);

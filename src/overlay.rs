@@ -19,6 +19,7 @@ use winit::window::Theme;
 use crate::canvas::Canvas;
 use crate::color_picker::{self, ColorPicker};
 use crate::menu::{ARROW_RIGHT, CHECK};
+use crate::parts::{Kind, Part, RowState};
 use crate::strip::{self, draw_lines, rounded, scaled};
 use crate::text::{Fonts, Line};
 use crate::text_field::TextField;
@@ -530,6 +531,112 @@ impl Overlay {
         }
     }
 
+    pub fn is_color(&self) -> bool {
+        matches!(self.content, Some(Content::Color { .. }))
+    }
+
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    /// The rows of a list by their numbers, without the lines between them. The buttons of a message
+    /// are 0 and 1, its text box is 2, and its lines start at 10. For those of a colour see there.
+    pub fn parts(&self) -> Vec<Part> {
+        let (corner, scale) = (self.place.origin(), self.room.scale);
+        let width = self.place.width() / scale;
+        let part = |id, kind, name: &str, place| Part::new(id, kind, name, place, corner, scale);
+        let (lines, buttons, labels) = match &self.content {
+            Some(Content::Color { picker, .. }) => return picker.pieces(corner, scale),
+            Some(Content::Dialog { lines, buttons, .. }) => (lines, buttons, ["OK", "Cancel"]),
+            Some(Content::Question { app_link, lines, buttons, .. }) => {
+                let label = app_link.as_ref().map_or("OK", |(_, label)| label);
+                (lines, buttons, [label, "Cancel"])
+            }
+            _ => {
+                let rows = self.rows.iter().enumerate();
+                let rows = rows.filter(|(_, row)| row.action != Action::Separator);
+                return rows
+                    .map(|(index, row)| {
+                        let top = PADDING + index as f64 * ROW - self.offset;
+                        let state = RowState {
+                            is_chosen: self.chosen == Some(index),
+                            is_checked: (row.sign == Some(Sign::Checked)).then_some(true),
+                            is_open: match row.sign {
+                                Some(Sign::Open) => Some(true),
+                                Some(Sign::Closed) => Some(false),
+                                _ => None,
+                            },
+                        };
+                        let place = Rect::new(4.0, top, width - 4.0, top + ROW);
+                        part(index, Kind::Row(state), &row.label, place).enabled(is_choice(row.action))
+                    })
+                    .collect();
+            }
+        };
+        let mut parts = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let top = DIALOG_PADDING + index as f64 * LINE;
+            let place = Rect::new(DIALOG_PADDING, top, width - DIALOG_PADDING, top + LINE);
+            parts.push(part(10 + index, Kind::Text, &line.text, place));
+        }
+        if let Some(Content::Dialog {
+            dialog: SimpleDialog::Prompt(_),
+            field,
+            ..
+        }) = &self.content
+        {
+            let place = prompt_area(buttons[0], width);
+            parts.push(Part::field(PROMPT, "Answer", field, place, corner, scale));
+        }
+        for (index, place) in buttons.iter().enumerate() {
+            parts.push(part(index, Kind::Button, labels[index], *place));
+        }
+        parts
+    }
+
+    /// The number of the text box, if there is one.
+    pub fn field_id(&self) -> Option<usize> {
+        match &self.content {
+            Some(Content::Color { .. }) => Some(color_picker::FIELD_ID),
+            Some(Content::Dialog {
+                dialog: SimpleDialog::Prompt(_),
+                ..
+            }) => Some(PROMPT),
+            _ => None,
+        }
+    }
+
+    /// Chooses another colour with the arrow keys.
+    pub fn nudge(&mut self, id: usize, right: f64, up: f64) {
+        if let Some(Content::Color { picker, .. }) = &mut self.content {
+            picker.nudge(id, right, up);
+            self.is_drawn = false;
+        }
+    }
+
+    /// Takes a row by its number.
+    pub fn choose(&mut self, index: usize) -> Outcome {
+        if self.rows.get(index).is_none_or(|row| !is_choice(row.action)) {
+            return Outcome::Stays;
+        }
+        self.chosen = Some(index);
+        self.accept()
+    }
+
+    /// Goes to the first or the last row that can be chosen.
+    pub fn step_to_end(&mut self, last: bool) {
+        self.chosen = None;
+        self.step(!last);
+    }
+
+    /// Goes on by as many rows as show.
+    pub fn step_page(&mut self, forward: bool) {
+        let rows = (self.place.height() / self.room.scale - 2.0 * PADDING) / ROW;
+        for _ in 1..(rows as usize).max(2) {
+            self.step(forward);
+        }
+    }
+
     pub fn scroll(&mut self, pixels: f64) {
         self.set_offset(self.offset - pixels / self.room.scale);
     }
@@ -851,13 +958,7 @@ impl Overlay {
                 canvas.text(line, size, (DIALOG_PADDING * scale, y), color);
             }
             if let Some(field) = prompt {
-                let bottom = buttons[0].y0 - DIALOG_PADDING / 2.0;
-                let place = Rect::new(
-                    DIALOG_PADDING,
-                    bottom - FIELD,
-                    width - DIALOG_PADDING,
-                    bottom,
-                );
+                let place = prompt_area(buttons[0], width);
                 strip::draw_field(canvas, fonts, field, place, true, scale, colors);
             }
             for (index, place) in buttons.iter().enumerate() {
@@ -911,6 +1012,15 @@ impl Overlay {
         }
         self.canvas.finish();
     }
+}
+
+/// The number of the text box of a message.
+const PROMPT: usize = 2;
+
+/// Where that is, above the buttons.
+fn prompt_area(button: Rect, width: f64) -> Rect {
+    let bottom = button.y0 - DIALOG_PADDING / 2.0;
+    Rect::new(DIALOG_PADDING, bottom - FIELD, width - DIALOG_PADDING, bottom)
 }
 
 fn is_choice(action: Action) -> bool {

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use glow::HasContext;
 
-use crate::chain::{Exporter, Picture};
+use crate::chain::Picture;
 use crate::importer::{check, forget_errors, with_texture};
 use crate::vulkan::{Export, Identity};
 
@@ -100,8 +100,8 @@ impl Sharing {
         })
     }
 
-    pub fn check_identity(&self, exporter: &Exporter) -> Result<(), String> {
-        match exporter.identity() {
+    pub fn check_identity(&self, identity: Option<Identity>) -> Result<(), String> {
+        match identity {
             Some(identity) if self.identities.contains(&identity) => Ok(()),
             identity => Err(format!(
                 "OpenGL and Vulkan use different graphics cards or drivers: {:x?} and {identity:x?}",

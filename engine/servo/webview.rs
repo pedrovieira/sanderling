@@ -139,6 +139,8 @@ pub(crate) struct WebViewInner {
     focused: bool,
     animating: bool,
     cursor: Cursor,
+    /// Sanderling: while the mouse is on a scroll bar, the cursor that the page wants.
+    cursor_beside_bar: Option<Cursor>,
 
     /// The back / forward list of this WebView.
     back_forward_list: Vec<Url>,
@@ -204,6 +206,7 @@ impl WebView {
             focused: true,
             animating: false,
             cursor: Cursor::Pointer,
+            cursor_beside_bar: None,
             back_forward_list: Default::default(),
             back_forward_list_index: 0,
             user_content_manager: builder.user_content_manager.clone(),
@@ -463,7 +466,32 @@ impl WebView {
         self.inner().cursor
     }
 
+    /// Sanderling: shows an arrow while the mouse is on a scroll bar, and then again what the page
+    /// wants.
+    pub(crate) fn set_mouse_on_scroll_bar(self, is_on_bar: bool) {
+        if is_on_bar {
+            let cursor = self.inner().cursor;
+            if self.inner().cursor_beside_bar.is_none() {
+                self.clone().change_cursor(Cursor::Default);
+                self.inner_mut().cursor_beside_bar = Some(cursor);
+            }
+        } else {
+            let cursor = self.inner_mut().cursor_beside_bar.take();
+            if let Some(cursor) = cursor {
+                self.change_cursor(cursor);
+            }
+        }
+    }
+
     pub(crate) fn set_cursor(self, new_value: Cursor) {
+        if let Some(cursor) = &mut self.inner_mut().cursor_beside_bar {
+            *cursor = new_value;
+            return;
+        }
+        self.change_cursor(new_value);
+    }
+
+    fn change_cursor(self, new_value: Cursor) {
         if self.inner().cursor == new_value {
             return;
         }
@@ -728,6 +756,9 @@ impl WebView {
                 servo.event_loop_waker().wake();
             }
         } else {
+            if matches!(event.event, InputEvent::MouseLeftViewport(..)) {
+                servo.paint().mouse_left(webview_id);
+            }
             servo
                 .constellation_proxy()
                 .send(EmbedderToConstellationMessage::ForwardInputEvent(
@@ -1141,6 +1172,12 @@ impl WebView {
     }
 
     pub(crate) fn process_accessibility_tree_update(&self, tree_update: TreeUpdate, epoch: Epoch) {
+        // Sanderling: from a page in a frame.
+        if epoch == Epoch::default() {
+            self.delegate()
+                .notify_accessibility_tree_update(self.clone(), tree_update);
+            return;
+        }
         if self
             .inner()
             .grafted_accesskit_tree_epoch
@@ -1205,6 +1242,13 @@ impl WebViewTrait for ServoRendererWebView {
     fn set_animating(&self, new_value: bool) {
         if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
             webview.set_animating(new_value);
+        }
+    }
+
+    fn set_mouse_on_scroll_bar(&self, is_on_bar: bool) {
+        if let Some(webview) = WebView::from_weak_handle(&self.weak_handle) {
+            let servo = &webview.inner().servo;
+            servo.add_pending_scroll_bar_visit(self.id, is_on_bar);
         }
     }
 

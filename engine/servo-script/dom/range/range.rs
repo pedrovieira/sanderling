@@ -1453,9 +1453,13 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 3. If all rectangles in list have zero width or height, return the first rectangle in list.
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all
         // of the rectangles in list of which the height or width is not zero.
+        // Sanderling: Servo had nothing for step 3, so the place of the text cursor was lost.
+        let first = list.first().copied().unwrap_or_default();
         let bounding_rect = list
             .into_iter()
-            .fold(euclid::Rect::zero(), |acc, rect| acc.union(&rect));
+            .filter(|rect| !rect.is_empty())
+            .reduce(|all, rect| all.union(&rect))
+            .unwrap_or(first);
 
         DOMRect::new(
             cx,

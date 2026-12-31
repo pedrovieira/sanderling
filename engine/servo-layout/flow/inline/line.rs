@@ -227,66 +227,134 @@ impl LineItemLayout<'_, '_> {
     /// right-to-left content, reorder the line contents according to their pre-calculated
     /// BiDi levels.
     ///
-    /// Returns an iterator over the line contents.
-    fn reorder_line_items_for_bidi(
-        &self,
-        mut line_items: Vec<LineItem>,
-    ) -> impl Iterator<Item = LineItem> + use<> {
-        let iterator = |line_items: Vec<LineItem>| {
-            // `BidiInfo::reorder_visual` will reorder the contents of the line so that they
-            // are in the correct order as if one was looking at the line from left-to-right.
-            // During this layout we do not lay out from left to right. Instead we lay out
-            // from inline-start to inline-end. If the overall line contents have been flipped
-            // for BiDi, flip them again so that they are in line start-to-end order rather
-            // than left-to-right order.
-            if self.containing_block().style.writing_mode.is_bidi_ltr() {
-                Either::Left(line_items.into_iter())
-            } else {
-                Either::Right(line_items.into_iter().rev())
-            }
-        };
-
-        if !self.layout.ifc.has_right_to_left_content {
-            // Even if the actual content of the inline formatting context does not
-            // contain internal right-to-left text, the overall direction of the inline
-            // formatting context might be right-to-left. In that case we still want to
-            // return a reverse iterator.
-            return iterator(line_items);
+    /// Returns the line contents from inline-start to inline-end.
+    fn reorder_line_items_for_bidi(&self, line_items: Vec<LineItem>) -> Vec<LineItem> {
+        let is_left_to_right = self.containing_block().style.writing_mode.is_bidi_ltr();
+        if !self.layout.ifc.has_right_to_left_content && is_left_to_right {
+            return line_items;
         }
 
-        let mut last_level = Level::ltr();
-        let levels: Vec<_> = line_items
-            .iter()
-            .map(|item| {
-                let level = match item {
-                    LineItem::TextRun(_, text_run) => text_run.info.font_info.bidi_level,
-                    // TODO: This level needs either to be last_level, or if there were
-                    // unicode characters inserted for the inline box, we need to get the
-                    // level from them.
-                    LineItem::InlineStartBoxPaddingBorderMargin(_) => last_level,
-                    LineItem::InlineEndBoxPaddingBorderMargin(_) => last_level,
-                    LineItem::Atomic(_, atomic) => atomic.bidi_level,
-                    LineItem::AbsolutelyPositioned(..) => last_level,
-                    LineItem::Float(..) => {
-                        // At this point the float is already positioned, so it doesn't really matter what
-                        // position it's fragment has in the order of line items.
-                        last_level
-                    },
-                    LineItem::BlockLevel(..) => last_level,
-                    LineItem::Tab { bidi_level, .. } => *bidi_level,
+        // Sanderling: the edges of an inline box have no level of their own. They go to where the
+        // first and the last piece of its contents are on this line. In the line they stand around
+        // these contents, in the order in which the page has them. Edges of boxes without any
+        // contents are the contents of the box around them.
+        let is_edge = |item: &LineItem| {
+            matches!(
+                item,
+                LineItem::InlineStartBoxPaddingBorderMargin(_) |
+                    LineItem::InlineEndBoxPaddingBorderMargin(_)
+            )
+        };
+        let mut contents_before = Vec::with_capacity(line_items.len() + 1);
+        contents_before.push(0);
+        for item in &line_items {
+            contents_before.push(contents_before.last().unwrap() + usize::from(!is_edge(item)));
+        }
+        // What the box of each edge has on this line.
+        let mut boxes: Vec<Option<Range<usize>>> = vec![None; line_items.len()];
+        let mut open: Vec<usize> = Vec::new();
+        for (index, item) in line_items.iter().enumerate() {
+            match item {
+                LineItem::InlineStartBoxPaddingBorderMargin(_) => {
+                    boxes[index] = Some(index..line_items.len());
+                    open.push(index);
+                },
+                LineItem::InlineEndBoxPaddingBorderMargin(_) => {
+                    let start = open.pop();
+                    let range = start.unwrap_or(0)..index + 1;
+                    if let Some(start) = start {
+                        boxes[start] = Some(range.clone());
+                    }
+                    boxes[index] = Some(range);
+                },
+                _ => {},
+            }
+        }
+        for range in &mut boxes {
+            if range
+                .as_ref()
+                .is_some_and(|range| contents_before[range.start] == contents_before[range.end])
+            {
+                *range = None;
+            }
+        }
+
+        let mut last_level = if is_left_to_right {
+            Level::ltr()
+        } else {
+            Level::rtl()
+        };
+        let mut levels = Vec::with_capacity(line_items.len());
+        let mut indices = Vec::with_capacity(line_items.len());
+        for (index, item) in line_items.iter().enumerate() {
+            if boxes[index].is_some() {
+                continue;
+            }
+            last_level = match item {
+                LineItem::TextRun(_, text_run) => text_run.info.font_info.bidi_level,
+                LineItem::Atomic(_, atomic) => atomic.bidi_level,
+                LineItem::Tab { bidi_level, .. } => *bidi_level,
+                // At this point the float is already positioned, so it doesn't really matter what
+                // position it's fragment has in the order of line items.
+                LineItem::InlineStartBoxPaddingBorderMargin(_) |
+                LineItem::InlineEndBoxPaddingBorderMargin(_) |
+                LineItem::AbsolutelyPositioned(..) |
+                LineItem::Float(..) |
+                LineItem::BlockLevel(..) => last_level,
+            };
+            levels.push(last_level);
+            indices.push(index);
+        }
+
+        // `BidiInfo::reorder_visual` puts the contents of the line in the correct order as if one
+        // was looking at the line from left-to-right. During this layout we do not lay out from
+        // left to right, but from inline-start to inline-end.
+        let mut order = BidiInfo::reorder_visual(&levels);
+        if !is_left_to_right {
+            order.reverse();
+        }
+        let mut places = vec![0; line_items.len()];
+        for (place, index) in order.into_iter().enumerate() {
+            places[indices[index]] = place;
+        }
+
+        let mut line_items: Vec<_> = line_items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let Some(range) = &boxes[index] else {
+                    return ((places[index], 0), item);
                 };
-                last_level = level;
-                level
+                let is_last_edge = match &item {
+                    LineItem::InlineStartBoxPaddingBorderMargin(state) => {
+                        state.writing_direction_reversed
+                    },
+                    LineItem::InlineEndBoxPaddingBorderMargin(state) => {
+                        !state.writing_direction_reversed
+                    },
+                    _ => unreachable!("Only edges have a box"),
+                };
+                let pieces = range
+                    .clone()
+                    .filter(|index| boxes[*index].is_none())
+                    .map(|index| places[index]);
+                // The edges of a box are outside of those of the boxes in it.
+                let length = range.len() as isize;
+                let key = if is_last_edge {
+                    (pieces.max().unwrap_or_default(), length)
+                } else {
+                    (pieces.min().unwrap_or_default(), -length)
+                };
+                (key, item)
             })
             .collect();
-
-        sort_by_indices_in_place(&mut line_items, BidiInfo::reorder_visual(&levels));
-        iterator(line_items)
+        line_items.sort_by_key(|(key, _)| *key);
+        line_items.into_iter().map(|(_, item)| item).collect()
     }
 
     pub(super) fn layout(&mut self, line_items: Vec<LineItem>) -> Vec<FragmentAndLogicalRect> {
-        let line_item_iterator = self.reorder_line_items_for_bidi(line_items);
-        for item in line_item_iterator.into_iter().by_ref() {
+        let line_items = self.reorder_line_items_for_bidi(line_items);
+        for item in line_items {
             // When preparing to lay out a new line item, start and end inline boxes, so that the current
             // inline box state reflects the item's parent. Items in the line are not necessarily in tree
             // order due to BiDi and other reordering so the inline box of the item could potentially be
@@ -956,25 +1024,4 @@ pub(super) struct FloatLineItem {
     /// This is used to adjust their static positioning rect once the final
     /// position of this float is known.
     pub range: Range<PositioningContextLength>,
-}
-
-/// Sort a mutable slice by the given indices array in place, reording the slice so that final
-/// value of `slice[x]` is `slice[indices[x]]`.
-fn sort_by_indices_in_place<T>(data: &mut [T], mut indices: Vec<usize>) {
-    for idx in 0..data.len() {
-        if indices[idx] == idx {
-            continue;
-        }
-
-        let mut current_idx = idx;
-        loop {
-            let target_idx = indices[current_idx];
-            indices[current_idx] = current_idx;
-            if indices[target_idx] == target_idx {
-                break;
-            }
-            data.swap(current_idx, target_idx);
-            current_idx = target_idx;
-        }
-    }
 }

@@ -368,13 +368,22 @@ pub(crate) unsafe fn JS_RequestInterruptCallback(cx: *mut root::JSContext) {
     Cx::from_raw(cx).handle.interrupt();
 }
 
-pub(crate) fn interrupted(a: &mut f::Scope<'_, '_>) {
+/// Also says whether what runs has to end for good.
+pub(crate) fn asked_to_end(a: &mut f::Scope<'_, '_>) -> bool {
     let cx = current();
+    // Whoever asked for the interrupt, the callback runs too: requests that come together are one.
+    sampling::take(cx);
     if let Some(callback) = cx.options.interrupt.get() {
         if !unsafe { callback(cx.as_raw()) } {
             a.stop.request();
+            return true;
         }
     }
+    false
+}
+
+pub(crate) fn interrupted(a: &mut f::Scope<'_, '_>) {
+    asked_to_end(a);
 }
 
 pub(crate) unsafe fn SetScriptPrivateReferenceHooks(

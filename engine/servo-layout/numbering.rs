@@ -32,7 +32,7 @@ use crate::container_queries::children_await_layout;
 use crate::context::LayoutContext;
 use crate::dom_traversal::NodeAndStyleInfo;
 use crate::has_selector::mark_way_to;
-use crate::lists::{counter_text, marker_string};
+use crate::lists::{CounterRules, counter_text, marker_string};
 use crate::quotes::quotes_for_lang;
 
 /// The texts of counters and quotes in the `content` of a pseudo-element, in their order, or the
@@ -322,7 +322,7 @@ impl<'dom> Walk<'_, 'dom> {
                     return;
                 }
                 let value = self.counter(&Atom::from("list-item"), depth).value;
-                if let Some(text) = marker_string(list_style, value) {
+                if let Some(text) = marker_string(&CounterRules::new(self.context), list_style, value) {
                     self.add(&marker, element, Box::new([text.into()]));
                 }
             },
@@ -367,15 +367,17 @@ impl<'dom> Walk<'_, 'dom> {
             match item {
                 ContentItem::Counter(name, style) => {
                     let value = self.counter(&name.0, depth).value;
-                    texts.push(counter_text(style, value).into());
+                    let rules = CounterRules::new(self.context);
+                    texts.push(counter_text(&rules, style, value).into());
                 },
                 ContentItem::Counters(name, separator, style) => {
                     self.counter(&name.0, depth);
+                    let rules = CounterRules::new(self.context);
                     let values: Vec<_> = self
                         .counters
                         .iter()
                         .filter(|counter| counter.name == name.0)
-                        .map(|counter| counter_text(style, counter.value))
+                        .map(|counter| counter_text(&rules, style, counter.value))
                         .collect();
                     texts.push(values.join(separator).into());
                 },

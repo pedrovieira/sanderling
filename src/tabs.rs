@@ -1,6 +1,6 @@
 //! The open tabs, and what Servo tells us about their pages.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use sanderling::extensions::{self, Extensions, SCHEME};
 use net_traits::pub_domains::reg_suffix;
 use sanderling::{crashes, memory};
 use sanderling::pop_ups::Gate;
+use servo::accesskit::TreeUpdate;
 use servo::{
     AuthenticationRequest, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
     EmbedderControlId, InputEventId, InputEventResult, JSValue, LoadStatus, MouseLeftViewportEvent,
@@ -23,9 +24,11 @@ use url::Url;
 use vello_cpu::Pixmap;
 use winit::dpi::PhysicalSize;
 
-use crate::browser::DragAnswer;
+use crate::ahead::{Ahead, Next};
+use crate::browser::{DragAnswer, accessible};
 use crate::full_screen_note;
 use crate::history;
+use crate::inspect::{self, Inspector};
 use crate::no_sandbox;
 use crate::on_screen;
 use crate::picture;
@@ -185,7 +188,7 @@ enum Sleep {
 }
 
 /// Stays the same while the tabs move and others close.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TabId(u64);
 
 #[derive(Default)]
@@ -324,6 +327,10 @@ pub struct Tabs {
     pub devtools_open: Cell<bool>,
     pub console: RefCell<Option<crate::browser::devtools::Log>>,
     pub document_generation: Cell<u64>,
+    /// For the developer tools.
+    pub inspector: Inspector,
+    /// How wide the user has made the developer tools.
+    pub devtools_wanted: Cell<Option<f64>>,
     this: Weak<Self>,
     servo: Servo,
     window: Rc<Window>,
@@ -379,6 +386,10 @@ pub struct Tabs {
     /// The key that saves the page, which gets it first and may do something else with it.
     pub save_key: Cell<Option<InputEventId>>,
     pub is_save_wanted: Cell<bool>,
+    /// The Tab key, which the page gets first, and whether it goes forward.
+    pub tab_key: Cell<Option<(InputEventId, bool)>>,
+    /// The page had nothing more in that direction.
+    pub left_page: Cell<Option<bool>>,
     /// The event about dragged files that the browser waits for, and what came of it.
     pub awaited_drag: Cell<Option<InputEventId>>,
     pub drag_answer: Cell<Option<DragAnswer>>,
@@ -403,6 +414,8 @@ pub struct Tabs {
     theme: Cell<Theme>,
     /// How large new pages are, where 1 is normal.
     pub zoom: Cell<f32>,
+    /// The page that is loaded before the user opens it. All windows share it.
+    pub ahead: OnceCell<Rc<Ahead>>,
     /// How long tabs stay awake without being looked at. None is for ever.
     pub sleep_after: Cell<Option<Duration>>,
     /// When to give memory back to the system.
@@ -431,6 +444,8 @@ impl Tabs {
             devtools_open: Cell::default(),
             console: RefCell::default(),
             document_generation: Cell::default(),
+            inspector: Inspector::new(content.clone()),
+            devtools_wanted: Cell::default(),
             this: this.clone(),
             servo,
             window,
@@ -463,6 +478,8 @@ impl Tabs {
             print_request: Cell::default(),
             save_key: Cell::default(),
             is_save_wanted: Cell::default(),
+            tab_key: Cell::default(),
+            left_page: Cell::default(),
             awaited_drag: Cell::default(),
             drag_answer: Cell::default(),
             is_fullscreen: Cell::default(),
@@ -475,6 +492,7 @@ impl Tabs {
             seen: RefCell::default(),
             theme: Cell::new(theme),
             zoom: Cell::new(1.0),
+            ahead: OnceCell::default(),
             sleep_after: Cell::default(),
             release_at: Cell::default(),
             drew_at: Cell::default(),
@@ -586,7 +604,24 @@ impl Tabs {
             .collect()
     }
 
-    fn index(&self, id: WebViewId) -> Option<usize> {
+    /// The number of a page's tab, see [`TabId`].
+    pub fn key(&self, page: WebViewId) -> Option<u64> {
+        let index = self.index(page)?;
+        Some(self.tabs.borrow()[index].id.0)
+    }
+
+    /// The number of the tab on the screen, if it only has the page for new tabs.
+    pub fn empty_key(&self) -> Option<u64> {
+        let tabs = self.tabs.borrow();
+        let tab = tabs.get(self.active.get())?;
+        (tab.webview.is_none() && tab.url.is_none()).then_some(tab.id.0)
+    }
+
+    pub fn screen(&self) -> Option<ScreenGeometry> {
+        on_screen::geometry(&self.window)
+    }
+
+    pub fn index(&self, id: WebViewId) -> Option<usize> {
         let tabs = self.tabs.borrow();
         tabs.iter().position(|tab| {
             tab.webview
@@ -624,8 +659,20 @@ impl Tabs {
 
     // Opening and closing
 
-    /// Opens a tab after the others, or a tab with nothing in it.
+    /// Opens a tab after the others, or a tab with nothing in it. Not to be called while Servo is
+    /// running a delegate.
     pub fn open(&self, url: Option<Url>, activate: bool) -> Option<WebView> {
+        if let Some(tab) = url.as_ref().and_then(|url| self.ready_tab(url)) {
+            let webview = tab.webview.clone();
+            self.add(self.count(), tab, activate);
+            webview.iter().for_each(|webview| self.tell_of_ready(webview));
+            return webview;
+        }
+        self.open_new(url, activate)
+    }
+
+    /// The same, but always loads the page.
+    pub fn open_new(&self, url: Option<Url>, activate: bool) -> Option<WebView> {
         if let Some(url) = url.as_ref().filter(|url| servo::leads_outside(url)) {
             // There is nothing to show in a tab.
             self.ask_about_app(url.clone());
@@ -713,8 +760,17 @@ impl Tabs {
     }
 
     fn new_page(&self, url: Url) -> WebView {
+        self.new_page_for(url, None)
+    }
+
+    /// A page that something else than this looks after, if it is for that.
+    fn new_page_for(&self, url: Url, other: Option<Rc<dyn WebViewDelegate>>) -> WebView {
         let builder = WebViewBuilder::new(&self.servo, self.area.clone());
-        let webview = self.prepare(builder).url(url).build();
+        let mut builder = self.prepare(builder).url(url);
+        if let Some(other) = other {
+            builder = builder.delegate(other);
+        }
+        let webview = builder.build();
         webview.notify_theme_change(self.theme.get());
         // The window may have changed size while no page was there to be told.
         webview.resize(self.page_size());
@@ -744,6 +800,11 @@ impl Tabs {
             return self.ask_about_app(url);
         }
         let index = self.active.get();
+        // Not over a page that the user may want to go back to.
+        let has_page = (self.tabs.borrow().get(index)).is_none_or(|tab| tab.has_page);
+        if !has_page && let Some(ready) = self.ready_tab(&url) {
+            return self.fill(index, ready);
+        }
         // The engine cannot go elsewhere before the first page has come, and that can take long.
         let unfinished = match self.tabs.borrow_mut().get_mut(index) {
             Some(tab) if !tab.has_page => tab.webview.take(),
@@ -871,7 +932,9 @@ impl Tabs {
         if let Some((url, title)) = waiting {
             self.load(url);
             // Until the page has its own.
-            if let Some(tab) = self.tabs.borrow_mut().get_mut(index) {
+            if let Some(tab) = self.tabs.borrow_mut().get_mut(index)
+                && tab.title.is_empty()
+            {
                 tab.title = title;
             }
         }
@@ -965,6 +1028,9 @@ impl Tabs {
                     }
                 });
             }
+        }
+        if let Some(time) = self.look_ahead(now) {
+            at(time);
         }
         for tab in self.tabs.borrow_mut().iter_mut() {
             match tab.asking_until {
@@ -1398,6 +1464,7 @@ impl Tabs {
 
     fn leave(&self, webview: WebView) {
         self.extensions.tab_closed(webview.id());
+        self.inspector.tab_closed(webview.id());
         webview.hide();
         self.leaving.borrow_mut().push(webview);
         self.release_soon();
@@ -1462,6 +1529,10 @@ impl Tabs {
         self.sign_in_requests.take();
         self.passkey_news.take();
         self.tabs.take();
+        if let Some(ahead) = self.ahead.get().filter(|ahead| ahead.is_of(&self.window)) {
+            // It draws on this window.
+            drop(ahead.end());
+        }
         self.clean_up();
     }
 
@@ -1518,7 +1589,12 @@ impl Tabs {
         let taken = self.side_width() + self.panel_width();
         let available = self.window.inner_size().width.saturating_sub(taken);
         let scale = self.window.scale_factor();
-        let width = (f64::from(available) / scale * 0.38).clamp(320., 420.);
+        let available_here = f64::from(available) / scale;
+        let width = match self.devtools_wanted.get() {
+            // Some of the page stays.
+            Some(wanted) => wanted.min(available_here - 160.).max(320.),
+            None => (available_here * 0.42).clamp(320., 640.),
+        };
         ((width * scale).round() as u32).min(available.saturating_sub(1))
     }
 
@@ -1659,6 +1735,16 @@ impl WebViewDelegate for Tabs {
         if self.close_if_ad(&webview, &url) {
             return;
         }
+        if let Some(index) = self.index(webview.id()) {
+            let (before, is_loading) = {
+                let tabs = self.tabs.borrow();
+                (tabs[index].url.clone(), tabs[index].is_loading)
+            };
+            if before.as_ref() != Some(&url) {
+                let before = before.filter(|_| !is_loading);
+                (self.extensions).tab_url_changed(&webview, &url, before.as_ref());
+            }
+        }
         self.update(&webview, |tab| {
             let is_same_page = tab.url.as_ref().is_some_and(|before| {
                 before[..url::Position::AfterQuery] == url[..url::Position::AfterQuery]
@@ -1677,6 +1763,10 @@ impl WebViewDelegate for Tabs {
         });
     }
 
+    fn notify_accessibility_tree_update(&self, webview: WebView, update: TreeUpdate) {
+        accessible::pages::note(&webview, update);
+    }
+
     fn notify_input_event_handled(
         &self,
         webview: WebView,
@@ -1689,6 +1779,16 @@ impl WebViewDelegate for Tabs {
                 InputEventResult::DefaultPrevented | InputEventResult::DispatchFailed,
             );
             self.is_save_wanted.set(is_free && self.is_active(&webview));
+        }
+        if let Some((_, forward)) = self.tab_key.get().filter(|(key, _)| *key == id) {
+            self.tab_key.set(None);
+            let is_used = result.intersects(
+                InputEventResult::Consumed
+                    | InputEventResult::DefaultPrevented
+                    | InputEventResult::DispatchFailed,
+            );
+            let has_left = !is_used && self.is_active(&webview);
+            self.left_page.set(has_left.then_some(forward));
         }
         if self.awaited_drag.get() == Some(id) {
             self.drag_answer.set(Some((id, result)));
@@ -1948,10 +2048,14 @@ impl WebViewDelegate for Tabs {
         message: WorldMessage,
         request: StringRequest,
     ) {
+        if message.world == inspect::WORLD {
+            return self.inspector.handle(&webview, message, request);
+        }
         self.extensions.handle(&webview, message, request);
     }
 
     fn handle_world_document_closed(&self, _: WebView, document: WorldDocumentId) {
+        self.inspector.document_closed(document);
         self.extensions.document_closed(document);
     }
 }
@@ -2230,7 +2334,8 @@ impl extensions::Tabs for Tabs {
     }
 
     fn open(&self, url: Url, active: bool) -> Result<WebView, String> {
-        Tabs::open(self, Some(url), active).ok_or_else(|| "The tab did not open.".into())
+        // The page that is ready could not move while Servo hands over what an extension asks.
+        Tabs::open_new(self, Some(url), active).ok_or_else(|| "The tab did not open.".into())
     }
 
     fn activate(&self, tab: WebViewId) -> Result<(), String> {
@@ -2260,6 +2365,121 @@ impl extensions::Tabs for Tabs {
         *self.popup_wanted.borrow_mut() = Some(extension_id.to_owned());
         self.window.request_redraw();
         Ok(())
+    }
+}
+
+/// The page that is loaded before the user opens it.
+impl Tabs {
+    fn look_ahead(&self, now: Instant) -> Option<Instant> {
+        let ahead = self.ahead.get()?;
+        // One that waits to be chosen after a start gets the page then.
+        let has_tab = (self.tabs.borrow().iter())
+            .filter(|tab| tab.webview.is_some())
+            .any(|tab| tab.url.as_ref().is_some_and(|url| ahead.is_same_site(url)));
+        let is_calm = !self.is_loading() && self.used_at.get() + CALM <= now;
+        let make = |url, keeper| {
+            let webview = self.new_page_for(url, Some(keeper as Rc<dyn WebViewDelegate>));
+            // It would be on top of the tab otherwise.
+            webview.hide();
+            webview
+        };
+        let next = ahead.tick(
+            now,
+            &self.servo,
+            &self.window,
+            &self.extensions,
+            is_calm,
+            has_tab,
+            make,
+        );
+        match next {
+            Next::Never => None,
+            Next::At(time) => Some(time),
+            Next::Settled(time) => {
+                self.release_soon();
+                Some(time)
+            }
+            Next::LetGo(webview) => {
+                self.leave(webview);
+                None
+            }
+        }
+    }
+
+    /// Whether the page is wanted. Call this when the setting has changed.
+    pub fn want_ahead(&self, is_wanted: bool) {
+        let gone = self.ahead.get().and_then(|ahead| ahead.want(is_wanted));
+        if let Some(webview) = gone {
+            self.leave(webview);
+        }
+        self.window.request_redraw();
+    }
+
+    /// Lets the page go, because the user has deleted what it is made of.
+    pub fn end_ahead(&self) {
+        if let Some(webview) = self.ahead.get().and_then(|ahead| ahead.end()) {
+            self.leave(webview);
+        }
+    }
+
+    /// A tab with the page that is ready for this address, if there is one.
+    fn ready_tab(&self, url: &Url) -> Option<Tab> {
+        let this = self.this.upgrade()?;
+        let ahead = self.ahead.get()?;
+        let ready = ahead.take(&self.servo, url)?;
+        let webview = ready.webview;
+        webview.move_to(self.area.clone(), this);
+        self.fit(&webview);
+        webview.set_page_zoom(self.zoom.get());
+        let status = webview.load_status();
+        let page = webview.url().filter(|url| url.as_str() != "about:blank");
+        let tab = Tab {
+            title: webview.page_title().unwrap_or_default(),
+            is_loading: matches!(status, LoadStatus::Started | LoadStatus::HeadParsed),
+            has_head: status == LoadStatus::HeadParsed,
+            has_page: page.is_some(),
+            url: Some(page.unwrap_or_else(|| url.clone())),
+            history: ready.history,
+            // It counts as visited from now on.
+            arrived_at: Some(Instant::now()),
+            webview: Some(webview),
+            ..Tab::default()
+        };
+        Some(tab)
+    }
+
+    /// Puts it into the place of an empty tab.
+    fn fill(&self, index: usize, ready: Tab) {
+        let webview = ready.webview.clone();
+        let before = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(tab) = tabs.get_mut(index) else { return };
+            let ready = Tab {
+                id: tab.id,
+                color: tab.color,
+                is_pinned: tab.is_pinned,
+                left_at: tab.left_at,
+                ..ready
+            };
+            std::mem::replace(tab, ready).webview
+        };
+        if let Some(before) = before {
+            self.leave(before);
+        }
+        if let Some(webview) = webview {
+            webview.show();
+            self.tell_of_ready(&webview);
+        }
+        self.is_switched.set(true);
+        self.is_changed.set(true);
+    }
+
+    /// Catches up on what a page has said before it was in a tab.
+    fn tell_of_ready(&self, webview: &WebView) {
+        self.notify_favicon_changed(webview.clone());
+        if webview.load_status() == LoadStatus::Complete {
+            self.extensions.tab_load_status(webview, LoadStatus::Complete);
+        }
     }
 }
 
@@ -2313,13 +2533,18 @@ impl Tabs {
         let this = self.this.upgrade()?;
         if let Some(webview) = &tab.webview {
             webview.move_to(self.area.clone(), this);
-            webview.set_hidpi_scale_factor(Scale::new(self.window.page_scale() as f32));
-            webview.notify_theme_change(self.theme.get());
-            webview.resize(self.page_size());
+            self.fit(webview);
         }
         let id = self.add(index.min(self.count()), tab, true);
         self.window.request_redraw();
         Some(id)
+    }
+
+    /// Tells a page from elsewhere about this window.
+    fn fit(&self, webview: &WebView) {
+        webview.set_hidpi_scale_factor(Scale::new(self.window.page_scale() as f32));
+        webview.notify_theme_change(self.theme.get());
+        webview.resize(self.page_size());
     }
 
     /// Hands the addresses of closed tabs to the window that the last tab has gone to.

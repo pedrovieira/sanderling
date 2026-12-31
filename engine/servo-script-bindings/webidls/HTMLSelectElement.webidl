@@ -48,3 +48,8 @@ interface HTMLSelectElement : HTMLElement {
 
   readonly attribute NodeList labels;
 };
+
+// Added for Sanderling: attributes that had been left out.
+partial interface HTMLSelectElement {
+  [CEReactions] attribute DOMString autocomplete;
+};

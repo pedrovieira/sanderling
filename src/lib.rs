@@ -9,6 +9,7 @@ pub mod ad_block;
 pub mod bench;
 pub mod crashes;
 pub mod downloads;
+pub mod engine;
 pub mod extensions;
 pub mod identity;
 pub mod local_network;

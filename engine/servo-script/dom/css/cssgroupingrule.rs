@@ -39,6 +39,10 @@ impl CSSGroupingRule {
         }
     }
 
+    pub(crate) fn rulelist_for_inspector(&self, cx: &mut JSContext) -> DomRoot<CSSRuleList> {
+        self.rulelist(cx)
+    }
+
     fn rulelist(&self, cx: &mut JSContext) -> DomRoot<CSSRuleList> {
         let parent_stylesheet = self.upcast::<CSSRule>().parent_stylesheet();
         self.rule_list.or_init(|| {

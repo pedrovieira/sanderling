@@ -2,13 +2,13 @@
 
 A web browser written in Rust, built on the [Servo](https://servo.org/) engine.
 
-This is an early preview, and not safe enough for banking, passwords or anything private. Pages run in a sandbox, in processes of their own (`sandbox` and `engine/servo-constellation/gateway.rs`), but drawing and decoding video still happen outside of it. It has tabs, an address bar that also searches (with Brave Search), typing into pages, drop-down lists, page messages, a right-click menu, page zoom, full screen, bookmarks, uploads, a search on the page, windows for HTTP sign-in, printing, and downloads, which are lost when the browser closes before they are done. It blocks ads and trackers, see below. Cookies and what sites store are kept in the folder `profile` of Sanderling's data folder. Only the cookies are encrypted there, on Windows, and on a Mac if the app is signed with a certificate from Apple (`src/import/sign_ins.rs` says why). They are saved within seconds, and when the browser is closed. Which site gets which cookies follows the rules of Chrome (`engine/servo-net-traits/cookie_context.rs`). Sign-ins that a site made for one session end when you start the browser again, unless it opens your last tabs. Passkeys and security keys work on Windows, which asks for them in its own window: with Windows Hello, a key that is plugged in, or a phone (`passkeys`). On Linux and macOS, sites offer another way to sign in. Extensions work in part, see below.
+This is an early preview, and not safe enough for banking, passwords or anything private. Pages run in a sandbox, in processes of their own (`sandbox` and `engine/servo-constellation/gateway.rs`), and so do decoding video and sound, WebGL and reading what servers send, except for VP9 and AV1 video on Windows, if its decoders don't work there. Drawing the finished page, with the driver of the graphics card, still happens outside of it. It has tabs, an address bar that also searches (with Brave Search), typing into pages, drop-down lists, page messages, a right-click menu, page zoom, full screen, bookmarks, uploads, a search on the page, windows for HTTP sign-in, printing, and downloads, which are lost when the browser closes before they are done. It blocks ads and trackers, see below. Cookies and what sites store are kept in the folder `profile` of Sanderling's data folder. They are encrypted if the system keeps a key for it: always on Windows (after an update from preview.25 or older, only the cookies until the next update), on a Mac if the app is signed with a certificate from Apple, on Linux with a keyring such as GNOME Keyring or KWallet (`vault/README.md` says more). They are saved within seconds, and when the browser is closed. Which site gets which cookies follows the rules of Chrome (`engine/servo-net-traits/cookie_context.rs`). Sign-ins that a site made for one session end when you start the browser again, unless it opens your last tabs. Passkeys and security keys work on Windows, which asks for them in its own window: with Windows Hello, a key that is plugged in, or a phone (`passkeys`). On Linux and macOS, sites offer another way to sign in. Extensions work in part, see below.
 
 When an error in the engine ends a page, its tab says so, and reloading brings the page back. The time, the version and the place in the code are noted in the file `crashes.txt` in Sanderling's data folder (`%LOCALAPPDATA%\Sanderling` on Windows, `~/Library/Application Support/Sanderling` on a Mac), without addresses or content of pages. It is sent nowhere.
 
 The address bar searches the pages you have been to and your bookmarks while you type: by any words in the title, the address, or the description that a page gives of itself. Those you use most and lately come first, and so does what you chose before after typing the same. The arrow keys choose one, also in an empty address bar, and Shift+Delete takes it out of the history. Addresses of sites that you have typed before, or been to more than once lately, are completed.
 
-History stays on this computer, in the file `history.redb` in the data folder. It is not encrypted. A page counts after a second, or once it has loaded. Right-click the address bar or press Ctrl+Shift+Delete to clear the last hour, the last day or everything, or to stop keeping history. At most 100,000 pages are kept. `src/history/index.rs` describes how the search works; `cargo test --release --bin sanderling speed -- --ignored --nocapture` measures it.
+History stays on this computer, in the file `history.redb` in the data folder. It is encrypted like cookies. A page counts after a second, or once it has loaded. Right-click the address bar or press Ctrl+Shift+Delete to clear the last hour, the last day or everything, or to stop keeping history. At most 100,000 pages are kept. `src/history/index.rs` describes how the search works; `cargo test --release --bin sanderling speed -- --ignored --nocapture` measures it.
 
 Bookmarks: the star in the address bar or Ctrl+D keeps a page, a right click on the bookmarks bar has the rest, and Ctrl+Shift+B hides the bar. Bookmarks and folders on the bar can be dragged. They are in the file `bookmarks.json` in the data folder; `src/bookmarks.rs` describes it. Extensions with the permission can use them too (`chrome.bookmarks`).
 
@@ -100,7 +100,7 @@ Playback depends on the streaming service, your subscription and the browser's p
 
 ## Updates
 
-On Windows, the copy from the setup program keeps itself up to date. It looks for a new version a minute after the start and every four hours, with a request that is the same for everybody. Every update has to be signed. A button next to the address bar offers a restart with the same tabs, and a right click on the address bar lets you turn updates off. The copy from the zip, and those for macOS and Linux, do not update themselves. [updater/README.md](../updater/README.md) has the details.
+The copy from the Windows setup program, the Mac app and the AppImage keep themselves up to date. They look for a new version a minute after the start and every four hours, with a request that is the same for everybody. Every update has to be signed. A button next to the address bar offers a restart with the same tabs, and a right click on the address bar lets you turn updates off. The copy from the Windows zip and the other Linux packages do not update themselves. [updater/README.md](../updater/README.md) has the details.
 
 ## Ad blocking
 
@@ -146,6 +146,60 @@ What keeps this from being a way in:
 
 Pages run in the sandbox, as in the browser. Uploads, downloads and permissions such as the camera are not possible. Behind a proxy, the proxy decides which addresses names lead to. On Linux it needs `libEGL.so.1`, but neither a display nor a graphics card. The code is in `src/agent`, and `cargo test --release --test agent` tries it.
 
+## Selenium and other test tools
+
+`sanderling --webdriver` lets programs drive the browser with [WebDriver](https://www.w3.org/TR/webdriver2/), the standard that Selenium and others use. No other driver is needed. It listens on port 4444 of this computer; `--webdriver=9515` takes another port, and `--webdriver=0` any that is free. For example, with Selenium for Python:
+
+```python
+from selenium import webdriver
+from selenium.webdriver.common.options import ArgOptions
+
+options = ArgOptions()
+options.set_capability("browserName", "sanderling")
+browser = webdriver.Remote("http://127.0.0.1:4444", options=options)
+browser.get("https://example.com")
+print(browser.title)
+browser.quit()
+```
+
+The browser runs without a window. `--show` gives it one, for all sessions, and the capability `"sanderling:options": {"show": True}` for one.
+
+- Nothing of this runs unless you start it with this option, and it ends with the program. It cannot drive a Sanderling that you have opened yourself.
+- Each session is a browser of its own with a new, empty profile, deleted at the end. It never sees your tabs, cookies, history or extensions.
+- Only this computer can reach the port, and web pages cannot: requests that come from a page are refused. Other programs on this computer can reach it, as with the drivers of other browsers, so use it on a computer that only you use, and stop it when you are done.
+- Pages from files, and choosing files for a page, need `--allow-files`. A program that reaches the port can then read your files.
+
+Not there yet: printing to PDF, the computed role and name of an element, and WebDriver BiDi. The code is in `src/driver`, and `cargo test --release --test webdriver` tries it.
+
+## Playwright and Puppeteer
+
+`sanderling --remote-debugging-port` speaks Chrome's [DevTools protocol](https://chromedevtools.github.io/devtools-protocol/), with which Playwright, Puppeteer and many tools for agents connect to a browser that runs already. It listens on port 9222 of this computer; `--remote-debugging-port=9333` takes another, and `--remote-debugging-port=0` any that is free. With Playwright:
+
+```js
+const { chromium } = require("playwright");
+
+const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
+const context = await browser.newContext();
+const page = await context.newPage();
+await page.goto("https://example.com");
+await page.getByRole("link").click();
+```
+
+With Puppeteer it is `puppeteer.connect({ browserURL: "http://127.0.0.1:9222" })`.
+
+What was said of WebDriver above holds here too: nothing of it runs unless you start it with this option, it cannot drive a Sanderling that you have opened yourself, web pages cannot connect, and files need `--allow-files`. There is no window without `--show`. Each context is a browser of its own with an empty profile that is deleted at the end. Whoever connects can read everything in these profiles, also cookies that pages cannot see. `--ignore-certificate-errors` is for test servers whose certificates nobody knows.
+
+It is a part of the protocol, not all of it. Pages, frames, scripts, mouse and keyboard, dialogs, new windows, screenshots, cookies, the network and accessibility work. Not there yet:
+
+- changing or answering requests (`page.route`, `page.setRequestInterception`), headers of your own, and working offline
+- another user agent, language, time zone or place, phones, and touch
+- printing to PDF, filming, downloads, and giving pages permissions
+- a proxy for one context, and workers as targets of their own
+
+A program that asks for one of these gets an error in most cases. What a page writes to the console arrives as one text. Tests that rely on how Chrome lays out or draws a page can turn out differently, as this is another engine.
+
+The code is in `src/driver/protocol.rs` (what programs connect to), `src/driver/tabs.rs` (the browser of a context) and `src/inspect` (shared with the developer tools). `cargo test --release --test devtools_protocol` tries it.
+
 ## Proxies
 
 Sanderling goes to the internet through the proxy that is set for the whole computer: in "Proxy" in the settings of Windows, in the network settings of a Mac, and in those of GNOME, KDE and other desktops on Linux. A change counts for the next page, on macOS and Linux once the window has the focus again. It knows proxies for HTTP, HTTPS and SOCKS (4 and 5), the list of exceptions, scripts that choose the proxy ("PAC", from an address), and finding such a script automatically. Pages do not wait while it looks for one. This computer itself is always reached without a proxy. On Linux, the variables `http_proxy`, `https_proxy` and `all_proxy` come first, in small or capital letters; elsewhere they count if the system has no proxy. `all_proxy` is for what has no proxy of its own, and `no_proxy` lists the exceptions. `"system_proxy": false` in `settings.json` leaves the system's proxy out.
@@ -158,9 +212,24 @@ If a proxy asks for a name and a password, a window asks you for them and says w
 
 ## Developer tools (F12)
 
-Press F12 to dock the panel beside the current page. Press F12 again to release it. The panel has access to the signed-in page, including changes that JavaScript can make. Only run code you understand. Before the first paste into the console, type `allow pasting` and press Enter, as in Chrome (`console_pasting` in `settings.json`). Closing the panel, switching tabs or starting a new page load clears the session. It works the same in private windows and on the pages of extensions, and nothing of the session is written to disk. Reports come from the page itself, so a dishonest page can make them wrong.
+Press F12 to dock the panel beside the current page, and again to close it. Drag its left edge to make it wider or narrower. The tools are in the row at the top; those without room are behind `»`. All of them show the page in the current tab, and work the same in private windows and on the pages of extensions. While the panel is closed they cost nothing, and nothing of what they show is written to disk unless you save it. Closing the panel or switching tabs starts them over.
 
-Right-click an element and choose **Inspect element** to open the panel at that element. Inside the panel, choose **Inspect** and click another element to read its dimensions and computed style. Escape cancels the picker. **Overflow** lists the first 20 boxes crossing the viewport edges. Clipped boxes can appear too. **Shot** saves the page viewport as a PNG through the system file dialog.
+The panel has access to the signed-in page, including changes that JavaScript can make. Only run code you understand. Before the first paste into the console, type `allow pasting` and press Enter, as in Chrome (`console_pasting` in `settings.json`).
+
+**Elements** shows the page's tree, with shadow trees and frames, and follows its changes. Right-click something on a page and choose **Inspect element**, or press **Pick** and click it, to find it there. Double-click an attribute or a text to change it, press Enter for a new attribute and Delete to remove the element. The search box takes text and selectors. Below the tree, or beside it in a wide panel:
+
+- **Styles** lists the rules that count, the strongest first. Click a value, a name or a selector to change it: the page shows it while you type, and Up and Down change numbers (by 10 with Shift, by 0.1 with Alt). The box before a property switches it off. Click the `}` of a rule for a new property, and **+ Rule** for a new rule. Changes last until the page loads again. The browser's own default styles are not listed.
+- **Computed** has the final value of every property, **Layout** the box with its margin, border and padding, and **Events** what the element and those around it listen for.
+
+**Network** lists what the page asks for, from the moment the panel opens. Click a request for its headers, what was sent, the response, cookies and times, or to copy it for `curl`. **Preserve log** keeps the list when the page changes, and **Disable cache** asks for everything again. XMLHttpRequests show as fetch, and the times of name lookup, connecting and encryption are not measured apart.
+
+**Storage** shows cookies (also those that scripts cannot read), local storage, session storage and IndexedDB, for the page and its frames. Double-click a cookie or an item to change it. Records in databases can only be deleted, and Cache storage is not supported yet.
+
+**Debugger** needs **Reload and debug**: only then are the page's scripts prepared for it, and they run slower until **Stop**. Click a line number for a breakpoint. While a script stands still, its calls and variables show, and **Evaluate** computes with them. F8 goes on, F10 steps over, F11 into and Shift+F11 out. **Errors** can stop scripts when something is thrown. Workers can't be debugged yet.
+
+**Performance** records what the page does: press **Record**, use the page, and press it again, or use **Reload and record**. It shows frames, tasks, scripts and which functions took the time, marks tasks over 50 ms, and saves files that Chrome's performance tool can open.
+
+In the Console, **Overflow** lists the first 20 boxes crossing the viewport edges. Clipped boxes can appear too. **Shot** saves the page viewport as a PNG through the system file dialog. Reports come from the page itself, so a dishonest page can make them wrong.
 
 In **Console**, type JavaScript or `:help` and press Enter. Try `:inspect main`, `:read` or `:scroll 300`. The console prints the last value without waiting for promises. Use Up and Down for history, Page Up and Page Down to scroll, and Tab to switch between Console and Local AI. The log holds 80 entries, each limited to about 8 KiB. While the dock is open, page console messages show their time and severity. Choose **Warn** or **Error** to filter, **All** to return, or **Pause** to skip new page messages until you resume. Click any row to copy the full entry. **Clear** removes console output while keeping your draft, command history and pause setting. In Local AI it resets the conversation.
 
@@ -193,6 +262,27 @@ document.querySelector('.hero').style.maxWidth = '100%'
 The list includes offscreen boxes even if a parent clips them. Compare the page width with the viewport width to check whether the page itself scrolls. Use `:tools` to see the browser commands, `:help` for shortcuts and `:quit` to close the session.
 
 Run `python tools/test_console.py target/release/sanderling` to try the console against a local test page.
+
+## Using the keyboard
+
+Everything in the window works without a mouse.
+
+- F6 goes from one part of the window to the next: the address bar, the tabs, the bookmarks bar, the page, and what else is open, such as a notice or the list of downloads. Shift+F6 goes back.
+- Alt or F10 goes to the menu button, Alt+Shift+T to the toolbar and Alt+Shift+B to the bookmarks bar. A Mac needs these keys for other things, so use F6 there.
+- Tab and the arrow keys go from one button to the next, Enter or the space bar presses it, and Shift+F10 opens the menu of the right mouse button. Escape goes back to the page.
+- Ctrl with an arrow key moves a tab or a bookmark, and Delete closes a tab.
+
+- Tab at the end of a page goes on to the browser's own buttons, and Shift+Tab at its start goes back to them.
+
+An extension that uses the same keys gets them first.
+
+## Using a screen reader
+
+Sanderling describes pages and its own window to assistive programs, through UI Automation on Windows, the accessibility interface of macOS and AT-SPI on Linux. There is nothing to switch on: it starts once such a program asks, and costs nothing before. The programs can also act for you, such as press a button, move a slider or put the caret somewhere.
+
+This is new. It was tried on Linux through AT-SPI, but not yet with NVDA, Narrator, JAWS, VoiceOver or Orca themselves. Known gaps: the caret and the selection in rich text boxes, text that stylesheets add with `::before` and `::after`, and the parts of date fields are not told. If something is not read, or read wrongly, please report it.
+
+To see what a screen reader gets from a page, press F12 and enter `:a11y` in the console. It lists the roles, names, values and states of what is on the page.
 
 ## Extensions
 
@@ -272,6 +362,6 @@ On its first start Sanderling offers to import from the default browser, if that
 - History, with the icons of the sites. The descriptions of pages are not in it, and come as you visit them again.
 - Sign-ins: Brave and Chrome encrypt their cookies so that no other program can read them, and Sanderling does not try to. Instead it writes a small extension (`src/import/helper`) that you add to the other browser yourself. It sends the cookies to Sanderling on the same computer, and removes itself. Google and YouTube are left out, because they tie sign-ins to the browser they were made in. Other sites can ask for a new sign-in too.
 
-On Windows, cookies on disk are encrypted with your Windows account, on a Mac with a key in your keychain if the app is signed with a certificate from Apple. That does not protect them from other programs that you run, or from a page that breaks out of the engine and its sandbox.
+On disk, cookies are encrypted with a key that Windows, the keychain of a Mac or the keyring on Linux looks after (`vault/README.md`). That does not protect them from other programs that you run, or from a page that breaks out of the engine and its sandbox.
 
 Passwords, open tabs and extensions are not imported.

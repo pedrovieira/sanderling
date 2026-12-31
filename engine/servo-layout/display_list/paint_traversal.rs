@@ -6,12 +6,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use app_units::Au;
+use rustc_hash::FxHashMap;
 use servo_base::id::ScrollTreeNodeId;
 use style::values::computed::TextDecorationLine;
 
 use crate::display_list::{
     ClipId, ContainerTimingRootChain, ContainerTimingRoots, FragmentTextDecoration,
-    StackingContext, StackingContextFragments, resolve_underline_offset,
+    StackingContext, StackingContextFragments, StackingContextType, resolve_underline_offset,
 };
 use crate::fragment_tree::{
     BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, IFrameFragment, ImageFragment,
@@ -24,7 +25,23 @@ pub(crate) struct PaintTraversal<'a, Handler: PaintTraversalHandler> {
     handler: &'a mut Handler,
     outlines: Vec<(TraversalState, Arc<BoxFragment>)>,
     floats: Vec<(TraversalState, Arc<BoxFragment>)>,
+    /// Sanderling: what scrolls and doesn't have its scroll bars yet.
+    scrollers: Vec<ScrollerWithoutBars>,
 }
+
+/// Sanderling: scroll bars lie on top of all that scrolls below them. Some of it can be painted much
+/// later, if it has a position: with the children of the stacking context.
+struct ScrollerWithoutBars {
+    state: TraversalState,
+    fragment: Arc<BoxFragment>,
+    /// The last child of the current stacking context that scrolls with it. `None` until that is
+    /// known, and `Some(None)` if there is none.
+    last_child: Option<Option<usize>>,
+}
+
+/// Sanderling: for each node of the scroll tree the last child of a stacking context that is in it.
+/// Only made for a stacking context if something scrolls in it.
+type LastChildren = Option<FxHashMap<usize, usize>>;
 
 impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
     pub(crate) fn traverse(root_stacking_context: &StackingContext, handler: &'a mut Handler) {
@@ -32,6 +49,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             handler,
             outlines: Vec::new(),
             floats: Vec::new(),
+            scrollers: Vec::new(),
         }
         .traverse_stacking_context(&TraversalState::default(), root_stacking_context);
     }
@@ -43,7 +61,12 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         stacking_context: &StackingContext,
     ) {
         let old_outlines_length = self.outlines.len();
+        let old_scrollers_length = self.scrollers.len();
+        let mut last_children = None;
         let state = state.push_stacking_context(stacking_context);
+        if self.leaves_out_stacking_context(&state, stacking_context) {
+            return;
+        }
         let stacking_context_state = self.handler.visit_stacking_context(stacking_context);
 
         // > Step 1: If root is an element, paint a stacking context given root’s principal
@@ -74,17 +97,29 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // > Step 5: For each of root’s positioned descendants with negative (non-zero) z-index
         // > values, sort those descendants by z-index order (most negative first) then tree
         // > order, and paint a stacking context given each descendant and canvas.
-        let mut children = stacking_context.children.iter().peekable();
-        while children.peek().is_some_and(|child| child.z_index < 0) {
-            self.traverse_stacking_context(
-                &state,
-                children.next().expect("Should have a value due to peek."),
+        let first_scroller_in_children = self.scrollers.len();
+        let mut painted_children = None;
+        let mut children = stacking_context.children.iter().enumerate().peekable();
+        while let Some((index, child)) = children.next_if(|(_, child)| child.z_index < 0) {
+            self.traverse_stacking_context(&state, child);
+            painted_children = Some(index);
+            self.visit_finished_scrollers(
+                first_scroller_in_children,
+                painted_children,
+                stacking_context,
+                &mut last_children,
             );
         }
 
         if let Some(root_fragment) = &root_fragment {
             self.traverse_stacking_context_inner(&state, root_fragment);
         }
+        self.visit_finished_scrollers(
+            old_scrollers_length,
+            painted_children,
+            stacking_context,
+            &mut last_children,
+        );
 
         // > Step 9: For each of root’s positioned descendants with z-index: auto or
         // > z-index: 0, in tree order:
@@ -96,9 +131,15 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // > Step 10: For each of root’s positioned descendants with positive (non-zero)
         // > z-index values, sort those descendants by z-index order (smallest first) then
         // > tree order, and paint a stacking context given each descendant and canvas.
-        for child in children {
+        for (index, child) in children {
             assert!(child.z_index >= 0);
             self.traverse_stacking_context(&state, child);
+            self.visit_finished_scrollers(
+                old_scrollers_length,
+                Some(index),
+                stacking_context,
+                &mut last_children,
+            );
         }
 
         // > Step 11: If the UA uses out-of-band outlines, draw all of root’s outlines
@@ -112,6 +153,71 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
         self.handler
             .leave_stacking_context(&state, stacking_context_state);
+    }
+
+    /// Sanderling: paints the scroll bars of what scrolls once all that scrolls in it is painted.
+    /// `first` is the first of [`Self::scrollers`] to look at.
+    fn visit_finished_scrollers(
+        &mut self,
+        first: usize,
+        painted_children: Option<usize>,
+        stacking_context: &StackingContext,
+        last_children: &mut LastChildren,
+    ) {
+        // The children that are in a stacking container belong to the stacking context around it.
+        if self.scrollers.len() == first ||
+            stacking_context.context_type == StackingContextType::StackingContainer
+        {
+            return;
+        }
+        let last_children = last_children.get_or_insert_with(|| {
+            let mut last_children = FxHashMap::default();
+            for (index, child) in stacking_context.children.iter().enumerate() {
+                let mut node = Some(child.scroll_tree_node_id);
+                while let Some(id) = node {
+                    // Then this also goes for all around it.
+                    if last_children.insert(id.index, index) == Some(index) {
+                        break;
+                    }
+                    node = self.handler.parent_in_scroll_tree(id);
+                }
+            }
+            last_children
+        });
+        let mut waiting = Vec::new();
+        for mut scroller in self.scrollers.split_off(first) {
+            let last_child = *scroller.last_child.get_or_insert_with(|| {
+                let node = scroller.fragment.generated_scroll_tree_node_id()?;
+                last_children.get(&node.index).copied()
+            });
+            if last_child <= painted_children {
+                self.handler
+                    .visit_scroll_bars(&scroller.state, &scroller.fragment);
+            } else {
+                waiting.push(scroller);
+            }
+        }
+        self.scrollers.append(&mut waiting);
+    }
+
+    /// Sanderling: Whether nothing of a stacking context matters to the handler.
+    fn leaves_out_stacking_context(
+        &mut self,
+        state: &TraversalState,
+        stacking_context: &StackingContext,
+    ) -> bool {
+        // The children may be anywhere, and so may the shadows and blurs that filters make.
+        stacking_context.children.is_empty() &&
+            stacking_context.reference_frame_info.is_none() &&
+            stacking_context.fragment().is_some_and(|fragment| {
+                !fragment.base.flags.contains(FragmentFlags::IS_ROOT_ELEMENT) &&
+                    fragment.style().get_effects().filter.0.is_empty() &&
+                    self.handler.leaves_out(
+                        state,
+                        fragment.painted_area_for_parent(),
+                        Some(fragment),
+                    )
+            })
     }
 
     fn traverse_stacking_context_inner(
@@ -246,6 +352,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     return false;
                 }
 
+                if self
+                    .handler
+                    .leaves_out(state, box_fragment.painted_area_for_parent(), None)
+                {
+                    return false;
+                }
+
                 // We will process inline atomics during the inline level and replaced traversal.
                 if box_fragment.is_atomic_inline_level() || box_fragment.is_flex_or_grid_item() {
                     return true;
@@ -282,6 +395,14 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 }
             },
             Fragment::Positioning(positioning_fragment) => {
+                if self.handler.leaves_out(
+                    state,
+                    positioning_fragment.painted_area_for_parent(),
+                    None,
+                ) {
+                    return false;
+                }
+
                 self.handler.visit_positioning(state, positioning_fragment);
 
                 if positioning_fragment.is_line_box() {
@@ -366,12 +487,24 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 if box_fragment.stacking_context_type().is_some() {
                     return;
                 }
+                if self
+                    .handler
+                    .leaves_out(state, box_fragment.painted_area_for_parent(), None)
+                {
+                    return;
+                }
                 self.traverse_line_boxes_and_replaced_for_box(
                     state,
                     &box_fragment.with_style(),
                     at_root_of_stacking_context,
                 );
             },
+            Fragment::Positioning(positioning_fragment)
+                if self.handler.leaves_out(
+                    state,
+                    positioning_fragment.painted_area_for_parent(),
+                    None,
+                ) => {},
             Fragment::Positioning(positioning_fragment) if positioning_fragment.is_line_box() => {
                 let state = state.push_positioning_fragment(positioning_fragment);
                 let line_box_rect =
@@ -528,6 +661,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 .push((state.clone(), fragment.box_fragment.clone()));
         }
         self.handler.visit_box(state, fragment);
+        if self.handler.has_scroll_bars(fragment) {
+            self.scrollers.push(ScrollerWithoutBars {
+                state: state.clone(),
+                fragment: fragment.box_fragment.clone(),
+                last_child: None,
+            });
+        }
     }
 }
 
@@ -544,7 +684,28 @@ pub(crate) trait PaintTraversalHandler {
         stacking_context_state: Self::StackingContextState,
     );
 
+    /// Sanderling: Whether nothing that is painted within `area` with this state matters.
+    /// `stacking_context` is the box that established it, if this is asked for a whole one.
+    fn leaves_out(
+        &mut self,
+        state: &TraversalState,
+        area: PhysicalRect<Au>,
+        stacking_context: Option<&BoxFragment>,
+    ) -> bool;
+
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>);
+
+    /// Sanderling: whether to call [`Self::visit_scroll_bars`] for a box.
+    fn has_scroll_bars(&self, _fragment: &BoxFragment) -> bool {
+        false
+    }
+    /// Sanderling: this comes after all that scrolls in the box.
+    fn visit_scroll_bars(&mut self, _state: &TraversalState, _fragment: &Arc<BoxFragment>) {}
+    /// Sanderling: the parent of a node of the scroll tree, if the handler has bars to paint.
+    fn parent_in_scroll_tree(&self, _node: ScrollTreeNodeId) -> Option<ScrollTreeNodeId> {
+        None
+    }
+
     fn visit_iframe(&mut self, _state: &TraversalState, _fragment: &Arc<IFrameFragment>) {}
     fn visit_image(
         &mut self,

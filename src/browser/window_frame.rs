@@ -80,7 +80,7 @@ impl Browser {
         }
     }
 
-    fn use_window_button(&mut self, target: Target) {
+    pub(super) fn use_window_button(&mut self, target: Target) {
         match target {
             Target::Minimize => self.window.set_minimized(true),
             Target::Maximize => self.toggle_maximized(),
@@ -212,7 +212,7 @@ impl Browser {
     }
 }
 
-fn is_window_button(target: Target) -> bool {
+pub(super) fn is_window_button(target: Target) -> bool {
     matches!(
         target,
         Target::Minimize | Target::Maximize | Target::CloseWindow

@@ -289,6 +289,9 @@ struct ServoInner {
     /// [`InputEventId`]s that have been handled, but for which the embedder has
     /// not been notified yet.
     pending_handled_input_events: RefCell<Vec<PendingHandledInputEvent>>,
+    /// Sanderling: the pages where the mouse has come to a scroll bar or has left it. Their delegates
+    /// hear of it later, as the painter is at work when it finds out.
+    pending_scroll_bar_visits: RefCell<Vec<(WebViewId, bool)>>,
     /// An [`EventLoopWaker`] used to wake up the main embedder event loop.
     event_loop_waker: Box<dyn EventLoopWaker>,
     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
@@ -368,6 +371,12 @@ impl ServoInner {
             }
             if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
                 break;
+            }
+        }
+        let visits = std::mem::take(&mut *self.pending_scroll_bar_visits.borrow_mut());
+        for (webview_id, is_on_bar) in visits {
+            if let Some(webview) = self.get_webview_handle(webview_id) {
+                webview.set_mouse_on_scroll_bar(is_on_bar);
             }
         }
         let pending_handled_input_events =
@@ -1224,6 +1233,13 @@ impl Servo {
             mem_profiler_chan: mem_profiler_chan.clone(),
             shutdown_state: shutdown_state.clone(),
             event_loop_waker: event_loop_waker.clone(),
+            #[cfg(feature = "webgl")]
+            start_webgl: opts.multiprocess.then_some(servo_constellation::start_graphics as _),
+            // Not tried yet with real graphics cards.
+            #[cfg(feature = "webgl")]
+            start_drawing: (opts.multiprocess &&
+                std::env::var_os("SANDERLING_DRAW_APART").is_some_and(|value| value == "1"))
+            .then_some(servo_constellation::start_drawing as _),
         });
 
         let protocols = Arc::new(protocols);
@@ -1237,6 +1253,10 @@ impl Servo {
                 opts.certificate_path.clone(),
                 opts.ignore_certificate_errors,
                 protocols.clone(),
+                #[cfg(feature = "multiprocess")]
+                opts.multiprocess.then_some(servo_constellation::start_network as _),
+                #[cfg(not(feature = "multiprocess"))]
+                None,
             );
 
         let (private_storage_threads, public_storage_threads) = new_storage_threads(
@@ -1296,6 +1316,7 @@ impl Servo {
             servo_errors: ServoErrorChannel::default(),
             _js_engine_setup: js_engine_setup,
             pending_handled_input_events: Default::default(),
+            pending_scroll_bar_visits: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
         }))
@@ -1386,9 +1407,28 @@ impl Servo {
     }
 
     pub fn execute_webdriver_command(&self, command: WebDriverCommandMsg) {
-        self.0
-            .constellation_proxy
-            .send(EmbedderToConstellationMessage::WebDriverCommand(command));
+        // Sanderling: not through the page. WebDriver sees the cookies for the network too.
+        let cookies = self.site_data_manager();
+        match command {
+            WebDriverCommandMsg::IsDrawn(webview, pipeline, epoch, sender) => {
+                let _ = sender.send(self.0.paint.borrow().has_drawn(webview, pipeline, epoch));
+            },
+            WebDriverCommandMsg::GetCookies(url, sender) => {
+                let _ = sender.send(cookies.cookies_for_url(url, net_traits::CookieSource::HTTP));
+            },
+            WebDriverCommandMsg::SetCookie(url, cookie, sender) => {
+                let done = move || drop(sender.send(()));
+                cookies.set_cookie_for_url(url, cookie, Some(Box::new(done)));
+            },
+            WebDriverCommandMsg::DeleteCookies(url, name, sender) => {
+                cookies.delete_cookies_for_url(url, name);
+                let _ = sender.send(());
+            },
+            command => self
+                .0
+                .constellation_proxy
+                .send(EmbedderToConstellationMessage::WebDriverCommand(command)),
+        }
     }
 
     pub fn set_preference(&self, name: &str, value: PrefValue) {
@@ -1442,6 +1482,14 @@ impl Servo {
 
     pub(crate) fn javascript_evaluator_mut<'a>(&'a self) -> RefMut<'a, JavaScriptEvaluator> {
         self.0.javascript_evaluator.borrow_mut()
+    }
+
+    pub(crate) fn add_pending_scroll_bar_visit(&self, webview_id: WebViewId, is_on_bar: bool) {
+        self.0
+            .pending_scroll_bar_visits
+            .borrow_mut()
+            .push((webview_id, is_on_bar));
+        self.0.event_loop_waker.wake();
     }
 
     pub(crate) fn add_pending_handled_input_event(&self, residue_event: PendingHandledInputEvent) {
@@ -1676,14 +1724,27 @@ fn raise_file_handle_limit() {}
 /// Sanderling: from here on, this process has nothing but its channels to the browser. It has not
 /// been told anything about a page yet.
 #[cfg(all(feature = "multiprocess", any(target_os = "linux", target_os = "macos")))]
-fn lock_in() -> std::io::Result<()> {
+fn lock_in(work: Work) -> std::io::Result<()> {
+    use sanderling_sandbox::Kind;
+
+    match work {
+        Work::Pages => {},
+        Work::Decoding => {
+            sanderling_media::prepare_decoders();
+            return sanderling_sandbox::confine(Kind::Decoders);
+        },
+        Work::Graphics => return sanderling_sandbox::confine(Kind::Graphics),
+        Work::Drawing => return sanderling_sandbox::confine(Kind::Drawing),
+        Work::Network => return sanderling_sandbox::confine(Kind::Network),
+    }
+
     // These look at files of the system, once.
     #[cfg(target_os = "linux")]
     {
         servo_base::threadboost::prepare();
         let _ = servo_allocator::process_memory();
     }
-    sanderling_sandbox::confine()
+    sanderling_sandbox::confine(Kind::Pages)
 }
 
 /// Content process entry point.
@@ -1692,6 +1753,60 @@ fn lock_in() -> std::io::Result<()> {
 /// Sanderling: `last_error` says what is known about the last panic of the thread that calls it. The
 /// browser gets that with the news that a page has crashed.
 pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
+    run_process(token, last_error, Work::Pages);
+}
+
+/// Sanderling: the same for a process that decodes films and sound, and has no pages. It is started
+/// with [`DECODER_PROCESS`].
+#[cfg(feature = "multiprocess")]
+pub fn run_decoder_process(token: String, last_error: fn() -> Option<String>) {
+    // What a page sends is not to be trusted here either.
+    #[cfg(target_os = "linux")]
+    ipc::expect_untrusted_messages();
+    run_process(token, last_error, Work::Decoding);
+}
+
+/// Sanderling: the same for the process that has WebGL. It is started with [`GRAPHICS_PROCESS`].
+#[cfg(feature = "multiprocess")]
+pub fn run_graphics_process(token: String, last_error: fn() -> Option<String>) {
+    // What a page sends is not to be trusted here either.
+    #[cfg(target_os = "linux")]
+    ipc::expect_untrusted_messages();
+    run_process(token, last_error, Work::Graphics);
+}
+
+/// Sanderling: the same for a process that draws whole pages. It is started with
+/// [`DRAWING_PROCESS`].
+#[cfg(feature = "multiprocess")]
+pub fn run_drawing_process(token: String, last_error: fn() -> Option<String>) {
+    // What a page sends is not to be trusted here either.
+    #[cfg(target_os = "linux")]
+    ipc::expect_untrusted_messages();
+    run_process(token, last_error, Work::Drawing);
+}
+
+/// Sanderling: the same for the process that reads what servers send. It is started with
+/// [`NETWORK_PROCESS`].
+#[cfg(feature = "multiprocess")]
+pub fn run_network_process(token: String, last_error: fn() -> Option<String>) {
+    #[cfg(target_os = "linux")]
+    ipc::expect_untrusted_messages();
+    run_process(token, last_error, Work::Network);
+}
+
+/// Sanderling: what a process of the browser is for.
+#[cfg(feature = "multiprocess")]
+#[derive(Clone, Copy)]
+enum Work {
+    Pages,
+    Decoding,
+    Graphics,
+    Drawing,
+    Network,
+}
+
+#[cfg(feature = "multiprocess")]
+fn run_process(token: String, last_error: fn() -> Option<String>, work: Work) {
     // SAFETY: nothing has run in this process yet.
     #[cfg(target_os = "linux")]
     unsafe { sanderling_sandbox::close_inherited() }.expect("Could not close files");
@@ -1712,7 +1827,7 @@ pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
     raise_file_handle_limit();
     // The browser gives nothing to a process that is not locked in, and says why no page opens.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Err(error) = lock_in() {
+    if let Err(error) = lock_in(work) {
         connection_bootstrap.send(Err(error.to_string())).unwrap();
         return;
     }
@@ -1724,6 +1839,25 @@ pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
     let unprivileged_content = unprivileged_content_receiver.recv().unwrap();
     opts::initialize_options(unprivileged_content.opts());
     prefs::set(unprivileged_content.prefs().clone());
+
+    // Pages pass what they log on to the browser as well, see `set_logger`.
+    if !matches!(work, Work::Pages) {
+        let _ = EnvLoggerBuilder::from_env(env_logger::Env::default())
+            .write_style(env_logger::WriteStyle::Never)
+            .try_init();
+    }
+
+    let unprivileged_content = match unprivileged_content {
+        UnprivilegedContent::Decoders(content) => {
+            return sanderling_media::serve_decoders(content.jobs);
+        },
+        #[cfg(feature = "webgl")]
+        UnprivilegedContent::Graphics(content) => return webgl::apart::serve(content.content),
+        #[cfg(feature = "webgl")]
+        UnprivilegedContent::Drawing(content) => return paint::apart::serve(content.content),
+        UnprivilegedContent::Network(content) => return net::apart::serve(content.content),
+        other => other,
+    };
 
     // Enter the sandbox if necessary.
     if opts::get().sandbox {
@@ -1737,6 +1871,14 @@ pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
             new_event_loop_info.style_settings.apply();
             embedder_traits::IS_AUTOMATED.store(
                 new_event_loop_info.is_automated,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            embedder_traits::REDUCES_MOTION.store(
+                new_event_loop_info.reduces_motion,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            embedder_traits::SKIPS_ANIMATIONS.store(
+                new_event_loop_info.skips_animations,
                 std::sync::atomic::Ordering::Relaxed,
             );
             media_platform::init();
@@ -1813,6 +1955,8 @@ pub fn run_content_process(token: String, last_error: fn() -> Option<String>) {
         UnprivilegedContent::ServiceWorker(content) => {
             content.start::<ServiceWorkerManager>();
         },
+        // Done above.
+        _ => {},
     }
 }
 

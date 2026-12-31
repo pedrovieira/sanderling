@@ -27,6 +27,8 @@ use webrender_api::{
     SpatialId, StickyOffsetBounds, TransformStyle,
 };
 
+use crate::scroll_bars::ScrollBar;
+
 /// A scroll type, describing whether what kind of action originated this scroll request.
 /// This is a bitflag as it is also used to track what kinds of [`ScrollType`]s scroll
 /// nodes are sensitive to.
@@ -1104,6 +1106,13 @@ pub struct PaintDisplayListInfo {
     /// If this display list contains a blinking caret, this value will be filled with its animation
     /// key and original color value so that the painter can animate the caret.
     pub caret_property_binding: Option<(PropertyBindingKey<ColorF>, ColorF)>,
+
+    /// Sanderling: the scroll bars in this display list.
+    pub scroll_bars: Vec<ScrollBar>,
+
+    /// Sanderling: what a script is about to scroll, and how far. This display list only has the
+    /// parts of the page that show then.
+    pub early_scroll: Option<(ExternalScrollId, LayoutVector2D)>,
 }
 
 impl PaintDisplayListInfo {
@@ -1155,10 +1164,12 @@ impl PaintDisplayListInfo {
             root_scroll_node_id,
             first_reflow,
             lcp_candidate: None,
+            early_scroll: None,
             container_timing_candidates: Vec::new(),
             paint_timing_report: PaintTimingReport::default(),
             paint_timing_info: PaintTimingInfo::now(),
             caret_property_binding: Default::default(),
+            scroll_bars: Vec::new(),
         }
     }
 

@@ -162,6 +162,7 @@ impl Browser {
         if self.is_address_focused {
             self.focus_address(false);
         }
+        self.focus = None;
         let copy = Rc::new(RefCell::new(None));
         let answer = copy.clone();
         let window = self.window.clone();
@@ -222,7 +223,7 @@ impl Browser {
             return;
         }
         if let Some(page) = self.tabs.page() {
-            page.set_focused(!self.is_address_focused);
+            page.set_focused(!self.is_address_focused && self.focus.is_none());
         }
         self.point();
         self.window.request_redraw();
@@ -456,11 +457,6 @@ impl Browser {
             Key::Named(NamedKey::ArrowRight) if !is_typing => printing.turn_to(index + 1),
             Key::Named(NamedKey::ArrowLeft) if !is_typing => {
                 printing.turn_to(index.saturating_sub(1));
-            }
-            Key::Named(NamedKey::Tab) if self.modifiers.is_empty() => {
-                printing.window.is_typing ^= true;
-                printing.window.pages.select_all();
-                printing.window.changed();
             }
             _ if is_typing && !printing.window.content().is_busy => {
                 // Such as Ctrl+Tab, which still work.

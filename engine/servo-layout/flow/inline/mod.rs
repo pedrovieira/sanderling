@@ -195,6 +195,10 @@ pub(crate) struct InlineFormattingContext {
     /// will require reordering during layout.
     has_right_to_left_content: bool,
 
+    /// Sanderling: for `unicode-bidi: plaintext`, whether the first paragraph goes from right to
+    /// left, which only its own text decides. The others are aligned like the first one.
+    text_is_right_to_left: Option<bool>,
+
     /// The cached multiplier for `tab-size: <number>`:
     /// <https://drafts.csswg.org/css-text/#tab-size-property>
     /// > the advance width of the space character (U+0020) of the nearest block container ancestor
@@ -1525,7 +1529,13 @@ impl InlineFormattingContextLayout<'_> {
             };
         }
 
+        let is_reversed = self
+            .ifc
+            .text_is_right_to_left
+            .is_some_and(|is_rtl| is_rtl == style.writing_mode.is_bidi_ltr());
         let text_align = match text_align_keyword {
+            TextAlignKeyword::Start if is_reversed => TextAlign::End,
+            TextAlignKeyword::End if is_reversed => TextAlign::Start,
             TextAlignKeyword::Start => TextAlign::Start,
             TextAlignKeyword::Center | TextAlignKeyword::MozCenter => TextAlign::Center,
             TextAlignKeyword::End => TextAlign::End,
@@ -2255,7 +2265,7 @@ impl InlineFormattingContext {
         layout_context: &LayoutContext,
         has_first_formatted_line: bool,
         is_single_line_text_input: bool,
-        starting_bidi_level: Level,
+        starting_bidi_level: Option<Level>,
     ) -> Self {
         // This is to prevent a double borrow.
         let text_content: String = builder.text_segments.into_iter().collect();
@@ -2263,7 +2273,7 @@ impl InlineFormattingContext {
         let bidi_levels = BidiLevels {
             info: builder
                 .has_right_to_left_content
-                .then(|| BidiInfo::new(&text_content, Some(starting_bidi_level))),
+                .then(|| BidiInfo::new(&text_content, starting_bidi_level)),
         };
 
         let shared_inline_styles = builder
@@ -2356,6 +2366,13 @@ impl InlineFormattingContext {
         );
 
         let has_right_to_left_content = bidi_levels.info.as_ref().is_some_and(BidiInfo::has_rtl);
+        let text_is_right_to_left = starting_bidi_level.is_none().then(|| {
+            bidi_levels
+                .info
+                .as_ref()
+                .and_then(|info| info.paragraphs.first())
+                .is_some_and(|paragraph| paragraph.level.is_rtl())
+        });
         builder
             .text_content_slot
             .set(text_content)
@@ -2371,6 +2388,7 @@ impl InlineFormattingContext {
             contains_floats: builder.contains_floats,
             is_single_line_text_input,
             has_right_to_left_content,
+            text_is_right_to_left,
             tab_size_multiplier: Default::default(),
         }
     }

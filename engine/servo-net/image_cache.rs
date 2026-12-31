@@ -117,13 +117,13 @@ fn svg_attributes(text: &str, mut at: usize) -> impl Iterator<Item = (&str, Rang
     })
 }
 
-/// Sanderling: whether an SVG file says how wide and how high it is. Percentages say nothing. Files
-/// without a `viewBox` count as having both, as there is no aspect ratio to go by.
-fn has_width_and_height(bytes: &[u8]) -> (bool, bool) {
+/// Sanderling: whether an SVG file says how wide and how high it is, and what its aspect ratio is.
+/// Percentages say nothing.
+fn has_width_height_and_ratio(bytes: &[u8]) -> (bool, bool, bool) {
     let text = String::from_utf8_lossy(bytes);
     let Some(start) = text.find("<svg") else {
         // With a namespace prefix, or compressed.
-        return (true, true);
+        return (true, true, true);
     };
     let (mut has_width, mut has_height, mut has_view_box) = (false, false, false);
     for (name, value) in svg_attributes(&text, start + "<svg".len()) {
@@ -134,10 +134,61 @@ fn has_width_and_height(bytes: &[u8]) -> (bool, bool) {
             _ => {},
         }
     }
-    if has_view_box {
-        (has_width, has_height)
-    } else {
-        (true, true)
+    (
+        has_width,
+        has_height,
+        has_view_box || has_width && has_height,
+    )
+}
+
+/// Sanderling: an SVG file with another width and height. The drawing library has a setting for this,
+/// but does not look at it when it finds out how large the file is.
+fn with_size(bytes: &[u8], width: f32, height: f32) -> Option<String> {
+    let mut text = str::from_utf8(bytes).ok()?.to_owned();
+    let root = text.find("<svg")? + "<svg".len();
+    for (name, length) in [("width", width), ("height", height)] {
+        let old = svg_attributes(&text, root).find(|(other, _)| *other == name);
+        match old.map(|(_, value)| value) {
+            Some(value) => text.replace_range(value, &length.to_string()),
+            None => text.insert_str(root, &format!(" {name}=\"{length}\"")),
+        }
+    }
+    Some(text)
+}
+
+/// Sanderling: an SVG file whose contents go by the size that it gets on the page, as it has no
+/// `viewBox` and does not say how large it is. Dashed borders are often made in this way.
+#[derive(Clone, MallocSizeOf)]
+struct FlexibleSvg {
+    #[conditional_malloc_size_of]
+    bytes: Arc<Vec<u8>>,
+    #[ignore_malloc_size_of = "Measured in the image cache"]
+    options: Arc<usvg::Options<'static>>,
+}
+
+impl FlexibleSvg {
+    fn tree(&self, width: f32, height: f32) -> Option<usvg::Tree> {
+        let text = with_size(&self.bytes, width, height)?;
+        let resolvers = self.options.clone();
+        let fallback = self.options.clone();
+        let options = usvg::Options {
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_string: Box::new(|_, _| None),
+            },
+            font_resolver: usvg::FontResolver {
+                select_font: Box::new(move |font, database| {
+                    (resolvers.font_resolver.select_font)(font, database)
+                }),
+                select_fallback: Box::new(move |char, ids, database| {
+                    (fallback.font_resolver.select_fallback)(char, ids, database)
+                }),
+            },
+            fontdb: self.options.fontdb.clone(),
+            max_depth: MAX_SVG_DEPTH,
+            ..usvg::Options::default()
+        };
+        usvg::Tree::from_str(&text, &options).ok()
     }
 }
 
@@ -200,7 +251,7 @@ fn decode_bytes_sync(
     fragment: Option<&str>,
     cors: CorsStatus,
     content_type: Option<Mime>,
-    usvg_options: Arc<usvg::Options>,
+    usvg_options: Arc<usvg::Options<'static>>,
 ) -> DecoderMsg {
     let is_svg_document = content_type.is_some_and(|content_type| {
         (
@@ -213,15 +264,19 @@ fn decode_bytes_sync(
     let image = if is_svg_document {
         let view = fragment.and_then(|id| svg_with_view(bytes, id));
         let bytes = view.as_deref().map_or(bytes, str::as_bytes);
-        parse_svg_document_in_memory(bytes, usvg_options)
+        parse_svg_document_in_memory(bytes, usvg_options.clone())
             .ok()
             .map(|svg_tree| {
-                let (has_width, has_height) = has_width_and_height(bytes);
+                let (has_width, has_height, has_ratio) = has_width_height_and_ratio(bytes);
                 DecodedImage::Vector(VectorImageData {
                     svg_tree: Arc::new(svg_tree),
                     cors_status: cors,
                     has_width,
                     has_height,
+                    flexible: (!has_ratio).then(|| FlexibleSvg {
+                        bytes: Arc::new(bytes.to_vec()),
+                        options: usvg_options,
+                    }),
                 })
             })
     } else {
@@ -403,6 +458,8 @@ struct VectorImageData {
     cors_status: CorsStatus,
     has_width: bool,
     has_height: bool,
+    /// Set if it has no aspect ratio.
+    flexible: Option<FlexibleSvg>,
 }
 
 impl std::fmt::Debug for VectorImageData {
@@ -890,6 +947,7 @@ impl ImageCacheStore {
                     load_time: pending_load.response_end,
                     has_width: vector_image.has_width,
                     has_height: vector_image.has_height,
+                    has_ratio: vector_image.flexible.is_none(),
                 };
                 ImageResponse::Loaded(Image::Vector(vector_image), url.unwrap())
             },
@@ -1301,10 +1359,11 @@ impl ImageCache for ImageCacheImpl {
         &self,
         image_id: PendingImageId,
         requested_size: DeviceIntSize,
+        scale: f32,
         svg_id: Option<Uuid>,
     ) -> RasterizationResult {
         let mut store = self.store.lock();
-        let Some(vector_image) = store.vector_images.get(&image_id).cloned() else {
+        let Some(mut vector_image) = store.vector_images.get(&image_id).cloned() else {
             warn!("Unknown image id {image_id:?} requested for rasterization");
             return RasterizationResult::InvalidSvgParameters;
         };
@@ -1332,6 +1391,16 @@ impl ImageCache for ImageCacheImpl {
             store
                 .svg_rasterization_task_store
                 .remove_all_for_id(old_mapped_image_id);
+        }
+
+        // Sanderling: a drawing without an aspect ratio takes the size that it is shown in.
+        if let Some(flexible) = &vector_image.flexible &&
+            let Some(tree) = flexible.tree(
+                requested_size.width as f32 / scale,
+                requested_size.height as f32 / scale,
+            )
+        {
+            vector_image.svg_tree = Arc::new(tree);
         }
 
         let natural_size = vector_image.svg_tree.size().to_int_size();

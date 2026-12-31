@@ -290,6 +290,10 @@ impl HTMLMetaElement {
 }
 
 impl HTMLMetaElementMethods<crate::DomTypeHolder> for HTMLMetaElement {
+    // https://html.spec.whatwg.org/multipage/#dom-meta-media
+    make_getter!(Media, "media");
+    make_setter!(SetMedia, "media");
+
     // https://html.spec.whatwg.org/multipage/#dom-meta-name
     make_getter!(Name, "name");
 

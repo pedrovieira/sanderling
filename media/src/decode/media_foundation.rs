@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use servo_base::generic_channel::{GenericSharedMemory, GenericSharedMemoryPool};
 use servo_media_player::video::{VideoColor, VideoMatrix};
@@ -20,17 +20,86 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
 };
-use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR, Result, s, w};
+use windows::core::{
+    GUID, HRESULT, HSTRING, IUnknown, Interface, PCSTR, PCWSTR, PWSTR, Result, s, w,
+};
 
 use super::{
-    AudioDecoder, Failed, Picture, Pixels, Sound, VideoDecoder, avc_config, avc_units, picture_size,
+    AudioDecoder, Failed, FromStore, Picture, Pixels, Sound, VideoDecoder, avc_config, avc_units, picture_size,
 };
 use crate::format::{Codec, Kind, Sample, Track};
 
 /// Media Foundation counts in units of 100 nanoseconds.
 const TICKS: i64 = 10;
+
+/// What Windows says of a decoder from the store: where its library is, and what its class is called.
+/// Microsoft has not written these down.
+const STORE_LIBRARY: GUID = GUID::from_u128(0x7347c815_79fc_4ad9_877d_acdf5f46685e);
+const STORE_CLASS: GUID = GUID::from_u128(0xde106d30_42fb_4767_808d_0fcc6811b0b9);
+
+/// The decoders that the browser has found for this process.
+static STORE: Mutex<Vec<(Codec, FromStore)>> = Mutex::new(Vec::new());
+
+fn store() -> MutexGuard<'static, Vec<(Codec, FromStore)>> {
+    STORE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+pub fn use_store(codec: Codec, found: Vec<FromStore>) {
+    let mut store = store();
+    if !store.iter().any(|(known, _)| *known == codec) {
+        store.extend(found.into_iter().map(|decoder| (codec, decoder)));
+    }
+}
+
+pub fn list_store(codec: Codec) -> Vec<FromStore> {
+    use_com();
+    let decoders = functions().map(|functions| functions.decoders(codec)).unwrap_or_default();
+    let list = decoders.iter().filter_map(|decoder| {
+        let library = text(decoder, &STORE_LIBRARY)?;
+        Some(FromStore { library, class: text(decoder, &STORE_CLASS)? })
+    });
+    list.collect()
+}
+
+fn text(attributes: &IMFAttributes, key: &GUID) -> Option<String> {
+    let (mut text, mut length) = (PWSTR::null(), 0);
+    // SAFETY: on success, the text ends with a zero and belongs to this function.
+    unsafe {
+        attributes.GetAllocatedString(key, &mut text, &mut length).ok()?;
+        let result = text.to_string().ok();
+        CoTaskMemFree(Some(text.0.cast()));
+        result
+    }
+}
+
+impl FromStore {
+    /// As the Windows Runtime would do it.
+    fn start(&self) -> Result<IMFTransform> {
+        type GetFactory = unsafe extern "system" fn(*mut c_void, Out) -> HRESULT;
+        type Make = unsafe extern "system" fn(*mut c_void, Out) -> HRESULT;
+
+        let (path, class) = (HSTRING::from(&self.library), HSTRING::from(&self.class));
+        // SAFETY: Windows has named this library. It stays loaded. The types are those of the
+        // Windows Runtime: a string is one pointer, which is only borrowed, and what is made
+        // belongs to this function.
+        unsafe {
+            let library = LoadLibraryExW(&path, None, LOAD_WITH_ALTERED_SEARCH_PATH)?;
+            let get = GetProcAddress(library, s!("DllGetActivationFactory")).ok_or(E_FAIL)?;
+            let get: GetFactory = std::mem::transmute(get);
+            let mut factory = std::ptr::null_mut();
+            get(std::mem::transmute_copy(&class), &mut factory).ok()?;
+            let factory = IUnknown::from_raw(factory);
+            // `IActivationFactory::ActivateInstance` comes after the six functions of
+            // `IInspectable`.
+            let table = *factory.as_raw().cast::<*const Make>();
+            let mut decoder = std::ptr::null_mut();
+            (*table.add(6))(factory.as_raw(), &mut decoder).ok()?;
+            IUnknown::from_raw(decoder).cast()
+        }
+    }
+}
 
 const OPUS_DECODER: GUID = GUID::from_u128(0x63e17c10_2d43_4c42_8fe3_8d8b63e46a6a);
 
@@ -162,6 +231,14 @@ impl Functions {
             // SAFETY: no preconditions.
             if let Ok(transform) = unsafe { activate.ActivateObject::<IMFTransform>() } {
                 return Ok(transform);
+            }
+        }
+        let from_store: Vec<_> =
+            store().iter().filter(|(known, _)| *known == codec).map(|(_, found)| found.clone()).collect();
+        for decoder in from_store {
+            match decoder.start() {
+                Ok(transform) => return Ok(transform),
+                Err(error) => log::warn!("The decoder {} did not start: {error}", decoder.class),
             }
         }
         if codec == Codec::Opus {

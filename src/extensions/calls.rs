@@ -1,15 +1,16 @@
 //! The functions of the `chrome` API that the browser carries out for an extension's own pages.
 
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
+use net_traits::pub_domains::reg_suffix;
 use serde_json::{Map, Value, json};
 use servo::user_contents::MatchPattern;
-use servo::{LoadStatus, StringRequest, WebView, WebViewId, WorldMessage};
+use servo::{LoadStatus, Sites, StorageType, StringRequest, WebView, WebViewId, WorldMessage};
 use url::Url;
 
 use super::cookies;
@@ -18,12 +19,14 @@ use super::idle;
 use super::manifest::{Access, ContentScript, Extension, best_icon, resolve};
 use super::permissions;
 use super::session::{Alarm, Audience, document_id, frame_id, milliseconds};
-use super::{Button, Extensions, Icon, Installed, TabTarget};
+use super::{Button, EmptyTab, Extensions, Icon, Installed, SITE_WORLD, TabTarget};
 
 /// What a picture that a script has drawn starts with, as `api.js` sends it.
 const PIXELS: &str = "data:image/png;base64,";
 /// In letters. Buttons are small, and scripts are asked for no more than twice their size.
 const LARGEST_ICON: usize = 1 << 20;
+/// The same as in Chrome.
+const MOST_TOP_SITES: usize = 10;
 
 /// None for undefined.
 pub(super) type Answer = Result<Option<Value>, String>;
@@ -31,11 +34,56 @@ pub(super) type Answer = Result<Option<Value>, String>;
 impl Extensions {
     pub(super) fn tab_id(&self, webview: WebViewId) -> u64 {
         *self.tab_ids.borrow_mut().entry(webview).or_insert_with(|| {
-            let id = self.last_tab_id.get() + 1;
-            self.last_tab_id.set(id);
+            let environment = self.environment.borrow();
+            let key = (environment.as_ref()).and_then(|it| it.tabs.key(webview));
+            let id = match key {
+                Some(key) => self.kept_id(key),
+                None => self.new_id(),
+            };
             self.rules.set_tab(webview, id);
             id
         })
+    }
+
+    fn new_id(&self) -> u64 {
+        let id = self.last_tab_id.get() + 1;
+        self.last_tab_id.set(id);
+        id
+    }
+
+    /// The id of a tab that may have no page yet.
+    fn kept_id(&self, key: u64) -> u64 {
+        *(self.kept_ids.borrow_mut().entry(key)).or_insert_with(|| self.new_id())
+    }
+
+    fn empty_tabs(&self) -> Vec<EmptyTab> {
+        self.environment()
+            .map(|environment| environment.tabs.empty())
+            .unwrap_or_default()
+    }
+
+    /// As Chrome describes one with its page for new tabs.
+    fn describe_empty(&self, tab: &EmptyTab, extension: &Extension) -> Value {
+        let mut details = json!({
+            "id": self.kept_id(tab.key), "index": tab.index, "windowId": tab.window,
+            "active": true, "highlighted": true, "selected": true, "pinned": false, "audible": false,
+            "mutedInfo": { "muted": false }, "discarded": false, "autoDiscardable": true,
+            "incognito": false, "groupId": -1, "status": "complete",
+        });
+        if extension.has_permission("tabs") {
+            details["url"] = json!("chrome://newtab/");
+            details["title"] = json!("New Tab");
+        }
+        details
+    }
+
+    /// All tabs, as scripts know them.
+    fn describe_tabs(&self, extension: &Extension) -> Vec<Value> {
+        let tabs = self.tabs();
+        let empty = self.empty_tabs();
+        let empty = empty.iter().map(|tab| self.describe_empty(tab, extension));
+        let all = tabs.iter().map(|tab| self.describe_tab(tab, extension));
+        all.chain(empty).collect()
     }
 
     fn tabs(&self) -> Vec<WebView> {
@@ -117,8 +165,8 @@ impl Extensions {
         let asleep = self
             .environment()
             .and_then(|environment| environment.tabs.asleep(tab.id()));
-        let is_pinned = (self.environment())
-            .is_some_and(|environment| environment.tabs.is_pinned(tab.id()));
+        let is_pinned =
+            (self.environment()).is_some_and(|environment| environment.tabs.is_pinned(tab.id()));
         let size = tab.size();
         let mut details = json!({
             "id": self.tab_id(tab.id()),
@@ -143,12 +191,12 @@ impl Extensions {
             Some((url, title)) => (Some(url), title),
             None => (tab.url(), tab.page_title().unwrap_or_default()),
         };
-        if let Some(url) = url
-            && (extension.has_permission("tabs")
-                || extension.may_use(tab.id(), &url)
-                || extension.owns(&url))
-        {
-            details["url"] = json!(url);
+        // One that has only just opened has no address yet, which is an empty one for scripts.
+        let may_know = extension.has_permission("tabs")
+            || (url.as_ref())
+                .is_some_and(|url| extension.may_use(tab.id(), url) || extension.owns(url));
+        if may_know {
+            details["url"] = json!(url.map_or(String::new(), String::from));
             details["title"] = json!(title);
         }
         details
@@ -166,11 +214,11 @@ impl Extensions {
         } else {
             from.site.origin().ascii_serialization()
         };
-        let mut sender = json!({
-            "id": extension.id,
-            "url": from.url,
-            "origin": origin,
-        });
+        let mut sender = json!({ "url": from.url, "origin": origin });
+        // Websites have no id.
+        if from.world != SITE_WORLD {
+            sender["id"] = json!(extension.id);
+        }
         if self.tabs().iter().any(|tab| tab.id() == webview.id()) {
             sender["tab"] = self.describe_tab(webview, extension);
             sender["frameId"] = json!(frame_id(from.document, from.is_top_level));
@@ -272,6 +320,14 @@ impl Installed {
             }
             // It would open when the extension is removed, which Sanderling leaves to the user.
             ("runtime", "setUninstallURL") => Ok(None),
+            // The browser looks for them by itself, so this is as new as it gets.
+            ("runtime", "requestUpdateCheck") => {
+                answer(match extensions.waiting_version(&extension.id) {
+                    Some(version) => json!({ "status": "update_available", "version": version }),
+                    None => json!({ "status": "no_update", "version": "" }),
+                })
+            }
+            ("runtime", "reload") if extensions.update_now(&extension.id) => Ok(None),
             ("runtime", "reload") => {
                 self.close_offscreen(extensions);
                 extensions.forget_panels_of(&extension.id);
@@ -408,6 +464,56 @@ impl Installed {
                 self.idle.borrow_mut().set_limit(idle::limit(first)?);
                 Ok(None)
             }
+            ("management", "getAll") => {
+                let all = extensions.all();
+                answer(
+                    all.iter()
+                        .map(|it| describe_extension(&it.extension))
+                        .collect(),
+                )
+            }
+            ("management", "get") => {
+                let id = first.as_str().unwrap_or_default();
+                let found = extensions.get(id);
+                let found =
+                    found.ok_or_else(|| format!("Failed to find extension with id {id}."))?;
+                answer(describe_extension(&found.extension))
+            }
+            ("history", _) => extensions.change_history(name, first),
+            ("topSites", "get") => {
+                let past = extensions.history.borrow().clone();
+                let pages = past.map_or_else(Vec::new, |past| past.favorites(MOST_TOP_SITES));
+                let pages = pages.into_iter();
+                answer(
+                    pages
+                        .map(|(url, title)| json!({ "url": url, "title": title }))
+                        .collect(),
+                )
+            }
+            ("search", "query") => {
+                let words = first["text"].as_str().unwrap_or_default().trim();
+                let url = Some(words).filter(|words| !words.is_empty());
+                let environment = extensions.environment().ok_or("There are no tabs.")?;
+                let url = url.and_then(|words| environment.tabs.search(words));
+                let url = url.ok_or("The query needs a text.")?;
+                let tab = match first["tabId"].as_u64() {
+                    Some(id) => Some(extensions.tab(id)?),
+                    None if matches!(first["disposition"].as_str(), None | Some("CURRENT_TAB")) => {
+                        extensions.active()
+                    }
+                    None => None,
+                };
+                match tab {
+                    Some(tab) => tab.load(url),
+                    None => {
+                        extensions.open_tab(url, true)?;
+                    }
+                }
+                Ok(None)
+            }
+            ("browsingData", "remove") => {
+                clear_data(extensions, first, args.get(1).unwrap_or(&Value::Null))
+            }
             // The page finds out about the screen. This is only for the permission.
             ("system", "display.getInfo") => Ok(None),
             ("fontSettings", "getFontList") => answer(json!([])),
@@ -454,6 +560,30 @@ impl Installed {
         };
         let details = args.iter().rfind(|arg| arg.is_object());
         let details = details.unwrap_or(&Value::Null);
+        if matches!(name, "get" | "update" | "remove") {
+            let wanted = args.first().and_then(Value::as_u64);
+            let empty = extensions.empty_tabs();
+            let empty = empty.iter().find(|tab| match wanted {
+                Some(id) => extensions.kept_id(tab.key) == id,
+                None => name == "update" && tab.window == extensions.current_window(),
+            });
+            if let Some(tab) = empty {
+                let tabs = extensions.environment().ok_or("There are no tabs.")?.tabs;
+                match name {
+                    "remove" => {
+                        tabs.close_empty(tab.key)?;
+                        return Ok(None);
+                    }
+                    "update" => {
+                        if let Some(url) = self.address(&details["url"])? {
+                            tabs.fill(tab.key, url)?;
+                        }
+                    }
+                    _ => {}
+                }
+                return answer(extensions.describe_empty(tab, extension));
+            }
+        }
         match name {
             "query" => {
                 // `parse_patterns` leaves out those for an extension's own pages. No pattern at all
@@ -466,9 +596,8 @@ impl Installed {
                 }
                 answer(
                     extensions
-                        .tabs()
-                        .iter()
-                        .map(describe)
+                        .describe_tabs(extension)
+                        .into_iter()
                         .filter(|tab| is_wanted(tab, details, extensions.current_window()))
                         .filter(|tab| {
                             patterns.is_empty()
@@ -558,6 +687,24 @@ impl Installed {
                 }
                 Ok(None)
             }
+            "highlight" => {
+                let wanted = match &details["tabs"] {
+                    Value::Array(all) => all.first().and_then(Value::as_u64),
+                    one => one.as_u64(),
+                };
+                let window = details["windowId"].as_u64();
+                let window = window.unwrap_or_else(|| extensions.current_window());
+                let tabs = extensions.tabs();
+                let is_it = |tab: &&WebView| {
+                    let tab = extensions.describe_tab(tab, extension);
+                    tab["windowId"] == window && tab["index"].as_u64() == wanted
+                };
+                let tab = tabs.iter().find(is_it);
+                let tab = tab.ok_or("No tab at this index.")?;
+                let environment = extensions.environment().ok_or("There are no tabs.")?;
+                environment.tabs.activate(tab.id())?;
+                Ok(None)
+            }
             "detectLanguage" => answer(json!("und")),
             _ => Err(format!(
                 "Sanderling does not support chrome.tabs.{name} yet."
@@ -570,6 +717,13 @@ impl Installed {
         let Some(text) = value.as_str() else {
             return Ok(None);
         };
+        // The page for a new tab.
+        if matches!(
+            text.trim_end_matches('/'),
+            "chrome://newtab" | "chrome://new-tab-page"
+        ) {
+            return Ok(Some(blank()));
+        }
         let url = match Url::parse(text) {
             Ok(url) => Some(url),
             Err(_) => self.extension.url(text),
@@ -599,9 +753,8 @@ impl Installed {
             });
             if details["populate"] == true {
                 window["tabs"] = extensions
-                    .tabs()
-                    .iter()
-                    .map(|tab| extensions.describe_tab(tab, &self.extension))
+                    .describe_tabs(&self.extension)
+                    .into_iter()
                     .filter(|tab| tab["windowId"] == id)
                     .collect();
             }
@@ -627,9 +780,30 @@ impl Installed {
                 };
                 let url = self.address(url)?.unwrap_or_else(blank);
                 let tab = extensions.open_tab(url, true)?;
+                self.window_tabs.borrow_mut().push((current, tab.id()));
                 let mut window = describe(current);
                 window["tabs"] = json!([extensions.describe_tab(&tab, &self.extension)]);
                 answer(window)
+            }
+            // Only what the extension has opened as a window. The others in it are the user's.
+            "remove" => {
+                let id = args.first().and_then(Value::as_u64);
+                let mut tabs = self.window_tabs.borrow_mut();
+                let own: Vec<_> = tabs
+                    .extract_if(.., |(window, _)| Some(*window) == id)
+                    .collect();
+                drop(tabs);
+                if own.is_empty() {
+                    return Err("The extension can only close windows that it has opened.".into());
+                }
+                let environment = extensions.environment().ok_or("There are no tabs.")?;
+                for (_, tab) in own {
+                    // The user may have closed it.
+                    if extensions.is_tab(tab) {
+                        environment.tabs.close(tab)?;
+                    }
+                }
+                Ok(None)
             }
             _ => Err(format!(
                 "Sanderling does not support chrome.windows.{name} yet."
@@ -789,10 +963,127 @@ impl Extensions {
         });
     }
 
-    fn open_tab(&self, url: Url, active: bool) -> Result<WebView, String> {
+    pub(super) fn open_tab(&self, url: Url, active: bool) -> Result<WebView, String> {
         let environment = self.environment().ok_or("There is no window.")?;
         environment.tabs.open(url, active)
     }
+}
+
+/// As in `chrome.management`.
+fn describe_extension(extension: &Extension) -> Value {
+    let access = extension.access();
+    let options = extension.options_page.as_ref();
+    json!({
+        "id": extension.id,
+        "name": extension.name,
+        "shortName": extension.name,
+        "version": extension.version,
+        "description": "",
+        "type": "extension",
+        "enabled": true,
+        "mayDisable": true,
+        "installType": "normal",
+        "isApp": false,
+        "offlineEnabled": false,
+        "optionsUrl": options.and_then(|page| extension.url(page)).map_or(String::new(), String::from),
+        "permissions": access.permissions,
+        "hostPermissions": access.origins,
+    })
+}
+
+/// `chrome.browsingData.remove`. The kinds of data that Sanderling has none of are done at once.
+fn clear_data(extensions: &Extensions, options: &Value, kinds: &Value) -> Answer {
+    let is_wanted = |names: &[&str]| names.iter().any(|name| kinds[name] == true);
+    let environment = extensions.environment().ok_or("The browser is closing.")?;
+    let since = options["since"].as_f64().filter(|since| *since > 0.0);
+    let sites = (options["origins"].as_array()).map(|origins| {
+        let origins = origins.iter().filter_map(Value::as_str);
+        let hosts =
+            origins.filter_map(|origin| Some(Url::parse(origin).ok()?.host_str()?.to_owned()));
+        hosts.collect::<Vec<_>>()
+    });
+    if is_wanted(&["history"]) && sites.is_some() {
+        return Err("The history cannot be removed for some sites only.".into());
+    }
+    let mut storage = StorageType::empty();
+    storage.set(StorageType::Cookies, is_wanted(&["cookies"]));
+    storage.set(StorageType::Local, is_wanted(&["localStorage"]));
+    let has_databases = is_wanted(&["indexedDB"]);
+    if since.is_some() && sites.is_none() && (has_databases || !storage.is_empty()) {
+        return Err(
+            "Sanderling does not know how old cookies and the data of sites are. \
+                    It can remove all of them, or those of some origins."
+                .into(),
+        );
+    }
+    let data = environment.servo.site_data_manager();
+    match &sites {
+        Some(sites) => {
+            let sites: Vec<_> = sites.iter().map(|host| reg_suffix(host)).collect();
+            data.clear_site_data(&sites, storage);
+        }
+        None => {
+            if storage.contains(StorageType::Cookies) {
+                data.clear_cookies(None);
+            }
+            if storage.contains(StorageType::Local) {
+                let sites = data.site_data(StorageType::Local);
+                // Not the data of extensions, whose names have no dot.
+                let names: Vec<_> = sites.iter().map(|site| site.name()).collect();
+                let names = names.iter().map(|name| &**name);
+                let names: Vec<_> = names.filter(|name| name.contains('.')).collect();
+                data.clear_site_data(&names, StorageType::Local);
+            }
+        }
+    }
+    let mut is_done = true;
+    if has_databases {
+        let origins = options["origins"].as_array().map(|origins| {
+            let origins = origins
+                .iter()
+                .filter_map(|origin| Url::parse(origin.as_str()?).ok());
+            Sites::Origins(
+                origins
+                    .map(|url| url.origin().ascii_serialization())
+                    .collect(),
+            )
+        });
+        is_done = data.forget_databases(&origins.unwrap_or(Sites::All));
+    }
+    if is_wanted(&["cache"]) {
+        environment.servo.network_manager().clear_cache();
+    }
+    // Only the list. The files stay, as in Chrome.
+    if is_wanted(&["downloads"])
+        && let Some(downloads) = extensions.served.downloads()
+    {
+        let since = Duration::from_secs_f64(since.unwrap_or(0.0).min(1e15) / 1000.0);
+        let late = |item: &crate::downloads::Item| {
+            let started = item.started.duration_since(UNIX_EPOCH);
+            started.is_ok_and(|started| started >= since)
+        };
+        let items = downloads.items();
+        let ids: Vec<_> = items
+            .iter()
+            .filter(|item| late(item))
+            .map(|item| item.id)
+            .collect();
+        downloads.forget(&ids);
+    }
+    if is_wanted(&["history"])
+        && let Some(past) = &*extensions.history.borrow()
+    {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0.0, |now| now.as_secs_f64() * 1000.0);
+        let last = since.map(|since| (now - since).max(0.0) / 1000.0);
+        past.clear(last.map(Duration::from_secs_f64));
+    }
+    if !is_done {
+        return Err("Some databases are in use and could not be removed.".into());
+    }
+    // Sanderling keeps nothing of the other kinds: no passwords and no texts of forms, and sites
+    // have no service workers with their caches.
+    Ok(None)
 }
 
 fn answer(value: Value) -> Answer {

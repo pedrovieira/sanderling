@@ -28,6 +28,7 @@ mod serviceworker;
 mod session_history;
 #[cfg(feature = "multiprocess")]
 mod style_settings;
+mod web_locks;
 
 pub use crate::code_store::{
     forget_machine_code, processes_with_stored_machine_code, turn_off_stored_machine_code,
@@ -42,4 +43,9 @@ pub use crate::logging::{FromEmbedderLogger, FromScriptLogger};
 #[cfg(feature = "multiprocess")]
 #[cfg(feature = "multiprocess")]
 pub use crate::sandboxing::CONTENT_PROGRAM;
-pub use crate::sandboxing::{UnprivilegedContent, content_process_sandbox_profile};
+#[cfg(feature = "webgl")]
+pub use crate::sandboxing::{start_drawing, start_graphics};
+pub use crate::sandboxing::{
+    DECODER_PROCESS, DRAWING_PROCESS, GRAPHICS_PROCESS, NETWORK_PROCESS, UnprivilegedContent,
+    content_process_sandbox_profile, start_network,
+};

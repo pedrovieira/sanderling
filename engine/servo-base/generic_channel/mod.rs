@@ -21,6 +21,9 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::de::VariantAccess;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Sanderling: see there.
+pub use ipc_channel::ipc::SystemHandle;
+
 mod callback;
 pub use callback::GenericCallback;
 mod lazy_callback;

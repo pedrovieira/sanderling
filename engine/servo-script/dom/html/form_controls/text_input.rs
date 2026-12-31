@@ -443,13 +443,18 @@ impl<T: ClipboardProvider> TextInput<T> {
 
         // When moving by lines or if we do not have a selection, we do actually move
         // the edit point from its position.
-        if matches!(movement, RopeMovement::Line) || !self.has_uncollapsed_selection() {
+        //
+        // Changed for Sanderling: only single characters end at the edge of the selection. End and
+        // Control+End did too, instead of going to the end of the line or of the text.
+        if !matches!(movement, RopeMovement::Character | RopeMovement::Grapheme) ||
+            !self.has_uncollapsed_selection()
+        {
             self.clear_selection();
             self.edit_point = self.rope.move_by(self.edit_point, movement, amount);
             return;
         }
 
-        // If there's a selection and we are moving by words or characters, we just collapse
+        // If there's a selection and we are moving by characters, we just collapse
         // the selection in the direction of the motion.
         let new_edit_point = if amount > 0 {
             self.selection_end()
@@ -458,6 +463,35 @@ impl<T: ClipboardProvider> TextInput<T> {
         };
         self.clear_selection();
         self.edit_point = new_edit_point;
+    }
+
+    /// Sanderling: puts the caret, or the end of the selection that moves, at an offset.
+    pub(crate) fn move_edit_point_to(
+        &mut self,
+        offset: Utf16CodeUnits,
+        update_selection: ModifySelection,
+    ) {
+        let offset = self.rope.utf16_offset_to_utf8_offset(offset);
+        let index = self.rope.utf8_offset_to_rope_index(offset);
+        match update_selection {
+            ModifySelection::Yes => {
+                if self.selection_origin.is_none() {
+                    self.selection_origin = Some(self.edit_point);
+                }
+                self.edit_point = index;
+                self.update_selection_direction();
+            },
+            ModifySelection::No => {
+                self.clear_selection();
+                self.edit_point = index;
+            },
+        }
+        self.assert_ok_selection();
+    }
+
+    /// Sanderling: where the caret is.
+    pub(crate) fn edit_point_utf16_offset(&self) -> Utf16CodeUnits {
+        self.rope.index_to_utf16_offset(self.edit_point)
     }
 
     pub fn modify_selection(&mut self, amount: isize, movement: RopeMovement) {
@@ -546,6 +580,10 @@ impl<T: ClipboardProvider> TextInput<T> {
         match action {
             EditingAction::MoveCursor(direction, motion, selection) => {
                 let movement = match motion {
+                    // Added for Sanderling: with only one line, the page scrolls.
+                    EditingMotion::Page if self.mode == Lines::Single => {
+                        return KeyReaction::Nothing;
+                    },
                     EditingMotion::Character => RopeMovement::Character,
                     EditingMotion::Grapheme => RopeMovement::Grapheme,
                     EditingMotion::Word => RopeMovement::Word,

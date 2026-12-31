@@ -14,6 +14,7 @@ use embedder_traits::{SelectElementOption, SelectElementOptionOrOptgroup};
 use html5ever::{local_name, LocalName, Prefix};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use layout_api::AccessibilityDamage;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::dom::UnrootedDom;
 use style::attr::AttrValue;
@@ -441,6 +442,8 @@ impl HTMLSelectElement {
     }
 
     pub(crate) fn update_shadow_tree(&self, cx: &mut JSContext) {
+        self.upcast::<Node>()
+            .note_for_accessibility(AccessibilityDamage::Node);
         let shadow_tree = self.shadow_tree(cx);
 
         let selected_options = self.selected_options(cx.no_gc());
@@ -483,6 +486,11 @@ impl HTMLSelectElement {
         self.list_of_options(no_gc)
             .filter(|opt_elem| opt_elem.Selected())
             .collect()
+    }
+
+    /// Sanderling: whether this shows one option, and the others when it is opened.
+    pub(crate) fn is_menu(&self) -> bool {
+        !self.Multiple() && self.display_size() <= 1
     }
 
     pub(crate) fn show_menu(&self, cx: &mut JSContext) {
@@ -545,7 +553,11 @@ impl HTMLSelectElement {
 
     pub(crate) fn handle_embedder_response(&self, cx: &mut JSContext, selected_values: Vec<usize>) {
         self.upcast::<Element>().set_open_state(cx.no_gc(), false);
+        self.choose_options(cx, selected_values);
+    }
 
+    /// Sanderling: what the user has chosen, from the list or with the keys.
+    pub(crate) fn choose_options(&self, cx: &mut JSContext, selected_values: Vec<usize>) {
         let selected_values = if self.Multiple() {
             selected_values
         } else {
@@ -717,6 +729,14 @@ impl HTMLSelectElement {
 }
 
 impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        crate::dom::html::typing_hints::autocomplete(self.upcast())
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
+
     /// <https://html.spec.whatwg.org/multipage/#dom-select-add>
     fn Add(
         &self,

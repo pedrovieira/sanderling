@@ -14,7 +14,7 @@ use servo::{EventLoopWaker as _, Sites};
 use url::Url;
 
 use super::main_menu::SEARCH_ENGINES;
-use super::updating::status_line;
+use super::updating::{MOVE_IT, status_line};
 use super::windows::Shared;
 use super::{App, Browser};
 use crate::appearance::Appearance;
@@ -73,12 +73,14 @@ enum Change {
     PopUpBlocking(bool),
     KeepHistory(bool),
     GuessLinks(bool),
+    GmailAhead(bool),
     UsageReport(bool),
     /// 0 is never.
     SleepAfterMinutes(f32),
     Webgl(bool),
     Sandbox(bool),
     Updates(bool),
+    ExtensionUpdates(bool),
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -160,6 +162,10 @@ impl Browser {
             Wish::Add(list, typed) => self.add_to_list(list, &typed)?,
             Wish::Remove(list, entry) => self.remove_from_list(list, &entry),
             Wish::Forget(name) => {
+                // It would hold on to that, and has no tab that could be closed.
+                if name.as_deref().is_none_or(|name| name.ends_with("google.com")) {
+                    self.tabs.end_ahead();
+                }
                 let sites = name.map_or(Sites::All, |name| Sites::Named(vec![name]));
                 if !self.servo.site_data_manager().forget(&sites) {
                     return Err(
@@ -240,6 +246,11 @@ impl Browser {
                 net::link_guesses::turn(is_on);
                 self.save_settings();
             }
+            Change::GmailAhead(is_on) => {
+                self.settings.gmail_ahead = is_on;
+                self.tabs.want_ahead(is_on);
+                self.save_settings();
+            }
             Change::SleepAfterMinutes(minutes) => {
                 self.settings.sleep_after_minutes = Some(minutes.max(0.0));
                 self.tabs.sleep_after.set(self.settings.sleep_after());
@@ -255,6 +266,13 @@ impl Browser {
                     self.settings.sandbox = None;
                     self.save_settings();
                 }
+            }
+            Change::ExtensionUpdates(is_on) => {
+                if let Some(updater) = &self.shared.extension_updates {
+                    updater.turn(is_on);
+                }
+                self.settings.extension_updates = (!is_on).then_some(false);
+                self.save_settings();
             }
             Change::Updates(is_on) => {
                 let updates = self.shared.updates.as_ref();
@@ -416,14 +434,22 @@ impl Browser {
             "pop_ups_allowed_on": settings.pop_ups_allowed_on,
             "local_network_allowed_on": settings.local_network_allowed_on,
             "keep_history": self.keeps_history(),
+            "gmail_ahead": settings.gmail_ahead,
             "guess_links": settings.guess_links.unwrap_or(true),
             // Null in copies that do not count, which get no switch.
             "usage_report": self.can_count_usage().then(|| self.counts_usage()),
             "sleep_after_minutes": settings.sleep_after().map_or(0.0, |time| time.as_secs_f32() / 60.0),
             "webgl": settings.webgl.unwrap_or(true),
             "sandbox": settings.sandbox.unwrap_or(true),
+            "sealing": crate::sealing::state(),
             "downloads": folder,
             "can_import": self.data.is_some(),
+            "extension_updates": self.shared.extension_updates.as_ref().map(|updater| json!({
+                "is_on": updater.is_on(),
+                "status": updater.describe(),
+            })),
+            // What the user can do, if that would help.
+            "no_updates_hint": self.is_out_of_reach().then_some(MOVE_IT),
             "updates": updates.map(|updates| json!({
                 "is_on": updates.is_on(),
                 "status": status_line(updates),

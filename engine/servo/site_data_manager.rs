@@ -300,6 +300,13 @@ impl SiteDataManager {
         }
     }
 
+    /// Sanderling: deletes only the databases and caches of these sites. Returns whether all of them
+    /// are gone.
+    pub fn forget_databases(&self, sites: &Sites) -> bool {
+        let is_forgotten = self.public_storage_threads.forget_databases(sites);
+        self.private_storage_threads.forget_databases(sites) && is_forgotten
+    }
+
     /// Sanderling: forgets the machine code of the scripts of all sites. It shows which ones were
     /// visited, so it goes with the history too.
     pub fn forget_machine_code(&self) {
@@ -360,6 +367,12 @@ impl SiteDataManager {
     pub fn cookies_for_url(&self, url: Url, source: CookieSource) -> Vec<Cookie<'static>> {
         self.public_resource_threads
             .cookies_for_url(url.into(), source)
+    }
+
+    /// Sanderling: deletes the cookies of the site of `url`, or only those with this name.
+    pub fn delete_cookies_for_url(&self, url: Url, name: Option<String>) {
+        self.public_resource_threads
+            .delete_cookies_for_url(url.into(), name);
     }
 
     /// Asynchronously returns the cookies for the domain associated with the given [`Url`].

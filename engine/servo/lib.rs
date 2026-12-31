@@ -93,8 +93,9 @@ pub use profile_traits;
 // This should be replaced with an API on ServoBuilder.
 // See <https://github.com/servo/servo/issues/40950>.
 pub use resources;
-pub use servo_base::generic_channel::{GenericCallback, GenericSender};
-pub use servo_base::id::WebViewId;
+pub use servo_base::Epoch;
+pub use servo_base::generic_channel::{self, GenericCallback, GenericReceiver, GenericSender};
+pub use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 pub use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption, Opts, OutputOptions};
 pub use servo_config::prefs::{PrefValue, Preferences, UserAgentPlatform};
 pub use servo_config::{opts, pref, prefs};
@@ -126,7 +127,11 @@ pub use crate::network_manager::{
     CacheEntry, Downloader, FileHead, FilePart, FileProblem, FileStream, NetworkManager,
 };
 #[cfg(feature = "multiprocess")]
-pub use crate::servo::run_content_process;
+pub use crate::servo::{run_content_process, run_decoder_process, run_drawing_process, run_graphics_process, run_network_process};
+#[cfg(feature = "multiprocess")]
+pub use servo_constellation::{
+    DECODER_PROCESS, DRAWING_PROCESS, GRAPHICS_PROCESS, NETWORK_PROCESS,
+};
 pub use crate::servo::{Servo, ServoBuilder};
 pub use crate::servo_delegate::{ServoDelegate, ServoError};
 pub use net_traits::sites::Sites;

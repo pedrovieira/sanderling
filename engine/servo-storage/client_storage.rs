@@ -202,6 +202,7 @@ impl RegistryFile {
             delete_in_memory(path);
             return true;
         }
+        sanderling_store::were_deleted(path);
         // Windows deletes nothing that is still open, and the last work on a database may be about to
         // end.
         for _ in 0..DELETE_ATTEMPTS {
@@ -414,6 +415,7 @@ impl RegistryEngine for RegistryFile {
             delete_in_memory(&path);
             return Ok(());
         }
+        sanderling_store::were_deleted(&path);
         // Delete the directory on disk.
         std::fs::remove_dir_all(&path).map_err(|_| ClientStorageErrorr::DirectoryDeletionFailed)?;
 

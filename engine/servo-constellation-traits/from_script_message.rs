@@ -52,6 +52,7 @@ use strum::IntoStaticStr;
 use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
+use crate::web_locks::{WebLockClient, WebLocksMessage};
 use crate::{
     LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
     WindowSizeType,
@@ -848,6 +849,12 @@ pub enum ScriptToConstellationMessage {
     /// A new load has been requested, with an option to replace the current entry once loaded
     /// instead of adding a new entry.
     LoadUrl(LoadData, NavigationHistoryBehavior, TargetSnapshotParams),
+    /// Added for Sanderling: this page wants a window of another process to go somewhere. The last
+    /// value is whether somebody has ever clicked or typed in this page.
+    NavigateWindow(BrowsingContextId, LoadData, NavigationHistoryBehavior, bool),
+    /// Added for Sanderling: this page leaves for where a page of another process sends it, see
+    /// `ScriptThreadMessage::LeaveForOther`.
+    LeavesForOther(NavigationHistoryBehavior, LeavingWindow),
     /// Abort loading after sending a LoadUrl message.
     AbortLoadUrl,
     /// Post a message to the currently active window of a given browsing context.
@@ -916,7 +923,7 @@ pub enum ScriptToConstellationMessage {
     /// Get WebGPU channel
     GetWebGPUChan(GenericSender<Option<WebGPU>>),
     /// Notify the constellation of a pipeline's document's title.
-    TitleChanged(PipelineId, String),
+    TitleChanged(PipelineId, Option<String>),
     /// Notify the constellation that the size of some `<iframe>`s has changed.
     IFrameSizes(Vec<IFrameSizeMsg>),
     /// Request results from the memory reporter.
@@ -940,6 +947,8 @@ pub enum ScriptToConstellationMessage {
     /// aggregate lock count and notify the provider only when the count transitions from N to 0.
     /// <https://w3c.github.io/screen-wake-lock/#dfn-release-wake-lock>
     ReleaseWakeLock(WakeLockType),
+    /// Added for Sanderling: about the locks that the pages of an origin share.
+    WebLocks(ImmutableOrigin, WebLockClient, WebLocksMessage),
     /// Add tuple to upgrade insecure navigations set to keep in sync with global scope.
     AddTupleToUpgradeInsecureNavigationsSet(UpgradeInsecureNavigations),
 }
@@ -949,6 +958,20 @@ impl fmt::Debug for ScriptToConstellationMessage {
         let variant_string: &'static str = self.into();
         write!(formatter, "ScriptMsg::{variant_string}")
     }
+}
+
+/// Added for Sanderling: what the next page in a window takes over from it, if a page of another
+/// process sends it there. That one cannot know.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LeavingWindow {
+    /// What is said about its frame, if it is in one.
+    pub target_snapshot_params: TargetSnapshotParams,
+    /// See [`LoadData::creation_sandboxing_flag_set`].
+    pub creation_sandboxing_flag_set: SandboxingFlagSet,
+    /// See [`LoadData::inherited_secure_context`].
+    pub inherited_secure_context: Option<bool>,
+    /// See [`LoadData::has_trustworthy_ancestor_origin`].
+    pub has_trustworthy_ancestor_origin: bool,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#target-snapshot-params>

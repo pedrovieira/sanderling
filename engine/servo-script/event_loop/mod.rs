@@ -4,6 +4,7 @@
 
 #[cfg(feature = "devtools")]
 mod devtools;
+mod debugger;
 pub(crate) mod document_collection;
 pub(crate) mod document_loader;
 pub(crate) mod known_cookies;
@@ -12,6 +13,7 @@ mod script_mutation_observers;
 #[expect(unsafe_code)]
 pub(crate) mod script_thread;
 pub(crate) mod script_window_proxies;
+pub(crate) mod recording;
 pub(crate) mod slow_steps;
 mod svg_font;
 pub(crate) mod timers;

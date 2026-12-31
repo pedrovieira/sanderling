@@ -479,10 +479,10 @@ impl Composition {
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct Column {
-    node: Dom<Node>,
-    offset: u32,
+    pub(crate) node: Dom<Node>,
+    pub(crate) offset: u32,
     #[no_trace]
-    x: Au,
+    pub(crate) x: Au,
 }
 
 impl Column {
@@ -709,7 +709,7 @@ impl Document {
             .then_some(place)
     }
 
-    fn place_in_other_line(
+    pub(crate) fn place_in_other_line(
         &self,
         cx: &mut JSContext,
         area: &Node,
@@ -756,7 +756,7 @@ impl Document {
         }
     }
 
-    fn place_at_end_of_line(
+    pub(crate) fn place_at_end_of_line(
         &self,
         cx: &mut JSContext,
         area: &Node,
@@ -800,7 +800,13 @@ impl Document {
             let nearest =
                 || ScrollAxisState::new_always_scroll_position(ScrollLogicalPosition::Nearest);
             let position =
-                current.determine_scroll_into_view_position(cx, nearest(), nearest(), caret);
+                current.determine_scroll_into_view_position(
+                    cx,
+                    nearest(),
+                    nearest(),
+                    caret,
+                    [0.; 4],
+                );
             if position != current.scroll_position(cx) {
                 current.scroll_to(cx, position, ScrollBehavior::Instant);
             }

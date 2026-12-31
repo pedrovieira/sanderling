@@ -48,13 +48,6 @@ pub(crate) trait GenericDrawTarget {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     );
-    fn draw_surface_with_shadow(
-        &self,
-        surface: Self::SourceSurface,
-        dest: &Point2D<f32>,
-        shadow_options: ShadowOptions,
-        composition_options: CompositionOptions,
-    );
     fn fill(
         &mut self,
         path: &Path,
@@ -65,7 +58,7 @@ pub(crate) trait GenericDrawTarget {
     );
     fn fill_text(
         &mut self,
-        text_runs: Vec<TextRun>,
+        text_runs: &[TextRun],
         style: FillOrStrokeStyle,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
@@ -91,7 +84,7 @@ pub(crate) trait GenericDrawTarget {
     );
     fn stroke_text(
         &mut self,
-        text_runs: Vec<TextRun>,
+        text_runs: &[TextRun],
         style: FillOrStrokeStyle,
         line_options: LineOptions,
         composition_options: CompositionOptions,

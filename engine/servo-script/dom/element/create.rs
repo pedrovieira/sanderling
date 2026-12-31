@@ -110,6 +110,11 @@ use crate::dom::svg::svgmarkerelement::SVGMarkerElement;
 use crate::dom::svg::svgmaskelement::SVGMaskElement;
 use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
+use crate::dom::svg::svganimateelement::SVGAnimateElement;
+use crate::dom::svg::svgsetelement::SVGSetElement;
+use crate::dom::svg::svganimatetransformelement::SVGAnimateTransformElement;
+use crate::dom::svg::svganimatemotionelement::SVGAnimateMotionElement;
+use crate::dom::svg::svgmpathelement::SVGMPathElement;
 use crate::dom::svg::svgtitleelement::SVGTitleElement;
 use crate::dom::svg::svgstopelement::SVGStopElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
@@ -162,6 +167,11 @@ fn create_svg_element(
         local_name!("mask") => make!(SVGMaskElement),
         local_name!("script") => make!(SVGScriptElement),
         local_name!("style") => make!(SVGStyleElement, creator),
+        local_name!("animate") => make!(SVGAnimateElement),
+        local_name!("set") => make!(SVGSetElement),
+        local_name!("animateTransform") => make!(SVGAnimateTransformElement),
+        local_name!("animateMotion") => make!(SVGAnimateMotionElement),
+        local_name!("mpath") => make!(SVGMPathElement),
         local_name!("title") => make!(SVGTitleElement),
         local_name!("stop") => make!(SVGStopElement),
         local_name!("rect") => make!(SVGRectElement),

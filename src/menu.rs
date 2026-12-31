@@ -11,6 +11,7 @@ use winit::window::Theme;
 use crate::canvas::Canvas;
 use crate::keys;
 use crate::overlay::{Room, below};
+use crate::parts::{Kind, Part, RowState};
 use crate::strip::{self, ICON, TEXT_SIZE, draw_icon, draw_lines, rounded, scaled};
 use crate::text::Fonts;
 
@@ -239,10 +240,62 @@ impl<T> Menu<T> {
             })
             .find(|index| self.rows[*index].choice.is_some());
         if let Some(next) = next {
-            self.chosen = Some(next);
-            let top = next as f64 * ROW;
+            self.choose(next);
+        }
+    }
+
+    /// Goes to the first or the last row that can be chosen.
+    pub fn step_to_end(&mut self, last: bool) {
+        self.chosen = None;
+        self.step(!last);
+    }
+
+    /// Goes to the next row that starts with a letter, around the end.
+    pub fn step_to(&mut self, letter: &str) {
+        let letter = letter.to_lowercase();
+        let count = self.rows.len();
+        let first = self.chosen.map_or(0, |chosen| chosen + 1);
+        let found = (first..first + count).map(|index| index % count).find(|index| {
+            let row = &self.rows[*index];
+            row.choice.is_some() && row.label.to_lowercase().starts_with(&letter)
+        });
+        if let Some(found) = found {
+            self.choose(found);
+        }
+    }
+
+    /// Goes to a row. Returns whether it can be chosen.
+    pub fn choose(&mut self, index: usize) -> bool {
+        let is_choice = self.rows.get(index).is_some_and(|row| row.choice.is_some());
+        if is_choice {
+            self.chosen = Some(index);
+            let top = index as f64 * ROW;
             self.set_offset(self.offset.min(top).max(top + ROW - self.room()));
         }
+        is_choice
+    }
+
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    /// The rows by their numbers, without the lines between them.
+    pub fn parts(&self) -> Vec<Part> {
+        let rows = self.rows.iter().enumerate().filter(|(_, row)| !row.is_separator);
+        let width = self.place.width() / self.scale;
+        rows.map(|(index, row)| {
+            let top = PADDING + index as f64 * ROW - self.offset;
+            let state = RowState {
+                is_chosen: self.chosen == Some(index),
+                is_checked: row.is_checked.then_some(true),
+                is_open: row.opens_menu.then_some(self.opened == Some(index)),
+            };
+            let place = Rect::new(4.0, top, width - 4.0, top + ROW);
+            Part::new(index, Kind::Row(state), &row.label, place, self.place.origin(), self.scale)
+                .with_value(&row.keys)
+                .enabled(row.choice.is_some())
+        })
+        .collect()
     }
 
     pub fn scroll(&mut self, pixels: f64) {
@@ -299,7 +352,10 @@ impl<T> Menu<T> {
                 canvas.fill(&scaled(line, scale), colors.hover);
                 continue;
             }
-            if self.chosen == Some(index) || self.opened == Some(index) {
+            let is_marked = self.chosen == Some(index) || self.opened == Some(index);
+            // Fainter ones would be hard to read on that.
+            let faint = if is_marked { colors.text } else { colors.faint };
+            if is_marked {
                 let place = Rect::new(4.0, top, width - 4.0, top + ROW);
                 canvas.fill(&rounded(place, 4.0, scale), colors.selection);
             }
@@ -318,7 +374,7 @@ impl<T> Menu<T> {
                 right -= ARROW;
                 let center = Point::new(width - SIDE - 2.0, middle);
                 let lines = if row.is_checked { CHECK } else { ARROW_RIGHT };
-                draw_lines(canvas, center, lines, scale, colors.faint);
+                draw_lines(canvas, center, lines, scale, faint);
             }
             let color = if row.choice.is_some() {
                 colors.text
@@ -332,7 +388,7 @@ impl<T> Menu<T> {
             if !row.keys.is_empty() {
                 let keys = fonts.line(&row.keys, size);
                 let left = right * scale - f64::from(keys.width);
-                canvas.text(&keys, size, (left, baseline), colors.faint);
+                canvas.text(&keys, size, (left, baseline), faint);
             }
             canvas.unclip();
         }

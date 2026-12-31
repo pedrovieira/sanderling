@@ -1033,6 +1033,26 @@ impl LayoutDom<'_, HTMLIFrameElement> {
 }
 
 impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-allow
+    make_getter!(Allow, "allow");
+    make_setter!(SetAllow, "allow");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-align
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-scrolling
+    make_getter!(Scrolling, "scrolling");
+    make_setter!(SetScrolling, "scrolling");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-marginheight
+    make_getter!(MarginHeight, "marginheight");
+    make_setter!(SetMarginHeight, "marginheight");
+
+    // https://html.spec.whatwg.org/multipage/#dom-iframe-marginwidth
+    make_getter!(MarginWidth, "marginwidth");
+    make_setter!(SetMarginWidth, "marginwidth");
+
     // https://html.spec.whatwg.org/multipage/#dom-iframe-src
     make_url_getter!(Src, "src");
 

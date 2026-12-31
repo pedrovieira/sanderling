@@ -16,7 +16,6 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use accesskit::Action;
 use app_units::Au;
 use base64::Engine;
 use content_security_policy::Violation;
@@ -73,6 +72,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
+use script_bindings::interface::with_loose_properties;
 use script_bindings::interfaces::{HasOrigin, WindowHelpers};
 use script_bindings::js::{JS_DefineProperty, PropertyFlags};
 use script_bindings::like::Setlike;
@@ -112,7 +112,9 @@ use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
 use webrender_api::ExternalScrollId;
-use webrender_api::units::{DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint};
+use webrender_api::units::{
+    DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint, LayoutVector2D,
+};
 
 use crate::dom::StatelessWorkletThreadPool;
 use crate::dom::barprop::BarProp;
@@ -205,17 +207,20 @@ use crate::dom::svg::geometry;
 use crate::dom::testrunner::TestRunner;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
 use crate::dom::types::{FontFace, ImageBitmap, SVGSVGElement, UIEvent};
+use crate::dom::inspector_agent::Agent;
 use crate::dom::userscripts::IsolatedWorld;
 use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::layout_image::fetch_image_for_layout;
 use crate::dom::window::screen::Screen;
+use crate::dom::window::scrolling::ScrollIntention;
 use crate::dom::window::scrolling_box::{ScrollingBox, ScrollingBoxSource};
 use crate::dom::window::useractivation::UserActivationTimestamp;
 use crate::dom::windowproxy::{WindowProxy, WindowProxyHandler};
 use crate::dom::worklet::Worklet;
 use crate::dom::workletglobalscope::WorkletGlobalScopeType;
+use crate::event_loop::recording::{self, Kind};
 use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
 use crate::event_loop::timers::{IsInterval, OneshotTimerCallback, OneshotTimers, TimerCallback};
@@ -320,6 +325,9 @@ struct PendingLayoutImageAncillaryData {
 /// How long after its first rendering a page reports whether what can be seen of it is complete. A
 /// little longer than the painter waits for that.
 const LIMIT_FOR_VISIBLE_AREA: Duration = Duration::from_millis(800);
+
+/// Added for Sanderling: how long a picture for an agent waits for the page to be complete.
+const SCREENSHOT_LIMIT: Duration = Duration::from_millis(200);
 
 /// How long `requestIdleCallback` waits before it calls.
 const IDLE_CALLBACK_DELAY: Duration = Duration::from_millis(4);
@@ -499,6 +507,8 @@ pub(crate) struct Window {
 
     /// Sanderling: a separate global for each extension with a content script on this page.
     isolated_worlds: DomRefCell<Vec<IsolatedWorld>>,
+    /// Sanderling: see `inspector_agent.rs`.
+    agents: DomRefCell<Vec<Agent>>,
     /// Whether a script of an extension has sent something to the embedder.
     has_sent_to_host: Cell<bool>,
     /// Sanderling: for [`UserScript`]s in a document such as `about:blank`.
@@ -552,6 +562,8 @@ pub(crate) struct Window {
 
     /// Whether or not this [`Window`] has a pending screenshot readiness request.
     has_pending_screenshot_readiness_request: Cell<bool>,
+    /// Added for Sanderling: when the last such request came.
+    screenshot_requested_at: Cell<Option<Instant>>,
 
     /// Added for Sanderling: see [`Window::report_visible_area`].
     first_rendering: Cell<Option<Instant>>,
@@ -1021,6 +1033,10 @@ impl Window {
         &self.isolated_worlds
     }
 
+    pub(crate) fn agents(&self) -> &DomRefCell<Vec<Agent>> {
+        &self.agents
+    }
+
     pub(crate) fn userscripts(&self) -> Rc<Vec<UserScript>> {
         self.user_scripts.borrow().clone()
     }
@@ -1031,6 +1047,7 @@ impl Window {
         self.user_script_stages_run.borrow_mut().clear();
         // Scripts that ran in the empty document start afresh, as in any new document.
         self.isolated_worlds.borrow_mut().clear();
+        self.agents.borrow_mut().clear();
         self.tell_host_of_absence();
         self.has_sent_to_host.set(false);
     }
@@ -2408,22 +2425,22 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollx>
-    fn ScrollX(&self, cx: &mut JSContext) -> i32 {
-        self.scroll_offset(cx).x as i32
+    fn ScrollX(&self, cx: &mut JSContext) -> f64 {
+        self.scroll_offset(cx).x.into()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-pagexoffset>
-    fn PageXOffset(&self, cx: &mut JSContext) -> i32 {
+    fn PageXOffset(&self, cx: &mut JSContext) -> f64 {
         self.ScrollX(cx)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrolly>
-    fn ScrollY(&self, cx: &mut JSContext) -> i32 {
-        self.scroll_offset(cx).y as i32
+    fn ScrollY(&self, cx: &mut JSContext) -> f64 {
+        self.scroll_offset(cx).y.into()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-pageyoffset>
-    fn PageYOffset(&self, cx: &mut JSContext) -> i32 {
+    fn PageYOffset(&self, cx: &mut JSContext) -> f64 {
         self.ScrollY(cx)
     }
 
@@ -2433,11 +2450,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 1.1: Let options be the argument.
         // Step 1.2: Let x be the value of the left dictionary member of options, if
         // present, or the viewport’s current scroll position on the x axis otherwise.
-        let x = options.left.unwrap_or(0.0) as f32;
+        // Changed for Sanderling: it is, and not 0.
+        let current = self.scroll_offset(cx);
+        let x = options.left.unwrap_or(current.x.into()) as f32;
 
         // Step 1.3: Let y be the value of the top dictionary member of options, if
         // present, or the viewport’s current scroll position on the y axis otherwise.
-        let y = options.top.unwrap_or(0.0) as f32;
+        let y = options.top.unwrap_or(current.y.into()) as f32;
 
         // The rest of the specification continues from `Self::scroll`.
         self.scroll(cx, x, y, options.parent.behavior);
@@ -2481,13 +2500,20 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         let y = if y.is_finite() { y } else { 0.0 };
 
         // Step 3: Add the value of scrollX to the left dictionary member.
-        options.left.replace(x + self.ScrollX(cx) as f64);
+        let current = self.scroll_offset(cx);
+        options.left.replace(x + f64::from(current.x));
 
         // Step 4. Add the value of scrollY to the top dictionary member.
-        options.top.replace(y + self.ScrollY(cx) as f64);
+        options.top.replace(y + f64::from(current.y));
 
         // Step 5: Act as if the scroll() method was invoked with options as the only argument.
-        self.Scroll(cx, &options)
+        self.scroll_with_intention(
+            cx,
+            options.left.unwrap_or_default() as f32,
+            options.top.unwrap_or_default() as f32,
+            options.parent.behavior,
+            ScrollIntention::Direction,
+        );
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollby>
@@ -2881,6 +2907,17 @@ impl Window {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
     pub(crate) fn scroll(&self, cx: &mut JSContext, x: f32, y: f32, behavior: ScrollBehavior) {
+        self.scroll_with_intention(cx, x, y, behavior, ScrollIntention::Position);
+    }
+
+    pub(crate) fn scroll_with_intention(
+        &self,
+        cx: &mut JSContext,
+        x: f32,
+        y: f32,
+        behavior: ScrollBehavior,
+        intention: ScrollIntention,
+    ) {
         // Step 3: Normalize non-finite values for x and y.
         let xfinite = if x.is_finite() { x } else { 0.0 };
         let yfinite = if y.is_finite() { y } else { 0.0 };
@@ -2927,7 +2964,14 @@ impl Window {
         // Step 10: If position is the same as the viewport’s current scroll position, and
         // the viewport does not have an ongoing smooth scroll, abort these steps.
         let scroll_offset = self.scroll_offset(cx);
-        if x == scroll_offset.x && y == scroll_offset.y {
+        let document = self.Document();
+        let Vector2D { x, y, .. } = document
+            .viewport_scrolling_box(cx, ScrollContainerQueryFlags::Inclusive)
+            .snapped(cx, scroll_offset.cast_unit(), Vector2D::new(x, y), intention);
+        if x == scroll_offset.x &&
+            y == scroll_offset.y &&
+            !document.is_scrolling_smoothly(document.upcast())
+        {
             return;
         }
 
@@ -2935,63 +2979,52 @@ impl Window {
         // Step 12: Perform a scroll of the viewport to position, document’s root element
         // as the associated element, if there is one, or null otherwise, and the scroll
         // behavior being the value of the behavior dictionary member of options.
-        self.perform_a_scroll(
-            cx,
-            x,
-            y,
-            self.pipeline_id().root_scroll_id(),
-            behavior,
-            None,
-        );
+        self.perform_a_scroll(cx, Vector2D::new(x, y), behavior, None);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#perform-a-scroll>
-    pub(crate) fn perform_a_scroll(
+    ///
+    /// Changed for Sanderling: scrolls smoothly if asked to. `element` is what scrolls, or None for
+    /// the viewport.
+    fn perform_a_scroll(
         &self,
         cx: &mut JSContext,
-        x: f32,
-        y: f32,
-        scroll_id: ExternalScrollId,
-        _behavior: ScrollBehavior,
+        position: LayoutVector2D,
+        behavior: ScrollBehavior,
         element: Option<&Element>,
     ) {
-        // Step 1. Abort any ongoing smooth scroll for box.
-        // TODO: Implement this when we have smooth scrolling.
+        let document = self.Document();
+        let root = document.GetDocumentElement();
+        let (target, associated) = match element {
+            Some(element) => (element.upcast(), Some(element)),
+            None => (document.upcast::<EventTarget>(), root.as_deref()),
+        };
+        // Steps 1 and 5. The promises of the other steps are not there yet.
+        if !document.start_smooth_scroll(cx, target, associated, position, behavior) {
+            self.scroll_at_once(cx, position, element);
+        }
+    }
 
-        // Step 2. Resolve all pending scroll Promises whose scroll container is box with
-        // an interrupted scroll result.
-        // TODO: Implement this when we have smooth scrolling.
-
-        // Step 3. Let scrollPromise be a new Promise.
-        // TODO: Implement this when we have smooth scrolling.
-
-        // Step 4. Return scrollPromise, and run the remaining steps in parallel.
-        // TODO: Implement this when we have smooth scrolling.
-
-        // Step 5. If the user agent honors the scroll-behavior property and one of the
-        // following is true:
-        // * behavior is "auto" and element is not null and its computed value of the
-        //   scroll-behavior property is smooth, or
-        // * behavior is smooth
-        // then perform a smooth scroll of box to position; otherwise, perform an instant
-        // scroll of box to position.
-        //
-        // TODO(mrobinson, #18709): Add smooth scrolling support to WebRender so that we
-        // can properly process ScrollBehavior here.
+    /// The part of performing a scroll that moves the box.
+    pub(crate) fn scroll_at_once(
+        &self,
+        cx: &mut JSContext,
+        position: LayoutVector2D,
+        element: Option<&Element>,
+    ) {
+        let scroll_id = match element {
+            Some(element) => self.scroll_id_of(element),
+            None => self.pipeline_id().root_scroll_id(),
+        };
         let (reflow_phases_run, _) = self.reflow(
             cx,
-            ReflowGoal::UpdateScrollNode(scroll_id, Vector2D::new(x, y)),
+            ReflowGoal::UpdateScrollNode(scroll_id, position),
         );
         if reflow_phases_run.needs_frame() {
             self.paint_api()
                 .generate_frame(vec![self.webview_id()]);
         }
 
-        // Step 6. Wait until either the position has finished updating, or scrollPromise
-        // has been resolved.
-        // TODO: Implement this when we have smooth scrolling.
-
-        // Step 7. If scrollPromise is still in the pending state:
         // Step 7.1. If the scroll position changed as a result of this call, emit the
         // scrollend event.
         if reflow_phases_run.contains(ReflowPhasesRun::UpdatedScrollNodeOffset) {
@@ -3000,9 +3033,24 @@ impl Window {
                 _ => self.Document().handle_viewport_scroll_event(),
             };
         }
+    }
 
-        // Step 7.2. Resolve scrollPromise with a non-interrupted scroll result.
-        // TODO: Implement this when we have smooth scrolling.
+    fn scroll_id_of(&self, element: &Element) -> ExternalScrollId {
+        ExternalScrollId(
+            combine_id_with_fragment_type(
+                element.upcast::<Node>().to_opaque().id(),
+                FragmentType::FragmentBody,
+            ),
+            self.pipeline_id().into(),
+        )
+    }
+
+    /// Where a box was at the last layout.
+    pub(crate) fn last_scroll_offset(&self, scroll_id: ExternalScrollId) -> LayoutVector2D {
+        self.layout
+            .borrow()
+            .scroll_offset(scroll_id, None)
+            .unwrap_or_default()
     }
 
     pub(crate) fn device_pixel_ratio(&self) -> Scale<f32, CSSPixel, DevicePixel> {
@@ -3156,6 +3204,7 @@ impl Window {
             };
 
         let is_for_display = reflow_goal == ReflowGoal::UpdateTheRendering;
+        let is_forced = !is_for_display && restyle.is_some();
 
         // Send new document and relevant styles to layout.
         let reflow = ReflowRequest {
@@ -3180,7 +3229,11 @@ impl Window {
             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
         };
 
+        // The one for the display is a step of its own.
+        let note = is_forced
+            .then(|| recording::note(Kind::Layout, || ("layout for a script".into(), String::new())));
         let reflow_result = self.layout.borrow_mut().reflow(reflow);
+        drop(note);
         let Some(reflow_result) = reflow_result else {
             self.update_inline_svgs(cx, vec![], is_for_display);
             return Default::default();
@@ -3234,6 +3287,7 @@ impl Window {
 
     pub(crate) fn request_screenshot_readiness(&self, cx: &mut JSContext) {
         self.has_pending_screenshot_readiness_request.set(true);
+        self.screenshot_requested_at.set(Some(Instant::now()));
         self.maybe_resolve_pending_screenshot_readiness_requests(cx);
     }
 
@@ -3243,47 +3297,19 @@ impl Window {
             return;
         }
 
-        let document = self.Document();
-        if document.ReadyState() != DocumentReadyState::Complete {
-            return;
-        }
-
-        if document.render_blocking_element_count() > 0 {
-            return;
-        }
-
-        // Checks if the html element has reftest-wait attribute present.
-        // See http://testthewebforward.org/docs/reftests.html
-        // and https://web-platform-tests.org/writing-tests/crashtest.html
-        if document.GetDocumentElement().is_some_and(|elem| {
-            elem.has_class(&atom!("reftest-wait"), CaseSensitivity::CaseSensitive) ||
-                elem.has_class(&Atom::from("test-wait"), CaseSensitivity::CaseSensitive)
-        }) {
-            return;
-        }
-
-        if self.font_context().web_fonts_still_loading() != 0 {
-            return;
-        }
-
-        if self.Document().Fonts(cx).waiting_to_fullfill_promise() {
-            return;
-        }
-
-        if !self.pending_layout_images.borrow().is_empty() ||
-            !self.pending_images_for_rasterization.borrow().is_empty()
-        {
-            return;
-        }
-
-        let document = self.Document();
-        if document.needs_rendering_update(cx.no_gc()) {
+        // Changed for Sanderling: an agent gets a picture of what there is, also if the rest never
+        // comes.
+        let is_late = embedder_traits::IS_AUTOMATED.load(std::sync::atomic::Ordering::Relaxed) &&
+            self.screenshot_requested_at
+                .get()
+                .is_some_and(|start| start.elapsed() > SCREENSHOT_LIMIT);
+        if !is_late && !self.is_ready_for_screenshot(cx) {
             return;
         }
 
         // When all these conditions are met, notify the Constellation that we are ready to
         // have our screenshot taken, when the given layout Epoch has been rendered.
-        let epoch = document.current_rendering_epoch();
+        let epoch = self.Document().current_rendering_epoch();
         let pipeline_id = self.pipeline_id();
         debug!("Ready to take screenshot of {pipeline_id:?} at epoch={epoch:?}");
 
@@ -3293,6 +3319,44 @@ impl Window {
             ),
         );
         self.has_pending_screenshot_readiness_request.set(false);
+    }
+
+    fn is_ready_for_screenshot(&self, cx: &mut JSContext) -> bool {
+        let document = self.Document();
+        if document.ReadyState() != DocumentReadyState::Complete {
+            return false;
+        }
+
+        if document.render_blocking_element_count() > 0 {
+            return false;
+        }
+
+        // Checks if the html element has reftest-wait attribute present.
+        // See http://testthewebforward.org/docs/reftests.html
+        // and https://web-platform-tests.org/writing-tests/crashtest.html
+        if document.GetDocumentElement().is_some_and(|elem| {
+            elem.has_class(&atom!("reftest-wait"), CaseSensitivity::CaseSensitive) ||
+                elem.has_class(&Atom::from("test-wait"), CaseSensitivity::CaseSensitive)
+        }) {
+            return false;
+        }
+
+        if self.font_context().web_fonts_still_loading() != 0 {
+            return false;
+        }
+
+        if self.Document().Fonts(cx).waiting_to_fullfill_promise() {
+            return false;
+        }
+
+        if !self.pending_layout_images.borrow().is_empty() ||
+            !self.pending_images_for_rasterization.borrow().is_empty()
+        {
+            return false;
+        }
+
+        let document = self.Document();
+        !document.needs_rendering_update(cx.no_gc())
     }
 
     /// Added for Sanderling: tells the painter whether what can be seen of this page now is
@@ -3612,6 +3676,20 @@ impl Window {
             .query_current_css_zoom(node.to_trusted_node_address())
     }
 
+    /// Added for Sanderling: a length that layout has just told, as the page knows it, which is
+    /// without the CSS `zoom` of the element.
+    pub(crate) fn unzoomed(&self, node: &Node, length: f64) -> f64 {
+        let zoom = self
+            .layout
+            .borrow()
+            .query_current_css_zoom(node.to_trusted_node_address());
+        if zoom == 1. || zoom <= 0. {
+            length
+        } else {
+            length / zoom as f64
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-document-2>
     pub(crate) fn document_unrooted<'a>(&self, no_gc: &'a NoGC) -> UnrootedDom<'a, Document> {
         self.document
@@ -3649,7 +3727,6 @@ impl Window {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scroll-an-element>
-    // TODO(stevennovaryo): Need to update the scroll API to follow the spec since it is quite outdated.
     pub(crate) fn scroll_an_element(
         &self,
         cx: &mut JSContext,
@@ -3657,19 +3734,32 @@ impl Window {
         x: f32,
         y: f32,
         behavior: ScrollBehavior,
+        intention: ScrollIntention,
     ) {
-        let scroll_id = ExternalScrollId(
-            combine_id_with_fragment_type(
-                element.upcast::<Node>().to_opaque().id(),
-                FragmentType::FragmentBody,
+        let node = element.upcast::<Node>();
+        let from = self.scroll_offset_query(cx, node);
+        let content = self.scrolling_area_query(cx, Some(node)).to_f32();
+        let size = element.client_rect(cx).size.to_f32();
+        let mut position = Vector2D::new(
+            x.clamp(
+                0.0f32.min(content.min_x()),
+                0.0f32.max(content.max_x() - size.width),
             ),
-            self.pipeline_id().into(),
+            y.clamp(
+                0.0f32.min(content.min_y()),
+                0.0f32.max(content.max_y() - size.height),
+            ),
         );
+        if let Some(scrolling_box) =
+            element.scrolling_box(cx, ScrollContainerQueryFlags::Inclusive)
+        {
+            position = scrolling_box.snapped(cx, from, position, intention);
+        }
 
         // Step 6.
         // > Perform a scroll of box to position, element as the associated element and behavior as
         // > the scroll behavior.
-        self.perform_a_scroll(cx, x, y, scroll_id, behavior, Some(element));
+        self.perform_a_scroll(cx, position, behavior, Some(element));
     }
 
     pub(crate) fn resolved_style_query(
@@ -4588,9 +4678,9 @@ impl Window {
         for action_request in actions {
             let target_opaque = action_request.target;
             let target = unsafe { from_untrusted_node_address(target_opaque.into()) };
-            if action_request.action == Action::Click {
-                target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
-            }
+            self.Document()
+                .event_handler()
+                .handle_accessibility_action(cx, &target, action_request);
         }
     }
 
@@ -4834,6 +4924,7 @@ impl Window {
             user_script_stages_run: Default::default(),
             departures: Default::default(),
             isolated_worlds: Default::default(),
+            agents: Default::default(),
             hiding: Default::default(),
             has_sent_to_host: Default::default(),
             inherited_addresses: Default::default(),
@@ -4848,6 +4939,7 @@ impl Window {
             report_list: Default::default(),
             endpoints_list: Default::default(),
             script_window_proxies: ScriptThread::window_proxies(),
+            screenshot_requested_at: Default::default(),
             has_pending_screenshot_readiness_request: Default::default(),
             first_rendering: Default::default(),
             wants_first_pictures: Default::default(),
@@ -4868,7 +4960,11 @@ impl Window {
             close_watcher_manager: CloseWatcherManager::new(),
         });
 
-        WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
+        // See `with_loose_properties`.
+        let is_of_extension = win.globalscope.creation_url().scheme() == "chrome-extension";
+        with_loose_properties(is_of_extension, || {
+            WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
+        })
     }
 
     pub(crate) fn task_manager(&self) -> Rc<TaskManager> {

@@ -22,6 +22,7 @@ use js::rust::wrappers2::{
 };
 use js::rust::{HandleObject, MutableHandleObject, MutableHandleValue};
 use num_traits::ToPrimitive;
+use layout_api::AccessibilityDamage;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::domstring::{TracedDOMString, parse_floating_point_number};
@@ -721,7 +722,10 @@ impl HTMLInputElement {
         // then set value to the nearest value that, when subtracted from the step base, is an integral multiple
         // of the allowed value step, and that is less than value if the method invoked was the stepDown() method,
         // and more than value otherwise.
-        if (value - step_base) % allowed_value_step != 0.0 {
+        //
+        // Changed for Sanderling: 0.3 is three times 0.1, also for numbers with a limited precision.
+        let intervals = (value - step_base) / allowed_value_step;
+        if (intervals - intervals.round()).abs() > 1e-7 {
             value = match dir {
                 StepDirection::Down =>
                 // step down a fractional step to be on a step multiple
@@ -1157,6 +1161,19 @@ impl<'dom> LayoutDom<'dom, HTMLInputElement> {
         text_input.selection_for_layout
     }
 
+    /// Added for Sanderling.
+    pub(crate) fn value_for_accessibility(self) -> String {
+        let element = self.unsafe_get();
+        let value = String::from(element.text_input.borrow().get_content());
+        let is_password = (self.upcast::<Element>())
+            .get_attr_val_for_layout(&ns!(), &local_name!("type"))
+            .is_some_and(|value| value.eq_ignore_ascii_case("password"));
+        if is_password {
+            return "•".repeat(value.chars().count());
+        }
+        value
+    }
+
     pub(crate) fn width(self) -> LengthOrPercentageOrAuto {
         self.image_button_dimension(&local_name!("width"))
     }
@@ -1251,6 +1268,8 @@ impl TextControlElement for HTMLInputElement {
                 return;
             }
 
+            self.upcast::<Node>()
+                .note_for_accessibility(AccessibilityDamage::Node);
             if !range_remained_equal {
                 // https://w3c.github.io/selection-api/#selectionchange-event
                 // > When an input or textarea element provide a text selection and its selection changes
@@ -1320,6 +1339,18 @@ impl TextControlElement for HTMLInputElement {
 }
 
 impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        crate::dom::html::typing_hints::autocomplete(self.upcast())
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
+
+    // https://html.spec.whatwg.org/multipage/#dom-input-align
+    make_getter!(Align, "align");
+    make_setter!(SetAlign, "align");
+
     // https://html.spec.whatwg.org/multipage/#dom-input-accept
     make_getter!(Accept, "accept");
 
@@ -2050,11 +2081,11 @@ impl HTMLInputElement {
                     },
                     // Step 5.8.2: Otherwise, for each file in selected files, create an entry with name and a File object representing the file, and append it to entry list.
                     Some(fl) => {
-                        for f in fl.iter_files() {
+                        for f in fl.files() {
                             datums.push(FormDatum {
                                 ty: ty.clone(),
                                 name: name.clone(),
-                                value: FormDatumValue::File(DomRoot::from_ref(f)),
+                                value: FormDatumValue::File(f),
                             });
                         }
                     },
@@ -2320,65 +2351,12 @@ impl HTMLInputElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#implicit-submission>
-    fn implicit_submission(&self, cx: &mut JSContext) {
-        let doc = self.owner_document();
-        let node = doc.upcast::<Node>();
-        let owner = self.form_owner();
-        let form = match owner {
-            None => return,
-            Some(ref f) => f,
-        };
-
+    pub(crate) fn implicit_submission(&self, cx: &mut JSContext) {
         if self.upcast::<Element>().click_in_progress() {
             return;
         }
-        match form.default_button() {
-            Some(ref button) => {
-                if button
-                    .as_maybe_activatable()
-                    .is_some_and(|button| button.is_instance_activatable())
-                {
-                    // spec does not actually say to set the not trusted flag,
-                    // but we can get here from synthetic keydown events
-                    button
-                        .upcast::<Node>()
-                        .fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
-                }
-            },
-            None => {
-                let mut inputs = node
-                    .traverse_preorder(ShadowIncluding::No)
-                    .filter_map(DomRoot::downcast::<HTMLInputElement>)
-                    .filter(|input| {
-                        input.form_owner() == owner &&
-                            matches!(
-                                *input.input_type(),
-                                InputType::Text(_) |
-                                    InputType::Search(_) |
-                                    InputType::Url(_) |
-                                    InputType::Tel(_) |
-                                    InputType::Email(_) |
-                                    InputType::Password(_) |
-                                    InputType::Date(_) |
-                                    InputType::Month(_) |
-                                    InputType::Week(_) |
-                                    InputType::Time(_) |
-                                    InputType::DatetimeLocal(_) |
-                                    InputType::Number(_)
-                            )
-                    });
-
-                if inputs.nth(1).is_some() {
-                    // lazily test for > 1 submission-blocking inputs
-                    return;
-                }
-
-                form.submit(
-                    cx,
-                    SubmittedFrom::NotFromForm,
-                    FormSubmitterElement::Form(form),
-                );
-            },
+        if let Some(form) = self.form_owner() {
+            form.submit_implicitly(cx);
         }
     }
 
@@ -2411,6 +2389,8 @@ impl HTMLInputElement {
     fn value_changed(&self, cx: &mut JSContext, changed_by_user: bool) {
         self.changed_by_user_while_focused
             .set(changed_by_user && self.upcast::<Element>().focus_state());
+        self.upcast::<Node>()
+            .note_for_accessibility(AccessibilityDamage::Node);
         self.maybe_update_shared_selection();
         self.update_related_validity_states(cx);
         if self.upcast::<Node>().is_connected() {

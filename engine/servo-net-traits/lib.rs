@@ -662,6 +662,14 @@ impl ResourceThreads {
         let _ = receiver.recv();
     }
 
+    /// Sanderling: deletes the cookies of the site of `url`, or only those with this name.
+    pub fn delete_cookies_for_url(&self, url: ServoUrl, name: Option<String>) {
+        let _ = self.core_thread.send(match name {
+            Some(name) => CoreResourceMsg::DeleteCookie(url, name),
+            None => CoreResourceMsg::DeleteCookies(Some(url), None),
+        });
+    }
+
     pub fn cookies_for_url(&self, url: ServoUrl, source: CookieSource) -> Vec<Cookie<'static>> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let _ = self
@@ -1486,15 +1494,23 @@ impl NetworkError {
     }
 
     pub fn from_hyper_error(error: &HyperError, certificate: Option<CertificateDer>) -> Self {
+        Self::from_error_texts(&format!("{error:?}"), error.to_string(), certificate)
+    }
+
+    /// Sanderling: the same for an error in another process. `details` has all that has led to it.
+    pub fn from_error_texts(
+        details: &str,
+        text: String,
+        certificate: Option<CertificateDer>,
+    ) -> Self {
         // Changed for Sanderling: people see this text.
         match certificate {
             Some(certificate) => NetworkError::SslValidation(
-                explain_certificate(&format!("{error:?}")).into(),
+                explain_certificate(details).into(),
                 certificate.to_vec(),
             ),
             _ => NetworkError::HttpError(
-                explain_connection(&format!("{error:?}"))
-                    .map_or_else(|| error.to_string(), Into::into),
+                explain_connection(details).map_or(text, Into::into),
             ),
         }
     }

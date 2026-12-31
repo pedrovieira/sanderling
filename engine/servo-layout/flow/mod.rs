@@ -32,6 +32,7 @@ use crate::containing_block::{
 };
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
+use crate::flow::columns::{BlockContents, Columns};
 use crate::flow::float::{Clear, FloatBox, FloatSide, PlacementAmongFloats, SequentialLayoutState};
 use crate::flow::inline::ellipsis::{LineClamp, Shortening};
 use crate::flow::inline::text_run::get_font_for_first_font_for_style;
@@ -57,6 +58,7 @@ use crate::sizing::{
 use crate::style_ext::{
     AspectRatio, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin,
 };
+pub mod columns;
 mod construct;
 pub mod float;
 pub mod inline;
@@ -504,6 +506,20 @@ impl BlockFormattingContext {
         lazy_block_size: &LazySize,
         base: Option<&LayoutBoxBase>,
     ) -> IndependentFormattingContextLayoutResult {
+        // Sanderling
+        if let Some(base) = base &&
+            let Some(columns) = Columns::new(&base.style, containing_block.inline_size())
+        {
+            return self.layout_in_columns(
+                layout_context,
+                positioning_context,
+                containing_block,
+                lazy_block_size,
+                base,
+                columns,
+            );
+        }
+
         // Sanderling: the lines of all blocks count for `line-clamp`, one block after the other.
         // Without blocks and floats, the inline formatting context does that alone.
         let is_sequential = self.contains_floats || !layout_context.allow_parallel_layout;
@@ -671,6 +687,127 @@ impl BlockFormattingContext {
             specific_layout_info: None,
             collapsible_margins_in_children: CollapsedBlockMargins::zero(),
         }
+    }
+
+    /// Added for Sanderling: see `columns.rs`.
+    fn layout_in_columns(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block: &ContainingBlock,
+        lazy_block_size: &LazySize,
+        base: &LayoutBoxBase,
+        columns: Columns,
+    ) -> IndependentFormattingContextLayoutResult {
+        let in_column = ContainingBlock {
+            size: ContainingBlockSize {
+                inline_size: columns.width(),
+                ..containing_block.size.clone()
+            },
+            style: containing_block.style,
+        };
+        let mut result = IndependentFormattingContextLayoutResult {
+            fragments: FragmentChildren::default(),
+            content_block_size: Au::zero(),
+            content_inline_size_for_table: None,
+            baselines: Baselines::default(),
+            depends_on_block_constraints: false,
+            specific_layout_info: None,
+            collapsible_margins_in_children: CollapsedBlockMargins::zero(),
+        };
+        let mut fragments = Vec::new();
+
+        let mut lay_out = |contents: BlockContents, crosses_columns: bool, is_all: bool| {
+            let containing_block = if crosses_columns {
+                containing_block
+            } else {
+                &in_column
+            };
+            let index = positioning_context.len();
+            let mut state = (self.contains_floats || !layout_context.allow_parallel_layout)
+                .then(|| SequentialLayoutState::new(containing_block.inline_size()));
+            let ignored_margins = LogicalSides1D::new(false, false);
+            let flow = match contents {
+                BlockContents::All(contents) => contents.layout(
+                    layout_context,
+                    positioning_context,
+                    containing_block,
+                    state.as_mut(),
+                    CollapsibleWithParentStartMargin(false),
+                    ignored_margins,
+                    None, /* anonymous_block_parent */
+                ),
+                BlockContents::Part(blocks) => layout_block_level_children(
+                    layout_context,
+                    positioning_context,
+                    blocks,
+                    containing_block,
+                    state.as_mut(),
+                    CollapsibleWithParentStartMargin(false),
+                    ignored_margins,
+                ),
+            };
+            let clearance = state.and_then(|state| {
+                state.calculate_clearance(Clear::Both, &CollapsedMargin::zero())
+            });
+            let length = flow.content_block_size +
+                flow.collapsible_margins_in_children.end.solve() +
+                clearance.unwrap_or_default();
+            result.depends_on_block_constraints |= flow.depends_on_block_constraints;
+
+            let FragmentChildren::Logical(children) = flow.fragments;
+            let before = result.content_block_size;
+            let first_baseline = flow.baselines.first.map(|baseline| before + baseline);
+            result.baselines.first = result.baselines.first.or(first_baseline);
+            result.baselines.last = first_baseline.or(result.baselines.last);
+
+            let (children, block_size) = if crosses_columns {
+                positioning_context.move_static_positions(index, |place| LogicalVec2 {
+                    inline: place.inline,
+                    block: place.block + before,
+                });
+                (children, length)
+            } else {
+                let placed = columns.place(&contents, children, length, |block_size| {
+                    if !is_all {
+                        return block_size;
+                    }
+                    result.depends_on_block_constraints = true;
+                    lazy_block_size.resolve(|| block_size)
+                });
+                positioning_context.move_static_positions(index, |place| {
+                    let mut place = placed.moved(place);
+                    place.block += before;
+                    place
+                });
+                let mut children = columns.rules(layout_context, &base.style, &placed);
+                children.extend(columns.overflowing(&base.style, &placed, containing_block));
+                children.extend(placed.fragments);
+                (children, placed.block_size)
+            };
+            fragments.extend(children.into_iter().map(|mut child| {
+                child.logical_rect.start_corner.block += before;
+                child
+            }));
+            result.content_block_size += block_size;
+        };
+
+        match &self.contents {
+            BlockContainer::BlockLevelBoxes(boxes)
+                if columns::has_spanning_children(&self.contents) =>
+            {
+                for part in boxes.chunk_by(|one, other| {
+                    columns::spans_columns(&one.borrow()) ==
+                        columns::spans_columns(&other.borrow())
+                }) {
+                    let crosses_columns = columns::spans_columns(&part[0].borrow());
+                    lay_out(BlockContents::Part(part), crosses_columns, false);
+                }
+            },
+            contents => lay_out(BlockContents::All(contents), false, true),
+        }
+        result.fragments = FragmentChildren::Logical(fragments);
+        result
     }
 
     pub(crate) fn content_alignment(&self, base: &LayoutBoxBase) -> ContentAlignment {

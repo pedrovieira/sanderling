@@ -334,10 +334,14 @@ pub(crate) use self::trustedtypes::*;
 pub(crate) mod url;
 pub(crate) use self::url::*;
 pub(crate) mod hiding;
+pub(crate) mod inspecting;
+pub(crate) mod inspector_agent;
 pub(crate) mod userscripts;
 pub(crate) mod values;
 pub(crate) mod visualviewport;
 pub(crate) mod wakelock;
+pub(crate) mod weblocks;
+pub(crate) use self::weblocks::*;
 pub(crate) use self::wakelock::*;
 #[cfg(feature = "webgl")]
 pub(crate) mod webgl;

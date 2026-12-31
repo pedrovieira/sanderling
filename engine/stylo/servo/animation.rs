@@ -24,19 +24,40 @@ use crate::properties::{
 };
 use crate::rule_tree::{CascadeLevel, CascadeOrigin, RuleCascadeFlags};
 use crate::selector_parser::PseudoElement;
-use crate::servo::scripted_animation::ScriptedAnimation;
+use crate::servo::scripted_animation::{self, ScriptedAnimation, ScriptedTiming, SharedTiming};
 use crate::shared_lock::{Locked, SharedRwLock};
 use crate::style_resolver::StyleResolverForElement;
 use crate::stylesheets::keyframes_rule::{KeyframesAnimation, KeyframesStep, KeyframesStepValue};
 use crate::stylesheets::layer_rule::LayerOrder;
 use crate::values::animated::{Animate, Procedure};
 use crate::values::computed::TimingFunction;
-use crate::values::generics::easing::BeforeFlag;
+use crate::values::generics::easing::{BeforeFlag, TimingKeyword};
 use crate::values::specified::TransitionBehavior;
 use debug_unreachable::debug_unreachable;
 use parking_lot::RwLock;
 use servo_arc::Arc;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Sanderling: tells animations and transitions of stylesheets from each other.
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Sanderling: what a script gets to see of an animation, or decides about it.
+#[derive(Clone, Debug, Default, MallocSizeOf)]
+pub struct ScriptAccess {
+    /// Where the animation is, once a script has asked for it. The script can change it, so it
+    /// counts instead of the times here.
+    #[ignore_malloc_size_of = "Arc"]
+    pub timing: Option<SharedTiming>,
+    /// Whether the script has given the animation other keyframes, or none.
+    pub has_other_keyframes: bool,
+}
+
+/// Sanderling: a keyframe for scripts: its place, its timing function and its values.
+pub type KeyframeForScript = (f64, TimingFunction, Vec<AnimationValue>);
 
 /// Represents an animation for a given property.
 #[derive(Clone, Debug, MallocSizeOf)]
@@ -600,9 +621,115 @@ pub struct Animation {
     /// Whether or not this animation is new and or has already been tracked
     /// by the script thread.
     pub is_new: bool,
+
+    /// Sanderling: tells it from others.
+    pub id: u64,
+
+    /// Sanderling: whether `animation-play-state` is `paused`.
+    is_paused_by_style: bool,
+
+    /// Sanderling: what scripts decide about it.
+    pub script: ScriptAccess,
 }
 
 impl Animation {
+    fn iterations(&self) -> (f64, f64) {
+        match self.iteration_state {
+            KeyframesIterationState::Infinite(current) => (current, f64::INFINITY),
+            KeyframesIterationState::Finite(current, max) => (current, max),
+        }
+    }
+
+    /// Sanderling: hands the timing over to scripts, which can change it from now on.
+    pub fn share_timing(&mut self) -> SharedTiming {
+        if let Some(timing) = &self.script.timing {
+            return timing.clone();
+        }
+        let (current, iterations) = self.iterations();
+        let (start_time, hold_time) = match self.state {
+            AnimationState::Paused(progress) => {
+                self.state = if current + progress > 0. {
+                    AnimationState::Running
+                } else {
+                    AnimationState::Pending
+                };
+                let time = self.delay + (current + progress) * self.duration;
+                (None, Some(time))
+            },
+            _ => (
+                Some(self.started_at - current * self.duration - self.delay),
+                None,
+            ),
+        };
+        let timing = std::sync::Arc::new(RwLock::new(ScriptedTiming {
+            start_time,
+            hold_time,
+            playback_rate: 1.,
+            is_play_pending: false,
+            delay: self.delay,
+            end_delay: 0.,
+            duration: self.duration,
+            iterations,
+            iteration_start: 0.,
+            direction: self.direction,
+            fill_mode: self.fill_mode,
+            easing: TimingFunction::Keyword(TimingKeyword::Linear),
+        }));
+        self.script.timing = Some(timing.clone());
+        timing
+    }
+
+    /// Sanderling: the keyframes, for scripts.
+    pub fn keyframes_for_script(&self) -> Vec<KeyframeForScript> {
+        self.computed_steps
+            .iter()
+            .map(|step| {
+                let values = step
+                    .values
+                    .iter()
+                    .filter_map(|value| match value {
+                        AnimationValueOrReference::AnimationValue(value) => Some(value.clone()),
+                        AnimationValueOrReference::NotDefinedHere(..) => None,
+                    })
+                    .collect();
+                (step.start_percentage, step.timing_function.clone(), values)
+            })
+            .collect()
+    }
+
+    /// Sanderling: whether the delay is over.
+    pub fn has_started(&self, now: f64) -> bool {
+        match &self.script.timing {
+            Some(timing) => timing.read().has_started(now),
+            None => self.started_at <= now,
+        }
+    }
+
+    /// Sanderling: takes the iteration from the timing that scripts can change. Returns whether
+    /// it is a later one.
+    fn follow_script(&mut self, timing: &SharedTiming, now: f64) -> bool {
+        let timing = timing.read();
+        let Some(time) = timing.current_time(now) else {
+            return false;
+        };
+        let active = (time - timing.delay).clamp(0., timing.active_duration());
+        let last = (timing.iterations.ceil() - 1.).max(0.);
+        let iteration = if timing.duration > 0. {
+            (active / timing.duration).floor().min(last)
+        } else {
+            0.
+        };
+        self.started_at = now - (time - timing.delay - iteration * timing.duration);
+        self.duration = timing.duration;
+        let (old, _) = self.iterations();
+        self.iteration_state = if timing.iterations.is_infinite() {
+            KeyframesIterationState::Infinite(iteration)
+        } else {
+            KeyframesIterationState::Finite(iteration, timing.iterations)
+        };
+        iteration > old
+    }
+
     /// Whether or not this animation is cancelled by changes from a new style.
     fn is_cancelled_in_new_style(&self, new_style: &Arc<ComputedValues>) -> bool {
         let new_ui = new_style.get_ui();
@@ -621,6 +748,10 @@ impl Animation {
     /// updates times, and then toggles the direction if appropriate. Otherwise
     /// does nothing. Returns true if this animation has iterated.
     pub fn iterate_if_necessary(&mut self, time: f64) -> bool {
+        if let Some(timing) = self.script.timing.clone() {
+            return self.follow_script(&timing, time) && self.state == AnimationState::Running;
+        }
+
         if !self.iteration_over(time) {
             return false;
         }
@@ -712,6 +843,10 @@ impl Animation {
     /// not take into account canceling i.e. when an animation or transition is
     /// canceled due to changes in the style.
     pub fn has_ended(&self, time: f64) -> bool {
+        if let Some(timing) = &self.script.timing {
+            return timing.read().has_ended(time);
+        }
+
         if !self.on_last_iteration() {
             return false;
         }
@@ -741,6 +876,28 @@ impl Animation {
             self, other
         );
 
+        if let Some(timing) = self.script.timing.clone() {
+            let old = std::mem::replace(self, other.clone());
+            {
+                let mut timing = timing.write();
+                timing.delay = other.delay;
+                timing.duration = other.duration;
+                (_, timing.iterations) = other.iterations();
+                timing.direction = other.direction;
+                timing.fill_mode = other.fill_mode;
+                if other.is_paused_by_style != old.is_paused_by_style {
+                    timing.set_paused(other.is_paused_by_style, now);
+                }
+            }
+            self.id = old.id;
+            self.state = old.state;
+            self.started_at = old.started_at;
+            self.iteration_state = old.iteration_state;
+            self.script = old.script;
+            self.follow_script(&timing, now);
+            return;
+        }
+
         // NB: We shall not touch the started_at field, since we don't want to
         // restart the animation.
         let old_started_at = self.started_at;
@@ -749,8 +906,10 @@ impl Animation {
         let old_direction = self.current_direction;
         let old_state = self.state.clone();
         let old_iteration_state = self.iteration_state.clone();
+        let old_id = self.id;
 
         *self = other.clone();
+        self.id = old_id;
         self.current_direction = old_direction;
 
         if self.delay != old_delay {
@@ -844,6 +1003,13 @@ impl Animation {
     fn get_property_declaration_at_time(&self, now: f64, map: &mut AnimationValueMap) {
         if self.computed_steps.is_empty() {
             // Nothing to do.
+            return;
+        }
+
+        if let Some(timing) = &self.script.timing {
+            if self.state != AnimationState::Canceled && !self.script.has_other_keyframes {
+                scripted_animation::add_values(&self.computed_steps, &timing.read(), now, map);
+            }
             return;
         }
 
@@ -1057,6 +1223,12 @@ pub struct Transition {
     /// If this `Transition` has been replaced by a new one this field is
     /// used to help produce better reversed transitions.
     pub reversing_shortening_factor: f64,
+
+    /// Sanderling: tells it from others.
+    pub id: u64,
+
+    /// Sanderling: what scripts decide about it.
+    pub script: ScriptAccess,
 }
 
 impl Transition {
@@ -1082,6 +1254,48 @@ impl Transition {
             is_new: true,
             reversing_adjusted_start_value: from,
             reversing_shortening_factor: 1.0,
+            id: next_id(),
+            script: Default::default(),
+        }
+    }
+
+    /// Sanderling: hands the timing over to scripts, which can change it from now on.
+    pub fn share_timing(&mut self) -> SharedTiming {
+        if let Some(timing) = &self.script.timing {
+            return timing.clone();
+        }
+        let timing = std::sync::Arc::new(RwLock::new(ScriptedTiming {
+            start_time: Some(self.start_time - self.delay),
+            hold_time: None,
+            playback_rate: 1.,
+            is_play_pending: false,
+            delay: self.delay,
+            end_delay: 0.,
+            duration: self.property_animation.duration,
+            iterations: 1.,
+            iteration_start: 0.,
+            direction: AnimationDirection::Normal,
+            fill_mode: AnimationFillMode::Backwards,
+            easing: self.property_animation.timing_function.clone(),
+        }));
+        self.script.timing = Some(timing.clone());
+        timing
+    }
+
+    /// Sanderling: the keyframes, for scripts. The timing function is that of the whole.
+    pub fn keyframes_for_script(&self) -> Vec<KeyframeForScript> {
+        let linear = TimingFunction::Keyword(TimingKeyword::Linear);
+        vec![
+            (0., linear.clone(), vec![self.property_animation.from.clone()]),
+            (1., linear, vec![self.property_animation.to.clone()]),
+        ]
+    }
+
+    /// Sanderling: whether the delay is over.
+    pub fn has_started(&self, now: f64) -> bool {
+        match &self.script.timing {
+            Some(timing) => timing.read().has_started(now),
+            None => self.start_time <= now,
         }
     }
 
@@ -1159,11 +1373,29 @@ impl Transition {
     /// not take into account canceling i.e. when an animation or transition is
     /// canceled due to changes in the style.
     pub fn has_ended(&self, time: f64) -> bool {
+        if let Some(timing) = &self.script.timing {
+            return timing.read().has_ended(time);
+        }
         time >= self.start_time + (self.property_animation.duration)
     }
 
     /// Update the given animation at a given point of progress.
     pub fn calculate_value(&self, time: f64) -> AnimationValue {
+        if let Some(timing) = &self.script.timing {
+            let progress = match self.script.has_other_keyframes {
+                false => timing.read().progress(time),
+                true => None,
+            };
+            let Some((progress, _)) = progress else {
+                return self.property_animation.to.clone();
+            };
+            return PropertyAnimation {
+                timing_function: TimingFunction::Keyword(TimingKeyword::Linear),
+                ..self.property_animation.clone()
+            }
+            .calculate_value(progress);
+        }
+
         let progress = if time < self.start_time {
             0.0
         } else if self.property_animation.duration == 0.0 {
@@ -1191,6 +1423,10 @@ pub struct ElementAnimationSet {
     /// Whether or not this ElementAnimationSet has had animations or transitions
     /// which have been added, removed, or had their state changed.
     pub dirty: bool,
+
+    /// Added for Sanderling: the `style` attribute has changed since the last styling. It keeps
+    /// its place in the rule tree, so nothing else tells it. Keyframes can depend on it.
+    pub style_attribute_changed: bool,
 }
 
 impl ElementAnimationSet {
@@ -1269,14 +1505,19 @@ impl ElementAnimationSet {
 
     /// Whether or not this state needs animation ticks for its transitions
     /// or animations.
-    pub fn needs_animation_ticks(&self) -> bool {
+    pub fn needs_animation_ticks(&self, now: f64) -> bool {
+        // Sanderling: a script may have stopped it, or started it again.
+        let needs_ticks = |state: &AnimationState, script: &ScriptAccess| match &script.timing {
+            Some(timing) if *state != AnimationState::Canceled => timing.read().is_running(now),
+            _ => state.needs_to_be_ticked(),
+        };
         self.animations
             .iter()
-            .any(|animation| animation.state.needs_to_be_ticked())
+            .any(|animation| needs_ticks(&animation.state, &animation.script))
             || self
                 .transitions
                 .iter()
-                .any(|transition| transition.state.needs_to_be_ticked())
+                .any(|transition| needs_ticks(&transition.state, &transition.script))
     }
 
     /// The number of running animations and transitions for this `ElementAnimationSet`.
@@ -1850,7 +2091,7 @@ pub fn maybe_start_animations<E>(
     E: TElement,
 {
     let style = new_style.get_ui();
-    for (i, name) in style.animation_name_iter().enumerate() {
+    'names: for (i, name) in style.animation_name_iter().enumerate() {
         let name = match name.as_atom() {
             Some(atom) => atom,
             None => continue,
@@ -1894,9 +2135,10 @@ pub fn maybe_start_animations<E>(
         let now = context.current_time_for_animations;
         let started_at = now + delay;
         let starting_progress = (now - started_at) / duration;
-        let state = match style.animation_play_state_mod(i) {
-            AnimationPlayState::Paused => AnimationState::Paused(starting_progress),
-            AnimationPlayState::Running => AnimationState::Pending,
+        let is_paused_by_style = style.animation_play_state_mod(i) == AnimationPlayState::Paused;
+        let state = match is_paused_by_style {
+            true => AnimationState::Paused(starting_progress),
+            false => AnimationState::Pending,
         };
 
         // Determine the set of animating properties. This is not equivalent to the set of changed properties
@@ -1938,6 +2180,9 @@ pub fn maybe_start_animations<E>(
             current_direction: initial_direction,
             number_of_animating_properties,
             is_new: true,
+            id: next_id(),
+            is_paused_by_style,
+            script: Default::default(),
         };
 
         // If we started with a negative delay, make sure we iterate the animation if
@@ -1955,7 +2200,8 @@ pub fn maybe_start_animations<E>(
             if new_animation.name == existing_animation.name {
                 existing_animation
                     .update_from_other(&new_animation, context.current_time_for_animations);
-                return;
+                // Changed for Sanderling: the names behind this one can be new.
+                continue 'names;
             }
         }
 

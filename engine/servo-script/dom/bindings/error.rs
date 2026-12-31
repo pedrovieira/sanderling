@@ -335,8 +335,17 @@ impl ErrorInfo {
                     column: scripted_caller.col + 1,
                 }
             },
+            // Changed for Sanderling: this was a panic, but objects can refuse to be a string, as
+            // `throw { toString: null }` does. Any page could end its process that way.
             _ => {
-                panic!("uncaught exception: failed to stringify primitive");
+                unsafe { JS_ClearPendingException(cx) };
+                let scripted_caller = describe_scripted_caller(cx).unwrap_or_default();
+                ErrorInfo {
+                    message: "uncaught exception".into(),
+                    filename: scripted_caller.filename,
+                    lineno: scripted_caller.line,
+                    column: scripted_caller.col + 1,
+                }
             },
         }
     }
@@ -368,34 +377,35 @@ fn error_info_from_pending_exception(
     })
 }
 
+/// The `stack` property of an error.
+pub(crate) fn stack_of(cx: &mut JSContext, value: HandleValue) -> Option<String> {
+    if !value.is_object() {
+        return None;
+    }
+
+    rooted!(&in(cx) let object = value.to_object());
+    rooted!(&in(cx) let mut stack_value = UndefinedValue());
+    if !JS_GetProperty(cx, object.handle(), c"stack", stack_value.handle_mut()) {
+        return None;
+    }
+    if !stack_value.is_string() {
+        return None;
+    }
+    let stack_string = NonNull::new(stack_value.to_string())?;
+    Some(unsafe { jsstr_to_string(cx, stack_string) })
+}
+
 pub(crate) fn javascript_error_info_from_error_info(
     cx: &mut JSContext,
     error_info: &ErrorInfo,
     value: HandleValue,
 ) -> JavaScriptErrorInfo {
-    let mut stack = || {
-        if !value.is_object() {
-            return None;
-        }
-
-        rooted!(&in(cx) let object = value.to_object());
-        rooted!(&in(cx) let mut stack_value = UndefinedValue());
-        if !JS_GetProperty(cx, object.handle(), c"stack", stack_value.handle_mut()) {
-            return None;
-        }
-        if !stack_value.is_string() {
-            return None;
-        }
-        let stack_string = NonNull::new(stack_value.to_string())?;
-        Some(unsafe { jsstr_to_string(cx, stack_string) })
-    };
-
     JavaScriptErrorInfo {
         message: error_info.message.clone(),
         filename: error_info.filename.clone(),
         line_number: error_info.lineno as u64,
         column: error_info.column as u64,
-        stack: stack(),
+        stack: stack_of(cx, value),
     }
 }
 

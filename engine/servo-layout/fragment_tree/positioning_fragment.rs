@@ -35,6 +35,10 @@ pub(crate) struct PositioningFragment {
     scrollable_overflow: SyncPhysicalRectAu,
     scrollable_overflow_is_up_to_date: AtomicBool,
 
+    /// Sanderling: see [`Self::painted_area_for_parent`].
+    painted_area: SyncPhysicalRectAu,
+    painted_area_is_up_to_date: AtomicBool,
+
     /// The cumulative content rect of this [`PositioningFragment`]'s parent in
     /// coordinates relative to the initial containing block, but not taking into account
     /// any transforms.
@@ -108,6 +112,8 @@ impl PositioningFragment {
             children,
             scrollable_overflow: Default::default(),
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
+            painted_area: Default::default(),
+            painted_area_is_up_to_date: AtomicBool::new(false),
             cumulative_parent_content_rect: Default::default(),
             is_line_box,
             spatial_tree_node: Default::default(),
@@ -152,6 +158,26 @@ impl PositioningFragment {
     pub(crate) fn clear_scrollable_overflow(&self) {
         self.scrollable_overflow_is_up_to_date
             .store(false, Ordering::Release);
+        self.painted_area_is_up_to_date
+            .store(false, Ordering::Release);
+    }
+
+    /// Sanderling: A rectangle around everything in this, in the coordinates of its containing
+    /// block, see [`BoxFragment::painted_area_for_parent`](super::BoxFragment).
+    pub(crate) fn painted_area_for_parent(&self) -> PhysicalRect<Au> {
+        // It is kept relative to this, as in boxes.
+        let rect = self.base.rect();
+        let origin = rect.origin.to_vector();
+        if self.painted_area_is_up_to_date.load(Ordering::Acquire) {
+            return self.painted_area.get().translate(origin);
+        }
+        let area = self.children.iter().fold(rect, |area, child| {
+            area.union(&child.painted_area_for_parent().translate(origin))
+        });
+        self.painted_area.set(area.translate(-origin));
+        self.painted_area_is_up_to_date
+            .store(true, Ordering::Release);
+        area
     }
 
     fn calculate_scrollable_overflow(&self) -> PhysicalRect<Au> {

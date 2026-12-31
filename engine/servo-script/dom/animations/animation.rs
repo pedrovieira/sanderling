@@ -50,7 +50,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::svg::svgelement::SVGElement;
-use crate::dom::types::{AnimationTimeline, KeyframeEffect};
+use crate::dom::types::{AnimationTimeline, CSSAnimation, CSSTransition, KeyframeEffect};
 use crate::dom::window::Window;
 
 /// <https://drafts.csswg.org/web-animations-1/#animation>
@@ -84,6 +84,16 @@ pub(crate) struct Animation {
 
     /// Whether scripts have been told, or are about to be, that the animation has ended.
     is_end_known: Cell<bool>,
+
+    /// For an animation or a transition of a stylesheet, what it is called in the style threads.
+    /// They have it until its element loses it.
+    id_in_style: Option<u64>,
+
+    /// Whether such an animation has got other keyframes than those of its stylesheet.
+    has_other_keyframes: Cell<bool>,
+
+    /// Whether a change of the styles has cancelled it, and promises have to be rejected.
+    is_cancelled_by_style: Cell<bool>,
 }
 
 fn milliseconds(seconds: Option<f64>) -> Option<Finite<f64>> {
@@ -96,24 +106,98 @@ impl Animation {
         window: &Window,
         proto: Option<HandleObject>,
     ) -> DomRoot<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let timing = Arc::new(RwLock::new(Self::idle_timing()));
         reflect_dom_object_with_proto(
             cx,
-            Box::new(Self {
-                event_target: EventTarget::new_inherited(),
-                window: Dom::from_ref(window),
-                timeline: Default::default(),
-                associated_effect: Default::default(),
-                id: Default::default(),
-                number: NEXT.fetch_add(1, Ordering::Relaxed),
-                timing: Arc::new(RwLock::new(Self::idle_timing())),
-                ready: Default::default(),
-                finished: Default::default(),
-                is_end_known: Cell::new(false),
-            }),
+            Box::new(Self::new_inherited(window, timing, None)),
             window,
             proto,
         )
+    }
+
+    pub(crate) fn new_inherited(
+        window: &Window,
+        timing: SharedTiming,
+        id_in_style: Option<u64>,
+    ) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            event_target: EventTarget::new_inherited(),
+            window: Dom::from_ref(window),
+            timeline: Default::default(),
+            associated_effect: Default::default(),
+            id: Default::default(),
+            number: NEXT.fetch_add(1, Ordering::Relaxed),
+            timing,
+            ready: Default::default(),
+            finished: Default::default(),
+            is_end_known: Cell::new(false),
+            id_in_style,
+            has_other_keyframes: Cell::new(false),
+            is_cancelled_by_style: Cell::new(false),
+        }
+    }
+
+    /// The object for an animation or a transition of a stylesheet.
+    pub(crate) fn of_stylesheet(
+        cx: &mut JSContext,
+        window: &Window,
+        effect: &KeyframeEffect,
+        id: u64,
+        name: DOMString,
+        is_transition: bool,
+        timing: SharedTiming,
+    ) -> DomRoot<Self> {
+        let animation: DomRoot<Self> = if is_transition {
+            DomRoot::upcast(CSSTransition::new(cx, window, name, timing, id))
+        } else {
+            DomRoot::upcast(CSSAnimation::new(cx, window, name, timing, id))
+        };
+        let document = window.document_unrooted(cx.no_gc());
+        animation.timeline.set(Some(document.Timeline().upcast()));
+        effect.upcast::<AnimationEffect>().set_animation(Some(&animation));
+        animation.associated_effect.set(Some(effect.upcast()));
+        animation
+    }
+
+    pub(crate) fn id_in_style(&self) -> Option<u64> {
+        self.id_in_style
+    }
+
+    pub(crate) fn has_other_keyframes(&self) -> bool {
+        self.has_other_keyframes.get()
+    }
+
+    /// Brings it to its idle state after the style has lost it. Returns whether it was not idle.
+    pub(crate) fn cancel_by_style(&self) -> bool {
+        if self.is_idle() {
+            return false;
+        }
+        self.make_idle();
+        self.is_cancelled_by_style.set(true);
+        true
+    }
+
+    fn make_idle(&self) {
+        {
+            let mut timing = self.timing.write();
+            timing.start_time = None;
+            timing.hold_time = None;
+            timing.is_play_pending = false;
+        }
+        self.is_end_known.set(false);
+    }
+
+    /// Those that wait for this animation will not get what they wait for.
+    fn reject_promises(&self, cx: &mut JSContext) {
+        for place in [&self.ready, &self.finished] {
+            let promise = place.borrow().as_ref().map(|promise| promise.root(cx));
+            if let Some(promise) = promise.filter(|promise| promise.is_pending()) {
+                promise.set_promise_is_handled(cx);
+                promise.reject_error(cx, Error::Abort(None));
+                *place.safe_borrow_mut(cx.no_gc()) = None;
+            }
+        }
     }
 
     pub(crate) fn idle_timing() -> ScriptedTiming {
@@ -157,6 +241,9 @@ impl Animation {
     fn show(&self, no_gc: &NoGC, has_new_keyframes: bool) {
         if !self.timing.read().has_ended(self.now()) {
             self.is_end_known.set(false);
+        }
+        if has_new_keyframes {
+            self.has_other_keyframes.set(true);
         }
         self.window
             .Document()
@@ -238,6 +325,9 @@ impl Animation {
     }
 
     pub(crate) fn tell_about_cancel(&self, cx: &mut JSContext) {
+        if self.is_cancelled_by_style.replace(false) {
+            self.reject_promises(cx);
+        }
         self.fire(cx, "cancel", false);
     }
 
@@ -534,21 +624,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         if self.is_idle() {
             return;
         }
-        {
-            let mut timing = self.timing.write();
-            timing.start_time = None;
-            timing.hold_time = None;
-            timing.is_play_pending = false;
-        }
-        self.is_end_known.set(false);
-        for place in [&self.ready, &self.finished] {
-            let promise = place.borrow().as_ref().map(|promise| promise.root(cx));
-            if let Some(promise) = promise.filter(|promise| promise.is_pending()) {
-                promise.set_promise_is_handled(cx);
-                promise.reject_error(cx, Error::Abort(None));
-                *place.safe_borrow_mut(cx.no_gc()) = None;
-            }
-        }
+        self.make_idle();
+        self.reject_promises(cx);
         self.window
             .Document()
             .animation_manager()

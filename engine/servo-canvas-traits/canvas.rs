@@ -534,6 +534,31 @@ impl Path {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinpath>
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub fn is_point_in_stroke(&self, x: f64, y: f64, line: &LineOptions) -> bool {
+        let point = Point::new(x, y);
+        if !point.is_finite() {
+            return false;
+        }
+        let cap = match line.cap_style {
+            LineCapStyle::Butt => kurbo::Cap::Butt,
+            LineCapStyle::Round => kurbo::Cap::Round,
+            LineCapStyle::Square => kurbo::Cap::Square,
+        };
+        let join = match line.join_style {
+            LineJoinStyle::Round => kurbo::Join::Round,
+            LineJoinStyle::Bevel => kurbo::Join::Bevel,
+            LineJoinStyle::Miter => kurbo::Join::Miter,
+        };
+        let style = kurbo::Stroke::new(line.width)
+            .with_caps(cap)
+            .with_join(join)
+            .with_miter_limit(line.miter_limit)
+            .with_dashes(line.dash_offset, line.dash.iter().map(|part| f64::from(*part)));
+        let outline = kurbo::stroke(self.0.iter(), &style, &Default::default(), 0.01);
+        outline.winding(point) != 0
+    }
+
     pub fn is_point_in_path(&self, x: f64, y: f64, fill_rule: FillRule) -> bool {
         let p = Point::new(x, y);
         // Step 1. If x or y are infinite or NaN, then return false.
@@ -568,7 +593,7 @@ impl Path {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub enum FillRule {
     Nonzero,
     Evenodd,
@@ -589,6 +614,23 @@ pub struct ShadowOptions {
     pub offset_y: f64,
     pub blur: f64,
     pub color: AbsoluteColor,
+    /// Added for Sanderling: what `filter` does to a shape before it gets a shadow.
+    pub filters: Vec<CanvasFilter>,
+}
+
+/// Added for Sanderling: one of the filters in `context.filter`.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum CanvasFilter {
+    /// With this standard deviation.
+    Blur(f64),
+    /// A matrix as in `feColorMatrix`.
+    Colors([f32; 20]),
+    DropShadow {
+        offset_x: f64,
+        offset_y: f64,
+        deviation: f64,
+        color: AbsoluteColor,
+    },
 }
 
 impl ShadowOptions {
@@ -603,7 +645,7 @@ impl ShadowOptions {
     }
 }
 
-#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct LineOptions {
     pub width: f64,
     pub cap_style: LineCapStyle,
@@ -611,6 +653,18 @@ pub struct LineOptions {
     pub miter_limit: f64,
     pub dash: Vec<f32>,
     pub dash_offset: f64,
+}
+
+impl LineOptions {
+    /// Added for Sanderling: the area that a line along something with these bounds can need.
+    pub fn reach_around(&self, bounds: &Rect<f64>) -> Rect<f64> {
+        let factor = match self.join_style {
+            LineJoinStyle::Miter => self.miter_limit.max(1.5),
+            _ => 1.5,
+        };
+        let reach = self.width / 2. * factor;
+        bounds.inflate(reach, reach)
+    }
 }
 
 pub type CanvasMsg = (CanvasId, CanvasCommand);
@@ -772,6 +826,15 @@ impl RadialGradientStyle {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
+pub struct ConicGradientStyle {
+    pub x: f64,
+    pub y: f64,
+    /// Where the first color is, clockwise from the right, in radians.
+    pub angle: f64,
+    pub stops: Vec<CanvasGradientStop>,
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct SurfaceStyle {
     pub surface_data: SharedSnapshot,
     pub surface_size: Size2D<u32>,
@@ -803,6 +866,8 @@ pub enum FillOrStrokeStyle {
     Color(AbsoluteColor),
     LinearGradient(LinearGradientStyle),
     RadialGradient(RadialGradientStyle),
+    /// Added for Sanderling.
+    ConicGradient(ConicGradientStyle),
     Surface(SurfaceStyle),
 }
 
@@ -817,6 +882,7 @@ impl FillOrStrokeStyle {
             Self::LinearGradient(pattern) => {
                 (pattern.x0, pattern.y0) == (pattern.x1, pattern.y1) || pattern.stops.is_empty()
             },
+            Self::ConicGradient(gradient) => gradient.stops.is_empty(),
             Self::Color(..) | Self::Surface(..) => false,
         }
     }
@@ -830,7 +896,10 @@ impl FillOrStrokeStyle {
                     Some(pattern.surface_size.width)
                 }
             },
-            Self::Color(..) | Self::LinearGradient(..) | Self::RadialGradient(..) => None,
+            Self::Color(..) |
+            Self::LinearGradient(..) |
+            Self::RadialGradient(..) |
+            Self::ConicGradient(..) => None,
         }
     }
 
@@ -843,7 +912,10 @@ impl FillOrStrokeStyle {
                     Some(pattern.surface_size.height)
                 }
             },
-            Self::Color(..) | Self::LinearGradient(..) | Self::RadialGradient(..) => None,
+            Self::Color(..) |
+            Self::LinearGradient(..) |
+            Self::RadialGradient(..) |
+            Self::ConicGradient(..) => None,
         }
     }
 }

@@ -141,9 +141,17 @@ impl Browser {
                     _ => None,
                 });
             }
+            (None, wish) if self.store.is_offering() => {
+                self.answer_store_offer(wish == Wish::Button(0));
+            }
+            (None, Wish::Button(_)) if self.is_note_on_key => {
+                self.is_note_on_key = false;
+                self.notice = None;
+            }
             (None, Wish::Button(_)) => self.reopen_session(),
             (_, Wish::Close) => {
                 self.pop_up_notice = None;
+                self.is_note_on_key = false;
                 self.notice = None;
             }
         }

@@ -87,17 +87,16 @@ impl OpenTabs {
 
 /// What to do once this process has ended all else.
 pub struct Restart {
-    launcher: PathBuf,
+    command: Command,
     tabs: Option<PathBuf>,
 }
 
 impl Restart {
-    pub fn start(self) -> Result<(), Box<dyn Error>> {
-        let mut command = Command::new(self.launcher);
+    pub fn start(mut self) -> Result<(), Box<dyn Error>> {
         if let Some(tabs) = self.tabs {
-            command.arg("--reopen").arg(tabs);
+            self.command.arg("--reopen").arg(tabs);
         }
-        command
+        self.command
             .spawn()
             .map_err(|error| format!("{NAME} could not start again: {error}"))?;
         Ok(())
@@ -134,7 +133,11 @@ impl Browser {
             .as_ref()
             .filter(|updates| updates.is_possible())
         else {
-            return vec![Row::new("This copy does not update itself", None)];
+            let mut rows = vec![Row::new("This copy does not update itself", None)];
+            if self.is_out_of_reach() {
+                rows.push(Row::new(MOVE_IT, None));
+            }
+            return rows;
         };
         let mut rows = vec![Row::new(&status_line(updates), None)];
         if updates.is_blocked() {
@@ -163,6 +166,10 @@ impl Browser {
         rows
     }
 
+    pub(super) fn is_out_of_reach(&self) -> bool {
+        (self.shared.updates.as_ref()).is_some_and(Updates::is_out_of_reach)
+    }
+
     pub(super) fn check_for_updates(&self) {
         if let Some(updates) = &self.shared.updates {
             updates.check();
@@ -185,6 +192,13 @@ impl Browser {
         self.window.request_redraw();
     }
 }
+
+/// What helps a copy that is where it cannot be changed.
+pub(super) const MOVE_IT: &str = if cfg!(target_os = "macos") {
+    "Move it to the Applications folder first"
+} else {
+    "Move it to a folder of yours first"
+};
 
 /// What the updates are doing.
 pub(super) fn status_line(updates: &Updates) -> String {
@@ -225,7 +239,7 @@ impl App {
             return;
         }
         *shared.restart.borrow_mut() = Some(Restart {
-            launcher: updates.installation().launcher(),
+            command: updates.installation().restart(),
             tabs: Some(file),
         });
     }

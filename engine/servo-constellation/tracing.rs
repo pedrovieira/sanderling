@@ -54,6 +54,7 @@ mod from_embedder {
                 Self::LoadUrl(..) => target!("LoadUrl"),
                 Self::TraverseHistory(..) => target!("TraverseHistory"),
                 Self::ChangeViewportDetails(..) => target!("ChangeViewportDetails"),
+                Self::PaintAgain(..) => target!("PaintAgain"),
                 Self::ThemeChange(..) => target!("ThemeChange"),
                 Self::TickAnimation(..) => target!("TickAnimation"),
                 Self::WebDriverCommand(..) => target!("WebDriverCommand"),
@@ -181,6 +182,8 @@ mod from_script {
                 Self::GetChildBrowsingContextId(..) => target!("GetChildBrowsingContextId"),
                 Self::LoadFinished { .. } => target!("LoadFinished"),
                 Self::LoadUrl(..) => target!("LoadUrl"),
+                Self::NavigateWindow(..) => target!("NavigateWindow"),
+                Self::LeavesForOther(..) => target!("LeavesForOther"),
                 Self::AbortLoadUrl => target!("AbortLoadUrl"),
                 Self::PostMessage { .. } => target!("PostMessage"),
                 Self::NavigatedToFragment(..) => target!("NavigatedToFragment"),
@@ -217,6 +220,7 @@ mod from_script {
                     target!("RespondToScreenshotReadinessRequest")
                 },
                 Self::TriggerGarbageCollection => target!("TriggerGarbageCollection"),
+                Self::WebLocks(..) => target!("WebLocks"),
                 Self::AcquireWakeLock(..) => target!("AcquireWakeLock"),
                 Self::ReleaseWakeLock(..) => target!("ReleaseWakeLock"),
                 Self::AddTupleToUpgradeInsecureNavigationsSet(..) => {

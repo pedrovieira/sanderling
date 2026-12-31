@@ -3,6 +3,7 @@
 
 mod address;
 mod agent;
+mod ahead;
 mod appearance;
 mod bookmarks;
 mod browser;
@@ -13,9 +14,11 @@ mod console;
 mod default_browser;
 mod download_list;
 mod drawing;
+mod driver;
 mod editor;
 mod files;
 mod find_bar;
+mod focus_ring;
 mod frame;
 #[cfg(windows)]
 mod frames;
@@ -23,6 +26,7 @@ mod full_screen_note;
 mod history;
 mod import;
 mod import_dialog;
+mod inspect;
 mod keys;
 #[cfg(target_os = "macos")]
 mod mac;
@@ -33,6 +37,7 @@ mod notices;
 mod on_screen;
 mod overlay;
 mod page_note;
+mod parts;
 mod picture;
 mod popup;
 mod print_window;
@@ -40,6 +45,7 @@ mod printing;
 mod private;
 mod running;
 mod saving;
+mod sealing;
 mod session;
 mod settings;
 mod settings_page;
@@ -73,20 +79,26 @@ use std::time::Instant;
 const USAGE: &str = "usage: sanderling [--private] [--left-monitor] [--allow-ads] [--extension FOLDER]... [--reopen FILE] [URL]
        sanderling --measure [--allow-ads] [--extension FOLDER]... URL
        sanderling --pdf FILE [--allow-ads] URL
+       sanderling --version
 For AI agents, each with a profile of its own:
        sanderling --mcp [--show] [--left-monitor] [--allow-ads]
        sanderling --read [--allow-ads] URL
-       sanderling --mcp-setup";
+       sanderling --mcp-setup
+For programs that test web sites, over WebDriver (such as Selenium):
+       sanderling --webdriver[=PORT] [--show] [--left-monitor] [--allow-files]
+For programs that speak Chrome's DevTools protocol (such as Playwright and Puppeteer):
+       sanderling --remote-debugging-port[=PORT] [--show] [--left-monitor] [--allow-files]
+                  [--ignore-certificate-errors]";
 
 fn main() -> ExitCode {
     let started = Instant::now();
     servo_allocator::save_memory();
-    if let Some(token) = content_process_token() {
+    if let Some((run, token)) = process_of_browser() {
         // Pages have timers.
         #[cfg(windows)]
         sanderling_sandbox::wait_exactly();
         sanderling::crashes::remember();
-        servo::run_content_process(token, sanderling::crashes::last);
+        run(token, sanderling::crashes::last);
         return ExitCode::SUCCESS;
     }
     #[cfg(windows)]
@@ -115,10 +127,18 @@ fn main() -> ExitCode {
     }
 }
 
-/// Set when the browser has started this program again, to run pages.
-fn content_process_token() -> Option<String> {
+/// What to do when the browser has started this program again, to run pages, to decode films or to draw.
+fn process_of_browser() -> Option<(fn(String, fn() -> Option<String>), String)> {
     let mut arguments = std::env::args().skip(1);
-    (arguments.next()? == "--content-process").then(|| arguments.next())?
+    let run: fn(_, _) = match arguments.next()?.as_str() {
+        "--content-process" => servo::run_content_process,
+        servo::DECODER_PROCESS => servo::run_decoder_process,
+        servo::DRAWING_PROCESS => servo::run_drawing_process,
+        servo::GRAPHICS_PROCESS => servo::run_graphics_process,
+        servo::NETWORK_PROCESS => servo::run_network_process,
+        _ => return None,
+    };
+    Some((run, arguments.next()?))
 }
 
 fn start(started: Instant) -> Result<(), Box<dyn Error>> {
@@ -128,6 +148,8 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
     let mut allow_ads = false;
     let (mut is_private, mut is_from_browser) = (false, false);
     let (mut mcp, mut read, mut show) = (false, false, false);
+    let (mut driver_port, mut is_driven, mut allow_files) = (None, false, false);
+    let (mut protocol_port, mut has_driven_tabs, mut ignore_certificates) = (None, false, false);
     let (mut address, mut opened) = (None, None);
     let mut reopen = None;
     let mut extensions = Vec::new();
@@ -143,6 +165,18 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
             "--mcp" => mcp = true,
             "--read" => read = true,
             "--show" => show = true,
+            "--webdriver" => driver_port = Some(driver::PORT),
+            // Passed by the driver to the browser that it starts for each session.
+            driver::SESSION_OPTION => is_driven = true,
+            "--remote-debugging-port" => protocol_port = Some(driver::PROTOCOL_PORT),
+            driver::TABS_OPTION => has_driven_tabs = true,
+            "--allow-files" => allow_files = true,
+            "--ignore-certificate-errors" => ignore_certificates = true,
+            // A new version has to answer this before it takes the place of an old one.
+            sanderling_updater::whole::VERSION_OPTION => {
+                println!("{} {}", sanderling::NAME, updates::name_of_this_version());
+                return Ok(());
+            }
             "--mcp-setup" => {
                 print!("{}", agent::setup());
                 return Ok(());
@@ -156,9 +190,44 @@ fn start(started: Instant) -> Result<(), Box<dyn Error>> {
             "--extension" => extensions.push(PathBuf::from(arguments.next().ok_or(USAGE)?)),
             // Passed by the browser itself when it restarts for an update.
             "--reopen" => reopen = Some(PathBuf::from(arguments.next().ok_or(USAGE)?)),
+            _ if argument.starts_with("--webdriver=") => {
+                let port = argument.trim_start_matches("--webdriver=");
+                driver_port = Some(port.parse().map_err(|_| USAGE)?);
+            }
+            _ if argument.starts_with("--remote-debugging-port=") => {
+                let port = argument.trim_start_matches("--remote-debugging-port=");
+                protocol_port = Some(port.parse().map_err(|_| USAGE)?);
+            }
             _ if argument.starts_with('-') || address.is_some() => return Err(USAGE.into()),
             _ => address = Some(argument),
         }
+    }
+    let is_for_protocol = protocol_port.is_some() || has_driven_tabs;
+    if ignore_certificates && !is_for_protocol {
+        return Err(USAGE.into());
+    }
+    if driver_port.is_some() || is_driven || is_for_protocol {
+        let is_alone = !measure && pdf.is_none() && !is_private && !mcp && !read && !allow_ads;
+        if !is_alone || address.is_some() || reopen.is_some() || !extensions.is_empty() {
+            return Err(USAGE.into());
+        }
+        let options = driver::Options { show, left_monitor, allow_files, ignore_certificates };
+        if let Some(port) = driver_port {
+            return driver::serve(port, options);
+        }
+        if let Some(port) = protocol_port {
+            return driver::serve_protocol(port, options);
+        }
+        sanderling_crypto::provider()
+            .install_default()
+            .map_err(|_| "could not set up secure connections")?;
+        return match has_driven_tabs {
+            true => driver::run_tabs(options),
+            false => driver::run_session(options),
+        };
+    }
+    if allow_files {
+        return Err(USAGE.into());
     }
     let job = match (mcp, read, &address) {
         (true, false, None) => Some(agent::Job::Serve),

@@ -66,6 +66,7 @@ use crate::dom::formdata::FormData;
 use crate::dom::formdataevent::FormDataEvent;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::form_controls::input_type::InputType;
+use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::htmlbuttonelement::HTMLButtonElement;
 use crate::dom::html::htmlcollection::CollectionFilter;
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
@@ -90,7 +91,8 @@ use crate::dom::types::{DocumentFragment, HTMLIFrameElement};
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::fetch::body::Extractable;
-use crate::navigation::navigate;
+use crate::dom::windowproxy::WindowProxy;
+use crate::navigation::{navigate, navigate_elsewhere};
 
 /// <https://html.spec.whatwg.org/multipage/#the-form-element>
 #[dom_struct]
@@ -213,6 +215,56 @@ impl HTMLFormElement {
             .iter()
             .filter(|n| HTMLFormElement::filter_for_radio_list(mode, n, name))
             .count() as u32
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#implicit-submission>
+    ///
+    /// Moved here from the input element for Sanderling, because Enter does this in lists too.
+    pub(crate) fn submit_implicitly(&self, cx: &mut JSContext) {
+        if let Some(button) = self.default_button() {
+            if button
+                .as_maybe_activatable()
+                .is_some_and(|button| button.is_instance_activatable())
+            {
+                // spec does not actually say to set the not trusted flag,
+                // but we can get here from synthetic keydown events
+                button
+                    .upcast::<Node>()
+                    .fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
+            }
+            return;
+        }
+        let blocking = self
+            .controls
+            .borrow()
+            .iter()
+            .filter_map(|control| control.downcast::<HTMLInputElement>())
+            .filter(|input| {
+                matches!(
+                    *input.input_type(),
+                    InputType::Text(_) |
+                        InputType::Search(_) |
+                        InputType::Url(_) |
+                        InputType::Tel(_) |
+                        InputType::Email(_) |
+                        InputType::Password(_) |
+                        InputType::Date(_) |
+                        InputType::Month(_) |
+                        InputType::Week(_) |
+                        InputType::Time(_) |
+                        InputType::DatetimeLocal(_) |
+                        InputType::Number(_)
+                )
+            })
+            .count();
+        if blocking > 1 {
+            return;
+        }
+        self.submit(
+            cx,
+            SubmittedFrom::NotFromForm,
+            FormSubmitterElement::Form(self),
+        );
     }
 
     /// <https://html.spec.whatwg.org/multipage/#default-button>
@@ -865,7 +917,51 @@ impl HTMLFormElement {
         // Step 10. Let method be the submitter element's method.
         let method = submitter.method();
         // Step 11. If method is dialog, then:
-        // TODO
+        //
+        // Added for Sanderling.
+        if matches!(method, FormMethod::Dialog) {
+            // Step 11.1. If form does not have an ancestor dialog element, then return.
+            // Step 11.2. Let subject be form's nearest ancestor dialog element.
+            let Some(subject) = self
+                .upcast::<Node>()
+                .ancestors()
+                .find_map(DomRoot::downcast::<HTMLDialogElement>)
+            else {
+                return;
+            };
+            // Step 11.3. Let result be null.
+            // Step 11.4. If submitter is an input element whose type attribute is in the Image
+            // Button state, then let result be its selected coordinate.
+            // Step 11.5. Otherwise, if submitter is a submit button, then set result to
+            // submitter's optional value.
+            let (result, source) = match submitter {
+                FormSubmitterElement::Input(input) => {
+                    let result = match &*input.input_type() {
+                        InputType::Image(image) => {
+                            let place = image.selected_coordinate();
+                            Some(DOMString::from(format!("{},{}", place.x, place.y)))
+                        },
+                        _ => input
+                            .upcast::<Element>()
+                            .get_attribute_string_value(&local_name!("value"))
+                            .map(DOMString::from),
+                    };
+                    (result, Some(DomRoot::from_ref(input.upcast::<Element>())))
+                },
+                FormSubmitterElement::Button(button) => (
+                    button
+                        .upcast::<Element>()
+                        .get_attribute_string_value(&local_name!("value"))
+                        .map(DOMString::from),
+                    Some(DomRoot::from_ref(button.upcast::<Element>())),
+                ),
+                FormSubmitterElement::Form(_) => (None, None),
+            };
+            // Step 11.6. Close the dialog subject with result and submitter.
+            subject.close_the_dialog(cx, result, source);
+            // Step 11.7. Return.
+            return;
+        }
 
         // Step 12. Let action be the submitter element's action.
         let mut action = submitter.action();
@@ -922,35 +1018,34 @@ impl HTMLFormElement {
             return;
         };
 
-        let Some(target_document) = chosen.document() else {
-            return;
-        };
+        // Changed for Sanderling: without a document, the page there is of another process, such as
+        // the one around a frame for paying or signing in. Forms did nothing then.
+        let target_document = chosen.document();
 
         // Step 24. Let historyHandling be "auto".
         // Step 25. If form document equals targetNavigable's active document, and form
         // document has not yet completely loaded, then set historyHandling to "replace".
-        let history_handling = if doc == target_document && !doc.completely_loaded() {
+        let history_handling = if target_document.as_ref() == Some(&doc) && !doc.completely_loaded() {
             NavigationHistoryBehavior::Replace
         } else {
             NavigationHistoryBehavior::Auto
         };
 
-        let target_window = target_document.window();
+        // For another process, the constellation fills in what comes from the window there.
+        let settings_document = target_document.as_ref().unwrap_or(&doc);
+        let settings_global = settings_document.window().as_global_scope();
         let mut load_data = LoadData::new(
             LoadOrigin::Script(doc.origin().snapshot()),
             action_components,
-            target_document.about_base_url(),
+            settings_document.about_base_url(),
             Some(doc.pipeline_id()),
-            target_window.as_global_scope().get_referrer(),
-            target_document.get_referrer_policy(),
-            Some(target_window.as_global_scope().is_secure_context()),
-            Some(target_document.insecure_requests_policy()),
-            target_window
-                .as_global_scope()
-                .upgrade_insecure_navigations_set()
-                .clone(),
-            target_document.has_trustworthy_ancestor_origin(),
-            target_document.creation_sandboxing_flag_set_considering_parent_iframe(),
+            settings_global.get_referrer(),
+            settings_document.get_referrer_policy(),
+            Some(settings_global.is_secure_context()),
+            Some(settings_document.insecure_requests_policy()),
+            settings_global.upgrade_insecure_navigations_set().clone(),
+            settings_document.has_trustworthy_ancestor_origin(),
+            settings_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
 
         // Sanderling: <https://w3c.github.io/webappsec-csp/#directive-form-action>
@@ -977,7 +1072,7 @@ impl HTMLFormElement {
                 load_data
                     .headers
                     .typed_insert(ContentType::from(mime::APPLICATION_WWW_FORM_URLENCODED));
-                self.mutate_action_url(&mut form_data, load_data, target_window, history_handling);
+                self.mutate_action_url(&mut form_data, load_data, &chosen, history_handling);
             },
             // https://html.spec.whatwg.org/multipage/#submit-body
             ("http", FormMethod::Post) | ("https", FormMethod::Post) => {
@@ -988,7 +1083,7 @@ impl HTMLFormElement {
                     load_data,
                     enctype,
                     encoding,
-                    target_window,
+                    &chosen,
                     history_handling,
                 );
             },
@@ -998,7 +1093,7 @@ impl HTMLFormElement {
             ("data", FormMethod::Post) |
             ("ftp", _) |
             ("javascript", _) => {
-                self.plan_to_navigate(load_data, target_window, history_handling);
+                self.plan_to_navigate(load_data, &chosen, history_handling);
             },
             ("mailto", FormMethod::Post) => {
                 // TODO: Mail as body
@@ -1007,15 +1102,15 @@ impl HTMLFormElement {
             ("mailto", FormMethod::Get) => {
                 // Mail with headers
                 // https://html.spec.whatwg.org/multipage/#submit-mailto-headers
-                self.mutate_action_url(&mut form_data, load_data, target_window, history_handling);
+                self.mutate_action_url(&mut form_data, load_data, &chosen, history_handling);
             },
             // Sanderling: addresses of other apps. The specification leaves these open and asks to do
             // what is done for similar schemes. Apps get no body.
             (_, FormMethod::Get) if leads_outside(load_data.url.as_url()) => {
-                self.mutate_action_url(&mut form_data, load_data, target_window, history_handling);
+                self.mutate_action_url(&mut form_data, load_data, &chosen, history_handling);
             },
             (_, FormMethod::Post) if leads_outside(load_data.url.as_url()) => {
-                self.plan_to_navigate(load_data, target_window, history_handling);
+                self.plan_to_navigate(load_data, &chosen, history_handling);
             },
             _ => (),
         }
@@ -1026,7 +1121,7 @@ impl HTMLFormElement {
         &self,
         form_data: &mut [FormDatum],
         mut load_data: LoadData,
-        target: &Window,
+        target: &WindowProxy,
         history_handling: NavigationHistoryBehavior,
     ) {
         self.set_url_query_pairs(
@@ -1056,7 +1151,7 @@ impl HTMLFormElement {
         mut load_data: LoadData,
         enctype: FormEncType,
         encoding: &'static Encoding,
-        target: &Window,
+        target: &WindowProxy,
         history_handling: NavigationHistoryBehavior,
     ) {
         let boundary = generate_boundary();
@@ -1141,7 +1236,7 @@ impl HTMLFormElement {
     fn plan_to_navigate(
         &self,
         mut load_data: LoadData,
-        target: &Window,
+        target: &WindowProxy,
         history_handling: NavigationHistoryBehavior,
     ) {
         // 1. Let referrerPolicy be the empty string.
@@ -1175,7 +1270,10 @@ impl HTMLFormElement {
         // seems instead to imply that a `window.stop` should only cancel the navigation
         // that has already started (here the task is queued, but the navigation starts only
         // in the task). See <https://github.com/whatwg/html/issues/11562>.
-        let ongoing_navigation = target.set_ongoing_navigation();
+        let target_document = target.document();
+        let ongoing_navigation = target_document
+            .as_ref()
+            .map(|target| target.window().set_ongoing_navigation());
 
         let referrer_policy = document.get_referrer_policy();
         load_data.referrer = referrer;
@@ -1183,8 +1281,8 @@ impl HTMLFormElement {
 
         // Note the pending form navigation if this is an iframe;
         // necessary for deciding whether to run the iframe load event steps.
-        if let Some(window_proxy) = target.undiscarded_window_proxy() &&
-            let Some(frame) = window_proxy
+        if !target.is_browsing_context_discarded() &&
+            let Some(frame) = target
                 .frame_element()
                 .and_then(|e| e.downcast::<HTMLIFrameElement>())
         {
@@ -1194,7 +1292,10 @@ impl HTMLFormElement {
         // 4. Queue an element task on the DOM manipulation task source
         // given the form element and the following steps:
         let form = Trusted::new(self);
-        let window = Trusted::new(target);
+        let window = target_document
+            .as_ref()
+            .map(|target| Trusted::new(target.window()));
+        let target = Trusted::new(target);
         let task = task!(navigate_to_form_planned_navigation: move |cx| {
             // 4.1 Set the form's planned navigation to null.
             // Note: we implement the equivalent by incrementing the counter above,
@@ -1203,9 +1304,15 @@ impl HTMLFormElement {
                 return;
             }
 
+            let Some(window) = window else {
+                let document = form.root().owner_document();
+                navigate_elsewhere(&document, &target.root(), history_handling, load_data);
+                return;
+            };
+
             // Note: we also check if the navigation has been cancelled,
             // see https://github.com/whatwg/html/issues/11562
-            if ongoing_navigation != window.root().ongoing_navigation() {
+            if ongoing_navigation != Some(window.root().ongoing_navigation()) {
                 return;
             }
 
@@ -1223,8 +1330,9 @@ impl HTMLFormElement {
         // Done above as part of incrementing the planned navigation counter.
 
         // Note: task queued here.
-        target
-            .global()
+        target_document
+            .as_ref()
+            .map_or_else(|| self.global(), |target| target.global())
             .task_manager()
             .dom_manipulation_task_source()
             .queue(task)

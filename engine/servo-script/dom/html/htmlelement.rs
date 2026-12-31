@@ -70,6 +70,7 @@ use crate::dom::html::htmllabelelement::HTMLLabelElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::internals::elementinternals::ElementInternals;
+use crate::dom::html::typing_hints;
 use crate::dom::htmlelement::PopoverState::NoPopover;
 use crate::dom::htmlformelement::FormControlElementHelpers;
 use crate::dom::iterators::ShadowIncluding;
@@ -1111,7 +1112,7 @@ impl HTMLElement {
             .opened_in_popover_mode = mode;
     }
 
-    fn popover_trigger(&self) -> Option<DomRoot<HTMLElement>> {
+    pub(crate) fn popover_trigger(&self) -> Option<DomRoot<HTMLElement>> {
         self.upcast::<Element>()
             .rare_data()
             .as_ref()?
@@ -1170,6 +1171,76 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
                 CSSModificationAccess::ReadWrite,
             )
         })
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-draggable>
+    fn Draggable(&self) -> bool {
+        typing_hints::is_draggable(self.upcast())
+    }
+
+    fn SetDraggable(&self, cx: &mut JSContext, value: bool) {
+        let value = if value { "true" } else { "false" };
+        self.upcast::<Element>()
+            .set_string_attribute(cx, &LocalName::from("draggable"), value.into());
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-spellcheck>
+    fn Spellcheck(&self) -> bool {
+        typing_hints::is_spell_checked(self.upcast())
+    }
+
+    fn SetSpellcheck(&self, cx: &mut JSContext, value: bool) {
+        let value = if value { "true" } else { "false" };
+        self.upcast::<Element>()
+            .set_string_attribute(cx, &LocalName::from("spellcheck"), value.into());
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-writingsuggestions>
+    fn WritingSuggestions(&self) -> DOMString {
+        let is_on = typing_hints::has_writing_suggestions(self.upcast());
+        DOMString::from_static(if is_on { "true" } else { "false" })
+    }
+
+    fn SetWritingSuggestions(&self, cx: &mut JSContext, value: DOMString) {
+        self.upcast::<Element>()
+            .set_string_attribute(cx, &LocalName::from("writingsuggestions"), value);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-autocapitalize>
+    fn Autocapitalize(&self) -> DOMString {
+        DOMString::from_static(typing_hints::capitalization(self.upcast()))
+    }
+
+    fn SetAutocapitalize(&self, cx: &mut JSContext, value: DOMString) {
+        self.upcast::<Element>()
+            .set_string_attribute(cx, &LocalName::from("autocapitalize"), value);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-autocorrect>
+    fn Autocorrect(&self) -> bool {
+        typing_hints::is_corrected(self.upcast())
+    }
+
+    fn SetAutocorrect(&self, cx: &mut JSContext, value: bool) {
+        let value = if value { "on" } else { "off" };
+        self.upcast::<Element>()
+            .set_string_attribute(cx, &LocalName::from("autocorrect"), value.into());
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-enterkeyhint>
+    fn EnterKeyHint(&self) -> DOMString {
+        let value = (self.upcast::<Element>())
+            .get_attribute_string_value(&LocalName::from("enterkeyhint"))
+            .unwrap_or_default();
+        ["enter", "done", "go", "next", "previous", "search", "send"]
+            .into_iter()
+            .find(|hint| value.eq_ignore_ascii_case(hint))
+            .map_or_else(DOMString::new, DOMString::from_static)
+    }
+
+    fn SetEnterKeyHint(&self, cx: &mut JSContext, value: DOMString) {
+        self.upcast::<Element>()
+            .set_string_attribute(cx, &LocalName::from("enterkeyhint"), value);
     }
 
     // https://html.spec.whatwg.org/multipage/#attr-inputmode
@@ -1570,7 +1641,8 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         let window = self.owner_window();
         let (_, rect) = window.offset_parent_query(cx, node);
 
-        rect.origin.y.to_nearest_px()
+        let length = rect.origin.y.to_f64_px();
+        window.unzoomed(node, length).round() as i32
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetleft>
@@ -1583,7 +1655,8 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         let window = self.owner_window();
         let (_, rect) = window.offset_parent_query(cx, node);
 
-        rect.origin.x.to_nearest_px()
+        let length = rect.origin.x.to_f64_px();
+        window.unzoomed(node, length).round() as i32
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetwidth>
@@ -1592,7 +1665,8 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         let window = self.owner_window();
         let (_, rect) = window.offset_parent_query(cx, node);
 
-        rect.size.width.to_nearest_px()
+        let length = rect.size.width.to_f64_px();
+        window.unzoomed(node, length).round() as i32
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetheight>
@@ -1601,7 +1675,8 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
         let window = self.owner_window();
         let (_, rect) = window.offset_parent_query(cx, node);
 
-        rect.size.height.to_nearest_px()
+        let length = rect.size.height.to_f64_px();
+        window.unzoomed(node, length).round() as i32
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-innertext-idl-attribute>
@@ -2451,6 +2526,11 @@ impl VirtualMethods for HTMLElement {
         self.element.invalidate_disabled_state(cx);
         if self.element.has_attribute(&local_name!("accesskey")) {
             self.update_assigned_access_key();
+        }
+        if context.tree_connected && self.Autofocus() {
+            self.owner_document()
+                .focus_handler()
+                .add_autofocus_candidate(self.as_element());
         }
     }
 

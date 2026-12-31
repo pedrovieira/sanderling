@@ -365,6 +365,14 @@ impl WebGLMsgSender {
             .send(WebGLMsg::ResizeContext(self.ctx_id, size, sender))
     }
 
+    /// Sanderling: hands what was drawn to the painter. It goes the way of the commands, as they may
+    /// not be drawn where contexts are made.
+    pub fn send_swap(&self, canvas_epoch: Epoch) -> WebGLSendResult {
+        self.flush();
+        self.sender
+            .send(WebGLMsg::SwapBuffers(vec![self.ctx_id], Some(canvas_epoch), 0))
+    }
+
     #[inline]
     pub fn send_remove(&self) -> WebGLSendResult {
         self.flush();

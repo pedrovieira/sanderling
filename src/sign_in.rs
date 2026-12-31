@@ -10,6 +10,7 @@ use winit::window::Theme;
 
 use crate::canvas::Canvas;
 use crate::overlay::{Room, centered};
+use crate::parts::{Kind, Part};
 use crate::strip::{self, TEXT_SIZE, draw_field, field_position, rounded, scaled};
 use crate::text::{Fonts, Line};
 use crate::text_field::TextField;
@@ -108,15 +109,45 @@ impl SignIn {
         &mut self.fields[self.focused]
     }
 
-    pub fn next_field(&mut self) {
-        self.focused = 1 - self.focused;
+    /// Which of the text boxes is typed in.
+    pub fn focused(&self) -> usize {
+        self.focused
+    }
+
+    /// Goes to one of the text boxes.
+    pub fn focus(&mut self, field: usize) {
+        self.focused = field.min(1);
         self.field().select_all();
+    }
+
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    /// The text boxes are 0 and 1, the buttons 2 and 3, and the lines above them start at 10.
+    pub fn parts(&self) -> Vec<Part> {
+        let (corner, scale) = (self.place.origin(), self.scale);
+        let mut parts = Vec::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            let top = PADDING + index as f64 * LINE;
+            let place = Rect::new(PADDING, top, WIDTH - PADDING, top + LINE);
+            parts.push(Part::new(10 + index, Kind::Text, &line.text, place, corner, scale));
+        }
+        for (index, name) in ["Name", "Password"].into_iter().enumerate() {
+            let (field, place) = (&self.fields[index], self.field_area(index));
+            parts.push(Part::field(index, name, field, place, corner, scale));
+        }
+        for (index, name) in ["Sign in", "Cancel"].into_iter().enumerate() {
+            let place = self.button_area(index);
+            parts.push(Part::new(index + 2, Kind::Button, name, place, corner, scale));
+        }
+        parts
     }
 
     /// Enter goes on to the password first.
     pub fn enter(&mut self) -> Wish {
         if self.focused == 0 && self.fields[1].text().is_empty() {
-            self.next_field();
+            self.focus(1);
             return Wish::Nothing;
         }
         Wish::SignIn

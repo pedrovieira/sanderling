@@ -22,7 +22,13 @@ servo-media-webrtc = "=0.9.0"
 symphonia = { version = "0.6", default-features = false, features = ["flac", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 
 [dev-dependencies]
+ipc-channel = { path = "../engine/ipc-channel" }
+sanderling-sandbox = { path = "../sandbox" }
+servo-base = { version = "=0.9.0", features = ["multiprocess"] }
 servo-config = "=0.9.0"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_System_ProcessStatus"] }
 
 [target.'cfg(windows)'.dependencies]
 # Servo's own version.

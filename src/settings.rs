@@ -45,6 +45,8 @@ pub struct Settings {
     pub tabs_width: Option<f64>,
     /// How wide the side panel of extensions is.
     pub panel_width: Option<f64>,
+    /// How wide the developer tools (F12) are.
+    pub devtools_width: Option<f64>,
     /// None is the system's folder for downloads.
     pub downloads: Option<PathBuf>,
     /// How large pages are, where 1 is normal.
@@ -77,6 +79,8 @@ pub struct Settings {
     /// Whether the page behind a link may be fetched before it is clicked, when the mouse is over it
     /// for a while. None is yes.
     pub guess_links: Option<bool>,
+    /// Whether Gmail is loaded before the user opens it, see `ahead.rs`. It takes much memory.
+    pub gmail_ahead: bool,
     /// Whether a site gets the machine code of its scripts that an earlier visit made, while the
     /// browser runs. None is yes. For the day when that code turns out to be wrong.
     pub machine_code: Option<bool>,
@@ -84,6 +88,8 @@ pub struct Settings {
     pub keep_history: Option<bool>,
     /// Whether new versions are looked for and installed. None is yes.
     pub updates: Option<bool>,
+    /// The same for extensions.
+    pub extension_updates: Option<bool>,
     /// Whether the browser reports once a day that it was used, see `usage.rs`. None is yes.
     pub usage_report: Option<bool>,
     /// Whether Ctrl+Tab goes through the tabs as they stand, and not to the last used one.

@@ -132,6 +132,23 @@ fn find(codec: Codec) -> Option<(&'static Functions, *const CodecInfo)> {
         .map(|info| (functions, info))
 }
 
+/// Starts each decoder once. Some only then look for a library of their own.
+pub fn prepare() {
+    for codec in [Codec::H264, Codec::Vp8, Codec::Vp9, Codec::Av1, Codec::Aac, Codec::Opus] {
+        let track = Track {
+            id: 0,
+            codec,
+            config: Bytes::new(),
+            width: 16,
+            height: 16,
+            sample_rate: 48_000,
+            channels: 2,
+            alpha: false,
+        };
+        let _ = Decoder::new(&track);
+    }
+}
+
 pub fn supports(codec: Codec) -> bool {
     find(codec).is_some()
 }

@@ -824,6 +824,17 @@ impl DocumentOverlayHandler {
             .map(|popover| popover.as_rooted())
     }
 
+    /// Sanderling: the popovers of all kinds that are open.
+    pub(crate) fn open_popovers(&self) -> Vec<DomRoot<HTMLElement>> {
+        self.top_layer
+            .borrow()
+            .iter()
+            .filter(|element| element.popover_visibility_state_showing())
+            .filter_map(|element| element.downcast::<HTMLElement>())
+            .map(DomRoot::from_ref)
+            .collect()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#auto-popover-list>
     /// <https://html.spec.whatwg.org/multipage/#showing-hint-popover-list>
     ///

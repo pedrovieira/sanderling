@@ -5,7 +5,7 @@ A web browser written in Rust, built on the Servo engine.
 THIS IS A PREVIEW. DO NOT USE IT FOR BANKING, PASSWORDS OR ANYTHING PRIVATE.
 Pages run in a sandbox, but it is new, and drawing and video still happen outside
 of it. Nobody outside the project has reviewed its security. Cookies are kept in ~/.local/share/sanderling
-without encryption. It does not update itself either.
+without encryption. Only the AppImage updates itself, every update is signed.
 
 It needs a 64-bit Intel or AMD processor, glibc 2.35 or later (Ubuntu 22.04,
 Debian 12, Fedora 36 and later), OpenGL, and a Wayland or X11 desktop. 3D pages

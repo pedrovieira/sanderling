@@ -184,6 +184,8 @@ pub enum ScriptThreadMessage {
     SetWindowIsElsewhere(BrowsingContextId, bool),
     /// Notifies script that window has been resized but to not take immediate action.
     ResizeInactive(PipelineId, ViewportDetails),
+    /// Sanderling: the painter has lost what the page looks like.
+    PaintAgain(PipelineId),
     /// Window switched from fullscreen mode.
     ExitFullScreen(PipelineId),
     /// Added for Sanderling: the user does not want to wait for the rest of the page.
@@ -228,6 +230,11 @@ pub enum ScriptThreadMessage {
         NavigationHistoryBehavior,
         TargetSnapshotParams,
     ),
+    /// Added for Sanderling: a page of another process sends this one elsewhere. If it lets go, it
+    /// answers with `ScriptToConstellationMessage::LeavesForOther`. The address is only there if
+    /// it leads to another place in the same page, which then goes there itself: other addresses
+    /// can hold what is not meant for this page.
+    LeaveForOther(PipelineId, NavigationHistoryBehavior, Option<ServoUrl>),
     /// Post a message to a given window.
     PostMessage {
         /// The target of the message.
@@ -529,6 +536,8 @@ pub struct InitialScriptState {
     pub user_contents_for_manager_id: FxHashMap<UserContentManagerId, UserContents>,
     /// Whether or not the embedder has indicated that networking is online.
     pub online: bool,
+    /// Sanderling: only for the pages of a tab that is debugged.
+    pub debugger: Option<embedder_traits::debugging::Connection>,
 }
 
 /// Errors from executing a paint worklet

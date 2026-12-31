@@ -121,6 +121,15 @@ impl Session {
             let last = folder.join(LAST);
             write(&last, &to_json(&left.with_unanswered(read(&last))))?;
         }
+        let last = folder.join(LAST);
+        if sanderling_vault::seals()
+            && last.is_file()
+            && !sanderling_vault::is_sealed_file(&last)
+            && let Some(saved) = read(&last)
+        {
+            // From before there was a key.
+            write(&last, &to_json(&saved))?;
+        }
         // Not earlier, or a crash right now could lose them.
         for file in files {
             let _ = fs::remove_file(file);
@@ -271,6 +280,7 @@ impl Session {
         if !is_last {
             let _ = fs::remove_file(&self.path);
         } else if !self.saved.tabs.is_empty() {
+            // While the key is locked there is no new file, and the last one stays.
             let _ = fs::rename(&self.path, self.folder.join(LAST));
         }
         // Windows does not remove files that are open.
@@ -299,6 +309,10 @@ fn left_behind(folder: &Path) -> (Option<Saved>, Vec<PathBuf>) {
             continue;
         }
         let path = lock_path.with_extension("json");
+        if path.exists() && sanderling_vault::is_locked(&path) {
+            // Another time.
+            continue;
+        }
         windows.extend(read(&path));
         files.extend([path, lock_path]);
     }
@@ -306,7 +320,7 @@ fn left_behind(folder: &Path) -> (Option<Saved>, Vec<PathBuf>) {
 }
 
 fn read(path: &Path) -> Option<Saved> {
-    let mut saved: Saved = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let mut saved: Saved = serde_json::from_slice(&sanderling_vault::read(path).ok()?).ok()?;
     saved.tabs.truncate(MOST_TABS);
     saved.others.truncate(MOST_WINDOWS);
     for other in &mut saved.others {
@@ -324,7 +338,7 @@ fn to_json(saved: &Saved) -> Vec<u8> {
 
 /// Never leaves half a file behind.
 fn write(path: &Path, json: &[u8]) -> io::Result<()> {
-    whole_file::write(path, json)
+    whole_file::write(path, &sanderling_vault::seal(json)?)
 }
 
 #[cfg(test)]

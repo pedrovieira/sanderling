@@ -7,6 +7,10 @@ on:
       version:
         description: Version for people to download, such as 0.1.0-preview.1. Empty for a test
         default: ""
+      drawing_process:
+        description: Draw pages in a process of their own, which is off otherwise
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,6 +25,7 @@ jobs:
     timeout-minutes: 150
     env:
       CARGO_INCREMENTAL: 0
+      SANDERLING_DRAW_APART: ${{ inputs.drawing_process && '1' || '' }}
       # The oldest version of macOS it is for.
       MACOSX_DEPLOYMENT_TARGET: "12.0"
       # For the names of functions in reports of crashes.
@@ -93,6 +98,7 @@ jobs:
           RUST_LOG=info cargo test --release --locked -p sanderling-picture --no-fail-fast -- --nocapture 2>&1 | tee report/picture.txt || code=1
           cargo test --release --locked -p sanderling-shader -p sanderling-webgl --no-fail-fast 2>&1 | tee report/webgl.txt || code=1
           cargo test --release --locked -p sanderling-sandbox -p ipc-channel --no-fail-fast 2>&1 | tee report/sandbox.txt || code=1
+          cargo test --release --locked -p sanderling-vault -p sanderling-store --no-fail-fast 2>&1 | tee report/vault.txt || code=1
           exit $code
         shell: bash -o pipefail {0}
         continue-on-error: true

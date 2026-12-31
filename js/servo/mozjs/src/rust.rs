@@ -967,6 +967,7 @@ pub unsafe fn collect_early(cx: &mut crate::context::JSContext) -> bool {
     crate::engine::Cx::from_raw(cx.raw_cx()).collect_early()
 }
 
+pub use crate::engine::sampling;
 pub use crate::engine::SharedObjects;
 
 /// What a clone shares with what was cloned: memory and compiled WebAssembly. Its bytes do not say. It stays in this process.
@@ -1139,6 +1140,12 @@ pub fn describe_scripted_caller(cx: &crate::context::JSContext) -> Result<Script
     })
 }
 
+/// Whether the running script has muted errors: see [`CompileOptionsWrapper::set_muted_errors`].
+pub fn is_scripted_caller_muted(cx: &crate::context::JSContext) -> bool {
+    unsafe { crate::engine::Cx::from_raw(cx.raw_cx_no_gc()) }.is_caller_muted()
+}
+
+/// What to tell of an exception. For one that a script with muted errors threw this is only "Script error.", and the value is null.
 pub struct ErrorInfo {
     pub message: String,
     pub filename: String,

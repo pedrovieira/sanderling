@@ -2,12 +2,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+pub(crate) mod accessibility_actions;
 pub(crate) mod accessibility_data;
 mod animation_manager;
+pub(crate) mod control_keys;
 #[expect(clippy::module_inception, reason = "The interface name is Document")]
 pub(crate) mod document;
 pub(crate) mod document_embedder_controls;
 pub(crate) mod document_event_handler;
+pub(crate) mod element_drag;
 pub(crate) mod document_overlay_handler;
 pub(crate) mod documentfragment;
 pub(crate) mod documentorshadowroot;

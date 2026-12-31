@@ -56,6 +56,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use accesskit::TreeId;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::extension_clipboard::clipboard_access;
@@ -136,6 +137,8 @@ struct Known {
     sites: HashSet<Host>,
     /// The sites of its sandboxed pages, which have an address there, but not the site's data.
     sandboxed_sites: HashSet<Host>,
+    /// The sites of the tabs that its pages are in, if these are in frames.
+    tab_sites: HashSet<Site>,
     /// Who has started the loads of its pages.
     starters: HashMap<PipelineId, Starter>,
     /// What the constellation has asked it to load in frames, the oldest first.
@@ -197,6 +200,29 @@ fn site(origin: &ImmutableOrigin) -> Option<Host> {
         Site::Tuple { host, .. } => Some(host),
         Site::Opaque(_) => None,
     }
+}
+
+/// The site, if it is one of the web.
+fn web_site(origin: &ImmutableOrigin) -> Option<Host> {
+    match origin {
+        ImmutableOrigin::Tuple(scheme, ..) if matches!(&**scheme, "http" | "https") => site(origin),
+        _ => None,
+    }
+}
+
+/// The origin that a page has or would have, whether it is sandboxed, which keeps it from having
+/// one, and whether it is a page without an address of its own.
+fn place_of(load: &LoadData) -> (ImmutableOrigin, bool, bool) {
+    let is_sandboxed = load
+        .creation_sandboxing_flag_set
+        .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+    // These pages get the origin of the page that loads them.
+    let is_blank = matches!(load.url.as_str(), "about:blank" | "about:srcdoc");
+    let origin = match script_origin(load) {
+        Some(origin) if is_blank => origin.clone(),
+        _ => load.url.origin(),
+    };
+    (origin, is_sandboxed, is_blank)
 }
 
 /// Whether nobody on the network can have changed a page of this origin.
@@ -353,31 +379,40 @@ impl Rights {
         self.webviews.contains(webview)
     }
 
+    /// Whether this page can go into the process without giving it the data of another site than it
+    /// has. A process that has no site yet can take any page.
+    pub(crate) fn has_room_for(&self, load: &LoadData) -> bool {
+        let (origin, is_sandboxed, _) = place_of(load);
+        let Some(site) = web_site(&origin) else {
+            return true;
+        };
+        let known = self.known.read();
+        // A sandboxed page has nothing of its site, and does not get in with one that does.
+        let (same, others) = match is_sandboxed {
+            true => (&known.sandboxed_sites, &known.sites),
+            false => (&known.sites, &known.sandboxed_sites),
+        };
+        others.is_empty() && same.iter().all(|known| *known == site)
+    }
+
     /// The browser puts a page into the process. The constellation has chosen the process so that
     /// the page belongs there.
     pub(crate) fn add_page(&self, page: PipelineId, load: &LoadData) {
-        let is_sandboxed = load
-            .creation_sandboxing_flag_set
-            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
-        // These pages get the origin of the page that loads them.
-        let is_blank = matches!(load.url.as_str(), "about:blank" | "about:srcdoc");
-        let origin = match script_origin(load) {
-            Some(origin) if is_blank => origin.clone(),
-            _ => load.url.origin(),
-        };
+        let (origin, is_sandboxed, is_blank) = place_of(load);
         let mut known = self.known.write();
         // An empty page that nobody made runs no scripts.
         let is_empty = is_blank && script_origin(load).is_none();
         known.code.is_barred |= is_sandboxed || !is_empty && !is_untouched(&origin);
         // The kind of the process says all about extensions and files.
-        if matches!(&origin, ImmutableOrigin::Tuple(scheme, ..) if matches!(&**scheme, "http" | "https")) &&
-            let Some(site) = site(&origin)
-        {
+        if let Some(site) = web_site(&origin) {
             if is_sandboxed {
                 known.sandboxed_sites.insert(site);
             } else {
                 known.sites.insert(site);
             }
+        }
+        if let Some(place) = &load.parent_place {
+            known.tab_sites.insert(Site::from_origin(&place.top));
         }
         let starter = Starter {
             origin: script_origin(load).cloned(),
@@ -527,9 +562,18 @@ impl Rights {
         referrer_url(referrer).is_none_or(|url| self.can_be_at(url))
     }
 
-    /// A process only has pages in tabs of its own sites that count as part of them.
+    /// A process only has pages in tabs of its own sites that count as part of them. Those that it
+    /// has in no tab of the site at all count for nobody: the place decides which cookies a request
+    /// has, and whose files in the cache it finds.
     fn check_place(&self, place: &mut FramePlace) {
-        place.is_foreign |= !self.can_have(&place.top);
+        if self.can_have(&place.top) {
+            return;
+        }
+        place.is_foreign = true;
+        let site = Site::from_origin(&place.top);
+        if !self.known.read().tab_sites.contains(&site) {
+            place.top = ImmutableOrigin::new_opaque();
+        }
     }
 
     fn check_request(&self, request: &mut RequestBuilder) -> bool {
@@ -804,14 +848,13 @@ impl Rights {
                 self.has_webview(*webview) && self.take_look(*webview)
             },
             // All of these name a webview and either act on that tab (clipboard, dialogs, window
-            // geometry, print, cursor, favicon, title, fullscreen), ask the user something as that
+            // geometry, print, cursor, favicon, fullscreen), ask the user something as that
             // tab (permission, geolocation, bluetooth, passkey), or report for it. A page process
             // may only send them for a tab it owns, never another tab's — the event loop records a
             // process's webview before the process is told about the pipeline, so its own always
             // pass here.
             WorldDocumentClosed(webview, ..) |
             Status(webview, ..) |
-            ChangePageTitle(webview, ..) |
             MoveTo(webview, ..) |
             ResizeTo(webview, ..) |
             ShowSimpleDialog(webview, ..) |
@@ -830,13 +873,20 @@ impl Rights {
             PromptPermission(webview, ..) |
             RequestPermission(webview, ..) |
             RequestGeolocationPosition(webview, ..) |
-            InputEventsHandled(webview, ..) |
-            AccessibilityTreeUpdate(webview, ..) => self.has_webview(*webview),
+            InputEventsHandled(webview, ..) => self.has_webview(*webview),
+            // Each page describes only itself.
+            AccessibilityTreeUpdate(webview, update, _) => {
+                let known = self.known.read();
+                let mut pages = known.starters.keys();
+                self.has_webview(*webview) &&
+                    pages.any(|page| TreeId::from(*page) == update.tree_id)
+            },
             // The webview is optional here; bind it to one of the process's own when present.
             ShowNotification(Some(webview), ..) | ShowConsoleApiMessage(Some(webview), ..) => {
                 self.has_webview(*webview)
             },
-            OnDevtoolsStarted(..) | RequestDevtoolsConnection(_) => false,
+            // The constellation tells titles, as it knows which page a tab shows.
+            ChangePageTitle(..) | OnDevtoolsStarted(..) | RequestDevtoolsConnection(_) => false,
             _ => true,
         }
     }
@@ -856,7 +906,9 @@ impl Rights {
     fn check_script_message(&self, message: &ScriptToConstellationMessage) -> bool {
         use ScriptToConstellationMessage as Message;
         match message {
-            Message::LoadUrl(load, ..) => self.check_load(load),
+            Message::LoadUrl(load, ..) | Message::NavigateWindow(_, load, ..) => {
+                self.check_load(load)
+            },
             Message::CreateAuxiliaryWebView(request) => self.check_load(&request.load_data),
             Message::ScriptNewIFrame(IFrameLoadInfoWithData { load_data, .. }) => {
                 self.check_load(load_data)
@@ -868,6 +920,7 @@ impl Rights {
                     self.check_load(load_data)
             },
             Message::PostMessage { source_origin, .. } => self.can_have(source_origin),
+            Message::WebLocks(origin, ..) |
             Message::NewBroadcastChannelRouter(_, _, origin) |
             Message::RemoveBroadcastChannelRouter(_, origin) |
             Message::NewBroadcastChannelNameInRouter(_, _, origin) |
@@ -891,6 +944,7 @@ impl Rights {
             message,
             PaintMessage::AddSystemFont(..) |
                 PaintMessage::CollectMemoryReport(_) |
+                PaintMessage::DrawingProcessEnded(..) |
                 PaintMessage::NewWebRenderFrameReady(..) |
                 PaintMessage::SetFrameTreeForWebView(..)
         )
@@ -1249,6 +1303,28 @@ mod tests {
     }
 
     #[test]
+    fn two_sites_never_share_a_process() {
+        let sandboxed = |address: &str| {
+            let mut load = load(address);
+            load.creation_sandboxing_flag_set =
+                SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG;
+            load
+        };
+        let rights = process_at("https://www.a.com/");
+        for own in ["https://a.com/x", "http://b.a.com:8000/", "about:blank"] {
+            assert!(rights.has_room_for(&load(own)), "{own}");
+        }
+        assert!(rights.has_room_for(&load_from("https://a.com/", "about:srcdoc")));
+        assert!(!rights.has_room_for(&load("https://b.com/")));
+        assert!(!rights.has_room_for(&load_from("https://b.com/", "about:blank")));
+        assert!(!rights.has_room_for(&sandboxed("https://a.com/")));
+        assert!(process_at("about:blank").has_room_for(&load("https://b.com/")));
+        let rights = process(&sandboxed("https://a.com/"));
+        assert!(!rights.has_room_for(&load("https://a.com/")));
+        assert!(!rights.has_room_for(&sandboxed("https://b.com/")));
+    }
+
+    #[test]
     fn only_a_process_of_one_site_gets_its_machine_code() {
         PipelineNamespace::install(TEST_NAMESPACE);
         let site = |rights: &Rights| rights.code_site().map(|site| site.to_string());
@@ -1549,6 +1625,23 @@ mod tests {
         assert!(matches!(source, CookieSource::NonHTTP));
         // It has said that it is in a tab of another site as if it were part of that.
         assert!(place.is_foreign);
+    }
+
+    #[test]
+    fn processes_know_only_the_tabs_they_are_in() {
+        let top = |address: &str| url(address).origin();
+        let mut framed = load("https://a.com/");
+        framed.parent_place = Some(FramePlace::of_page(&top("https://news.b.com/"), None));
+        let rights = process(&framed);
+        let checked = |address: &str| {
+            let mut place = FramePlace::of_page(&top(address), None);
+            rights.check_place(&mut place);
+            (place.top == top(address), place.is_foreign)
+        };
+        assert_eq!(checked("https://a.com/"), (true, false));
+        assert_eq!(checked("https://b.com/"), (true, true));
+        assert_eq!(checked("https://c.com/"), (false, true));
+        assert_eq!(checked("chrome-extension://abcdefghijklmnopabcdefghijklmnop/"), (false, true));
     }
 
     #[test]

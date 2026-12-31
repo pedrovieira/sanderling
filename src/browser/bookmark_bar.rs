@@ -14,6 +14,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{KeyEvent, MouseButton};
 use winit::keyboard::{Key, NamedKey};
 
+use super::keyboard::Spot;
 use super::print_page::PrintChoice;
 use super::tab_menu::TabAction;
 use super::{Browser, TextAction, edit};
@@ -419,7 +420,7 @@ impl Browser {
     }
 
     /// Opens the folder that is chosen in a menu, if it is one and not open already.
-    fn open_chosen_folder(&mut self, level: usize) -> bool {
+    pub(super) fn open_chosen_folder(&mut self, level: usize) -> bool {
         let Some(menu) = self.menus.get_mut(level) else {
             return false;
         };
@@ -443,6 +444,11 @@ impl Browser {
 
     /// Opens what the right mouse button does with a bookmark, or with an empty part of the bar.
     fn open_context_menu(&mut self, place: Option<Place>) {
+        let corner = (f64::from(self.cursor.x), f64::from(self.cursor.y));
+        self.open_context_menu_at(place, corner);
+    }
+
+    fn open_context_menu_at(&mut self, place: Option<Place>, (x, y): (f64, f64)) {
         let Some(bookmarks) = &self.bookmarks else {
             return;
         };
@@ -494,7 +500,6 @@ impl Browser {
         };
         let name = format!("{verb} bookmarks bar (Ctrl+Shift+B)");
         rows.push(Row::new(&keys::label(&name), Choice::ToggleBar));
-        let (x, y) = (f64::from(self.cursor.x), f64::from(self.cursor.y));
         self.open_menu(rows, Rect::new(x, y, x, y), false);
     }
 
@@ -586,25 +591,48 @@ impl Browser {
         match &event.logical_key {
             Key::Named(NamedKey::ArrowDown) => menu.step(true),
             Key::Named(NamedKey::ArrowUp) => menu.step(false),
+            Key::Named(NamedKey::Home) => menu.step_to_end(false),
+            Key::Named(NamedKey::End) => menu.step_to_end(true),
+            Key::Named(NamedKey::ContextMenu) => self.open_menu_of_row(),
+            Key::Named(NamedKey::F10) if self.modifiers.shift_key() => self.open_menu_of_row(),
+            Key::Character(letter) if keys::types_letters(self.modifiers) => menu.step_to(letter),
             Key::Named(NamedKey::ArrowLeft) if level > 0 => {
                 self.menus.pop();
                 if let Some(menu) = self.menus.last_mut() {
                     menu.opened = None;
                 }
             }
-            Key::Named(key @ (NamedKey::ArrowRight | NamedKey::Enter)) => {
+            Key::Named(key @ (NamedKey::ArrowRight | NamedKey::Enter | NamedKey::Space)) => {
                 let choice = menu.chosen().cloned();
                 if self.open_chosen_folder(level) {
                     if let Some(menu) = self.menus.last_mut() {
                         menu.step(true);
                     }
-                } else if let (NamedKey::Enter, Some(choice)) = (key, choice) {
+                } else if let (NamedKey::Enter | NamedKey::Space, Some(choice)) = (key, choice) {
+                    self.leave_button();
                     self.choose(choice, keys::has_command(self.modifiers));
                 }
             }
             _ => {}
         }
         self.window.request_redraw();
+    }
+
+    /// Gives the keys back to the page once something was chosen in the menu of a button.
+    pub(super) fn leave_button(&mut self) {
+        if matches!(self.focus, Some(Spot::Tab(_) | Spot::Bar(_))) && self.editor.is_none() {
+            self.focus_page();
+        }
+    }
+
+    /// Opens what the right mouse button opens for the chosen row, if that is a bookmark.
+    fn open_menu_of_row(&mut self) {
+        let menu = self.menus.last();
+        let row = menu.and_then(|menu| menu.chosen().cloned().zip(menu.chosen_area()));
+        if let Some((Choice::Open(place) | Choice::Folder(place), area)) = row {
+            self.open_context_menu_at(Some(place), (area.x0 + 20.0, area.y1));
+            self.choose_first();
+        }
     }
 
     // The editor
@@ -784,7 +812,6 @@ impl Browser {
         };
         match &event.logical_key {
             Key::Named(NamedKey::Enter) => self.use_editor(Wish::Done),
-            Key::Named(NamedKey::Tab) => editor.next_field(),
             _ => {
                 edit(editor.field(), event, self.modifiers);
             }
@@ -913,7 +940,7 @@ impl Browser {
         true
     }
 
-    fn has_no_bookmarks(&self) -> bool {
+    pub(super) fn has_no_bookmarks(&self) -> bool {
         self.bookmarks.as_ref().is_some_and(|bookmarks| {
             let is_empty = |root| {
                 bookmarks
@@ -979,12 +1006,35 @@ impl Browser {
             self.bookmarks_changed();
             return;
         }
+        self.press_bookmark(drag.index);
+    }
+
+    /// Opens a bookmark or a folder on the bar.
+    pub(super) fn press_bookmark(&mut self, index: usize) {
+        let place = Place::root(Root::Bar).child(index);
         let bookmarks = self.bookmarks.as_ref();
         if bookmarks.is_some_and(|all| all.items(&place).is_some()) {
-            self.open_from_bar(Target::Bookmark(drag.index));
+            self.open_from_bar(Target::Bookmark(index));
         } else {
             self.open_bookmark(&place, keys::has_command(self.modifiers));
         }
+    }
+
+    /// Gives a bookmark on the bar the place of a neighbour. Returns whether there is one.
+    pub(super) fn move_bookmark(&mut self, from: usize, to: usize) -> bool {
+        let bar = Place::root(Root::Bar);
+        let Some(bookmarks) = &mut self.bookmarks else {
+            return false;
+        };
+        let count = bookmarks.items(&bar).map_or(0, <[Item]>::len);
+        if from >= count || to >= count {
+            return false;
+        }
+        // In front of what is at an index before anything has moved.
+        let before = if to > from { to + 1 } else { to };
+        bookmarks.relocate(&bar.child(from), &bar, before);
+        self.bookmarks_changed();
+        true
     }
 
     /// The window as it is for what opens under the address bar.

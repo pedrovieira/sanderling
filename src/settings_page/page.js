@@ -338,6 +338,32 @@ function usageReport() {
   return [toggle("usage_report", "Help count Sanderling users", note)];
 }
 
+/** Whether what is kept on the disk is encrypted, and against whom that helps. */
+function sealing() {
+  switch (state.sealing) {
+    case "on":
+      return [
+        "Encrypted on this computer",
+        "Cookies, site data, history, open tabs and what extensions store. Nobody can read a copy of the files on another computer. Programs that you run yourself could still get at them.",
+      ];
+    case "locked":
+      return [
+        "Your data is locked",
+        "The system did not give out the key for it. Nothing is lost, and nothing is saved until you unlock your keyring and start Sanderling again.",
+      ];
+    case "later":
+      return [
+        "Only cookies are encrypted",
+        "Site data and history will be too, once Sanderling need not go back to a version that cannot read them.",
+      ];
+    default:
+      return [
+        "Not encrypted on this computer",
+        "Sanderling found no place for a key: on Linux an unlocked keyring, such as GNOME Keyring or KWallet. Other users of this computer cannot read the files.",
+      ];
+  }
+}
+
 function privacy() {
   const hour = 3600;
   const parts = [];
@@ -356,6 +382,8 @@ function privacy() {
   parts.push(
     card(toggle("ad_blocking", "Block ads and trackers"), toggle("pop_up_blocking", "Block pop-ups")),
     heading("Cookies and site data"),
+    card(row(...sealing())),
+    space(),
     ...siteData(),
     heading("History"),
     card(
@@ -431,6 +459,9 @@ function extension(item) {
   if (item.permissions?.length) line(`It can: ${item.permissions.join("; ")}`);
   if (item.unsupported) line(`Sanderling does not have all it needs yet: ${item.unsupported}`);
   if (item.source) line(item.source);
+  if (item.next) line(`Version ${item.next} is ready. It starts once this one has nothing to do, or with the browser.`);
+  if (item.blocked) note.append(make("div", { className: "problem" }, item.blocked));
+  if (item.declined) line(`Version ${item.declined} wants more permissions. "Check now" asks you again.`);
   const programs = item.programs ?? [];
   for (const { path, is_allowed } of programs) {
     line(is_allowed ? `May start this program: ${path}` : `Not allowed to start this program: ${path}`);
@@ -447,6 +478,7 @@ function extension(item) {
     isOn.setAttribute("role", "switch");
     isOn.setAttribute("aria-checked", item.is_on);
     isOn.setAttribute("aria-label", name);
+    isOn.disabled = item.is_malware ?? false;
     controls.push(isOn);
   }
   if (id && item.can_remove) {
@@ -459,10 +491,33 @@ function extension(item) {
 
 function extensions() {
   const add = button("add extension", "Add extension…", () => extensionWish("add"), "main");
-  const none = "None yet. Extensions for Chrome and Brave work here, from .crx and .zip files.";
+  const store = button("extension store", "Chrome Web Store", () => extensionWish("store"));
+  const none = "None yet. Extensions for Chrome and Brave work here, from the Chrome Web Store and from .crx and .zip files.";
   return [
-    card(row("Your extensions", extensionList.length ? null : none, add), ...extensionList.map(extension)),
+    card(row("Your extensions", extensionList.length ? null : none, store, add), ...extensionList.map(extension)),
+    ...extensionUpdates(),
     ...otherBrowsers(),
+  ];
+}
+
+function extensionUpdates() {
+  const now = state.extension_updates;
+  if (!now || !extensionList.length) return [];
+  const isOn = button("extension updates", "", () => set("extension_updates", !now.is_on), "switch");
+  isOn.setAttribute("role", "switch");
+  isOn.setAttribute("aria-checked", now.is_on);
+  isOn.setAttribute("aria-label", "Update extensions automatically");
+  const check = button("check extensions", "Check now", () => extensionWish("update"));
+  return [
+    heading("Newer versions"),
+    card(
+      row(
+        "Update extensions automatically",
+        `${now.status} The Chrome Web Store, or the server of an extension's maker, learns which ones you have. Files that are not signed stay as they are. The store also says which ones are malware, and Sanderling turns those off.`,
+        check,
+        isOn,
+      ),
+    ),
   ];
 }
 
@@ -545,6 +600,12 @@ function performance() {
         // The rest is in order.
         [...all.filter(([, value]) => value), ...all.filter(([, value]) => !value)],
       ),
+      toggle(
+        "gmail_ahead",
+        "Load Gmail when Sanderling starts",
+        "It then opens at once if you are signed in, but takes about 2 GB of memory until you open it. "
+          + "It is let go after an hour, or sooner if memory gets short. Google sees it as a visit.",
+      ),
       toggle("webgl", "3D graphics (WebGL)", "Counts from the next start."),
     ),
   ];
@@ -552,7 +613,8 @@ function performance() {
 
 function updates() {
   const now = state.updates;
-  if (!now) return [card(row(`Sanderling ${state.version}`, "This copy does not update itself."))];
+  if (!now) return [card(row(`Sanderling ${state.version}`, "This copy does not update itself."
+    + (state.no_updates_hint ? ` ${state.no_updates_hint}.` : "")))];
   const act = now.is_ready
     ? make("button", { className: "main", disabled: now.is_busy, onclick: () => wish("restart") }, "Restart")
     : make("button", { disabled: !now.is_on, onclick: () => wish("check_for_updates") }, "Check now");

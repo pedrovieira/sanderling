@@ -89,6 +89,8 @@ use crate::dom::webgl::validations::types::TexImageTarget;
 use crate::dom::webgl::vertexarrayobject::{VertexAttribData, VertexAttribPointerKind};
 use crate::dom::webgl::webglactiveinfo::WebGLActiveInfo;
 use crate::dom::webgl::webglbuffer::WebGLBuffer;
+use stylo_atoms::Atom;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::webgl::webglcontextevent::WebGLContextEvent;
 use crate::dom::webgl::webglframebuffer::{
     CompleteForRendering, WebGLFramebuffer, WebGLFramebufferAttachmentRoot,
@@ -240,6 +242,8 @@ pub(crate) struct WebGLRenderingContext {
     #[no_trace]
     api_type: GlType,
     droppable: DroppableWebGLRenderingContext,
+    /// Sanderling: the process that draws has ended. The page can make a new canvas.
+    is_lost: Cell<bool>,
 }
 
 impl WebGLRenderingContext {
@@ -315,6 +319,7 @@ impl WebGLRenderingContext {
                 droppable: DroppableWebGLRenderingContext {
                     webgl_sender: ctx_data.sender,
                 },
+                is_lost: Cell::new(false),
             }
         })
     }
@@ -373,20 +378,15 @@ impl WebGLRenderingContext {
             return false;
         }
 
-        let global = self.global();
-        let Some(window) = global.downcast::<Window>() else {
+        if self.global().downcast::<Window>().is_none() {
             return false;
-        };
+        }
 
-        window
-            .webgl_chan()
-            .expect("Where's the WebGL channel?")
-            .send(WebGLMsg::SwapBuffers(
-                vec![self.context_id()],
-                Some(canvas_epoch),
-                0, /* time */
-            ))
-            .is_ok()
+        let is_there = self.sender().send_swap(canvas_epoch).is_ok();
+        if !is_there {
+            self.lose();
+        }
+        is_there
     }
 
     pub(crate) fn webgl_version(&self) -> WebGLVersion {
@@ -604,9 +604,49 @@ impl WebGLRenderingContext {
             .webgl_sender
             .send(command, capture_webgl_backtrace());
         if result.is_err() && matches!(fallibility, Operation::Infallible) {
-            // Sanderling: the WebGL thread has ended. The page goes on without its drawings.
-            error!("WebGL: a command found nobody");
+            self.lose();
         }
+    }
+
+    /// Sanderling: the process that draws has ended, or the thread. The page goes on without its
+    /// drawings, and hears about it once.
+    ///
+    /// <https://registry.khronos.org/webgl/specs/latest/1.0/#CONTEXT_LOST>
+    fn lose(&self) {
+        if self.is_lost.replace(true) {
+            return;
+        }
+        error!("A WebGL context is lost");
+        self.last_error.set(Some(WebGLError::ContextLost));
+        let this = Trusted::new(self);
+        let task = task!(webgl_context_lost: move |cx| {
+            let this = this.root();
+            let global = this.global();
+            let Some(window) = global.downcast::<Window>() else {
+                return;
+            };
+            let event = WebGLContextEvent::new(
+                cx,
+                window,
+                Atom::from("webglcontextlost"),
+                EventBubbles::DoesNotBubble,
+                EventCancelable::Cancelable,
+                DOMString::new(),
+            );
+            let event = event.upcast::<Event>();
+            match RootedHTMLCanvasElementOrOffscreenCanvas::from(&this.canvas) {
+                RootedHTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas) => {
+                    event.fire(cx, canvas.upcast());
+                },
+                RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas) => {
+                    event.fire(cx, canvas.upcast());
+                },
+            }
+        });
+        self.global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task);
     }
 
     #[inline]
@@ -2851,7 +2891,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.13>
     fn IsContextLost(&self) -> bool {
-        false
+        self.is_lost.get()
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.14>

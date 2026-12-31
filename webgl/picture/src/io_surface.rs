@@ -20,7 +20,7 @@ use objc2_metal::{
 use wgpu::hal;
 use wgpu::hal::api::Metal;
 
-use crate::chain::{Exporter, Picture};
+use crate::chain::Picture;
 use crate::importer::{check, forget_errors, with_texture};
 
 /// `BGRA`, the one format of four bytes that OpenGL is sure to open. Metal writes red first all
@@ -37,6 +37,32 @@ pub struct Export(CFRetained<IOSurfaceRef>);
 unsafe impl Send for Export {}
 // SAFETY: as above.
 unsafe impl Sync for Export {}
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn mach_port_deallocate(task: u32, port: u32) -> i32;
+}
+
+/// A surface on its way to another process: the right to send to a port that stands for it. The
+/// system checks what arrives.
+pub struct Passport {
+    pub port: u32,
+}
+
+impl Passport {
+    /// The right belongs to whoever takes the port out of this.
+    pub fn new(export: &Export, _: Identity) -> Option<Self> {
+        let port = export.0.create_mach_port();
+        (port != 0).then_some(Self { port })
+    }
+
+    pub fn open(self) -> Option<(Export, Identity)> {
+        let surface = IOSurfaceRef::lookup_from_mach_port(self.port);
+        // SAFETY: the right to send came with this, and nothing else uses it.
+        unsafe { mach_port_deallocate(mach_task_self_, self.port) };
+        surface.map(|surface| (Export(surface), Identity))
+    }
+}
 
 /// The system moves surfaces between graphics cards, so it does not matter which one this is.
 #[derive(Clone, Copy)]
@@ -161,9 +187,8 @@ impl Sharing {
         }
     }
 
-    pub fn check_identity(&self, exporter: &Exporter) -> Result<(), String> {
-        exporter
-            .identity()
+    pub fn check_identity(&self, identity: Option<Identity>) -> Result<(), String> {
+        identity
             .map(|Identity| ())
             .ok_or_else(|| "The pictures are not drawn with Metal".into())
     }

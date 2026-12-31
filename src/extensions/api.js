@@ -21,14 +21,15 @@
   const isContentScript = isUserScript || extension.context === "content";
   // Some extensions, such as MetaMask, take what they do not use off the global object. What this
   // needs later stays in these. Making the interfaces takes time, which only pages spend, because
-  // a page can have many frames with content scripts. `document` and `location` cannot be taken off.
+  // a page can have many frames with content scripts.
   const {
-    Array, Date, Error, JSON, Map, Math, Number, Object, Promise, RegExp, Set, String, TypeError, Uint8Array,
+    document, location,
+    Array, Date, Error, JSON, Map, Math, Number, Object, Promise, RegExp, Set, String, Symbol, TypeError, Uint8Array,
     addEventListener, clearTimeout, decodeURIComponent, dispatchEvent, encodeURIComponent, setTimeout, structuredClone,
   } = globalThis;
   const {
     BroadcastChannel, DOMException, Event: PageEvent, EventTarget, FileReader, MessageChannel, MessageEvent, Request, Response, URL,
-    Uint32Array, XMLHttpRequest, btoa, crypto, indexedDB, navigator, performance,
+    Uint32Array, XMLHttpRequest, btoa, crypto, indexedDB, navigator, performance, screen,
   } = isContentScript ? {} : globalThis;
   const console = isContentScript ? { error: (...args) => globalThis.console?.error(...args) } : globalThis.console;
   // Extensions made for Chrome look for its name, and take what they do not know for Firefox. So
@@ -91,9 +92,13 @@
 
   const send = async (operation, fields = {}) => {
     collectSoon(operation);
+    const request = JSON.stringify({ [operation]: fields });
+    // While a page starts, its scripts often ask first and add the listener for the answer last.
+    // So the browser hears of the listeners before it gets what the same script has asked.
+    if (document.readyState !== "complete" && !/subscribe/.test(operation)) await null;
     let response;
     try {
-      response = await host(JSON.stringify({ [operation]: fields }));
+      response = await host(request);
     } catch (reason) {
       throw new Error(String(reason));
     }
@@ -445,20 +450,27 @@
     sendMessage(...all) {
       let [args, callback] = splitCallback(all);
       // sendMessage(message), sendMessage(message, options) or
-      // sendMessage(extensionId, message, options).
+      // sendMessage(extensionId, message, options). No id, or an empty one,
+      // is the extension itself: webext-redux passes it that way.
       let target = null;
-      if (args.length === 3 || (args.length === 2 && typeof args[0] === "string" && !isOptions(args[1]))) {
+      if (
+        args.length === 3 ||
+        (args.length === 2 && (args[0] == null || typeof args[0] === "string") && !isOptions(args[1]))
+      ) {
         [target, ...args] = args;
       }
       if (args.length === 0) throw new TypeError("sendMessage needs a message.");
-      if (target != null && target !== extension.id) {
+      if (target && target !== extension.id) {
         return answer(Promise.reject(new Error(noReceiver)), callback);
       }
       return answer(response(send("message", { message: args[0] ?? null })), callback);
     },
     connect(...args) {
-      if (typeof args[0] === "string") args.shift();
-      return connect(null, args[0]?.name ?? "");
+      // connect(extensionId, options) or connect(options).
+      const target = args.length > 1 || typeof args[0] === "string" ? args.shift() : null;
+      const name = args[0]?.name ?? "";
+      if (target && target !== extension.id) return openPort(name, () => Promise.reject(new Error(noReceiver)));
+      return connect(null, name);
     },
     onMessage,
     onConnect,
@@ -546,7 +558,10 @@
       session: storageArea("session", { QUOTA_BYTES: 10485760 }),
       AccessLevel: { TRUSTED_CONTEXTS: "TRUSTED_CONTEXTS", TRUSTED_AND_UNTRUSTED_CONTEXTS: "TRUSTED_AND_UNTRUSTED_CONTEXTS" },
       managed: {
+        // Nobody manages this browser.
         get: (...args) => answer(Promise.resolve({}), splitCallback(args)[1]),
+        getKeys: (callback) => answer(Promise.resolve([]), callback),
+        getBytesInUse: (...args) => answer(Promise.resolve(0), splitCallback(args)[1]),
         onChanged: new Event(),
       },
       onChanged,
@@ -758,18 +773,14 @@
     }
     const capitals = (names) => Object.fromEntries(names.map((name) => [name.toUpperCase(), name]));
     const missing = {
-      browsingData: [["remove", "removeCache", "removeCookies", "removeHistory", "removeLocalStorage", "settings"]],
       debugger: [["attach", "detach", "sendCommand", "getTargets"], ["onEvent", "onDetach"]],
       gcm: [["register", "unregister", "send"], ["onMessage", "onMessagesDeleted", "onSendError"]],
       mdns: [["forceDiscovery"], ["onServiceList"]],
       printerProvider: [[], ["onGetPrintersRequested", "onGetUsbPrinterInfoRequested", "onGetCapabilityRequested", "onPrintRequested"]],
-      history: [["search", "getVisits", "addUrl", "deleteUrl", "deleteRange", "deleteAll"], ["onVisited", "onVisitRemoved"]],
-      identity: [["getAuthToken", "launchWebAuthFlow", "getProfileUserInfo", "removeCachedAuthToken", "clearAllCachedAuthTokens", "getAccounts"], ["onSignInChanged"]],
-      search: [["query"]],
+      identity: [["getAuthToken"], ["onSignInChanged"]],
       sessions: [["getRecentlyClosed", "getDevices", "restore"], ["onChanged"]],
       tabCapture: [["capture", "getCapturedTabs", "getMediaStreamId"], ["onStatusChanged"]],
-      tabGroups: [["get", "query", "update", "move"], ["onCreated", "onUpdated", "onRemoved", "onMoved"]],
-      topSites: [["get"]],
+      tabGroups: [["get", "update", "move"], ["onCreated", "onUpdated", "onRemoved", "onMoved"]],
       webAuthenticationProxy: [["attach", "detach", "completeCreateRequest", "completeGetRequest", "completeIsUvpaaRequest"], ["onCreateRequest", "onGetRequest", "onIsUvpaaRequest", "onRequestCanceled", "onRemoteSessionStateChange"]],
       tts: [["speak", "stop", "pause", "resume", "isSpeaking", "getVoices"]],
     };
@@ -777,20 +788,63 @@
       if (needs(name)) chrome[name] = stubs(name, functions, eventNames);
     }
     if (chrome.identity && !chrome.identity.getRedirectURL) {
+      // Nobody is signed in to the browser itself, as in a Chrome without an account.
+      const nothing = (value) => (...args) => answer(Promise.resolve(value), splitCallback(args)[1]);
       Object.assign(chrome.identity, {
+        ...remote("identity", ["launchWebAuthFlow"]),
+        getAccounts: nothing([]),
+        removeCachedAuthToken: nothing(),
+        clearAllCachedAuthTokens: nothing(),
+        getProfileUserInfo: nothing({ email: "", id: "" }),
         getRedirectURL: (path = "") => `https://${extension.id}.chromiumapp.org/${String(path).replace(/^\//, "")}`,
         AccountStatus: { SYNC: "SYNC", ANY: "ANY" },
-        // As in Chrome when nobody is signed in to the browser.
-        getProfileUserInfo: (...args) => answer(Promise.resolve({ email: "", id: "" }), splitCallback(args)[1]),
       });
     }
     if (chrome.tabGroups && !chrome.tabGroups.Color) {
-      Object.assign(chrome.tabGroups, { TAB_GROUP_ID_NONE: -1, Color: capitals(["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]) });
+      Object.assign(chrome.tabGroups, { TAB_GROUP_ID_NONE: -1, query: (...args) => answer(Promise.resolve([]), splitCallback(args)[1]), Color: capitals(["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]) });
     }
     if (chrome.tabCapture && !chrome.tabCapture.TabCaptureState) {
       chrome.tabCapture.TabCaptureState = capitals(["pending", "active", "stopped", "error"]);
     }
-    if (chrome.search) chrome.search.Disposition ??= { CURRENT_TAB: "CURRENT_TAB", NEW_TAB: "NEW_TAB", NEW_WINDOW: "NEW_WINDOW" };
+    if (needs("history")) {
+      chrome.history = {
+        ...remote("history", ["search", "getVisits", "addUrl", "deleteUrl", "deleteRange", "deleteAll"]),
+        ...eventsOf("history", ["onVisited"]),
+        onVisitRemoved: new Event(),
+      };
+    }
+    if (needs("topSites")) chrome.topSites = remote("topSites", ["get"]);
+    if (needs("browsingData")) {
+      const { remove } = remote("browsingData", ["remove"]);
+      const kinds = {
+        Appcache: "appcache", Cache: "cache", CacheStorage: "cacheStorage", Cookies: "cookies", Downloads: "downloads", FileSystems: "fileSystems", FormData: "formData",
+        History: "history", IndexedDB: "indexedDB", LocalStorage: "localStorage", Passwords: "passwords", PluginData: "pluginData", ServiceWorkers: "serviceWorkers", WebSQL: "webSQL",
+      };
+      const all = (value) => Object.fromEntries(Object.values(kinds).map((name) => [name, value]));
+      chrome.browsingData = {
+        remove,
+        ...Object.fromEntries(Object.entries(kinds).map(([name, kind]) => [`remove${name}`, (options, callback) => remove(options, { [kind]: true }, ...(callback ? [callback] : []))])),
+        settings: (callback) => answer(Promise.resolve({ options: { since: 0, originTypes: { unprotectedWeb: true } }, dataToRemove: all(false), dataRemovalPermitted: all(true) }), callback),
+      };
+    }
+    if (needs("contentSettings")) {
+      // What pages may do here without a question. Extensions cannot change it.
+      const setting = (value) => ({
+        ...stubs("contentSettings", ["set"]),
+        get: (_, callback) => answer(Promise.resolve({ setting: value }), callback),
+        clear: (_, callback) => answer(Promise.resolve(), callback),
+        getResourceIdentifiers: (callback) => answer(Promise.resolve([]), callback),
+      });
+      const settings = (value, names) => Object.fromEntries(names.map((name) => [name, setting(value)]));
+      chrome.contentSettings = {
+        ...settings("allow", ["autoVerify", "cookies", "images", "javascript", "sound"]),
+        ...settings("ask", ["automaticDownloads", "camera", "clipboard", "location", "microphone", "notifications"]),
+        ...settings("block", ["fullscreen", "mouselock", "plugins", "popups", "unsandboxedPlugins"]),
+      };
+    }
+    if (needs("search")) {
+      chrome.search = { ...remote("search", ["query"]), Disposition: capitals(["CURRENT_TAB", "NEW_TAB", "NEW_WINDOW"]) };
+    }
     // The one screen that the page knows of.
     const getScreens = async () => {
       const { width, height, availLeft = 0, availTop = 0, availWidth, availHeight, orientation } = screen;
@@ -810,8 +864,32 @@
         onDisplayChanged: new Event(),
       };
     }
+    if (permissions.has("system.cpu") && !chrome.system?.cpu) {
+      const describe = async () => {
+        const { arch } = await runtime.getPlatformInfo();
+        // How much each does is not told.
+        const usage = { user: 0, kernel: 0, idle: 0, total: 0 };
+        const numOfProcessors = navigator.hardwareConcurrency;
+        return { archName: arch.replace("-", "_"), features: [], modelName: "", numOfProcessors, processors: Array.from({ length: numOfProcessors }, () => ({ usage })), temperatures: [] };
+      };
+      (chrome.system ??= {}).cpu = { getInfo: (callback) => answer(describe(), callback) };
+    }
+    if (permissions.has("system.memory") && !chrome.system?.memory) {
+      // Rounded, as pages hear about it.
+      const capacity = 8 * 2 ** 30;
+      (chrome.system ??= {}).memory = { getInfo: (callback) => answer(Promise.resolve({ capacity, availableCapacity: capacity / 2 }), callback) };
+    }
+    if (permissions.has("system.storage") && !chrome.system?.storage) {
+      (chrome.system ??= {}).storage = {
+        ...stubs("system.storage", ["ejectDevice", "getAvailableCapacity"], ["onAttached", "onDetached"]),
+        getInfo: (callback) => answer(Promise.resolve([]), callback),
+      };
+    }
     if (permissions.has("system.network") && !chrome.system?.network) {
-      (chrome.system ??= {}).network = stubs("system.network", ["getNetworkInterfaces"]);
+      (chrome.system ??= {}).network = {
+        // Which addresses this computer has in its network is not told.
+        getNetworkInterfaces: (callback) => answer(Promise.resolve([]), callback),
+      };
     }
     if (permissions.has("nativeMessaging") && !runtime.sendNativeMessage) {
       const check = (name) => {
@@ -901,7 +979,7 @@
     }
     Object.assign(
       runtime,
-      remote("runtime", ["getPlatformInfo", "openOptionsPage", "setUninstallURL", "reload"]),
+      remote("runtime", ["getPlatformInfo", "openOptionsPage", "setUninstallURL", "reload", "requestUpdateCheck"]),
       eventsOf("runtime", ["onInstalled", "onStartup", "onSuspend", "onSuspendCanceled", "onUpdateAvailable", "onMessageExternal", "onConnectExternal", "onUserScriptMessage", "onUserScriptConnect"]),
     );
     // There is no list of the popups and tabs. This is mostly used to look for the offscreen page
@@ -927,7 +1005,10 @@
     runtime.getContexts = (filter, callback) => answer(getContexts(filter), callback);
     runtime.ContextType = { TAB: "TAB", POPUP: "POPUP", BACKGROUND: "BACKGROUND", OFFSCREEN_DOCUMENT: "OFFSCREEN_DOCUMENT", SIDE_PANEL: "SIDE_PANEL" };
     chrome.management = {
-      ...stubs("management", ["getAll", "get", "setEnabled", "uninstallSelf"], ["onInstalled", "onUninstalled", "onEnabled", "onDisabled"]),
+      ...remote("management", ["getAll", "get"]),
+      ...stubs("management", ["setEnabled", "uninstallSelf"], ["onInstalled", "onUninstalled", "onEnabled", "onDisabled"]),
+      getPermissionWarningsById: (id, callback) => answer(Promise.resolve([]), callback),
+      getPermissionWarningsByManifest: (manifest, callback) => answer(Promise.resolve([]), callback),
       ExtensionInstallType: { ADMIN: "admin", DEVELOPMENT: "development", NORMAL: "normal", SIDELOAD: "sideload", OTHER: "other" },
       getSelf: (callback) => {
         const { name, version, description = "", homepage_url = "", short_name = name } = manifest;
@@ -954,8 +1035,11 @@
       WindowType,
       ZoomSettingsMode: { AUTOMATIC: "automatic", MANUAL: "manual", DISABLED: "disabled" },
       ZoomSettingsScope: { PER_ORIGIN: "per-origin", PER_TAB: "per-tab" },
-      // Tabs stay in their window.
-      ...remote("tabs", ["query", "get", "getCurrent", "create", "update", "remove", "reload", "detectLanguage", "goBack", "goForward", "duplicate", "getZoom", "setZoom", "captureVisibleTab"]),
+      // Tabs stay where they are.
+      ...stubs("tabs", ["move", "group", "ungroup", "discard"]),
+      setZoomSettings: (...all) => answer(Promise.resolve(), splitCallback(all)[1]),
+      getZoomSettings: (...all) => answer(Promise.resolve({ mode: "automatic", scope: "per-tab", defaultZoomFactor: 1 }), splitCallback(all)[1]),
+      ...remote("tabs", ["query", "get", "getCurrent", "create", "update", "remove", "reload", "highlight", "detectLanguage", "goBack", "goForward", "duplicate", "getZoom", "setZoom", "captureVisibleTab"]),
       ...eventsOf("tabs", ["onCreated", "onUpdated", "onActivated", "onRemoved", "onReplaced", "onMoved", "onAttached", "onDetached", "onHighlighted", "onZoomChange"]),
       sendMessage(tab, message, ...rest) {
         const [[options], callback] = splitCallback(rest);
@@ -989,7 +1073,7 @@
       WindowState: { NORMAL: "normal", MINIMIZED: "minimized", MAXIMIZED: "maximized", FULLSCREEN: "fullscreen", LOCKED_FULLSCREEN: "locked-fullscreen" },
       CreateType: { NORMAL: "normal", POPUP: "popup", PANEL: "panel" },
       onBoundsChanged: new Event(),
-      ...remote("windows", ["get", "getCurrent", "getLastFocused", "getAll", "create", "update"]),
+      ...remote("windows", ["get", "getCurrent", "getLastFocused", "getAll", "create", "update", "remove"]),
       ...eventsOf("windows", ["onCreated", "onRemoved", "onFocusChanged"]),
     };
     chrome.permissions = {
@@ -1066,23 +1150,6 @@
         onUserSettingsChanged: new Event(),
       };
     }
-
-    // The extension's pages can read from sites it has permission for. The browser fetches for
-    // them behind an address in the extension's own origin.
-    globalThis.fetch = async (input, init) => {
-      const request = new Request(input, init);
-      if (!/^https?:/.test(request.url) || !extension.hosts) return pageFetch(request);
-      const through = `${runtime.getURL("_sanderling/fetch")}?${encodeURIComponent(request.url)}`;
-      const body = /^(GET|HEAD)$/.test(request.method) ? undefined : await request.arrayBuffer();
-      return pageFetch(through, {
-        method: request.method,
-        headers: request.headers,
-        body,
-        signal: request.signal,
-        cache: request.cache,
-        credentials: request.credentials,
-      });
-    };
   };
 
   // Servo has no locks. The browser grants these, among all pages of the extension.
@@ -1265,12 +1332,13 @@
     listen();
   };
 
+  const windowPrototype = globalThis.Window.prototype;
   const fireInWorker = (event, more) => {
     const promises = [];
     Object.assign(event, { waitUntil: (promise) => promises.push(promise) }, more);
     dispatchEvent(event);
     // A window has no such property for the events that it does not know.
-    if (!(`on${event.type}` in Window.prototype) && !Object.getOwnPropertyDescriptor(globalThis, `on${event.type}`)?.get) {
+    if (!(`on${event.type}` in windowPrototype) && !Object.getOwnPropertyDescriptor(globalThis, `on${event.type}`)?.get) {
       try {
         globalThis[`on${event.type}`]?.(event);
       } catch (error) {
@@ -1493,6 +1561,42 @@
     Object.defineProperty(globalThis, "caches", { value: caches, configurable: true });
   };
 
+  // The background page of a service worker is a page, and scripts notice: they look for `window` or
+  // `document` to find out where they run, and some put something of their own in their place.
+  const leaveWindow = () => {
+    const interfaces = [
+      "Window", "Document", "HTMLDocument", "XMLDocument", "Node", "Element", "HTMLElement", "SVGElement", "MathMLElement", "Text", "Comment", "Attr",
+      "CharacterData", "DocumentFragment", "ShadowRoot", "NodeList", "HTMLCollection", "NamedNodeMap", "DOMTokenList", "Range", "Selection",
+      "HTMLCanvasElement", "HTMLImageElement", "HTMLVideoElement", "HTMLAudioElement", "HTMLMediaElement", "HTMLIFrameElement", "HTMLInputElement",
+      "HTMLScriptElement", "HTMLStyleElement", "HTMLDivElement", "HTMLAnchorElement", "HTMLFormElement", "HTMLTemplateElement",
+      "DOMParser", "XMLSerializer", "XPathEvaluator", "MutationObserver", "IntersectionObserver", "ResizeObserver", "CustomElementRegistry",
+      "Image", "Audio", "Option", "XMLHttpRequest", "Storage", "AudioContext", "Navigator", "Location", "History", "Screen",
+      "CSSRule", "CSSStyleDeclaration", "CSSStyleRule", "CSSStyleSheet", "CSSSupportsRule", "StyleSheet", "MediaQueryList", "UIEvent", "KeyboardEvent", "MouseEvent", "PointerEvent", "TouchEvent",
+    ];
+    const { Navigator, Location } = globalThis;
+    const values = [
+      "window", "document", "parent", "top", "frames", "opener", "frameElement", "localStorage", "sessionStorage", "alert", "confirm", "prompt", "print",
+      "history", "screen", "customElements", "getComputedStyle", "getSelection", "matchMedia", "requestAnimationFrame", "cancelAnimationFrame",
+      "innerWidth", "innerHeight", "outerWidth", "outerHeight", "scrollX", "scrollY", "pageXOffset", "pageYOffset", "scrollTo", "scrollBy", "scroll",
+      "open", "focus", "blur", "visualViewport", "length", "name", "event", "external",
+    ];
+    for (const name of interfaces) {
+      // The engine makes them when somebody asks for them, and only once.
+      if (name in globalThis) delete globalThis[name];
+    }
+    for (const name of values) {
+      delete globalThis[name];
+      delete windowPrototype[name];
+    }
+    class WorkerGlobalScope {}
+    class ServiceWorkerGlobalScope {}
+    for (const [name, value] of Object.entries({ WorkerGlobalScope, ServiceWorkerGlobalScope, WorkerNavigator: Navigator, WorkerLocation: Location })) {
+      if (name.endsWith("Scope")) Object.defineProperty(value, Symbol.hasInstance, { value: (it) => it === globalThis });
+      Object.defineProperty(globalThis, name, { value, writable: true, configurable: true });
+    }
+    Object.defineProperty(globalThis, Symbol.toStringTag, { value: "ServiceWorkerGlobalScope", configurable: true });
+  };
+
   const addWorkerApis = () => {
     globalThis.importScripts = (...urls) => {
       for (const url of urls) {
@@ -1508,9 +1612,31 @@
       }
     };
     globalThis.skipWaiting = async () => {};
-    globalThis.registration = { scope: runtime.getURL(""), active: {}, showNotification: async () => {} };
     if (extension.worker) {
-      globalThis.serviceWorker = { scriptURL: runtime.getURL(extension.worker), state: "activated" };
+      const worker = Object.assign(new EventTarget(), {
+        scriptURL: runtime.getURL(extension.worker), state: "activated", onstatechange: null, postMessage() {},
+      });
+      globalThis.serviceWorker = worker;
+      globalThis.registration = Object.assign(new EventTarget(), {
+        active: worker,
+        installing: null,
+        waiting: null,
+        onupdatefound: null,
+        scope: runtime.getURL(""),
+        updateViaCache: "imports",
+        navigationPreload: { enable: async () => {}, disable: async () => {}, setHeaderValue: async () => {}, getState: async () => ({ enabled: false, headerValue: "true" }) },
+        pushManager: {
+          getSubscription: async () => null,
+          permissionState: async () => "denied",
+          subscribe: async () => {
+            throw new DOMException("Sanderling has no push messages yet.", "NotAllowedError");
+          },
+        },
+        showNotification: async () => {},
+        getNotifications: async () => [],
+        update: async () => globalThis.registration,
+        unregister: async () => false,
+      });
       addClients();
     }
     // The browser holds back events until the scripts have had the chance to listen for them.
@@ -1531,6 +1657,7 @@
   if (!globalThis.OffscreenCanvas) makeOffscreenCanvas();
   if (!globalThis.MediaSource) makeMediaSource();
   if (isBackground) addWorkerApis();
+  if (isBackground && extension.worker) leaveWindow();
   // END OF PAGES
 
   if (isContentScript) chrome.dom = { openOrClosedShadowRoot: (element) => element.shadowRoot };

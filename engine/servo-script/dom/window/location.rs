@@ -22,7 +22,7 @@ use crate::dom::domstringlist::DOMStringList;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::urlhelper::UrlHelper;
 use crate::dom::window::Window;
-use crate::navigation::navigate;
+use crate::navigation::{navigate, navigate_elsewhere};
 
 #[derive(PartialEq)]
 pub(crate) enum NavigationType {
@@ -129,6 +129,30 @@ impl Location {
         };
         // Step 4. Navigate navigable to url using sourceDocument, with exceptionsEnabled set to true and historyHandling set to historyHandling.
         navigate(cx, navigable, history_handling, false, load_data);
+    }
+
+    /// Added for Sanderling: the same for the window of another process, such as the page around a
+    /// frame. Servo refused it with a "SecurityError".
+    fn navigate_a_location_elsewhere(
+        &self,
+        window: &DissimilarOriginWindow,
+        url: &USVString,
+        history_handling: NavigationHistoryBehavior,
+    ) -> ErrorResult {
+        let url = self
+            .entry_settings_object()
+            .encoding_parse_a_url(&url.0)
+            .map_err(|error| Error::Syntax(Some(format!("Couldn't parse URL: {error}"))))?;
+        let incumbent_global = GlobalScope::incumbent().expect("no incumbent global object");
+        let source = incumbent_global.as_window();
+        let load_data = source.load_data_for_document(url, incumbent_global.pipeline_id());
+        let target = window.window_proxy();
+        if navigate_elsewhere(&source.Document(), &target, history_handling, load_data) {
+            return Ok(());
+        }
+        Err(Error::Security(Some(
+            "The sandbox of this frame keeps it from sending that window elsewhere".into(),
+        )))
     }
 
     /// Navigate the relevant `Document`'s browsing context.
@@ -372,7 +396,10 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-replace>
     fn Replace(&self, cx: &mut JSContext, url: USVString) -> ErrorResult {
-        // TODO: This should eventually support cross-origin operation.
+        if let LocationWindow::DissimilarOrigin(window) = &self.window {
+            let history_handling = NavigationHistoryBehavior::Replace;
+            return self.navigate_a_location_elsewhere(window, &url, history_handling);
+        }
         let window = self.window.same_origin_window()?;
 
         // Step 1: If this Location object's relevant Document is null, then return.
@@ -481,6 +508,10 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-href>
     fn SetHref(&self, cx: &mut JSContext, value: USVString) -> ErrorResult {
+        if let LocationWindow::DissimilarOrigin(window) = &self.window {
+            let history_handling = NavigationHistoryBehavior::Auto;
+            return self.navigate_a_location_elsewhere(window, &value, history_handling);
+        }
         let window = self.window.same_origin_window()?;
 
         // Step 1. If this's relevant Document is null, then return.

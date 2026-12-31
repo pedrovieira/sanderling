@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use app_units::Au;
 use fonts::{
     FallbackFontSelectionOptions, FontContext, FontDescriptor, FontFamilyDescriptor,
-    FontSearchScope, fallback_font_families,
+    FontSearchScope, FontTemplateRefMethods, fallback_font_families,
 };
 use icu_locale_core::subtags::Language;
 use net_traits::image_cache::FontResolver;
@@ -45,12 +45,21 @@ fn id_in_database(
     ids.get(*index).copied()
 }
 
+/// Sanderling: which font this is, as long as it is in memory.
+fn address(data: &(dyn AsRef<[u8]> + Send + Sync), index: usize) -> (usize, usize) {
+    (data.as_ref().as_ptr() as usize, index)
+}
+
 /// Used to dynamically query fonts used in SVGs and insert them into the fontDB used when rasterizing.
 #[derive(MallocSizeOf)]
 pub struct SvgFontResolver {
     /// The fonts that are known for characters which the font of a text does not have.
     #[ignore_malloc_size_of = "The fonts are shared"]
     fallback_cache: Mutex<FxHashMap<char, Vec<FontFile>>>,
+    /// Sanderling: what texts have asked for when they got a font of a family with several files for
+    /// different characters. The other files have the characters that are missing in this one.
+    #[ignore_malloc_size_of = "Small"]
+    split_families: Mutex<FxHashMap<(usize, usize), (FontDescriptor, FontFamilyDescriptor)>>,
     #[conditional_malloc_size_of]
     context: Arc<FontContext>,
 }
@@ -59,6 +68,7 @@ impl SvgFontResolver {
     pub(crate) fn new(context: Arc<FontContext>) -> Self {
         Self {
             fallback_cache: Mutex::new(FxHashMap::default()),
+            split_families: Mutex::new(FxHashMap::default()),
             context,
         }
     }
@@ -71,20 +81,29 @@ impl SvgFontResolver {
     ) -> Option<fontdb::ID> {
         let font_descriptor = font_to_fontdescriptor(font);
 
-        for family in font.families() {
-            let family_descriptor = FontFamilyDescriptor::new(
-                fontfamily_to_singlefontfamily(family),
-                FontSearchScope::Any,
-            );
-
-            let Some(font_template) = self
+        let families = font.families().iter().map(|family| {
+            FontFamilyDescriptor::new(fontfamily_to_singlefontfamily(family), FontSearchScope::Any)
+        });
+        // Sanderling: without any of its fonts, text shows in the browser's own font. The drawing
+        // library would leave it out.
+        let default_family = FontFamilyDescriptor::new(
+            SingleFontFamily::Generic(GenericFontFamily::None),
+            FontSearchScope::Local,
+        );
+        for family_descriptor in families.chain([default_family]) {
+            let templates = self
                 .context
-                .matching_templates(&font_descriptor, &family_descriptor)
-                .into_iter()
-                .next()
+                .matching_templates(&font_descriptor, &family_descriptor);
+            let is_split = templates.len() > 1;
+            // Sanderling: of several files for different characters, the one with the usual letters.
+            let Some(font_template) = templates
+                .iter()
+                .find(|template| template.char_in_unicode_range('a'))
+                .or(templates.first())
+                .cloned()
             else {
                 log::debug!(
-                    "Cannot find matching font_template from font {font:?}, font-descriptor {font_descriptor:?}, family_descriptor: {family_descriptor:?} for this family {family:?}"
+                    "Cannot find matching font_template from font {font:?}, font-descriptor {font_descriptor:?}, family_descriptor: {family_descriptor:?}"
                 );
                 continue;
             };
@@ -101,10 +120,56 @@ impl SvgFontResolver {
                 data_and_index.index as usize,
             );
             if let Some(id) = id_in_database(&file, database) {
+                if is_split {
+                    self.split_families.lock().unwrap().insert(
+                        address(&*file.0, file.1),
+                        (font_descriptor.clone(), family_descriptor),
+                    );
+                }
                 return Some(id);
             }
         }
 
+        None
+    }
+
+    /// Sanderling: the font for this character that belongs to the same family as one of `others`.
+    fn font_of_same_family(
+        &self,
+        character: char,
+        others: &[fontdb::ID],
+        database: &mut Arc<fontdb::Database>,
+    ) -> Option<fontdb::ID> {
+        let (descriptor, family) = others.iter().find_map(|id| {
+            let face = database.face(*id)?;
+            let fontdb::Source::Binary(data) = &face.source else {
+                return None;
+            };
+            let address = address(&**data, face.index as usize);
+            self.split_families.lock().unwrap().get(&address).cloned()
+        })?;
+        for template in self.context.matching_templates(&descriptor, &family) {
+            if !template.char_in_unicode_range(character) {
+                continue;
+            }
+            let Some(font) = self.context.font(template, &descriptor) else {
+                continue;
+            };
+            if !font.has_glyph_for(character) {
+                continue;
+            }
+            let Ok(data_and_index) = font.font_data_and_index() else {
+                continue;
+            };
+            let file: FontFile = (
+                Arc::new(data_and_index.data.clone()),
+                data_and_index.index as usize,
+            );
+            let id = id_in_database(&file, database);
+            if id.is_some_and(|id| !others.contains(&id)) {
+                return id;
+            }
+        }
         None
     }
 }
@@ -187,6 +252,9 @@ impl FontResolver for SvgFontResolver {
         excluded: &[fontdb::ID],
         database: &mut Arc<fontdb::Database>,
     ) -> Option<fontdb::ID> {
+        if let Some(id) = self.font_of_same_family(character, excluded, database) {
+            return Some(id);
+        }
         {
             let cache = self.fallback_cache.lock().unwrap();
             for file in cache.get(&character).into_iter().flatten() {

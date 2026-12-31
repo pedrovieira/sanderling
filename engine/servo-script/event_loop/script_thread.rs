@@ -178,7 +178,7 @@ use crate::messaging::{
     ScriptThreadReceivers, ScriptThreadSenders,
 };
 use crate::mime::{APPLICATION, CHARSET, MimeExt, TEXT, XML};
-use crate::navigation::{InProgressLoad, NavigationListener};
+use crate::navigation::{InProgressLoad, NavigationListener, leave_for_other};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::{MicrotaskRunnable, job_queue_microtask_checkpoint};
 use crate::runtime::script_runtime::{
@@ -1123,6 +1123,10 @@ impl ScriptThread {
         background_hang_monitor_register: Box<dyn BackgroundHangMonitorRegister>,
     ) -> (Rc<ScriptThread>, js::context::JSContext) {
         let (self_sender, self_receiver) = unbounded();
+        if let Some(connection) = state.debugger {
+            let sender = ScriptEventLoopSender::MainThread(self_sender.clone());
+            crate::event_loop::debugger::start(connection, sender);
+        }
         let mut runtime =
             Runtime::new(Some(ScriptEventLoopSender::MainThread(self_sender.clone())));
 
@@ -1864,14 +1868,20 @@ impl ScriptThread {
             // `process_pending_input_events` handles the focusing steps as well as other events
             // from `Paint`.
 
-            // TODO: Should this be broken and to match the specification more closely? For instance see
-            // https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates.
+            // TODO: Should this be broken and to match the specification more closely?
             self.process_pending_input_events(cx, *pipeline_id);
+
+            // > 7. For each doc of docs, flush autofocus candidates for doc if its node navigable is a
+            // > top-level traversable.
+            if document.window().is_top_level() {
+                document.focus_handler().flush_autofocus_candidates(cx);
+            }
 
             // > 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]
             let resized = document.window().run_the_resize_steps(cx);
 
             // > 9. For each doc of docs, run the scroll steps for doc.
+            document.go_on_with_scrolls(cx);
             document.run_the_scroll_steps(cx);
 
             // > 10. For each doc of docs, evaluate media queries and report changes for doc.
@@ -1922,6 +1932,7 @@ impl ScriptThread {
             // Step 16. For each doc of docs:
             //  (the resize observer substeps are contained within this step)
             document.run_the_resize_observer_steps(cx);
+            document.snap_again(cx);
 
             // <https://html.spec.whatwg.org/multipage/#focus-fixup-rule>
             // > For each doc of docs, if the focused area of doc is not a focusable area, then run the
@@ -2003,7 +2014,16 @@ impl ScriptThread {
             .iter()
             .filter_map(|(_, document)| document.window().time_until_first_layout())
             .min();
-        if let Some(delay) = first_layout_delay {
+        // The end of a scroll by the user is noticed when nothing more comes.
+        let scroll_step_delay = self
+            .documents
+            .borrow()
+            .iter()
+            .filter(|(_, document)| document.is_fully_active())
+            .filter_map(|(_, document)| document.time_until_next_scroll_step())
+            .min()
+            .filter(|delay| !delay.is_zero());
+        if let Some(delay) = first_layout_delay.into_iter().chain(scroll_step_delay).min() {
             self.schedule_update_the_rendering_timer_if_necessary(delay);
         }
 
@@ -2710,11 +2730,21 @@ impl ScriptThread {
                 history_handling,
                 target_snapshot_params,
             ),
+            ScriptThreadMessage::LeaveForOther(pipeline_id, history_handling, url) => {
+                if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
+                    leave_for_other(cx, &window, history_handling, url);
+                }
+            },
             ScriptThreadMessage::UnloadDocument(pipeline_id) => {
                 self.handle_unload_document(cx, pipeline_id)
             },
             ScriptThreadMessage::ResizeInactive(id, new_size) => {
                 self.handle_resize_inactive_msg(id, new_size)
+            },
+            ScriptThreadMessage::PaintAgain(id) => {
+                if let Some(window) = self.documents.borrow().find_window(id) {
+                    window.layout().set_needs_new_display_list();
+                }
             },
             ScriptThreadMessage::UpdateWebViewState(state) => {
                 self.handle_update_webview_state(cx, state);
@@ -2976,12 +3006,17 @@ impl ScriptThread {
         }
     }
 
-    fn handle_set_scroll_states(&self, pipeline_id: PipelineId, scroll_states: ScrollStateUpdate) {
+    fn handle_set_scroll_states(
+        &self,
+        pipeline_id: PipelineId,
+        scroll_states: ScrollStateUpdate,
+    ) {
         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
             warn!("Received scroll states for closed pipeline {pipeline_id}");
             return;
         };
 
+        let before = window.last_scroll_offset(scroll_states.scrolled_node);
         self.profile_event(
             ScriptThreadEventCategory::SetScrollState,
             Some(pipeline_id),
@@ -2995,7 +3030,7 @@ impl ScriptThread {
         window
             .Document()
             .event_handler()
-            .handle_embedder_scroll_event(scroll_states.scrolled_node);
+            .handle_embedder_scroll_event(scroll_states.scrolled_node, before);
     }
 
     #[cfg(feature = "webgpu")]
@@ -3382,15 +3417,6 @@ impl ScriptThread {
     ) {
         let documents = self.documents.borrow();
         match msg {
-            WebDriverScriptCommand::AddCookie(params, reply) => {
-                webdriver_handlers::handle_add_cookie(&documents, pipeline_id, params, reply)
-            },
-            WebDriverScriptCommand::DeleteCookies(reply) => {
-                webdriver_handlers::handle_delete_cookies(&documents, pipeline_id, reply)
-            },
-            WebDriverScriptCommand::DeleteCookie(name, reply) => {
-                webdriver_handlers::handle_delete_cookie(&documents, pipeline_id, name, reply)
-            },
             WebDriverScriptCommand::ElementClear(element_id, reply) => {
                 webdriver_handlers::handle_element_clear(
                     cx,
@@ -3587,12 +3613,6 @@ impl ScriptThread {
             WebDriverScriptCommand::GetPageSource(reply) => {
                 webdriver_handlers::handle_get_page_source(cx, &documents, pipeline_id, reply)
             },
-            WebDriverScriptCommand::GetCookies(reply) => {
-                webdriver_handlers::handle_get_cookies(&documents, pipeline_id, reply)
-            },
-            WebDriverScriptCommand::GetCookie(name, reply) => {
-                webdriver_handlers::handle_get_cookie(&documents, pipeline_id, name, reply)
-            },
             WebDriverScriptCommand::GetElementTagName(node_id, reply) => {
                 webdriver_handlers::handle_get_name(&documents, pipeline_id, node_id, reply)
             },
@@ -3651,6 +3671,14 @@ impl ScriptThread {
             },
             WebDriverScriptCommand::GetParentFrameId(reply) => {
                 webdriver_handlers::handle_get_parent_frame_id(&documents, pipeline_id, reply)
+            },
+            WebDriverScriptCommand::GetDrawing(reply) => {
+                webdriver_handlers::handle_get_drawing(cx, &documents, pipeline_id, reply)
+            },
+            WebDriverScriptCommand::GetPlaceInFrame(child, place, shows, reply) => {
+                webdriver_handlers::handle_get_place_in_frame(
+                    cx, &documents, pipeline_id, child, place, shows, reply,
+                )
             },
             WebDriverScriptCommand::GetBrowsingContextId(webdriver_frame_id, reply) => {
                 webdriver_handlers::handle_get_browsing_context_id(
@@ -4350,7 +4378,7 @@ impl ScriptThread {
         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
             return warn!("Message sent to closed pipeline {pipeline_id}.");
         };
-        document.send_title_to_embedder();
+        document.send_title();
     }
 
     /// Handles a request to exit a pipeline and shut down layout.
@@ -4366,6 +4394,12 @@ impl ScriptThread {
         let browser = &self.senders.pipeline_to_constellation_sender;
         machine_code::store(browser, webview_id, pipeline_id);
         self.closed_pages.set(self.closed_pages.get() + 1);
+        // Added for Sanderling: whoever has sent input to it would wait for good.
+        if let Some(document) = self.documents.borrow().find_document(pipeline_id) {
+            document
+                .event_handler()
+                .clear_pending_events_and_notify_embedder(cx.no_gc());
+        }
         self.has_closed_page.set(true);
 
         // Abort the parser, if any,
@@ -5148,7 +5182,10 @@ impl ScriptThread {
         pipeline_id: PipelineId,
         event: ConstellationInputEvent,
     ) {
-        let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+        // Changed for Sanderling: a page that is only kept for Back does nothing, so it would keep the
+        // event for good. It can still show for a moment when the next one is there.
+        let document = self.documents.borrow().find_document(pipeline_id);
+        let Some(document) = document.filter(|document| document.is_fully_active()) else {
             warn!("Input event sent to closed pipeline {pipeline_id}.");
             let _ = self
                 .senders

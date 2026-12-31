@@ -493,6 +493,18 @@ impl Document {
         let Some(host) = self.selected_editing_host() else {
             return false;
         };
+        // The caret can still be in there while something else has the focus, and the keys are for
+        // that.
+        let is_focus_elsewhere = self
+            .focus_handler()
+            .focused_area()
+            .element()
+            .is_some_and(|focused| {
+                !host.is_shadow_including_inclusive_ancestor_of(focused.upcast())
+            });
+        if is_focus_elsewhere {
+            return false;
+        }
         let is_plain = host
             .downcast::<HTMLElement>()
             .is_some_and(|host| host.ContentEditable().str() == "plaintext-only");

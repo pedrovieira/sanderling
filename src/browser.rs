@@ -1,6 +1,7 @@
 //! The window: it passes what the user does to the pages, the strip and the extensions, and puts
 //! together what they draw.
 
+pub mod accessible;
 mod ad_blocking;
 mod address_clicks;
 mod address_menu;
@@ -9,11 +10,14 @@ mod bookmark_bar;
 mod extension_installs;
 mod extension_moves;
 mod extension_panels;
+mod extension_store;
 mod counting;
 pub(crate) mod devtools;
 mod dropping;
 mod finding;
 mod importing;
+mod interface_tree;
+mod keyboard;
 mod main_menu;
 mod moving_tabs;
 mod passkeys;
@@ -39,7 +43,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -50,7 +54,7 @@ use sanderling::ad_block::AdBlocker;
 use sanderling::ad_block::lists::{self, Folders};
 use sanderling::downloads::{self, Downloads, State};
 use sanderling::extensions::{
-    Candidate, Extension, Extensions, Icon, PROXY_FILE, Shortcut,
+    Candidate, Extension, Extensions, Icon, PROXY_FILE, PastQuery, Shortcut, Updater, Visited,
 };
 use sanderling::measure::Measurement;
 use sanderling::memory;
@@ -80,6 +84,8 @@ use self::address_clicks::AddressClick;
 use self::bookmark_bar::{Choice, Drag};
 use self::dropping::Dropping;
 use self::extension_installs::Card;
+use self::extension_store::store_getter;
+use self::keyboard::Spot;
 use self::main_menu::{frame_theme, show_appearance};
 use self::passkeys::Passkeys;
 use self::print_page::Printing;
@@ -88,7 +94,9 @@ use self::tab_menu::TabDrag;
 use self::updating::OpenTabs;
 use self::window_frame::FramePress;
 use self::windows::{Changes, Shared, Start, Wish as WindowWish};
+use accessible::Accessible;
 use crate::address;
+use crate::ahead::Ahead;
 use crate::appearance::SystemTheme;
 use crate::bookmarks::{Bookmarks, Place};
 use crate::download_list::{DownloadList, Wish};
@@ -105,6 +113,7 @@ use crate::keys;
 use crate::mac;
 use crate::menu::Menu;
 use crate::no_sandbox;
+use crate::sealing;
 use crate::notice::Notice;
 use crate::notices::Notices;
 use crate::on_screen;
@@ -170,9 +179,9 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const TOO_SOON: Duration = Duration::from_millis(300);
 
 /// The steps of the page zoom, in percent. The same as in Chrome.
-const ZOOM_STEPS: [f32; 16] = [
+const ZOOM_STEPS: [f32; 17] = [
     25.0, 33.0, 50.0, 67.0, 75.0, 80.0, 90.0, 100.0, 110.0, 125.0, 150.0, 175.0, 200.0, 250.0,
-    300.0, 400.0,
+    300.0, 400.0, 500.0,
 ];
 
 /// The name of `packaging/linux/sanderling.desktop`.
@@ -217,13 +226,21 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     // Those with options of their own are for trying something, and do not share.
     let only = if options.is_plain() {
         match running::become_only(&data_folder()?, options.url.as_ref())? {
-            Some(only) => Some(only),
+            Some(only) => {
+                if let Some(program) = updates::begin() {
+                    // The other version would hand everything to this one otherwise.
+                    drop(only);
+                    return updates::run_instead(&program);
+                }
+                Some(only)
+            }
             None => {
                 updates::was_no_try();
                 return Ok(());
             }
         }
     } else {
+        updates::hold_place();
         None
     };
     #[cfg(unix)]
@@ -288,6 +305,7 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
             {
                 // The windows are gone, and the lock is free for the next one.
                 drop(app);
+                updates::starts_again();
                 crate::drawing::start_without_driver(error.as_ref());
             }
             Err(error)
@@ -334,6 +352,8 @@ enum Pressed {
 }
 
 struct Browser {
+    /// Before the window goes.
+    accessible: Accessible,
     // Dropped in this order: the pages, then the engine, then what they draw on.
     printing: Option<Printing>,
     popup: Option<Popup>,
@@ -427,7 +447,7 @@ struct Browser {
     last_folder: Option<Place>,
 
     devtools: Option<Box<devtools::Panel>>,
-    pending_inspection: Option<(u64, devtools::Log)>,
+    pending_inspection: Option<devtools::Inspection>,
     find_bar: Option<FindBar>,
     /// What was looked for the last time.
     last_words: String,
@@ -436,8 +456,11 @@ struct Browser {
     notice: Option<Notice>,
     /// There if that is about pop-ups.
     pop_up_notice: Option<pop_ups::Shown>,
+    store: extension_store::Store,
     /// Since when it is the one about counting users.
     usage_note: Option<Instant>,
+    /// Whether `notice` only says that the key for the files is locked.
+    is_note_on_key: bool,
     tab_drag: Option<TabDrag>,
     /// The last click on a tab, when and where it was, until a second one makes it a double click.
     tab_press: Option<(TabId, Instant, DevicePoint)>,
@@ -457,6 +480,11 @@ struct Browser {
 
     address: TextField,
     is_address_focused: bool,
+    /// What the keys go to of the browser's own, if that is not a text box or a list which has them
+    /// by itself.
+    focus: Option<Spot>,
+    /// Since when Alt has been down with nothing else in between.
+    alt_since: Option<Instant>,
     /// Whether the user has changed the address since the bar got the focus.
     is_address_edited: bool,
     /// What the user has typed, also while the bar shows the address of a suggestion.
@@ -504,6 +532,12 @@ impl Browser {
     ) -> Result<Self, Box<dyn Error>> {
         let is_first = shared.is_none();
         let is_private = private::is_private();
+        // Where the browser's files are. A measurement starts out empty, and leaves nothing behind.
+        let files = (!options.is_hidden()).then(data_folder).transpose()?;
+        if is_first && let Some(files) = &files {
+            // As early as possible: what comes next waits for the key.
+            sealing::start(files);
+        }
         // Before the window, so that a mistake in an extension is reported right away.
         let extensions = match &shared {
             Some(shared) => shared.extensions.clone(),
@@ -512,8 +546,6 @@ impl Browser {
             None => Rc::new(load_extensions(&options.extensions, !options.is_hidden())?),
         };
 
-        // Where the browser's files are. A measurement starts out empty, and leaves nothing behind.
-        let files = (!options.is_hidden()).then(data_folder).transpose()?;
         // A private window reads the settings, the bookmarks and the history, but keeps nothing.
         let data = files.clone().filter(|_| !is_private);
         let saved_settings = match &start.from {
@@ -537,7 +569,6 @@ impl Browser {
             .with_title(NAME)
             .with_inner_size(first_size(settings.window_size, screen))
             // Measuring opens many windows in a row, which must not disturb anyone.
-            .with_visible(!options.is_hidden() && !options.left_monitor)
             .with_active(!options.is_hidden() && !options.left_monitor);
         if options.left_monitor && is_first {
             attributes = attributes.with_position(left_monitor_position(event_loop)?);
@@ -557,13 +588,12 @@ impl Browser {
                 settings.is_maximized || (is_first_size && screen.is_some_and(is_small))
             }
         };
-        // The system's frame should not show for a moment, so Windows shows the window only once it
-        // has ours.
+        // What screen readers talk to has to be there before the window shows. The system's frame
+        // should not show for a moment either, so Windows shows the window only once it has ours.
         let has_own_frame = !options.is_hidden() && !settings.system_frame;
         let is_shown_later = has_own_frame && cfg!(windows);
-        if is_shown_later {
-            attributes = attributes.with_visible(false);
-        } else {
+        attributes = attributes.with_visible(false);
+        if !is_shown_later {
             attributes = attributes.with_maximized(is_maximized);
         }
         attributes = frame::prepare(attributes, has_own_frame);
@@ -582,6 +612,8 @@ impl Browser {
             }
         }
         let window = event_loop.create_window(attributes)?;
+        let seen = Some(&window).filter(|_| !options.is_hidden());
+        let accessible = Accessible::new(event_loop, seen, waker.clone_box());
         // The frame should not change its colour once the engine is there.
         if let Some(appearance) = settings.appearance {
             window.set_theme(Some(appearance.theme()));
@@ -605,8 +637,8 @@ impl Browser {
             window.set_maximized(true);
             window.frame.refresh(&window);
         }
-        if is_shown_later || (options.left_monitor && !options.is_hidden()) {
-            // Windows opens it on the main monitor and then moves it, so show it only now.
+        if !options.is_hidden() {
+            // With a position, Windows opens it on the main monitor first and then moves it.
             window.set_visible(true);
         }
         let context = Rc::new(
@@ -682,9 +714,13 @@ impl Browser {
             servo_theme(theme),
         );
         pop_ups::choose(&tabs, &settings);
+        tabs.devtools_wanted.set(settings.devtools_width);
         let id = shared.windows.add(tabs.clone());
         tabs.zoom.set(settings.zoom.unwrap_or(1.0));
         tabs.sleep_after.set(settings.sleep_after());
+        if data.is_some() {
+            let _ = tabs.ahead.set(shared.ahead.clone());
+        }
         let bookmarks = bookmarks.and_then(|bookmarks| bookmarks.join().ok());
         tabs.shows_bookmarks
             .set(bookmarks.as_ref().is_some_and(Bookmarks::shows_bar));
@@ -721,6 +757,7 @@ impl Browser {
         let context_of_note = context.clone();
         let context_of_full_screen_note = context.clone();
         let mut browser = Self {
+            accessible,
             popup: None,
             side_panel: SidePanel::new(context.clone()),
             title: String::new(),
@@ -784,7 +821,9 @@ impl Browser {
             passkeys: Passkeys::default(),
             notice: None,
             pop_up_notice: None,
+            store: Default::default(),
             usage_note: None,
+            is_note_on_key: false,
             tab_drag: None,
             tab_press: None,
             printing: None,
@@ -797,6 +836,8 @@ impl Browser {
             chosen_folder: Arc::default(),
             address: TextField::default(),
             is_address_focused: false,
+            focus: None,
+            alt_since: None,
             is_address_edited: false,
             typed: String::new(),
             suggestions: None,
@@ -845,7 +886,11 @@ impl Browser {
             browser.open_pinned();
         }
         browser.has_last_session = browser.session.as_ref().is_some_and(Session::has_last);
-        if has_crashed && browser.has_last_session {
+        if !is_private && sanderling_vault::status() == sanderling_vault::Status::Locked {
+            browser.say_locked();
+        } else if !is_private && sanderling_vault::has_lost_key() {
+            browser.say_key_lost();
+        } else if has_crashed && browser.has_last_session {
             browser.offer_session();
         } else if browser.settings.reopen_tabs && browser.has_last_session {
             let asked_for = browser.tabs.id_at(0).filter(|_| has_address);
@@ -921,6 +966,8 @@ impl Browser {
         if self.pending_inspection.is_some() {
             self.finish_inspection(is_switched);
         }
+        self.tabs.inspector.hear_debugger();
+        self.tabs.inspector.hear_network();
         if self.devtools.is_some() {
             self.update_devtools(is_switched);
         }
@@ -938,6 +985,7 @@ impl Browser {
             self.tabs.is_changed.set(true);
         }
         self.update_pop_ups(is_switched);
+        self.update_store_offer();
         if changes.has_new_downloads {
             let is_current = self.shared.windows.current() == self.id;
             self.show_new_downloads(is_current);
@@ -1145,6 +1193,7 @@ impl Browser {
                     self.is_bookmarked,
                     self.drop,
                     self.hovered,
+                    self.tab_in_sight(),
                 );
                 self.strip.draw(&mut self.fonts, &view);
                 let scale = view.scale;
@@ -1197,6 +1246,9 @@ impl Browser {
         if let Some(printing) = &mut self.printing {
             printing.window.draw(&mut self.fonts, self.theme);
         }
+        if self.import.is_none() {
+            self.draw_focus();
+        }
         for menu in &mut self.menus {
             menu.draw(&mut self.fonts, self.theme);
         }
@@ -1204,6 +1256,7 @@ impl Browser {
             && !self.tabs.is_fullscreen.get()
         {
             dialog.draw(self.theme);
+            self.draw_focus();
         }
         // On top of everything that a page can have shown.
         if let Some(site) = self.tabs.fills_screen() {
@@ -1213,6 +1266,7 @@ impl Browser {
         self.draw_frame();
         self.window.pre_present_notify();
         self.context.present();
+        self.accessible.note_picture();
         // On X11 without a driver for the graphics card, the first picture after that still goes into a
         // buffer of the old size, and shows shifted. Pages soon draw another one, but the page of a new
         // tab stayed like that until the mouse moved.
@@ -1294,6 +1348,7 @@ impl Browser {
             self.is_bookmarked,
             self.drop,
             self.hovered,
+            self.tab_in_sight(),
         );
         look(&view, &self.strip)
     }
@@ -1351,6 +1406,10 @@ impl Browser {
                 &mut self.fonts,
                 room,
             );
+            if overlay.as_ref().is_some_and(|overlay| overlay.is_dialog() || overlay.is_color()) {
+                // It is what the keys are for now.
+                self.focus = None;
+            }
             self.overlays.extend(overlay);
             self.window.request_redraw();
         }
@@ -1528,11 +1587,17 @@ impl Browser {
     fn overlay_key(&mut self, event: &KeyEvent) {
         let modifiers = self.modifiers;
         self.use_overlay(|overlay| {
+            let is_list = !overlay.is_dialog() && !overlay.is_color();
             match &event.logical_key {
                 Key::Named(NamedKey::Enter) => return overlay.accept(),
                 Key::Named(NamedKey::Escape) => return overlay.dismiss(),
                 Key::Named(NamedKey::ArrowDown) => overlay.step(true),
                 Key::Named(NamedKey::ArrowUp) => overlay.step(false),
+                Key::Named(NamedKey::Space) if is_list => return overlay.accept(),
+                Key::Named(NamedKey::Home) if is_list => overlay.step_to_end(false),
+                Key::Named(NamedKey::End) if is_list => overlay.step_to_end(true),
+                Key::Named(NamedKey::PageDown) if is_list => overlay.step_page(true),
+                Key::Named(NamedKey::PageUp) if is_list => overlay.step_page(false),
                 key => {
                     if let Some(field) = overlay.field() {
                         edit(field, event, modifiers);
@@ -1652,12 +1717,23 @@ impl Browser {
         }
     }
 
+    /// Takes the keys away from the address bar, without giving them to the page.
+    fn leave_address(&mut self) {
+        self.is_address_focused = false;
+        self.is_address_edited = false;
+        self.suggestions = None;
+        self.show_address();
+        self.address.compose("");
+        self.redraw_strip();
+    }
+
     /// Moves the focus to the address bar or to the page.
     fn focus_address(&mut self, focus: bool) {
-        if focus && let Some(panel) = &mut self.devtools {
-            panel.blur();
+        if focus {
+            self.blur_dock();
         }
         self.side_panel.set_focused(false);
+        self.focus = None;
         self.is_address_focused = focus;
         self.is_address_edited = false;
         self.suggestions = None;
@@ -1715,13 +1791,23 @@ impl Browser {
             Key::Named(NamedKey::Tab) if self.suggestions.is_some() => {
                 return self.step_suggestion(!self.modifiers.shift_key());
             }
-            Key::Named(NamedKey::Tab) => return self.focus_address(false),
+            Key::Named(NamedKey::Tab) => {
+                let forward = !self.modifiers.shift_key();
+                return self.step_out(Spot::Bar(Target::Address), forward, event);
+            }
             Key::Named(NamedKey::Delete)
                 if self.modifiers == ModifiersState::SHIFT && self.forget_suggestion() =>
             {
                 return;
             }
-            Key::Named(NamedKey::ContextMenu) => return self.open_address_menu(None),
+            Key::Named(NamedKey::ContextMenu) => {
+                self.open_address_menu(None);
+                return self.choose_first();
+            }
+            Key::Named(NamedKey::F10) if self.modifiers.shift_key() => {
+                self.open_address_menu(None);
+                return self.choose_first();
+            }
             _ => {}
         }
         if edit(&mut self.address, event, self.modifiers) {
@@ -1765,7 +1851,7 @@ impl Browser {
         if self.pressed == Some(Pressed::Address) {
             return self.drag_address();
         }
-        if self.drag_side_edge() || self.drag_panel_edge() {
+        if self.drag_side_edge() || self.drag_panel_edge() || self.drag_dock_edge() {
             return;
         }
         self.drag_bookmark();
@@ -1780,6 +1866,7 @@ impl Browser {
             .as_ref()
             .and_then(|popup| popup.point(self.cursor));
         self.point_at_side();
+        self.point_at_dock();
         let is_on_strip = !self.is_on_page_area();
         let mut is_on_list = self.point_at_panels() || self.notices.contains(self.cursor) || self.on_devtools() || self.picking_element() && !is_on_strip;
         if let Some(list) = &mut self.download_list {
@@ -1878,6 +1965,7 @@ impl Browser {
             self.window.set_cursor(match hovered {
                 _ if edge.is_some() => edge.map_or(CursorIcon::Default, CursorIcon::from),
                 _ if is_panel_free && self.panel_part() == Some(Part::Edge) => CursorIcon::EwResize,
+                _ if self.is_on_dock_edge() => CursorIcon::EwResize,
                 Some(Target::Address) => CursorIcon::Text,
                 Some(Target::SideEdge) => CursorIcon::EwResize,
                 None if self.picking_element() && !self.on_devtools() => CursorIcon::Crosshair,
@@ -1919,6 +2007,40 @@ impl Browser {
     }
 
     fn mouse_button(&mut self, state: ElementState, button: MouseButton) {
+        self.alt_since = None;
+        let is_down = state == ElementState::Pressed;
+        let focus = self.focus.filter(|_| is_down);
+        if focus.is_some() && self.is_on_page_area() {
+            // Before the page hears of the click.
+            self.leave_focus();
+        }
+        self.use_mouse_button(state, button);
+        // Only now, as a tab that has the keys can be elsewhere without them.
+        if self.focus.is_some() && self.focus == focus {
+            self.leave_focus();
+        }
+    }
+
+    /// The mouse was used, so the ring goes away and the keys go where they go without it.
+    fn leave_focus(&mut self) {
+        self.focus = None;
+        if let Some(page) = self.tabs.page() {
+            page.set_focused(self.has_page_focus());
+        }
+        self.redraw_strip();
+    }
+
+    /// Whether the page is what has the keys, as far as the rest of the window goes.
+    fn has_page_focus(&self) -> bool {
+        !self.is_address_focused
+            && self.focus.is_none()
+            && !self.is_finding()
+            && !self.side_panel.is_focused()
+            && !self.has_devtools_focus()
+            && self.printing.is_none()
+    }
+
+    fn use_mouse_button(&mut self, state: ElementState, button: MouseButton) {
         self.note_input();
         if self.click_frame(state, button) {
             return;
@@ -1944,6 +2066,7 @@ impl Browser {
             self.release_tab();
             self.release_side_edge();
             self.release_panel_edge();
+            self.release_dock();
             if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
                 overlay.release();
             }
@@ -1987,16 +2110,14 @@ impl Browser {
             return;
         }
         let is_on_page_area = self.is_on_page_area();
-        if let Some(dialog) = &mut self.import
-            && is_on_page_area
+        if self.import.is_some() && is_on_page_area
         {
             if !is_down {
                 return self.release();
             }
             self.pressed = Some(Pressed::List);
             if button == MouseButton::Left {
-                let wish = dialog.click(self.cursor, &mut self.fonts);
-                self.use_import(wish);
+                self.click_import();
             }
             return;
         }
@@ -2222,6 +2343,10 @@ impl Browser {
         let Some(target) = self.target() else {
             return self.press_on_frame(button);
         };
+        self.click_target(target, button);
+    }
+
+    fn click_target(&mut self, target: Target, button: MouseButton) {
         if self.click_bar(target, button) {
             return;
         }
@@ -2263,6 +2388,7 @@ impl Browser {
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
+        self.alt_since = None;
         let (x, y, mode) = match delta {
             MouseScrollDelta::LineDelta(x, y) => {
                 let notch = NOTCH * self.window.scale_factor();
@@ -2284,8 +2410,7 @@ impl Browser {
         let is_on_popup =
             (self.popup.as_ref()).is_some_and(|popup| popup.point(self.cursor).is_some());
         if !is_on_popup && self.on_devtools() {
-            self.devtools.as_mut().unwrap().scroll(y);
-            self.window.request_redraw();
+            self.scroll_dock(x, y);
             return;
         }
         if !is_on_popup && self.scroll_side(y) {
@@ -2322,9 +2447,21 @@ impl Browser {
     // The keyboard
 
     fn key(&mut self, event: &KeyEvent) {
+        self.mend_focus();
+        self.use_key(event);
+        self.mend_focus();
+    }
+
+    fn use_key(&mut self, event: &KeyEvent) {
         let is_down = event.state == ElementState::Pressed;
+        if self.watch_alt(event) {
+            return;
+        }
         if is_down {
             self.note_input();
+            if self.panel_key(event) {
+                return;
+            }
             if let Some(dialog) = &self.import
                 && !self.is_address_focused
             {
@@ -2356,7 +2493,12 @@ impl Browser {
             if self.devtools_focused() && !self.is_for_browser(event) {
                 return self.devtools_key(event);
             }
-            if self.shortcut(event) || self.extension_shortcut(event.physical_key) {
+            // First those of extensions, as in Chromium.
+            if self.extension_command(event.physical_key)
+                || self.interface_shortcut(event)
+                || self.shortcut(event)
+                || self.extension_button(event.physical_key)
+            {
                 return;
             }
         }
@@ -2366,6 +2508,9 @@ impl Browser {
             } else if is_down {
                 self.menu_key(event);
             }
+            return;
+        }
+        if self.popup.is_none() && self.strip_key(event) {
             return;
         }
         if self.devtools_focused() {
@@ -2395,6 +2540,8 @@ impl Browser {
             if is_down {
                 self.password_key(event);
             }
+        } else if self.focus.is_some() {
+            // It has used the key already if it could.
         } else if self.side_panel.is_focused() {
             self.side_panel
                 .notify_input_event(InputEvent::Keyboard(keyboard_event));
@@ -2407,9 +2554,15 @@ impl Browser {
                 && !event.repeat
                 && self.modifiers == keys::COMMAND
                 && matches!(&event.logical_key, Key::Character(key) if key.eq_ignore_ascii_case("s"));
+            let is_tab = is_down
+                && matches!(event.logical_key, Key::Named(NamedKey::Tab))
+                && self.modifiers.difference(ModifiersState::SHIFT).is_empty();
             let event = InputEvent::Keyboard(keyboard_event);
             let is_down = is_press(&event);
             let id = page.notify_input_event(event);
+            if is_tab {
+                self.tabs.tab_key.set(Some((id, !self.modifiers.shift_key())));
+            }
             if is_save {
                 self.tabs.save_key.set(Some(id));
             }
@@ -2456,7 +2609,6 @@ impl Browser {
                 (NamedKey::Home, ALT) => self.go_home(),
                 (NamedKey::F3, _) => self.find_next(!modifiers.shift_key()),
                 (NamedKey::F5, _) => self.reload(),
-                (NamedKey::F6, _) => self.focus_address(true),
                 (NamedKey::F11, _) => self.tabs.set_fullscreen(!self.tabs.is_fullscreen.get()),
                 (NamedKey::F4, CONTROL) => self.tabs.close(self.tabs.active_index()),
                 (NamedKey::Tab, CONTROL) => self.next_tab(true),
@@ -2529,8 +2681,8 @@ impl Browser {
         true
     }
 
-    /// Alt+1 is the first extension's button. On a Mac it types a character, so it is Ctrl+1.
-    fn extension_shortcut(&mut self, physical_key: PhysicalKey) -> bool {
+    /// The keys that an extension suggests for something.
+    fn extension_command(&mut self, physical_key: PhysicalKey) -> bool {
         let command = self
             .shortcuts
             .iter()
@@ -2542,6 +2694,11 @@ impl Browser {
             }
             return true;
         }
+        false
+    }
+
+    /// Alt+1 is the first extension's button. On a Mac it types a character, so it is Ctrl+1.
+    fn extension_button(&mut self, physical_key: PhysicalKey) -> bool {
         let modifier = if cfg!(target_os = "macos") {
             ModifiersState::CONTROL
         } else {
@@ -2558,6 +2715,9 @@ impl Browser {
     }
 
     fn ime(&mut self, event: Ime) {
+        if self.editor.is_none() && matches!(self.focus, Some(Spot::Tab(_) | Spot::Bar(_))) {
+            return;
+        }
         if let Some(editor) = &mut self.editor {
             if let Ime::Commit(text) = event {
                 editor.field().insert(&text);
@@ -2572,8 +2732,7 @@ impl Browser {
             }
         } else if self.devtools_focused() {
             if let Ime::Commit(text) = event {
-                self.devtools.as_mut().unwrap().insert(&text);
-                self.window.request_redraw();
+                self.insert_in_dock(&text);
             }
         } else if self.is_finding() {
             if let Ime::Commit(text) = event {
@@ -2696,6 +2855,7 @@ impl Browser {
             && !self.is_address_focused
             && !self.is_finding()
             && !self.side_panel.is_focused()
+            && self.focus.is_none()
             && !self.tabs.is_fullscreen.get()
             && self.printing.is_none()
             && overlay(&mut self.overlays, &self.tabs).is_none()
@@ -2766,8 +2926,11 @@ impl Browser {
         self.draw_if_overdue();
         let tabs = self.tabs.clone();
         let session = (self.session.as_mut()).and_then(|session| session.tick(|| tabs.saved()));
+        self.leave_page();
+        let accessible = self.tick_accessible();
         let next = self.tabs.tick().into_iter();
         next.chain(session)
+            .chain(accessible)
             .chain(dropping)
             .chain(side)
             .chain(printing)
@@ -2833,6 +2996,7 @@ impl App {
         self.close();
         // The next one would hand its tabs to this one otherwise.
         self.only = None;
+        updates::finish();
         match restart {
             Some(restart) => Ok(restart.start()?),
             None => Ok(()),
@@ -3223,6 +3387,7 @@ impl ApplicationHandler<Wake> for App {
             return self.turn(event_loop);
         }
         let browser = &mut self.windows[index];
+        browser.accessible.window_event(&browser.window, &event);
         if matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -3259,6 +3424,7 @@ impl ApplicationHandler<Wake> for App {
                 browser.focus_frame(false);
                 browser.tabs.stop_cycling();
                 browser.close_suggestions();
+                browser.alt_since = None;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 browser.modifiers = modifiers.state();
@@ -3337,6 +3503,7 @@ fn view<'a>(
     is_bookmarked: Option<bool>,
     drop: Option<DropPlace>,
     hovered: Option<Target>,
+    in_sight: usize,
 ) -> View<'a> {
     let scale = window.scale_factor();
     let page = tabs.page();
@@ -3348,6 +3515,7 @@ fn view<'a>(
         tabs: views,
         has_tabs: tabs.side.get().is_none(),
         active: tabs.active_index(),
+        in_sight,
         can_go_back: page.is_some() && tabs.steps(false).is_some(),
         can_go_forward: page.is_some() && tabs.steps(true).is_some(),
         address,
@@ -3389,7 +3557,6 @@ fn start_engine(
     lists::load(&ad_blocker, &list_folders);
     if let Some(data) = &data {
         sign_ins::remove(data);
-        sign_ins::protect();
     }
     // Cookies, what sites store, and downloaded files.
     let profile = data.as_ref().map(|data| data.join("profile"));
@@ -3409,6 +3576,9 @@ fn start_engine(
         let path = files.join("history.redb");
         Rc::new(RefCell::new(History::open(path, move || waker.wake())))
     });
+    if let Some(history) = &history {
+        extensions.set_history(Rc::new(Past(history.clone())));
+    }
     if let Some(profile) = &profile {
         for earlier in EARLIER_DISK_CACHES {
             sanderling_store::earlier::delete(&profile.join(earlier));
@@ -3425,13 +3595,16 @@ fn start_engine(
     if private::is_private() || !settings.machine_code.unwrap_or(true) {
         servo::turn_off_stored_machine_code();
     }
+    crate::appearance::read_reduced_motion();
     let preferences = Preferences {
         network_http_disk_cache: disk_cache.unwrap_or_default().to_owned(),
         network_http_disk_cache_size: DISK_CACHE_SIZE,
         // Not for measurements, nor for agents, which start the engine elsewhere: nobody would
         // expect the window of Windows.
         dom_credential_management_enabled: !options.measure && sanderling_passkeys::is_available(),
-        ..preferences(has_webgl)
+        // Nothing comes of it before a screen reader asks.
+        accessibility_enabled: true,
+        ..sanderling::engine::preferences(has_webgl)
     };
     let engine_options = Opts {
         config_dir: profile,
@@ -3485,6 +3658,7 @@ fn start_engine(
     proxies.set_downloader(servo.network_manager().downloader());
     // The normal windows see to it.
     let (mut updates, mut usage) = (None, None);
+    let mut extension_updates = None;
     if let Some(data) = &data {
         let downloader = servo.network_manager().downloader();
         lists::keep_up_to_date(&ad_blocker, list_folders.clone(), downloader.clone());
@@ -3493,6 +3667,10 @@ fn start_engine(
             let is_on = settings.usage_report.unwrap_or(true);
             usage = Usage::start(is_on, is_new, data, downloader.clone());
         }
+        let get = store_getter(downloader.clone());
+        let is_extension_on = settings.extension_updates.unwrap_or(true);
+        extension_updates =
+            Some(Updater::start(&extensions, is_extension_on, get, waker.clone_box()));
         updates = Updates::start(is_on, downloader, waker.clone_box());
     }
 
@@ -3515,6 +3693,7 @@ fn start_engine(
         text_size,
         system_theme,
         updates,
+        extension_updates,
         usage,
         is_telling: Cell::default(),
         restart: RefCell::default(),
@@ -3525,6 +3704,8 @@ fn start_engine(
         bookmarks_from: Cell::default(),
         questions,
         are_settings_stale: Cell::default(),
+        // Private windows know nobody, and measurements should not have another page beside theirs.
+        ahead: Rc::new(Ahead::new(settings.gmail_ahead && data.is_some() && !options.is_hidden())),
         moves: Default::default(),
         travelling: Default::default(),
     }))
@@ -3793,63 +3974,6 @@ fn digit(physical_key: PhysicalKey) -> Option<usize> {
     })
 }
 
-/// What the engine can do, for every kind of window.
-pub fn preferences(has_webgl: bool) -> Preferences {
-    // Parts of the style engine that Servo has no preferences for.
-    stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.style-queries.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.grid-template-subgrid-value.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
-    // Pages hide the parts of sliders with it.
-    stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
-    Preferences {
-        // Servo has this switched off. The engine folder has what it lacks.
-        dom_indexeddb_enabled: true,
-        // Many sites and extensions use these. Servo has them, but still switched off.
-        dom_adoptedstylesheet_enabled: true,
-        dom_async_clipboard_enabled: true,
-        dom_composition_event_enabled: true,
-        // For text boxes with formatted text, which most chats have.
-        // For uploading folders.
-        dom_entries_api_enabled: true,
-        dom_exec_command_enabled: true,
-        dom_fontface_enabled: true,
-        dom_intersection_observer_enabled: true,
-        dom_permissions_enabled: true,
-        dom_storage_manager_api_enabled: true,
-        dom_offscreen_canvas_enabled: true,
-        dom_visual_viewport_enabled: true,
-        // `Element.animate()`.
-        dom_web_animations_enabled: true,
-        dom_webgl2_enabled: has_webgl,
-        // Its name is from Servo's tests. A page that asks for WebGL gets null.
-        webgl_testing_context_creation_error: !has_webgl,
-        layout_css_aspect_ratio_enabled: true,
-        // Include the script thread in Stylo's pool. Keep Servo's three participants
-        // on smaller machines and leave room for painting and script compilation.
-        layout_threads: std::thread::available_parallelism()
-            .map_or(3, |cpus| (cpus.get() / 2).clamp(3, 6) as u64),
-        layout_css_container_queries_enabled: true,
-        layout_css_backdrop_filter_enabled: true,
-        // Without this, bold text in a variable font is as thin as the rest.
-        layout_css_font_variations_enabled: true,
-        layout_css_webkit_text_fill_color_enabled: true,
-        user_agent: sanderling::identity::user_agent(),
-        // The page before stays in memory for the back button, for `KEEP_LEFT_PAGES_FOR`. Others
-        // are loaded again, mostly from the cache.
-        session_history_max_length: 1,
-        ..Preferences::default()
-    }
-}
-
 /// Loads the given folders and, if `installed`, those that the user has added.
 fn load_extensions(folders: &[PathBuf], installed: bool) -> Result<Extensions, Box<dyn Error>> {
     let language = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
@@ -3919,7 +4043,42 @@ mod tests {
         assert_eq!(next_zoom(1.0, Some(true)), 1.1);
         assert_eq!(next_zoom(1.1, Some(false)), 1.0);
         assert_eq!(next_zoom(0.67, Some(true)), 0.75);
-        assert_eq!(next_zoom(4.0, Some(true)), 4.0);
+        assert_eq!(next_zoom(4.0, Some(true)), 5.0);
+        assert_eq!(next_zoom(5.0, Some(true)), 5.0);
         assert_eq!(next_zoom(2.5, None), 1.0);
+    }
+}
+
+/// The history, for extensions.
+struct Past(Rc<RefCell<History>>);
+
+impl sanderling::extensions::Past for Past {
+    fn favorites(&self, count: usize) -> Vec<(String, String)> {
+        let pages = self.0.borrow().favorites(count).into_iter();
+        pages.map(|page| (page.url, page.title)).collect()
+    }
+
+    fn clear(&self, last: Option<Duration>) {
+        self.0.borrow_mut().clear(last);
+    }
+
+    fn find(&self, query: PastQuery, answer: Sender<Vec<Visited>>) {
+        self.0.borrow().find(query, answer);
+    }
+
+    fn visits(&self, url: &str, answer: Sender<Vec<i64>>) {
+        self.0.borrow().find_visits(url, answer);
+    }
+
+    fn add(&self, url: &Url) {
+        self.0.borrow_mut().visit(url, "", "", false);
+    }
+
+    fn forget(&self, url: &str) {
+        self.0.borrow_mut().forget(url);
+    }
+
+    fn forget_between(&self, from: i64, to: i64) {
+        self.0.borrow_mut().forget_between(from, to);
     }
 }

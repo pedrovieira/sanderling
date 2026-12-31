@@ -60,6 +60,7 @@ use crate::fetch::fetch_params::{
 };
 use crate::filemanager_thread::FileManager;
 use crate::http_cache::tidy_up_later;
+use crate::inspector;
 use crate::http_loader::{
     CrossOriginResourcePolicy, ForNavigation, HttpState, cross_origin_resource_policy_check,
     determine_requests_referrer, http_fetch, note_page_redirect, set_default_accept,
@@ -366,10 +367,13 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
             .push(record);
     };
     let request_id = request.id;
+    let following = inspector::follow(request);
 
     // Step 17: Run main fetch given fetchParams.
     let response = main_fetch(&mut fetch_params, false, target, &mut None, context).await;
     tell_end(&fetch_params.request, &response);
+    inspector::ended(&fetch_params.request, &response);
+    following.finish();
 
     if transfers_request_body_stream_to_later_manual_redirect(&fetch_params.request, &response) {
         request_body_stream_closer.disarm();
@@ -782,6 +786,9 @@ pub async fn main_fetch(
     // Step 11. If recursive is false, then run the remaining steps in parallel.
     // Not applicable: see fetch_async.
 
+    // Sanderling: the developer tools hear of each address that a request goes to.
+    inspector::asked(request);
+
     if response.is_none() {
         response = written_pages::answer(request, fetch_params.timing_info.inner().clone());
     }
@@ -857,6 +864,7 @@ pub async fn main_fetch(
             request
                 .url_list
                 .push(UrlWithBlobClaim::from_url_without_having_claimed_blob(url));
+            inspector::sent_elsewhere(request);
         },
         Action::Substitute(url) => {
             if let Some(handler) = context.protocols.get(url.scheme()) {
@@ -865,7 +873,12 @@ pub async fn main_fetch(
                 other.origin = Origin::Origin(url.origin());
                 other.url_list = vec![UrlWithBlobClaim::from_url_without_having_claimed_blob(url)];
                 let mut substitute = handler.load(&mut other, done_chan, context).await;
-                if !substitute.is_network_error() {
+                let is_from_site = matches!(
+                    substitute.actual_response().url().map(ServoUrl::scheme),
+                    Some("http" | "https")
+                );
+                // What a site has answered comes as it is, with its status and address.
+                if !substitute.is_network_error() && !is_from_site {
                     let resource = substitute;
                     substitute = Response::new(original, fetch_params.timing_info.inner().clone());
                     substitute.headers = resource.headers;
@@ -1189,6 +1202,9 @@ pub async fn main_fetch(
             describe(&response, moment)
         });
     }
+    inspector::answered(request, &response, || {
+        !request.synchronous && !response_loaded && download::handler(request, &response).is_some()
+    });
 
     // Step 20.
     if request.synchronous {
@@ -1222,8 +1238,10 @@ pub async fn main_fetch(
         match leave_group(request, context).await {
             Ok((has_moved, place)) => {
                 if let Some(place) = &place {
+                    let before = request.id;
                     request.id = place.request;
                     request.pipeline_id = Some(place.page);
+                    inspector::moved(before, request);
                 }
                 new_place = place;
                 is_isolated = opts::get().multiprocess &&
@@ -1292,6 +1310,7 @@ async fn wait_for_response(
     done_chan: &mut DoneChannel,
     context: &FetchContext,
 ) {
+    let inspected = inspector::keep_body(request);
     if let Some(ref mut ch) = *done_chan {
         #[cfg(feature = "devtools")]
         let mut devtools_body = context
@@ -1307,6 +1326,9 @@ async fn wait_for_response(
                     #[cfg(feature = "devtools")]
                     if let Some(body) = devtools_body.as_mut() {
                         body.append_chunk(&bytes);
+                    }
+                    if let Some(body) = &inspected {
+                        body.add(&bytes);
                     }
                     target.process_response_chunk(request, bytes);
                 },
@@ -1342,6 +1364,9 @@ async fn wait_for_response(
                 // in case there was no channel to wait for, the body was
                 // obtained synchronously via scheme_fetch for data/file/about/etc
                 // We should still send the body across as a chunk
+                if let Some(body) = &inspected {
+                    body.add(vec);
+                }
                 target.process_response_chunk(request, Bytes::copy_from_slice(vec));
                 #[cfg(feature = "devtools")]
                 if context.devtools_chan.is_some() {

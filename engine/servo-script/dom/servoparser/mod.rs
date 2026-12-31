@@ -2368,7 +2368,11 @@ impl TreeSink for Sink {
         let cx = &mut cx;
 
         while let Some(ref child) = node.GetFirstChild() {
-            new_parent.AppendChild(cx, child).unwrap();
+            // Changed for Sanderling: a script can have put `new_parent` into `node`, because custom
+            // elements run it in between.
+            if new_parent.AppendChild(cx, child).is_err() {
+                break;
+            }
         }
     }
 

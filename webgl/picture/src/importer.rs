@@ -88,7 +88,7 @@ impl Importer {
     /// Why this context cannot share pictures with that graphics card, if it is known already.
     pub fn obstacle(&self, exporter: &Exporter) -> Option<String> {
         match &self.sharing {
-            Ok(sharing) => sharing.check_identity(exporter).err(),
+            Ok(sharing) => sharing.check_identity(exporter.identity()).err(),
             Err(reason) => Some(reason.clone()),
         }
     }
@@ -111,14 +111,14 @@ impl Importer {
         if entry.locks == 0
             && let Some(newest) = chain.hold_newest(entry.serial)
         {
-            let shared = if chain.exporter.copies() {
+            let shared = if chain.origin.copies() {
                 false
             } else {
                 match entry.share(&self.gl, &self.sharing, chain, &newest) {
                     Ok(()) => true,
                     Err(reason) => {
                         log::warn!("{reason}. From now on pictures of WebGL are copied.");
-                        chain.exporter.use_copies();
+                        chain.origin.use_copies();
                         false
                     }
                 }
@@ -134,6 +134,34 @@ impl Importer {
         };
         entry.locks += 1;
         Some(shown)
+    }
+
+    /// Copies the newest picture into the framebuffer that is bound for drawing, which is `height`
+    /// pixels high, with their upper left corners at the same place. Whether there was one.
+    pub fn show(&mut self, front: &Front, height: i32) -> bool {
+        let Some((texture, size)) = self.lock(front) else {
+            return false;
+        };
+        let gl = &self.gl;
+        // SAFETY: the framebuffer is from this context and is deleted once.
+        unsafe {
+            let before = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+            if let Ok(framebuffer) = gl.create_framebuffer() {
+                let source = glow::READ_FRAMEBUFFER;
+                gl.bind_framebuffer(source, Some(framebuffer));
+                let colour = glow::COLOR_ATTACHMENT0;
+                gl.framebuffer_texture_2d(source, colour, TARGET, Some(texture), 0);
+                gl.disable(glow::SCISSOR_TEST);
+                let [right, top] = size;
+                let bottom = height - top;
+                let (bits, filter) = (glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                gl.blit_framebuffer(0, 0, right, top, 0, bottom, right, height, bits, filter);
+                gl.bind_framebuffer(source, before);
+                gl.delete_framebuffer(framebuffer);
+            }
+        }
+        self.unlock(front);
+        true
     }
 
     /// A see-through texture of one pixel, for a canvas that nothing was drawn in yet. None if
@@ -233,7 +261,7 @@ impl Entry {
                 texture
             }
             None => {
-                sharing.check_identity(&chain.exporter)?;
+                sharing.check_identity(chain.origin.identity())?;
                 let export = picture.export.as_ref().ok_or("The picture is not shared")?;
                 let imported = sharing.import(gl, picture, export)?;
                 let texture = imported.texture;
@@ -269,7 +297,7 @@ impl Entry {
     ) -> bool {
         let size = picture.size.map(|side| side as i32);
         let mut result = Err("Reading the picture failed".into());
-        picture.read(&chain.exporter, |bytes, pitch| {
+        picture.read(&chain.origin, |bytes, pitch| {
             let reuse = self.copy.as_ref().filter(|copy| copy.size == size);
             let texture = reuse.map(|copy| copy.texture);
             result = upload(gl, texture, size, bytes, pitch);

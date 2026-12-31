@@ -62,6 +62,16 @@ pub enum PseudoElement {
     SliderTrack,
     MozProgressBar,
 
+    // Sanderling: the parts of scroll bars. Layout asks for their styles when it paints one. Pages
+    // name the last four together with the others, but nothing is drawn for them.
+    WebkitScrollbar,
+    WebkitScrollbarThumb,
+    WebkitScrollbarTrack,
+    WebkitScrollbarTrackPiece,
+    WebkitScrollbarButton,
+    WebkitScrollbarCorner,
+    WebkitResizer,
+
     // Private, Servo-specific implemented pseudos. Only matchable in UA sheet.
     ServoTextControlInnerContainer,
     ServoTextControlInnerEditor,
@@ -100,6 +110,13 @@ impl ToCss for PseudoElement {
             SliderTrack => "::slider-track",
             SliderThumb => "::slider-thumb",
             MozProgressBar => "::-moz-progress-bar",
+            WebkitScrollbar => "::-webkit-scrollbar",
+            WebkitScrollbarThumb => "::-webkit-scrollbar-thumb",
+            WebkitScrollbarTrack => "::-webkit-scrollbar-track",
+            WebkitScrollbarTrackPiece => "::-webkit-scrollbar-track-piece",
+            WebkitScrollbarButton => "::-webkit-scrollbar-button",
+            WebkitScrollbarCorner => "::-webkit-scrollbar-corner",
+            WebkitResizer => "::-webkit-resizer",
             ServoTextControlInnerContainer => "::-servo-text-control-inner-container",
             ServoTextControlInnerEditor => "::-servo-text-control-inner-editor",
             ServoAnonymousBox => "::-servo-anonymous-box",
@@ -115,6 +132,10 @@ impl ToCss for PseudoElement {
 impl ::selectors::parser::PseudoElement for PseudoElement {
     fn parses_as_element_backed(&self) -> bool {
         matches!(self, Self::DetailsContent)
+    }
+
+    fn accepts_state_pseudo_classes(&self) -> bool {
+        self.is_scroll_bar_part()
     }
 }
 
@@ -205,6 +226,21 @@ impl PseudoElement {
         *self == PseudoElement::ColorSwatch
     }
 
+    /// Sanderling: whether this is a part of a scroll bar.
+    #[inline]
+    pub fn is_scroll_bar_part(&self) -> bool {
+        matches!(
+            self,
+            Self::WebkitScrollbar
+                | Self::WebkitScrollbarThumb
+                | Self::WebkitScrollbarTrack
+                | Self::WebkitScrollbarTrackPiece
+                | Self::WebkitScrollbarButton
+                | Self::WebkitScrollbarCorner
+                | Self::WebkitResizer
+        )
+    }
+
     /// Whether this pseudo-element is eagerly-cascaded.
     #[inline]
     pub fn is_eager(&self) -> bool {
@@ -260,6 +296,13 @@ impl PseudoElement {
             | PseudoElement::SliderThumb
             | PseudoElement::SliderTrack
             | PseudoElement::MozProgressBar
+            | PseudoElement::WebkitScrollbar
+            | PseudoElement::WebkitScrollbarThumb
+            | PseudoElement::WebkitScrollbarTrack
+            | PseudoElement::WebkitScrollbarTrackPiece
+            | PseudoElement::WebkitScrollbarButton
+            | PseudoElement::WebkitScrollbarCorner
+            | PseudoElement::WebkitResizer
             | PseudoElement::ServoTextControlInnerContainer
             | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
             PseudoElement::ServoAnonymousBox
@@ -383,6 +426,8 @@ pub enum NonTSPseudoClass {
     FocusWithin,
     FocusVisible,
     Fullscreen,
+    /// Sanderling: only for the parts of scroll bars.
+    Horizontal,
     Hover,
     InRange,
     Indeterminate,
@@ -408,6 +453,8 @@ pub enum NonTSPseudoClass {
     UserInvalid,
     UserValid,
     Valid,
+    /// Sanderling: only for the parts of scroll bars.
+    Vertical,
     Visited,
 }
 
@@ -421,7 +468,11 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
     fn is_user_action_state(&self) -> bool {
         matches!(
             *self,
-            NonTSPseudoClass::Active | NonTSPseudoClass::Hover | NonTSPseudoClass::Focus
+            NonTSPseudoClass::Active
+                | NonTSPseudoClass::Hover
+                | NonTSPseudoClass::Focus
+                | NonTSPseudoClass::Horizontal
+                | NonTSPseudoClass::Vertical
         )
     }
 
@@ -460,6 +511,7 @@ impl ToCss for NonTSPseudoClass {
             Self::FocusVisible => ":focus-visible",
             Self::FocusWithin => ":focus-within",
             Self::Fullscreen => ":fullscreen",
+            Self::Horizontal => ":horizontal",
             Self::Hover => ":hover",
             Self::InRange => ":in-range",
             Self::Indeterminate => ":indeterminate",
@@ -484,6 +536,7 @@ impl ToCss for NonTSPseudoClass {
             Self::UserInvalid => ":user-invalid",
             Self::UserValid => ":user-valid",
             Self::Valid => ":valid",
+            Self::Vertical => ":vertical",
             Self::Visited => ":visited",
             Self::Lang(_) => unreachable!(),
         })
@@ -531,9 +584,11 @@ impl NonTSPseudoClass {
             Self::UserValid => ElementState::USER_VALID,
             Self::Valid => ElementState::VALID,
             Self::Visited => ElementState::VISITED,
-            Self::CustomState(_) | Self::Lang(_) | Self::ServoNonZeroBorder => {
-                ElementState::empty()
-            },
+            Self::CustomState(_)
+            | Self::Horizontal
+            | Self::Lang(_)
+            | Self::ServoNonZeroBorder
+            | Self::Vertical => ElementState::empty(),
         }
     }
 
@@ -544,7 +599,7 @@ impl NonTSPseudoClass {
 
     /// Returns true if the given pseudoclass should trigger style sharing cache revalidation.
     pub fn needs_cache_revalidation(&self) -> bool {
-        self.state_flag().is_empty()
+        self.state_flag().is_empty() && !matches!(self, Self::Horizontal | Self::Vertical)
     }
 }
 
@@ -621,7 +676,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
         let pseudo_class = match_ignore_ascii_case! { &name,
             "active" => NonTSPseudoClass::Active,
             "any-link" => NonTSPseudoClass::AnyLink,
-            "autofill" => NonTSPseudoClass::Autofill,
+            // Sanderling: with the older name too, on which whole lists of selectors would fail otherwise.
+            "autofill" | "-webkit-autofill" => NonTSPseudoClass::Autofill,
             "checked" => NonTSPseudoClass::Checked,
             "default" => NonTSPseudoClass::Default,
             "defined" => NonTSPseudoClass::Defined,
@@ -631,6 +687,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "focus-visible" => NonTSPseudoClass::FocusVisible,
             "focus-within" => NonTSPseudoClass::FocusWithin,
             "fullscreen" => NonTSPseudoClass::Fullscreen,
+            "horizontal" => NonTSPseudoClass::Horizontal,
             "hover" => NonTSPseudoClass::Hover,
             "in-range" => NonTSPseudoClass::InRange,
             "indeterminate" => NonTSPseudoClass::Indeterminate,
@@ -649,6 +706,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "user-invalid" => NonTSPseudoClass::UserInvalid,
             "user-valid" => NonTSPseudoClass::UserValid,
             "valid" => NonTSPseudoClass::Valid,
+            "vertical" => NonTSPseudoClass::Vertical,
             "visited" => NonTSPseudoClass::Visited,
             "-moz-inert" => {
                 if !self.in_user_agent_stylesheet() {
@@ -736,6 +794,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "-webkit-slider-thumb" => SliderThumb,
             "-webkit-slider-runnable-track" => SliderTrack,
             "-moz-progress-bar" => MozProgressBar,
+            "-webkit-scrollbar" => WebkitScrollbar,
+            "-webkit-scrollbar-thumb" => WebkitScrollbarThumb,
+            "-webkit-scrollbar-track" => WebkitScrollbarTrack,
+            "-webkit-scrollbar-track-piece" => WebkitScrollbarTrackPiece,
+            "-webkit-scrollbar-button" => WebkitScrollbarButton,
+            "-webkit-scrollbar-corner" => WebkitScrollbarCorner,
+            "-webkit-resizer" => WebkitResizer,
             "-servo-anonymous-box" => {
                 if !self.in_user_agent_stylesheet() {
                     return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))

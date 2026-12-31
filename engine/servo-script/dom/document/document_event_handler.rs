@@ -40,6 +40,7 @@ use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMe
 use script_bindings::codegen::GenericBindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::TouchBinding::TouchMethods;
+use script_bindings::codegen::GenericBindings::VisualViewportBinding::VisualViewportMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use script_bindings::inheritance::Castable;
 use script_bindings::num::Finite;
@@ -56,6 +57,7 @@ use servo_url::ServoUrl;
 use style::Atom;
 use style_traits::CSSPixel;
 use webrender_api::ExternalScrollId;
+use webrender_api::units::LayoutVector2D;
 
 use crate::dom::bindings::codegen::Bindings::DataTransferBinding::DataTransferMethods;
 #[cfg(feature = "gamepad")]
@@ -69,6 +71,8 @@ use crate::dom::document::FireMouseEventType;
 use crate::dom::document::editing::{
     EditingContext, editing_action_from_composition_event, editing_action_from_keyboard_event,
 };
+use crate::dom::document::control_keys::{TypeAhead, clicking_keys};
+use crate::dom::document::element_drag::ElementDrag;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::interactive_element_command::InteractiveElementCommand;
 use crate::dom::document_embedder_controls::ControlElement;
@@ -95,6 +99,7 @@ use crate::dom::types::{
     HTMLElement, HTMLImageElement, HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList,
     WheelEvent, Window,
 };
+use crate::dom::window::scrolling::ScrollIntention;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
 use crate::dom::window::windowproxy::WindowOpenType;
 use crate::drag::drag_gesture::DragGesture;
@@ -262,6 +267,10 @@ pub(crate) struct DocumentEventHandler {
     /// having no mouse buttons pressed to having any and vice-versa.
     #[no_trace]
     mouse_button_state: Cell<MouseButtons>,
+    /// Sanderling: whether a page has cancelled `pointerdown`. Until all buttons are up again it
+    /// then hears of no `mousedown`, `mousemove` and `mouseup`.
+    /// <https://w3c.github.io/pointerevents/#compatibility-mapping-with-mouse-events>
+    is_mouse_silenced: Cell<bool>,
     /// The element that is currently hovered by the cursor.
     current_hover_target: MutNullableDom<Element>,
     /// The element that was most recently activated during a mouse button press or touch
@@ -305,14 +314,28 @@ pub(crate) struct DocumentEventHandler {
     drag_gesture: DomRefCell<Option<DragGesture>>,
     /// Sanderling: the element that the user drags files over.
     file_drag_target: MutNullableDom<Element>,
+    /// Sanderling: what the user drags from one place of the page to another.
+    element_drag: ElementDrag,
     /// Sanderling: where the user has let go of them, until they are here.
     #[no_trace]
     drop_place: Cell<Option<DragPlace>>,
 
     last_tooltip: DomRefCell<Option<String>>,
+
+    /// Sanderling: what the space bar went down on.
+    pressed_by_space: MutNullableDom<Element>,
+    /// Sanderling: what the user has typed on a `<select>`.
+    #[no_trace]
+    pub(super) type_ahead: std::cell::RefCell<TypeAhead>,
+    /// Sanderling: the option that the keys have gone to last, for a list with several of them.
+    pub(super) last_option: Cell<Option<usize>>,
 }
 
 impl DocumentEventHandler {
+    pub(super) fn window(&self) -> &Window {
+        &self.window
+    }
+
     pub(crate) fn new(window: &Window) -> Self {
         Self {
             window: Dom::from_ref(window),
@@ -320,6 +343,7 @@ impl DocumentEventHandler {
             is_mouse_in_frame: Default::default(),
             button_click_state: Default::default(),
             mouse_button_state: Cell::new(MouseButtons::empty()),
+            is_mouse_silenced: Default::default(),
             current_hover_target: Default::default(),
             current_active_element: Default::default(),
             most_recently_clicked_element: Default::default(),
@@ -336,8 +360,12 @@ impl DocumentEventHandler {
             pointer_capture_target: Default::default(),
             drag_gesture: Default::default(),
             file_drag_target: Default::default(),
+            element_drag: Default::default(),
             drop_place: Default::default(),
             last_tooltip: Default::default(),
+            pressed_by_space: Default::default(),
+            type_ahead: Default::default(),
+            last_option: Default::default(),
         }
     }
 
@@ -546,6 +574,16 @@ impl DocumentEventHandler {
         &self,
         input_event_outcomes: Vec<InputEventOutcome>,
     ) {
+        // Added for Sanderling: nobody runs the task of a frame that has been taken out, such as by
+        // the click itself, and whoever sent the input would wait for good.
+        if !self.window.Document().is_fully_active() {
+            self.window.send_to_embedder(EmbedderMsg::InputEventsHandled(
+                self.window.webview_id(),
+                input_event_outcomes,
+            ));
+            return;
+        }
+
         // Wait to to notify the embedder that the event was handled until all pending DOM
         // event processing is finished.
         let trusted_window = Trusted::new(&*self.window);
@@ -893,6 +931,116 @@ impl DocumentEventHandler {
         }
     }
 
+    /// Sanderling: the mouse has moved. Returns whether that drags something.
+    fn continue_element_drag(
+        &self,
+        cx: &mut JSContext,
+        input_event: &ConstellationInputEvent,
+        hit: &HitTestResult,
+    ) -> bool {
+        let place = self.place_of_drag(hit, input_event);
+        if !self.element_drag.is_active() {
+            if !self
+                .element_drag
+                .maybe_start(cx, &self.window, place, hit.point_in_frame)
+            {
+                return false;
+            }
+            self.silence_mouse_for_drag(cx, input_event, hit);
+        }
+        let target = hit
+            .node
+            .inclusive_ancestors(ShadowIncluding::Yes)
+            .find_map(DomRoot::downcast::<Element>);
+        let cursor = self
+            .element_drag
+            .move_to(cx, &self.window, target.as_deref(), place);
+        self.set_cursor(cursor);
+        true
+    }
+
+    /// Sanderling: the user does not want to drop it anywhere after all.
+    fn give_up_element_drag(&self, cx: &mut JSContext) {
+        let client = self.most_recent_mousemove_point.get().unwrap_or_default();
+        let scrolled = self.window.scroll_offset(cx);
+        let place = DragPlace {
+            screen: (client + self.corner_on_screen.get()).to_i32(),
+            client: client.to_i32(),
+            page: Point2D::new(client.x + scrolled.x, client.y + scrolled.y).to_i32(),
+            modifiers: Modifiers::empty(),
+        };
+        self.element_drag.end(cx, &self.window, place, false);
+        self.set_cursor(None);
+    }
+
+    /// Sanderling: the user lets go of what they drag.
+    fn end_element_drag(&self, cx: &mut JSContext, input_event: &ConstellationInputEvent) {
+        let hit = self
+            .window
+            .hit_test_from_input_event(cx, HitTestFlags::empty(), input_event);
+        let place = match &hit {
+            Some(hit) => self.place_of_drag(hit, input_event),
+            None => DragPlace {
+                screen: Default::default(),
+                client: Default::default(),
+                page: Default::default(),
+                modifiers: input_event.active_keyboard_modifiers,
+            },
+        };
+        self.element_drag
+            .end(cx, &self.window, place, hit.is_some());
+        self.set_cursor(hit.map(|hit| hit.cursor));
+        self.mouse_button_state
+            .set(input_event.pressed_mouse_buttons);
+        if input_event.pressed_mouse_buttons.is_empty() {
+            self.is_mouse_silenced.set(false);
+        }
+    }
+
+    fn place_of_drag(&self, hit: &HitTestResult, input_event: &ConstellationInputEvent) -> DragPlace {
+        let client = hit.point_in_frame;
+        DragPlace {
+            screen: (client + self.corner_on_screen.get()).to_i32(),
+            client: client.to_i32(),
+            page: hit.point_relative_to_initial_containing_block.to_i32(),
+            modifiers: input_event.active_keyboard_modifiers,
+        }
+    }
+
+    /// Sanderling: while something is dragged, the page hears nothing else of the mouse.
+    /// <https://html.spec.whatwg.org/multipage/#initiate-the-drag-and-drop-operation>
+    fn silence_mouse_for_drag(
+        &self,
+        cx: &mut JSContext,
+        input_event: &ConstellationInputEvent,
+        hit: &HitTestResult,
+    ) {
+        *self.drag_gesture.borrow_mut() = None;
+        self.is_mouse_silenced.set(true);
+        self.unset_active_element(cx.no_gc());
+        // No click follows.
+        let _ = self
+            .button_click_state
+            .safe_borrow_mut(cx.no_gc())
+            .take_last_mouse_button_down_point(MouseButton::Primary);
+
+        let pointer_id = PointerId::Mouse as i32;
+        let target = self
+            .get_pointer_capture_target(pointer_id)
+            .map(DomRoot::upcast::<EventTarget>)
+            .unwrap_or_else(|| DomRoot::from_ref(hit.node.upcast::<EventTarget>()));
+        let mouse_event = MouseEvent::new_for_platform_motion_event(
+            cx,
+            &self.window,
+            FireMouseEventType::Move,
+            hit,
+            input_event,
+        );
+        let pointer_event = mouse_event.to_pointer_event(cx, Atom::from("pointercancel"));
+        pointer_event.upcast::<Event>().fire(cx, &target);
+        self.implicit_release_pointer_capture(cx, pointer_id, "mouse", true);
+    }
+
     fn handle_mouse_enter_leave_event(
         &self,
         cx: &mut JSContext,
@@ -1026,6 +1174,12 @@ impl DocumentEventHandler {
         // point as the previous one.
         if !is_compatibility_event_for_touch &&
             old_mouse_move_point == Some(hit_test_result.point_in_frame)
+        {
+            return;
+        }
+
+        if !is_compatibility_event_for_touch &&
+            self.continue_element_drag(cx, input_event, &hit_test_result)
         {
             return;
         }
@@ -1194,7 +1348,12 @@ impl DocumentEventHandler {
         }
 
         // Send mousemove event. Routed to the capture target when capture is active.
-        mouse_event.upcast::<Event>().fire(cx, &pointer_target);
+        if input_event.pressed_mouse_buttons.is_empty() {
+            self.is_mouse_silenced.set(false);
+        }
+        if is_compatibility_event_for_touch || !self.is_mouse_silenced.get() {
+            mouse_event.upcast::<Event>().fire(cx, &pointer_target);
+        }
 
         self.is_mouse_in_frame.set(false);
         self.update_current_hover_target_and_status(cx, Some(new_target), input_event);
@@ -1372,6 +1531,17 @@ impl DocumentEventHandler {
             }
         }
 
+        if !is_compatibility_event_for_touch &&
+            mouse_button_event.button == MouseButton::Primary &&
+            mouse_button_event.action == MouseButtonAction::Up
+        {
+            if self.element_drag.is_active() {
+                self.end_element_drag(cx, input_event);
+                return;
+            }
+            self.element_drag.forget();
+        }
+
         let flags = if input_event.primary_button_is_pressed() ||
             input_event.auxiliary_button_is_pressed()
         {
@@ -1485,7 +1655,8 @@ impl DocumentEventHandler {
                 let pointer_event_result = if is_compatibility_event_for_touch {
                     true
                 } else {
-                    let pointer_event_name = if self.mouse_button_state.get().is_empty() {
+                    let is_first_button = self.mouse_button_state.get().is_empty();
+                    let pointer_event_name = if is_first_button {
                         // From <https://w3c.github.io/pointerevents/#dfn-pointerdown>
                         // > The user agent MUST fire a pointer event named pointerdown when a pointer enters
                         // > the active buttons state. For mouse, this is when the device transitions from no
@@ -1520,6 +1691,9 @@ impl DocumentEventHandler {
 
                     let pointer_event_result =
                         self.fire_pointer_event(cx, &pointer_event, &pointer_target);
+                    if is_first_button {
+                        self.is_mouse_silenced.set(!pointer_event_result);
+                    }
 
                     // Process pending pointer capture after firing event, but skip if we just
                     // released a disconnected capture to avoid immediately re-capturing.
@@ -1531,14 +1705,18 @@ impl DocumentEventHandler {
                 };
 
                 // Step 7. Let result = dispatch event at target
-                let result = mouse_event
-                    .upcast::<Event>()
-                    .dispatch(cx, node.upcast(), false);
+                let is_silenced =
+                    self.is_mouse_silenced.get() && !is_compatibility_event_for_touch;
+                let result = is_silenced ||
+                    mouse_event
+                        .upcast::<Event>()
+                        .dispatch(cx, node.upcast(), false);
 
                 // If neither the `mousedown` nor the `pointerdown` event had `preventDefault()`
                 // called on them, call the default mousdown handler on retargeted node
                 // (`mouse_event.target` is mutated by `dispatch` above).
                 if result &&
+                    !is_silenced &&
                     pointer_event_result &&
                     let Some(node) = mouse_event
                         .upcast::<Event>()
@@ -1547,6 +1725,16 @@ impl DocumentEventHandler {
                 {
                     let editing_context = document.editing_context(cx, &node);
                     editing_context.handle_mousedown_event(cx, &mouse_event, &hit_test_result);
+                }
+
+                if result &&
+                    !is_compatibility_event_for_touch &&
+                    mouse_button_event.button == MouseButton::Primary &&
+                    self.element_drag
+                        .press(&hit_test_result.node, hit_test_result.point_in_frame)
+                {
+                    // The mouse selects no text there.
+                    *self.drag_gesture.borrow_mut() = None;
                 }
 
                 // Step 8. If result is true and target is a focusable area
@@ -1638,9 +1826,15 @@ impl DocumentEventHandler {
                 }
 
                 // Step 7. dispatch event at target.
-                mouse_event
-                    .upcast::<Event>()
-                    .dispatch(cx, node.upcast(), false);
+                if is_compatibility_event_for_touch || !self.is_mouse_silenced.get() {
+                    mouse_event
+                        .upcast::<Event>()
+                        .dispatch(cx, node.upcast(), false);
+                }
+                if !is_compatibility_event_for_touch && input_event.pressed_mouse_buttons.is_empty()
+                {
+                    self.is_mouse_silenced.set(false);
+                }
 
                 // Click counts should still work for other buttons even though they
                 // do not trigger "click" and "dblclick" events, so we increment
@@ -1788,7 +1982,26 @@ impl DocumentEventHandler {
                 .show_context_menu(cx, hit_test_result);
             return;
         }
+        self.show_context_menu_at(
+            cx,
+            target,
+            hit_test_result,
+            input_event.active_keyboard_modifiers,
+            MouseButton::Secondary,
+            input_event.pressed_mouse_buttons,
+        );
+    }
 
+    /// Sanderling: the rest of the above, which the key for the menu needs too.
+    pub(super) fn show_context_menu_at(
+        &self,
+        cx: &mut JSContext,
+        target: &EventTarget,
+        hit_test_result: &HitTestResult,
+        modifiers: Modifiers,
+        button: MouseButton,
+        pressed_mouse_buttons: MouseButtons,
+    ) {
         // <https://w3c.github.io/pointerevents/#contextmenu>
         let menu_event = PointerEvent::new(
             cx,
@@ -1803,9 +2016,9 @@ impl DocumentEventHandler {
             hit_test_result
                 .point_relative_to_initial_containing_block
                 .to_i32(),
-            input_event.active_keyboard_modifiers,
-            MouseButton::Secondary,
-            input_event.pressed_mouse_buttons,
+            modifiers,
+            button,
+            pressed_mouse_buttons,
             None,                            // related_target
             None,                            // point_in_target
             PointerId::Mouse as i32,         // pointer_id
@@ -1870,9 +2083,9 @@ impl DocumentEventHandler {
         let client_x = Finite::wrap(hit_test_result.point_in_frame.x as f64);
         let client_y = Finite::wrap(hit_test_result.point_in_frame.y as f64);
         let page_x =
-            Finite::wrap(hit_test_result.point_in_frame.x as f64 + window.PageXOffset(cx) as f64);
+            Finite::wrap(hit_test_result.point_in_frame.x as f64 + window.PageXOffset(cx));
         let page_y =
-            Finite::wrap(hit_test_result.point_in_frame.y as f64 + window.PageYOffset(cx) as f64);
+            Finite::wrap(hit_test_result.point_in_frame.y as f64 + window.PageYOffset(cx));
 
         // This is used to construct pointerevent and touchdown event.
         let pointer_touch = Touch::new(
@@ -2226,6 +2439,14 @@ impl DocumentEventHandler {
         keyboard_event: EmbedderKeyboardEvent,
         time: CrossProcessInstant,
     ) -> InputEventResult {
+        if self.element_drag.is_active() {
+            // As in Chrome, the keyboard does nothing else during a drag.
+            if keyboard_event.event.key == Key::Named(NamedKey::Escape) {
+                self.give_up_element_drag(cx);
+            }
+            return InputEventResult::Consumed;
+        }
+
         let event_type = keyboard_event.event.state.event_type().into();
         // We should update the state of the focus handler even if the default action
         // of the keyboard event will be prevented. That could be the case where in
@@ -2512,6 +2733,13 @@ impl DocumentEventHandler {
             Finite::wrap(-event.delta.z / scale),
             WheelMode::DeltaPixel as u32,
         );
+        // Added for Sanderling: a notch of a wheel scrolls 100 pixels and counts as 120 here. For
+        // touch pads, Chrome takes three times the pixels, and pages tell the two apart by that.
+        let factor = match event.delta.mode {
+            WheelMode::DeltaPixel => 3. / scale,
+            _ => 1.2 / scale,
+        };
+        dom_event.set_legacy_delta(event.delta.x * factor, event.delta.y * factor);
 
         let dom_event = dom_event.upcast::<Event>();
         dom_event.set_time_stamp(input_event.event.time);
@@ -2740,10 +2968,15 @@ impl DocumentEventHandler {
 
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
     #[expect(unsafe_code)]
-    pub(crate) fn handle_embedder_scroll_event(&self, scrolled_node: ExternalScrollId) {
+    pub(crate) fn handle_embedder_scroll_event(
+        &self,
+        scrolled_node: ExternalScrollId,
+        before: LayoutVector2D,
+    ) {
         // If it is a viewport scroll.
         let document = self.window.Document();
         if scrolled_node.is_root() {
+            document.note_scroll_by_hand(document.upcast(), before);
             document.handle_viewport_scroll_event();
         } else {
             // Otherwise, check whether it is for a relevant element within the document. For a `::before` or `::after`
@@ -2760,8 +2993,14 @@ impl DocumentEventHandler {
                 return;
             };
 
+            document.note_scroll_by_hand(element.upcast(), before);
             element.handle_scroll_event();
         }
+    }
+
+    /// Whether a finger is on the page.
+    pub(crate) fn is_touched(&self) -> bool {
+        !self.active_touch_points.borrow().is_empty()
     }
 
     /// <https://w3c.github.io/uievents/#keydown>
@@ -2775,30 +3014,34 @@ impl DocumentEventHandler {
         node: &Node,
         event: &KeyboardEvent,
     ) {
-        if event.key() != Key::Named(NamedKey::Enter) && event.original_code() != Some(Code::Space)
-        {
+        // Changed for Sanderling: which keys click on what, and when, is as in Chromium. Space clicked
+        // on links, and as soon as it was pressed.
+        let Some(element) = node.downcast::<Element>() else {
+            return;
+        };
+        let is_enter = event.key() == Key::Named(NamedKey::Enter);
+        let is_space = event.original_code() == Some(Code::Space) ||
+            event.key() == Key::Character(" ".into());
+        let is_down = event.upcast::<Event>().type_() == atom!("keydown");
+        if !is_down {
+            if is_space {
+                let pressed = self.pressed_by_space.take();
+                if pressed.as_deref() == Some(element) && clicking_keys(element).1 {
+                    node.click_by_key(cx);
+                    event.upcast::<Event>().mark_as_handled();
+                }
+            }
             return;
         }
-
-        // Check whether this node is a state-changing element. Note that the specification doesn't
-        // seem to have a good definition of what "state-changing" means, so we merely check to
-        // see if the element is activatable here.
-        //
-        // However, an input that is text or password is activatable (to be able to click on it),
-        // but hitting enter should be processed as a character rather than trigger a click. Hence
-        // we ignore those
-        if node
-            .downcast::<Element>()
-            .and_then(Element::as_maybe_activatable)
-            .is_none() ||
-            node.downcast::<HTMLInputElement>()
-                .is_some_and(|input| input.is_textual_or_password())
-        {
-            return;
+        self.pressed_by_space.set(None);
+        let (by_enter, by_space) = clicking_keys(element);
+        if is_enter && by_enter {
+            node.click_by_key(cx);
+            event.upcast::<Event>().mark_as_handled();
+        } else if is_space && by_space {
+            self.pressed_by_space.set(Some(element));
+            event.upcast::<Event>().mark_as_handled();
         }
-
-        node.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
-        event.upcast::<Event>().mark_as_handled();
     }
 
     pub(crate) fn run_default_keydown_handler(
@@ -2814,6 +3057,10 @@ impl DocumentEventHandler {
             .unwrap_or_else(|| document.upcast());
 
         let event = &event.event;
+        // Added for Sanderling.
+        if self.handle_key_for_control(cx, node, event) {
+            return input_event_result | InputEventResult::Consumed;
+        }
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {
             let editing_host = document.editing_context(cx.no_gc(), node);
             if editing_host.perform_editing_action(cx, editing_action) {
@@ -2849,16 +3096,26 @@ impl DocumentEventHandler {
                 // > If the key is the Tab key, the default action MUST be to shift the document focus
                 // > from the currently focused element (if any) to the new focused element, as
                 // > described in Focus Event Types
-                self.window
+                //
+                // Changed for Sanderling: at the end of the page, the embedder hears that the key was
+                // not used, and can go on with its own controls.
+                let is_used = self
+                    .window
                     .Document()
                     .focus_handler()
                     .sequential_focus_navigation_via_keyboard_event(cx, event);
+                if !is_used {
+                    return input_event_result;
+                }
                 return input_event_result | InputEventResult::Consumed;
             },
             _ => return input_event_result,
         };
 
-        if !event.modifiers.is_empty() && !is_space {
+        // Changed for Sanderling: with Control too, Home and End go to the ends of the page.
+        let is_to_the_end = matches!(scroll, KeyboardScroll::Home | KeyboardScroll::End) &&
+            event.modifiers == Modifiers::CONTROL;
+        if !event.modifiers.is_empty() && !is_space && !is_to_the_end {
             return input_event_result;
         }
 
@@ -2895,10 +3152,14 @@ impl DocumentEventHandler {
         }
 
         let calculate_current_scroll_offset_and_delta = |cx: &mut JSContext| {
-            const LINE_HEIGHT: f32 = 76.0;
-            const LINE_WIDTH: f32 = 76.0;
+            // Changed for Sanderling: as far as in Chromium.
+            const LINE_HEIGHT: f32 = 40.0;
+            const LINE_WIDTH: f32 = 40.0;
 
             let current_scroll_offset = scrolling_box.scroll_position(cx);
+            // What is beneath a bar, by `scroll-padding`, has not been read.
+            let [top, _, bottom, _] = scrolling_box.scroll_padding(cx);
+            let page = ((scrolling_box.size(cx).height - top - bottom) * 0.875).max(1.0);
             (
                 current_scroll_offset,
                 match scroll {
@@ -2909,10 +3170,10 @@ impl DocumentEventHandler {
                             scrolling_box.size(cx).height,
                     ),
                     KeyboardScroll::PageDown => {
-                        Vector2D::new(0.0, scrolling_box.size(cx).height - 2.0 * LINE_HEIGHT)
+                        Vector2D::new(0.0, page)
                     },
                     KeyboardScroll::PageUp => {
-                        Vector2D::new(0.0, 2.0 * LINE_HEIGHT - scrolling_box.size(cx).height)
+                        Vector2D::new(0.0, -page)
                     },
                     KeyboardScroll::Up => Vector2D::new(0.0, -LINE_HEIGHT),
                     KeyboardScroll::Down => Vector2D::new(0.0, LINE_HEIGHT),
@@ -2926,11 +3187,18 @@ impl DocumentEventHandler {
         // of the `WebView`, then send the srolling operation to the renderer, so that it
         // can properly pan any pinch zoom viewport.
         let parent_pipeline = self.window.parent_info();
-        if scrolling_box.is_viewport() && parent_pipeline.is_none() {
+        //
+        // Changed for Sanderling: only with a pinch zoom, and then that is all. The page was scrolled
+        // here and once more below, so that a key went twice as far as it should.
+        if scrolling_box.is_viewport() &&
+            parent_pipeline.is_none() &&
+            *self.window.get_or_init_visual_viewport(cx).Scale() != 1.0
+        {
             let (_, delta) = calculate_current_scroll_offset_and_delta(cx);
             self.window
                 .paint_api()
                 .scroll_viewport_by_delta(self.window.webview_id(), delta);
+            return;
         }
 
         // If this is the viewport and we cannot scroll, try to ask a parent viewport to scroll,
@@ -2961,7 +3229,16 @@ impl DocumentEventHandler {
         }
 
         let (current_scroll_offset, delta) = calculate_current_scroll_offset_and_delta(cx);
-        scrolling_box.scroll_to(cx, delta + current_scroll_offset, ScrollBehavior::Auto);
+        let intention = match scroll {
+            KeyboardScroll::Home | KeyboardScroll::End => ScrollIntention::Position,
+            _ => ScrollIntention::Direction,
+        };
+        scrolling_box.scroll_with_intention(
+            cx,
+            delta + current_scroll_offset,
+            ScrollBehavior::Auto,
+            intention,
+        );
     }
 
     /// Get or create a pointer ID for the given touch identifier.
@@ -3066,7 +3343,10 @@ impl DocumentEventHandler {
         #[cfg(not(target_os = "macos"))]
         let access_key_modifiers = Modifiers::SHIFT | Modifiers::ALT;
 
-        if event.modifiers != access_key_modifiers {
+        // Changed for Sanderling: Alt alone does it too, as in Chromium, where most pages say so. The
+        // browser's own shortcuts have been looked at before.
+        let is_alt_alone = cfg!(not(target_os = "macos")) && event.modifiers == Modifiers::ALT;
+        if event.modifiers != access_key_modifiers && !is_alt_alone {
             return false;
         }
 
@@ -3127,6 +3407,12 @@ impl DocumentEventHandler {
             position: ScrollLogicalPosition::Center,
             requirement: ScrollRequirement::IfNotVisible,
         };
+        // Sanderling: an area of an image map has no box, but its image has.
+        let image = element
+            .is::<HTMLAreaElement>()
+            .then(|| element.image_of_map())
+            .flatten();
+        let element = image.as_deref().map_or(element, |image| image.upcast());
         element.scroll_into_view_with_options(
             cx,
             ScrollBehavior::Auto,

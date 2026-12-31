@@ -81,8 +81,8 @@ const LIGHT: Colors = Colors {
     field: Color::from_rgb8(0xea, 0xec, 0xf0),
     hover: Color::from_rgba8(0, 0, 0, 0x14),
     text: Color::from_rgb8(0x1d, 0x1f, 0x25),
-    faint: Color::from_rgb8(0x6b, 0x70, 0x7b),
-    accent: Color::from_rgb8(0xd9, 0x48, 0x1c),
+    faint: Color::from_rgb8(0x5a, 0x5f, 0x69),
+    accent: Color::from_rgb8(0xc0, 0x3c, 0x13),
     selection: Color::from_rgb8(0xf8, 0xc9, 0xb5),
     tabs: &tab_color::LIGHT,
 };
@@ -130,7 +130,7 @@ impl Colors {
 }
 
 /// Something on the strip that can be clicked.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Tab(usize),
     CloseTab(usize),
@@ -233,7 +233,7 @@ pub enum UpdateView {
 
 impl UpdateView {
     /// The label, and how wide the button is.
-    fn label(self) -> (&'static str, f64) {
+    pub fn label(self) -> (&'static str, f64) {
         match self {
             Self::Ready => ("Update", 64.0),
             Self::Urgent => ("Security update", 116.0),
@@ -260,6 +260,8 @@ pub struct View<'a> {
     /// Whether the tabs are here, and not at the side.
     pub has_tabs: bool,
     pub active: usize,
+    /// The tab that has to show: the one that the keys go to, or the active one.
+    pub in_sight: usize,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub address: &'a TextField,
@@ -306,6 +308,12 @@ impl BookmarkView {
             is_folder,
             width: (2.0 * BOOKMARK_PADDING + ICON + gap + text).ceil(),
         }
+    }
+}
+
+impl BookmarkView {
+    pub fn name(&self) -> &str {
+        &self.name.text
     }
 }
 
@@ -565,6 +573,33 @@ impl Layout {
         .chain(one(self.bar, Target::BookmarksBar))
         .find(|(place, _)| place.contains(point))
         .map(|(_, target)| target)
+    }
+
+    fn area(&self, target: Target) -> Option<Rect> {
+        let tab = |index| self.tabs.iter().find(|(tab, _)| *tab == index).map(|(_, place)| *place);
+        match target {
+            Target::Tab(index) => tab(index),
+            Target::CloseTab(index) => tab(index).and_then(close_button),
+            Target::NewTab => self.new_tab,
+            Target::Back => Some(self.back),
+            Target::Forward => Some(self.forward),
+            Target::Reload => Some(self.reload),
+            Target::Address => Some(self.address),
+            Target::Shield => Some(self.shield),
+            Target::Update => self.update,
+            Target::Downloads => self.downloads,
+            Target::Extension(index) => self.extensions.get(index).copied(),
+            Target::Menu => Some(self.menu),
+            Target::Star => self.star,
+            Target::Bookmark(index) => self.bookmarks.get(index).copied(),
+            Target::MoreBookmarks => self.more,
+            Target::OtherBookmarks => self.other,
+            Target::BookmarksBar => self.bar,
+            Target::Minimize => self.window_buttons.map(|[place, _, _]| place),
+            Target::Maximize => self.window_buttons.map(|[_, place, _]| place),
+            Target::CloseWindow => self.window_buttons.map(|[_, _, place]| place),
+            Target::SideToggle | Target::SideEdge | Target::Side => None,
+        }
     }
 
     fn text_area(&self) -> Rect {
@@ -829,9 +864,9 @@ impl Strip {
         canvas.fill(&rounded(layout.address, 15.0, scale), colors.field);
         if view.is_address_focused {
             let border =
-                RoundedRect::from_rect(scaled(layout.address.inset(-0.75), scale), 14.0 * scale);
+                RoundedRect::from_rect(scaled(layout.address.inset(-1.0), scale), 14.0 * scale);
             let path = vello_cpu::kurbo::Shape::to_path(&border, 0.1);
-            canvas.stroke(&path, 1.5 * scale, colors.accent);
+            canvas.stroke(&path, 2.0 * scale, colors.accent);
         }
 
         if let (Some(place), Some(is_bookmarked)) = (layout.star, view.is_bookmarked) {
@@ -915,7 +950,7 @@ impl View<'_> {
             frame: self.frame,
             tabs: self.has_tabs.then_some(self.tabs.len()),
             pinned: self.tabs.iter().take_while(|tab| tab.is_pinned).count(),
-            active: self.active,
+            active: self.in_sight,
             update: self.update,
             has_downloads: self.downloads.is_some(),
             extensions: self.extensions.len(),
@@ -931,6 +966,38 @@ impl View<'_> {
     /// Where the button for the largest size is, if it is ours.
     pub fn maximize_area(&self) -> Option<Rect> {
         self.layout().window_buttons.map(|[_, place, _]| place)
+    }
+
+    /// Where something is, if it shows.
+    pub fn area(&self, target: Target) -> Option<Rect> {
+        self.layout().area(target)
+    }
+
+    /// The buttons of the bar with the address, from the left, without those that do nothing now.
+    pub fn toolbar(&self) -> Vec<Target> {
+        let layout = self.layout();
+        let mut targets = vec![Target::Reload, Target::Address];
+        let others = [
+            (self.can_go_forward, Target::Forward),
+            (self.can_go_back, Target::Back),
+        ];
+        for (_, target) in others.into_iter().filter(|(is_usable, _)| *is_usable) {
+            targets.insert(0, target);
+        }
+        let shown = |target| layout.area(target).map(|_| target);
+        targets.extend([Target::Star, Target::Update, Target::Shield, Target::Downloads].into_iter().filter_map(shown));
+        targets.extend((0..self.extensions.len()).map(Target::Extension));
+        targets.push(Target::Menu);
+        targets
+    }
+
+    /// What can be chosen on the bar with the bookmarks, from the left.
+    pub fn bookmark_targets(&self) -> Vec<Target> {
+        let layout = self.layout();
+        let mut targets: Vec<_> = (0..layout.bookmarks.len()).map(Target::Bookmark).collect();
+        targets.extend(layout.more.map(|_| Target::MoreBookmarks));
+        targets.extend(layout.other.map(|_| Target::OtherBookmarks));
+        targets
     }
 
     /// The place in the row of tabs that is at `x`, or the closest one that shows.
@@ -1568,10 +1635,10 @@ pub fn rounded(place: Rect, radius: f64, scale: f64) -> RoundedRect {
 mod tests {
     use super::*;
 
-    /// The names of tabs with colours, by the measure of the Web Content Accessibility Guidelines.
-    #[test]
-    fn colored_tabs_can_be_read() {
-        fn light(color: Color) -> f32 {
+    /// How well a colour stands out from another, by the measure of the Web Content Accessibility
+    /// Guidelines.
+    fn contrast(one: Color, other: Color) -> f32 {
+        let light = |color: Color| {
             let [red, green, blue, _] = color.components.map(|part| {
                 if part <= 0.04045 {
                     part / 12.92
@@ -1579,9 +1646,58 @@ mod tests {
                     ((part + 0.055) / 1.055).powf(2.4)
                 }
             });
-            0.2126 * red + 0.7152 * green + 0.0722 * blue
+            0.2126 * red + 0.7152 * green + 0.0722 * blue + 0.05
+        };
+        let (one, other) = (light(one), light(other));
+        one.max(other) / one.min(other)
+    }
+
+    const ALL: [(&str, &Colors); 3] = [("light", &LIGHT), ("dark", &DARK), ("private", &PRIVATE)];
+
+    #[test]
+    fn texts_can_be_read() {
+        for (name, colors) in ALL {
+            // What is under the mouse gets a little lighter or darker.
+            let hovered = |back| Color {
+                components: [0, 1, 2, 3].map(|part| match part {
+                    3 => 1.0,
+                    part => mix(back, colors.hover, colors.hover.components[3]).components[part],
+                }),
+                ..back
+            };
+            for (what, text, back) in [
+                ("text on the frame", colors.text, colors.back),
+                ("text", colors.text, colors.front),
+                ("text in a field", colors.text, colors.field),
+                ("text under the mouse", colors.text, hovered(colors.front)),
+                ("chosen text", colors.text, colors.selection),
+                ("faint text on the frame", colors.faint, colors.back),
+                ("faint text", colors.faint, colors.front),
+                ("faint text in a field", colors.faint, colors.field),
+                ("faint text on a card under the mouse", colors.faint, hovered(colors.field)),
+                ("a sign or a word that stands out", colors.accent, colors.front),
+                ("the same in a field", colors.accent, colors.field),
+                ("the main button", colors.front, colors.accent),
+            ] {
+                let contrast = contrast(text, back);
+                assert!(contrast >= 4.5, "{name}, {what}: {contrast}");
+            }
         }
-        for colors in [&LIGHT, &DARK, &PRIVATE] {
+    }
+
+    #[test]
+    fn focus_ring_can_be_seen() {
+        for (name, colors) in ALL {
+            for back in [colors.back, colors.front, colors.field] {
+                let contrast = contrast(colors.accent, back);
+                assert!(contrast >= 3.0, "{name}: {contrast}");
+            }
+        }
+    }
+
+    #[test]
+    fn colored_tabs_can_be_read() {
+        for (_, colors) in ALL {
             let mut color = None;
             while let Some(next) = TabColor::after(color) {
                 color = Some(next);
@@ -1594,8 +1710,7 @@ mod tests {
                     };
                     let back = look.back(color, colors).unwrap();
                     let back = mix(colors.back, back, back.components[3]);
-                    let (one, other) = (light(colors.text) + 0.05, light(back) + 0.05);
-                    let contrast = one.max(other) / one.min(other);
+                    let contrast = contrast(colors.text, back);
                     assert!(contrast >= 4.5, "{next:?}: {contrast}");
                 }
             }
@@ -1632,6 +1747,26 @@ mod tests {
                 }
             }
             assert_eq!(layout.tabs.len(), 5);
+            // The keyboard finds everything where the mouse does.
+            for target in [
+                Target::Tab(1),
+                Target::NewTab,
+                Target::Back,
+                Target::Forward,
+                Target::Reload,
+                Target::Address,
+                Target::Shield,
+                Target::Downloads,
+                Target::Extension(1),
+                Target::Menu,
+                Target::Star,
+                Target::Bookmark(1),
+                Target::MoreBookmarks,
+                Target::OtherBookmarks,
+            ] {
+                assert_eq!(at(layout.area(target).unwrap()), target);
+            }
+            assert_eq!(layout.area(Target::Tab(5)), None);
             assert_eq!(at(layout.new_tab.unwrap()), Target::NewTab);
             assert_eq!(at(layout.back), Target::Back);
             assert_eq!(at(layout.forward), Target::Forward);

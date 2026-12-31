@@ -37,7 +37,9 @@ use servo_media::{Backend, BackendInit, ClientContextId, SupportsMediaType};
 use servo_media_dummy::DummyBackend;
 
 pub use crate::player::MediaPlayer;
-pub use crate::remote::{Host, use_host};
+pub use crate::remote::{
+    Decoders, Host, Job, StartDecoders, prepare_decoders, serve_decoders, use_host,
+};
 pub use crate::source::{AppendError, Appended, MediaSource, parser};
 pub use crate::support::Type;
 use crate::web_audio::WebAudio;

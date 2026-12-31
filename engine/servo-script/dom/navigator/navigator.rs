@@ -59,6 +59,7 @@ use crate::dom::pluginarray::PluginArray;
 use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
 use crate::dom::servointernals::ServoInternals;
 use crate::dom::storagemanager::StorageManager;
+use crate::dom::lockmanager::LockManager;
 use crate::dom::types::UserActivation;
 use crate::dom::wakelock::WakeLock;
 #[cfg(feature = "webgpu")]
@@ -524,6 +525,11 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
     fn Clipboard(&self, cx: &mut js::context::JSContext) -> DomRoot<Clipboard> {
         self.clipboard
             .or_init(|| Clipboard::new(cx, &self.global()))
+    }
+
+    /// <https://w3c.github.io/web-locks/#dom-navigatorlocks-locks>
+    fn Locks(&self, cx: &mut JSContext) -> DomRoot<LockManager> {
+        self.global().ensure_lock_manager(cx)
     }
 
     /// <https://storage.spec.whatwg.org/#api>

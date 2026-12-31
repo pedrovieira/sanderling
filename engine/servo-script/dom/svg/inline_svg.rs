@@ -17,6 +17,7 @@ use std::panic::AssertUnwindSafe;
 
 use euclid::default::{Point2D, Rect, Size2D};
 use html5ever::{LocalName, ns};
+use icu_locale_core::subtags::Language;
 use js::context::JSContext;
 use percent_encoding::percent_decode_str;
 use resvg::usvg;
@@ -39,6 +40,8 @@ use crate::dom::characterdata::CharacterData;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::element::Element;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::svg::svganimationelement::MOTION;
+use crate::dom::svg::svgelement::{SVGElement, SVGValues, drawn_attribute};
 use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::text::Text;
@@ -178,7 +181,7 @@ fn shows_foreign_object(element: &Element) -> bool {
             .is_some_and(|child| &**child.local_name() == "foreignObject")
 }
 
-fn find(cx: &mut JSContext, svg: &Element, id: &str) -> Option<DomRoot<Element>> {
+pub(super) fn find(cx: &mut JSContext, svg: &Element, id: &str) -> Option<DomRoot<Element>> {
     let node = svg.upcast::<Node>();
     let id = DOMString::from(id);
     node.containing_shadow_root()
@@ -217,7 +220,10 @@ impl Writer {
         if !element.is_svg_element() ||
             depth > MAX_DEPTH ||
             !is_plain_name(name) ||
-            &**name == "script" ||
+            matches!(
+                &**name,
+                "script" | "animate" | "set" | "animateTransform" | "animateMotion" | "mpath"
+            ) ||
             &**name == "foreignObject"
         {
             return;
@@ -241,13 +247,49 @@ impl Writer {
             None => viewport,
         };
         let is_measured = std::mem::take(&mut self.is_measuring);
+        let animated = element
+            .downcast::<SVGElement>()
+            .map(SVGElement::animated_values)
+            .unwrap_or_default();
+        // The layout of the page turns and moves the outermost element, unless that is animated.
+        let is_moved_by_layout =
+            is_root && animated.get("transform").is_none() && animated.get(MOTION).is_none();
         let has_transform = is_measured ||
+            is_moved_by_layout ||
             !is_root &&
                 style
                     .as_ref()
-                    .is_some_and(|style| self.write_transform(element, style, depth));
+                    .is_some_and(|style| self.write_transform(element, style, depth, &animated));
         if let Some(style) = &style {
             write_geometry(&mut self.xml, element, style, &mut written);
+        }
+        if !has_transform {
+            self.write_animated_transform(element, &animated, &mut written);
+        }
+        // Attributes that only an animation sets.
+        for (name, value) in &animated.0 {
+            let is_there = element
+                .get_attribute_string_value(&LocalName::from(&**name))
+                .is_some();
+            if is_there ||
+                self.is_text_measured ||
+                name == MOTION ||
+                name == "style" ||
+                name == "id" ||
+                name == "href" ||
+                name.starts_with("on") ||
+                is_root && matches!(&**name, "width" | "height" | "x" | "y") ||
+                has_transform && name == "transform" ||
+                !is_plain_name(name) ||
+                !written.insert(name.clone())
+            {
+                continue;
+            }
+            let value = &*self.local_urls(value);
+            self.want_urls(value);
+            _ = write!(self.xml, " {name}=\"");
+            escape(&mut self.xml, value);
+            self.xml.push('"');
         }
         for attribute in element.attrs().borrow().iter() {
             let local_name = &**attribute.local_name();
@@ -262,6 +304,7 @@ impl Writer {
                 continue;
             }
             let value = &**attribute.value();
+            let value = animated.get(local_name).unwrap_or(value);
             let value = &*self.local_urls(value);
             // The layout of the page takes care of the outer element's own style and size.
             if is_root && matches!(name, "width" | "height" | "preserveAspectRatio" | "x" | "y") {
@@ -357,7 +400,13 @@ impl Writer {
                 self.element(child, style.as_deref().or(parent), depth + 1);
             } else if child.is::<Text>() {
                 let text = child.downcast::<CharacterData>().unwrap();
-                escape(&mut self.xml, &text.data());
+                let text = text.data();
+                if let Some(style) = &style &&
+                    matches!(&**name, "text" | "tspan" | "textPath" | "a")
+                {
+                    load_fonts(element, style, &text);
+                }
+                escape(&mut self.xml, &text);
             }
         }
         self.xml.push_str("</");
@@ -385,7 +434,13 @@ impl Writer {
 
     /// Writes the transform that stylesheets give to an element, as an attribute. Returns whether
     /// there is one. If not, the attribute of the element itself counts.
-    fn write_transform(&mut self, element: &Element, style: &ComputedValues, depth: usize) -> bool {
+    fn write_transform(
+        &mut self,
+        element: &Element,
+        style: &ComputedValues,
+        depth: usize,
+        animated: &SVGValues,
+    ) -> bool {
         let bounds = || {
             let (x, y, width, height) = self.bounds(element, depth);
             Rect::new(Point2D::new(x, y), Size2D::new(width, height))
@@ -393,15 +448,36 @@ impl Writer {
         let Some([a, b, c, d, e, f]) = css_transform(style, self.viewport, bounds) else {
             return false;
         };
-        _ = write!(self.xml, " transform=\"matrix({a} {b} {c} {d} {e} {f})\"");
+        let motion = animated.get(MOTION).unwrap_or_default();
+        _ = write!(
+            self.xml,
+            " transform=\"{motion} matrix({a} {b} {c} {d} {e} {f})\""
+        );
         true
+    }
+
+    /// Writes the way that `<animateMotion>` moves an element, together with its own transform.
+    fn write_animated_transform(
+        &mut self,
+        element: &Element,
+        animated: &SVGValues,
+        written: &mut FxHashSet<String>,
+    ) {
+        let Some(motion) = animated.get(MOTION) else {
+            return;
+        };
+        let own = element.get_attribute_string_value(&LocalName::from("transform"));
+        let own = animated.get("transform").or(own.as_deref());
+        _ = write!(self.xml, " transform=\"{motion} ");
+        escape(&mut self.xml, own.unwrap_or_default());
+        self.xml.push('"');
+        written.insert("transform".to_owned());
     }
 
     /// The space that an element takes up without its own transform: x, y, width, height.
     fn bounds(&self, element: &Element, depth: usize) -> (f32, f32, f32, f32) {
         let number = |name: &str| {
-            element
-                .get_attribute_string_value(&LocalName::from(name))
+            drawn_attribute(element, &LocalName::from(name))
                 .and_then(|value| value.trim().parse::<f32>().ok())
         };
         let round = |rx: Option<f32>, ry: Option<f32>| {
@@ -689,6 +765,20 @@ fn write_style(
         out.push_str("display:none;");
     } else if has_attribute("display") {
         out.push_str("display:inline;");
+    }
+}
+
+/// Loads the fonts of `@font-face` rules that this text needs, if that has not happened yet. The
+/// drawing library only sees those that are there.
+fn load_fonts(element: &Element, style: &ComputedValues, text: &str) {
+    let window = element.owner_window();
+    let font_context = window.font_context();
+    let font_group = font_context.font_group(style.clone_font());
+    let mut last = None;
+    for character in text.chars().filter(|character| !character.is_whitespace()) {
+        if last.replace(character) != Some(character) {
+            font_group.find_by_codepoint(&font_context, character, None, Language::UNKNOWN);
+        }
     }
 }
 

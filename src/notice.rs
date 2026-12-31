@@ -9,6 +9,7 @@ use winit::window::Theme;
 
 use crate::canvas::Canvas;
 use crate::overlay::Room;
+use crate::parts::{Kind, Part};
 use crate::strip::{self, CROSS, TEXT_SIZE, draw_lines, rounded};
 use crate::text::{Fonts, Line};
 
@@ -98,6 +99,24 @@ impl Notice {
     pub fn contains(&self, point: DevicePoint) -> bool {
         self.place
             .contains((f64::from(point.x), f64::from(point.y)))
+    }
+
+    pub fn area(&self) -> Rect {
+        self.place
+    }
+
+    /// The text is 0 and the cross 1. After them come the buttons.
+    pub fn parts(&self) -> Vec<Part> {
+        let part = |id, kind, name: &str, place| {
+            Part::new(id, kind, name, place, self.place.origin(), self.scale)
+        };
+        let text = Rect::new(PADDING, PADDING, PADDING + self.width, HEIGHT - PADDING);
+        let mut parts = vec![part(0, Kind::Text, &self.text.text, text)];
+        for (index, (label, _)) in self.buttons.iter().enumerate() {
+            parts.push(part(index + 2, Kind::Button, &label.text, self.button_area(index)));
+        }
+        parts.push(part(1, Kind::Button, "Close", self.close_area()));
+        parts
     }
 
     pub fn click(&self, point: DevicePoint) -> Wish {

@@ -1,0 +1,72 @@
+//! What the engine is told to do, the same for windows, agents and the web platform tests.
+
+use servo::Preferences;
+
+/// What the engine can do, for every kind of window.
+pub fn preferences(has_webgl: bool) -> Preferences {
+    // Parts of the style engine that Servo has no preferences for.
+    stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.zoom.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.basic-shape-shape.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
+    // `content: "x" / "what it means"`. Without it, newer icon fonts show no icons.
+    stylo_static_prefs::set_pref!("layout.css.content.alt-text.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.style-queries.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.grid-template-subgrid-value.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
+    // Smooth scrolling. What pages say about scrolling on at the end of a box is only read so far.
+    stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
+    // `scrollbar-width` and `scrollbar-color`.
+    stylo_static_prefs::set_pref!("layout.css.scrollbar-styling.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.overscroll-behavior.enabled", true);
+    // Pages hide the parts of sliders with it.
+    stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+    Preferences {
+        // Servo has this switched off. The engine folder has what it lacks.
+        dom_indexeddb_enabled: true,
+        // Many sites and extensions use these. Servo has them, but still switched off.
+        dom_adoptedstylesheet_enabled: true,
+        dom_async_clipboard_enabled: true,
+        dom_composition_event_enabled: true,
+        // For text boxes with formatted text, which most chats have.
+        // For uploading folders.
+        dom_entries_api_enabled: true,
+        dom_exec_command_enabled: true,
+        dom_fontface_enabled: true,
+        dom_intersection_observer_enabled: true,
+        dom_permissions_enabled: true,
+        dom_storage_manager_api_enabled: true,
+        dom_offscreen_canvas_enabled: true,
+        dom_visual_viewport_enabled: true,
+        // `Element.animate()`.
+        dom_web_animations_enabled: true,
+        dom_webgl2_enabled: has_webgl,
+        // Its name is from Servo's tests. A page that asks for WebGL gets null.
+        webgl_testing_context_creation_error: !has_webgl,
+        layout_css_aspect_ratio_enabled: true,
+        layout_css_columns_enabled: true,
+        // Include the script thread in Stylo's pool. Keep Servo's three participants
+        // on smaller machines and leave room for painting and script compilation.
+        layout_threads: std::thread::available_parallelism()
+            .map_or(3, |cpus| (cpus.get() / 2).clamp(3, 6) as u64),
+        layout_css_container_queries_enabled: true,
+        layout_css_backdrop_filter_enabled: true,
+        // Without this, bold text in a variable font is as thin as the rest.
+        layout_css_font_variations_enabled: true,
+        layout_css_webkit_text_fill_color_enabled: true,
+        user_agent: crate::identity::user_agent(),
+        // The page before stays in memory for the back button, for `KEEP_LEFT_PAGES_FOR`. Others
+        // are loaded again, mostly from the cache.
+        session_history_max_length: 1,
+        ..Preferences::default()
+    }
+}

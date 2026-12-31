@@ -17,8 +17,10 @@ use crate::dom::svg::svglength::{SVGLength, SVGLengthDirection};
 #[dom_struct]
 pub(crate) struct SVGAnimatedLength {
     reflector_: Reflector,
-    /// Both `baseVal` and `animVal`, which are the same object since SVG 2.
-    length: Dom<SVGLength>,
+    base: Dom<SVGLength>,
+    /// The same object in SVG 2, but not in other browsers, and pages can ask for the value that
+    /// an animation has now.
+    animated: Dom<SVGLength>,
 }
 
 impl SVGAnimatedLength {
@@ -31,12 +33,14 @@ impl SVGAnimatedLength {
         direction: SVGLengthDirection,
         default: &'static str,
     ) -> DomRoot<SVGAnimatedLength> {
-        let length = SVGLength::new(cx, element, name, direction, default);
+        let base = SVGLength::new(cx, element, name.clone(), direction, default, false);
+        let animated = SVGLength::new(cx, element, name, direction, default, true);
         reflect_dom_object(
             cx,
             Box::new(SVGAnimatedLength {
                 reflector_: Reflector::new(),
-                length: Dom::from_ref(&length),
+                base: Dom::from_ref(&base),
+                animated: Dom::from_ref(&animated),
             }),
             &*element.owner_window(),
         )
@@ -46,12 +50,12 @@ impl SVGAnimatedLength {
 impl SVGAnimatedLengthMethods<crate::DomTypeHolder> for SVGAnimatedLength {
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedLength__baseVal>
     fn BaseVal(&self) -> DomRoot<SVGLength> {
-        DomRoot::from_ref(&self.length)
+        DomRoot::from_ref(&self.base)
     }
 
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimatedLength__animVal>
     fn AnimVal(&self) -> DomRoot<SVGLength> {
-        DomRoot::from_ref(&self.length)
+        DomRoot::from_ref(&self.animated)
     }
 }
 

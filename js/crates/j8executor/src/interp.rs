@@ -871,7 +871,14 @@ impl Executor<'_> {
             }
             // ---- exceptions ----
             Op::Throw => return Err(a.throw_value(st.regs[x])),
-            Op::ReThrow => return Err(a.rethrow(st.regs[x])),
+            Op::ReThrow => {
+                let v = st.regs[x];
+                // Something else was thrown and caught in between.
+                if self.thrower_of(v).is_none() {
+                    self.note_thrower(st, v);
+                }
+                return Err(a.rethrow(v));
+            }
             Op::SwapPendingMessage => {
                 let pending = core::mem::replace(&mut st.message, st.regs[x]);
                 st.regs[d] = pending;

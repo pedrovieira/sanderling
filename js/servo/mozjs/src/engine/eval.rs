@@ -7,7 +7,7 @@
 use std::ffi::{c_uint, CString};
 use std::sync::Arc;
 
-use j8::compiler::{Compile as _, DebugInfo};
+use j8::compiler::Compile as _;
 
 use super::*;
 
@@ -82,6 +82,11 @@ impl Cx {
 
     pub fn add_script(&self, main: f::FuncId) -> *mut Script {
         self.script(main.0 - j8::bytecode::Unit::MAIN)
+    }
+
+    /// Remembers that the errors of a script are not for the page to see: it is from another site that did not allow that.
+    pub fn mute(&self, main: f::FuncId) {
+        self.reports.muted.borrow_mut().insert(main.0 - j8::bytecode::Unit::MAIN);
     }
 
     /// As `checked`, for what compiled `file`: a syntax error is at its start where the
@@ -183,7 +188,12 @@ unsafe fn compile(
     let file = options.filename.to_string_lossy();
     let made = options.cache.script(options.base.lineno, text, &file);
     let made = cx.compiled(made, &file, options.base.lineno)?;
-    Some((*cx.executor).load_script(cx.scope().mc, made.unit(), &file, made.text))
+    let main = (*cx.executor).load_script(cx.scope().mc, made.unit(), &file, made.text);
+    if options.base._base.mutedErrors_ {
+        cx.mute(main);
+    }
+    cx.note_script(main, debug::ScriptKind::Script);
+    Some(main)
 }
 
 unsafe fn run(cx: &Cx, main: f::FuncId, rval: root::JS::MutableHandle<JSVal>) -> bool {
@@ -309,7 +319,7 @@ pub(crate) unsafe fn CompileFunction(
     // must not have one.
     for alone in [format!("({{f({args}){{{body}\n}}}})"), format!("function f({args}){{{body}\n}}")] {
         let alone = padded(line, &alone);
-        let unit = j8::bytecode::Unit::compile_lazily(&alone, &file, DebugInfo::Omit);
+        let unit = j8::bytecode::Unit::compile_lazily(&alone, &file, options.cache.debug_info());
         if cx.compiled(unit, &file, line).is_none() {
             return ptr::null_mut();
         }
@@ -321,9 +331,10 @@ pub(crate) unsafe fn CompileFunction(
         params.join(",")
     );
     let whole = padded(line, &whole);
-    let unit = j8::bytecode::Unit::compile_lazily(&whole, &file, DebugInfo::Omit);
+    let unit = j8::bytecode::Unit::compile_lazily(&whole, &file, options.cache.debug_info());
     let Some(unit) = cx.compiled(unit, &file, line) else { return ptr::null_mut() };
     let main = (*cx.executor).load_script(cx.scope().mc, unit, &file, whole);
+    cx.note_script(main, debug::ScriptKind::Handler);
     // Nothing of the page's runs in these two, so nothing is collected.
     let r = (*cx.executor).run_script(cx.scope(), main);
     let Some(maker) = cx.checked(r) else { return ptr::null_mut() };

@@ -12,6 +12,7 @@ use embedder_traits::{EmbedderControlRequest, InputMethodRequest, InputMethodTyp
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use layout_api::AccessibilityDamage;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::domstring::TracedDOMString;
@@ -72,6 +73,11 @@ pub(crate) struct HTMLTextAreaElement {
 }
 
 impl LayoutDom<'_, HTMLTextAreaElement> {
+    /// Added for Sanderling.
+    pub(crate) fn value_for_accessibility(self) -> String {
+        String::from(self.unsafe_get().text_input.borrow().get_content())
+    }
+
     pub(crate) fn selection_for_layout(self) -> Option<RangeAny<Utf32CodeUnits>> {
         let element = self.unsafe_get();
         let text_input = element.text_input.borrow();
@@ -304,6 +310,8 @@ impl TextControlElement for HTMLTextAreaElement {
                 return;
             }
 
+            self.upcast::<Node>()
+                .note_for_accessibility(AccessibilityDamage::Node);
             if !range_remained_equal {
                 // https://w3c.github.io/selection-api/#selectionchange-event
                 // > When an input or textarea element provide a text selection and its selection changes
@@ -376,6 +384,14 @@ impl TextControlElement for HTMLTextAreaElement {
 }
 
 impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        crate::dom::html::typing_hints::autocomplete(self.upcast())
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete
+    make_setter!(SetAutocomplete, "autocomplete");
+
     // TODO A few of these attributes have default values and additional
     // constraints
 

@@ -100,6 +100,10 @@ pub struct Pipeline {
 
     /// Added for Sanderling: whether the user has typed or chosen something in it.
     pub(crate) is_edited: bool,
+
+    /// Added for Sanderling: whether the user has pressed a key or button in it or in one of its
+    /// frames. Its process says so too, but one that has been taken over could lie.
+    pub(crate) was_used: bool,
 }
 
 impl Pipeline {
@@ -188,6 +192,7 @@ impl Pipeline {
             has_active_document: true,
             left_at: None,
             is_edited: false,
+            was_used: false,
         };
 
         if webview_hidden {

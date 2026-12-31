@@ -225,6 +225,36 @@ pub fn supports(codec: Codec) -> bool {
         })
 }
 
+/// Loads what the decoders are made of.
+pub fn prepare() {
+    #[cfg(not(any(windows, target_os = "macos")))]
+    ffmpeg::prepare();
+}
+
+/// A decoder from Microsoft's store: its library, and the name of its class.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct FromStore {
+    pub library: String,
+    pub class: String,
+}
+
+/// Windows does not list those decoders in a locked-in process, but they work there. So the browser
+/// looks for them, without loading any.
+#[cfg_attr(not(windows), expect(unused_variables))]
+pub fn list_store(codec: Codec) -> Vec<FromStore> {
+    #[cfg(windows)]
+    return media_foundation::list_store(codec);
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// Decoders that this process can use from now on, as the browser has found them.
+#[cfg_attr(not(windows), expect(unused_variables))]
+pub fn use_store(codec: Codec, found: Vec<FromStore>) {
+    #[cfg(windows)]
+    media_foundation::use_store(codec, found);
+}
+
 pub fn supports_here(codec: Codec) -> bool {
     codec == Codec::Pcm || system::supports(codec)
 }

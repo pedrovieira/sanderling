@@ -19,7 +19,7 @@ use atomic_refcell::{AtomicRef, AtomicRefCell};
 use cssparser::match_ignore_ascii_case;
 use dom_struct::dom_struct;
 use embedder_traits::EmbedderMsg;
-use euclid::Rect;
+use euclid::{Rect, SideOffsets2D, Vector2D};
 use hashlink::LruCache;
 use html5ever::serialize::TraversalScope;
 use html5ever::serialize::TraversalScope::{ChildrenOnly, IncludeNode};
@@ -75,6 +75,7 @@ use style::values::generics::ratio::Ratio;
 use style::values::{AtomIdent, AtomString, computed, specified};
 use style::{ArcSlice, CaseSensitivityExt, dom_apis, thread_state};
 use style_traits::CSSPixel;
+use webrender_api::units::LayoutVector2D;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
 use xml5ever::serialize::TraversalScope::{
@@ -83,6 +84,7 @@ use xml5ever::serialize::TraversalScope::{
 
 use crate::conversions::Convert;
 use crate::css::stylesheet_loader::StylesheetOwner;
+use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::accessors::AttrStrRef;
 use crate::dom::activation::Activatable;
 use crate::dom::animation::Animation;
@@ -204,7 +206,8 @@ use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory
 use crate::dom::validation::Validatable;
 use crate::dom::validitystate::ValidationFlags;
 use crate::dom::window::Window;
-use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
+use crate::dom::window::scrolling::ScrollIntention;
+use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox, ScrollingBoxSource};
 use crate::dom::{FlatTreeParent, Promise, RootedPromise};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::layout_dom::ServoDangerousStyleElement;
@@ -1009,7 +1012,20 @@ impl Element {
         inner_target_rect: Option<Rect<Au, CSSPixel>>,
     ) {
         let get_target_rect = |cx: &mut JSContext| match inner_target_rect {
-            None => self.upcast::<Node>().border_box(cx).unwrap_or_default(),
+            // Changed for Sanderling: with `scroll-margin` around it.
+            None => {
+                let border_box = self.upcast::<Node>().border_box(cx).unwrap_or_default();
+                let Some(style) = self.style_without_reflow() else {
+                    return border_box;
+                };
+                let margin = style.get_margin();
+                border_box.outer_rect(SideOffsets2D::new(
+                    margin.scroll_margin_top.into(),
+                    margin.scroll_margin_right.into(),
+                    margin.scroll_margin_bottom.into(),
+                    margin.scroll_margin_left.into(),
+                ))
+            },
             Some(inner_target_rect) => inner_target_rect.translate(
                 self.upcast::<Node>()
                     .content_box(cx)
@@ -1022,6 +1038,19 @@ impl Element {
         // Step 1: For each ancestor element or viewport that establishes a scrolling box `scrolling
         // box`, in order of innermost to outermost scrolling box, run these substeps:
         let mut parent_scrolling_box = self.scrolling_box(cx, ScrollContainerQueryFlags::empty());
+        let scroll_margin = (self.style_without_reflow())
+            .filter(|_| inner_target_rect.is_none())
+            .map_or([0.; 4], |style| {
+                let margin = style.get_margin();
+                [
+                    margin.scroll_margin_top.px(),
+                    margin.scroll_margin_right.px(),
+                    margin.scroll_margin_bottom.px(),
+                    margin.scroll_margin_left.px(),
+                ]
+            });
+        // Added for Sanderling: how far the boxes inside will still scroll smoothly.
+        let mut still_to_come = LayoutVector2D::zero();
         while let Some(scrolling_box) = parent_scrolling_box {
             parent_scrolling_box = scrolling_box.parent(cx);
 
@@ -1035,15 +1064,33 @@ impl Element {
             // determine the scroll-into-view position of `target` with `behavior` as the scroll
             // behavior, `block` as the block flow position, `inline` as the inline base direction
             // position and `scrolling box` as the scrolling box.
-            let target_rect = get_target_rect(cx);
+            let target_rect = get_target_rect(cx).translate(Vector2D::new(
+                Au::from_f32_px(-still_to_come.x),
+                Au::from_f32_px(-still_to_come.y),
+            ));
             let position =
-                scrolling_box.determine_scroll_into_view_position(cx, block, inline, target_rect);
+                scrolling_box.determine_scroll_into_view_position(
+                    cx,
+                    block,
+                    inline,
+                    target_rect,
+                    scroll_margin,
+                );
 
             // Step 1.3: If `position` is not the same as `scrolling box`’s current scroll position, or
             // `scrolling box` has an ongoing smooth scroll,
-            //
-            // TODO: Handle smooth scrolling.
-            if position != scrolling_box.scroll_position(cx) {
+            let is_scrolling = {
+                let document = self.owner_document();
+                match scrolling_box.target() {
+                    ScrollingBoxSource::Element(element) => {
+                        document.is_scrolling_smoothly(element.upcast())
+                    },
+                    ScrollingBoxSource::Viewport(document) => {
+                        document.is_scrolling_smoothly(document.upcast())
+                    },
+                }
+            };
+            if is_scrolling || position != scrolling_box.scroll_position(cx) {
                 //  ↪ If `scrolling box` is associated with an element
                 //    Perform a scroll of the element’s scrolling box to `position`,
                 //    with the `element` as the associated element and `behavior` as the
@@ -1055,6 +1102,9 @@ impl Element {
                 //    Step 3: Perform a scroll of the viewport to `position`, with `root element`
                 //    as the associated element and `behavior` as the scroll behavior.
                 scrolling_box.scroll_to(cx, position, behavior);
+                still_to_come += self
+                    .owner_document()
+                    .rest_of_scroll(cx, scrolling_box.event_target());
             }
 
             // Step 1.4: If `container` is not null and either `scrolling box` is a shadow-including
@@ -1119,6 +1169,16 @@ impl Element {
             .borrow()
             .as_ref()
             .map(|data| data.element_data.borrow().styles.primary().clone())
+    }
+
+    /// Sanderling: the same for `::before` and `::after`.
+    pub(crate) fn pseudo_style_without_reflow(
+        &self,
+        pseudo: &style::selector_parser::PseudoElement,
+    ) -> Option<ServoArc<ComputedValues>> {
+        self.style_data.borrow().as_ref().and_then(|data| {
+            data.element_data.borrow().styles.pseudos.get(pseudo).cloned()
+        })
     }
 
     pub(crate) fn is_styled(&self) -> bool {
@@ -1792,6 +1852,13 @@ impl<'dom> LayoutDom<'dom, Element> {
     #[expect(unsafe_code)]
     pub(crate) unsafe fn id_attribute_unguarded(self) -> Option<&'dom Atom> {
         unsafe { (*self.unsafe_get().id_attribute.as_ptr()).as_ref() }
+    }
+
+    /// What the animations of a drawing make of the properties of this element.
+    pub(crate) fn animated_declarations(
+        self,
+    ) -> Option<&'dom ServoArc<Locked<PropertyDeclarationBlock>>> {
+        self.downcast::<SVGElement>()?.animated_declarations()
     }
 
     #[expect(unsafe_code)]
@@ -2988,6 +3055,17 @@ impl Element {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
     pub(crate) fn scroll(&self, cx: &mut JSContext, x: f64, y: f64, behavior: ScrollBehavior) {
+        self.scroll_with_intention(cx, x, y, behavior, ScrollIntention::Position);
+    }
+
+    fn scroll_with_intention(
+        &self,
+        cx: &mut JSContext,
+        x: f64,
+        y: f64,
+        behavior: ScrollBehavior,
+        intention: ScrollIntention,
+    ) {
         // Step 1.2. Normalize non-finite values for left and top dictionary members of
         // options, if present.
         // Step 1.3. Normalize non-finite values for x and y.
@@ -3028,7 +3106,7 @@ impl Element {
             // scroll() on window after the method is invoked with scrollX on window as
             // first argument and y as second argument, and abort the remaining steps.
             // TODO: Implement the promise and smooth scroll behavior.
-            window.scroll(cx, x, y, behavior);
+            window.scroll_with_intention(cx, x, y, behavior, intention);
             return;
         }
 
@@ -3041,7 +3119,7 @@ impl Element {
             document.quirks_mode() == QuirksMode::Quirks &&
             !self.is_potentially_scrollable_body(cx)
         {
-            window.scroll(cx, x, y, behavior);
+            window.scroll_with_intention(cx, x, y, behavior, intention);
             return;
         }
 
@@ -3060,7 +3138,8 @@ impl Element {
         // the behavior dictionary member of options. Let scrollPromise be the Promise
         // returned from this step.
         // TODO: Implement the promise and smooth scroll behavior.
-        window.scroll_an_element(cx, self, x, y, behavior);
+        let (x, y) = self.zoomed(cx, x, y);
+        window.scroll_an_element(cx, self, x, y, behavior, intention);
 
         // Step 12. Return scrollPromise.
         // TODO: Implement the promise and smooth scroll behavior.
@@ -3859,11 +3938,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         let delta_top = options.top.unwrap_or(0.0f64);
         let left = self.ScrollLeft(cx);
         let top = self.ScrollTop(cx);
-        self.scroll(
+        self.scroll_with_intention(
             cx,
             left + delta_left,
             top + delta_top,
             options.parent.behavior,
+            ScrollIntention::Direction,
         );
     }
 
@@ -3871,7 +3951,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     fn ScrollBy_(&self, cx: &mut JSContext, x: f64, y: f64) {
         let left = self.ScrollLeft(cx);
         let top = self.ScrollTop(cx);
-        self.scroll(cx, left + x, top + y, ScrollBehavior::Auto);
+        self.scroll_with_intention(
+            cx,
+            left + x,
+            top + y,
+            ScrollBehavior::Auto,
+            ScrollIntention::Direction,
+        );
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrolltop>
@@ -3902,7 +3988,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
             // Step 6. If the element is the root element return the value of scrollY on
             // window.
-            return window.ScrollY(cx) as f64;
+            return window.ScrollY(cx);
         }
 
         // Step 7. If the element is the body element, document is in quirks mode, and the
@@ -3912,7 +3998,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             document.quirks_mode() == QuirksMode::Quirks &&
             !self.is_potentially_scrollable_body(cx)
         {
-            return window.ScrollY(cx) as f64;
+            return window.ScrollY(cx);
         }
 
         // Step 8. If the element does not have any associated box, return zero and
@@ -3924,7 +4010,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 9. Return the y-coordinate of the scrolling area at the alignment point
         // with the top of the padding edge of the element.
         let point = window.scroll_offset_query(cx, node);
-        point.y as f64
+        window.unzoomed(node, point.y as f64)
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
@@ -3989,7 +4075,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 11. Scroll the element to scrollLeft,y, with the scroll behavior being
         // "auto".
         let element_scroll_left = self.ScrollLeft(cx) as f32;
-        window.scroll_an_element(cx, self, element_scroll_left, y, behavior);
+        let (element_scroll_left, y) = self.zoomed(cx, element_scroll_left, y);
+        window.scroll_an_element(
+            cx,
+            self,
+            element_scroll_left,
+            y,
+            behavior,
+            ScrollIntention::Position,
+        );
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -4019,7 +4113,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             }
 
             // Step 6. If the element is the root element return the value of scrollX on window.
-            return window.ScrollX(cx) as f64;
+            return window.ScrollX(cx);
         }
 
         // Step 7. If the element is the body element, document is in quirks mode, and the
@@ -4029,7 +4123,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             document.quirks_mode() == QuirksMode::Quirks &&
             !self.is_potentially_scrollable_body(cx)
         {
-            return window.ScrollX(cx) as f64;
+            return window.ScrollX(cx);
         }
 
         // Step 8. If the element does not have any associated box, return zero and
@@ -4041,7 +4135,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 9. Return the x-coordinate of the scrolling area at the alignment point
         // with the left of the padding edge of the element.
         let point = window.scroll_offset_query(cx, node);
-        point.x as f64
+        window.unzoomed(node, point.x as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -4105,7 +4199,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 11. Scroll the element to x,scrollTop, with the scroll behavior being
         // "auto".
         let element_scroll_top = self.ScrollTop(cx) as f32;
-        window.scroll_an_element(cx, self, x, element_scroll_top, behavior);
+        let (x, element_scroll_top) = self.zoomed(cx, x, element_scroll_top);
+        window.scroll_an_element(
+            cx,
+            self,
+            x,
+            element_scroll_top,
+            behavior,
+            ScrollIntention::Position,
+        );
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview>
@@ -4163,32 +4265,38 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth>
     fn ScrollWidth(&self, cx: &mut JSContext) -> i32 {
-        self.upcast::<Node>().scroll_area(cx).size.width
+        let length = self.upcast::<Node>().scroll_area(cx).size.width;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollheight>
     fn ScrollHeight(&self, cx: &mut JSContext) -> i32 {
-        self.upcast::<Node>().scroll_area(cx).size.height
+        let length = self.upcast::<Node>().scroll_area(cx).size.height;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clienttop>
     fn ClientTop(&self, cx: &mut JSContext) -> i32 {
-        self.client_rect(cx).origin.y
+        let length = self.client_rect(cx).origin.y;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clientleft>
     fn ClientLeft(&self, cx: &mut JSContext) -> i32 {
-        self.client_rect(cx).origin.x
+        let length = self.client_rect(cx).origin.x;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clientwidth>
     fn ClientWidth(&self, cx: &mut JSContext) -> i32 {
-        self.client_rect(cx).size.width
+        let length = self.client_rect(cx).size.width;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clientheight>
     fn ClientHeight(&self, cx: &mut JSContext) -> i32 {
-        self.client_rect(cx).size.height
+        let length = self.client_rect(cx).size.height;
+        self.unzoomed(length)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility>
@@ -5459,14 +5567,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
-    fn GetAnimations(&self, options: &GetAnimationsOptions) -> Vec<DomRoot<Animation>> {
+    fn GetAnimations(
+        &self,
+        cx: &mut JSContext,
+        options: &GetAnimationsOptions,
+    ) -> Vec<DomRoot<Animation>> {
         self.owner_document()
-            .animation_manager()
-            .scripted_animations(|effect| {
-                effect.target().is_some_and(|target| {
-                    *target == *self ||
-                        options.subtree && self.upcast::<Node>().is_ancestor_of(target.upcast())
-                })
+            .relevant_animations(cx, |target, pseudo_element| {
+                *target == *self && (options.subtree || pseudo_element.is_none()) ||
+                    options.subtree && self.upcast::<Node>().is_ancestor_of(target.upcast())
             })
     }
 }
@@ -5515,7 +5624,13 @@ impl VirtualMethods for Element {
             // so that other element types (such as SVG elements) activate them as well.
             ref name if name.starts_with("on") && EventTarget::is_content_event_handler(name) => {
                 let evtarget = self.upcast::<EventTarget>();
-                let event_name = &name[2..];
+                let event_name = match &name[2..] {
+                    // The events of SVG's animations have other names than their attributes.
+                    "begin" => "beginEvent",
+                    "end" => "endEvent",
+                    "repeat" => "repeatEvent",
+                    name => name,
+                };
                 match mutation {
                     // https://html.spec.whatwg.org/multipage/#activate-an-event-handler
                     AttributeMutation::Set(_) => {
@@ -5628,10 +5743,6 @@ impl VirtualMethods for Element {
                 }
                 slottable.assign_a_slot(cx);
             },
-            local_name!("role") => {
-                self.upcast::<Node>()
-                    .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Node);
-            },
             _ => {
                 // FIXME(emilio): This is pretty dubious, and should be done in
                 // the relevant super-classes.
@@ -5640,6 +5751,21 @@ impl VirtualMethods for Element {
                 }
             },
         };
+
+        // Changed for Sanderling: many attributes say something to assistive technology, not only the
+        // role. These two change all the time and say nothing.
+        if !matches!(
+            *attr.local_name(),
+            local_name!("class") | local_name!("style")
+        ) {
+            // Whether something is hidden from it concerns everything in there.
+            let name = &**attr.local_name();
+            let damage = match name {
+                "aria-hidden" | "inert" | "open" => AccessibilityDamage::all(),
+                _ => AccessibilityDamage::Node,
+            };
+            node.note_for_accessibility(damage);
+        }
 
         // TODO: This should really only take into account the actual attributes that are used
         // for the content attribute property.
@@ -5858,6 +5984,21 @@ impl VirtualMethods for Element {
     }
 }
 impl Element {
+    /// Added for Sanderling: lengths as layout knows them, from what the page says.
+    fn zoomed(&self, cx: &mut JSContext, x: f32, y: f32) -> (f32, f32) {
+        let zoom = self
+            .owner_window()
+            .current_css_zoom_query(cx, self.upcast());
+        (x * zoom, y * zoom)
+    }
+
+    /// Added for Sanderling: the other way round.
+    fn unzoomed(&self, length: i32) -> i32 {
+        self.owner_window()
+            .unzoomed(self.upcast(), length as f64)
+            .round() as i32
+    }
+
     pub(crate) fn client_rect(&self, cx: &mut JSContext) -> Rect<i32, CSSPixel> {
         let doc = self.node.owner_doc();
 
@@ -5921,6 +6062,10 @@ impl Element {
                 let element = self.downcast::<HTMLElement>().unwrap();
                 Some(element as &dyn Activatable)
             },
+            // Added for Sanderling: links in pictures did nothing.
+            NodeTypeId::Element(ElementTypeId::SVGElement(..)) => self
+                .downcast::<SVGAElement>()
+                .map(|element| element as &dyn Activatable),
             _ => None,
         };
         element.filter(|elem| elem.is_instance_activatable())
@@ -6088,6 +6233,18 @@ impl Element {
         }
 
         self.state.set(state);
+
+        // Added for Sanderling.
+        let told = ElementState::CHECKED |
+            ElementState::INDETERMINATE |
+            ElementState::DISABLED |
+            ElementState::REQUIRED |
+            ElementState::USER_INVALID |
+            ElementState::READWRITE;
+        if (previous_state ^ state).intersects(told) && self.is_connected() {
+            self.upcast::<Node>()
+                .note_for_accessibility(AccessibilityDamage::Node);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-selector-active>

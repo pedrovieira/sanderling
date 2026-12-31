@@ -100,10 +100,8 @@ impl FromJSValConvertible for RootedPromise {
         value: HandleValue,
         _option: Self::Config,
     ) -> Result<ConversionResult<Self>, ()> {
-        if value.get().is_null() {
-            return Ok(ConversionResult::Failure(c"null not allowed".into()));
-        }
-
+        // Changed for Sanderling: any value becomes a promise, `null` too, as for
+        // <https://webidl.spec.whatwg.org/#js-promise>. Servo refused what callbacks return then.
         let mut realm = CurrentRealm::assert(cx);
         let global_scope = GlobalScope::from_current_realm(&mut realm);
 

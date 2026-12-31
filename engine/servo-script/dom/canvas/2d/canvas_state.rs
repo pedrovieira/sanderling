@@ -30,9 +30,10 @@ use servo_base::generic_channel::GenericBufferedSender;
 use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::canvas::{
     CanvasCommand, CanvasFont, CanvasId, CanvasMsg, CompositionOptions, CompositionOrBlending,
+    ConicGradientStyle,
     FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle, LineJoinStyle, LineOptions,
     LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle, RoundRectRadius,
-    ShadowOptions, TextRun,
+    CanvasFilter, ShadowOptions, TextRun,
 };
 use servo_config::pref;
 use servo_constellation_traits::ScriptToConstellationMessage;
@@ -40,6 +41,7 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
 use style::computed_values::font_variant_position::T as FontVariantPosition;
 use style::context::QuirksMode;
+use style::properties::longhands::filter;
 use style::properties::longhands::font_variant_caps::computed_value::T as FontVariantCaps;
 use style::properties::shorthands::font;
 use style::properties::style_structs::Font;
@@ -47,7 +49,7 @@ use style::stylesheets::CssRuleType;
 use style::values::computed::color::Color as ComputedColor;
 use style::values::computed::font::{FontStyle, GenericFontFamily};
 use style::values::computed::{
-    CSSPixelLength, FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures,
+    CSSPixelLength, Filter, FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures,
     FontVariantNumeric, NonNegativeLength, font as computed_font,
 };
 use style::values::specified::color::Color;
@@ -63,8 +65,8 @@ use crate::canvas_context::{CanvasContext, OffscreenRenderingContext, RenderingC
 use crate::conversions::Convert;
 use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
-    CanvasTextAlign, CanvasTextBaseline, ImageDataMethods,
+    CanvasDirection, CanvasFillRule, CanvasFontKerning, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
+    CanvasTextAlign, CanvasTextBaseline, ImageDataMethods, ImageSmoothingQuality,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::UnionTypes::{
@@ -120,6 +122,8 @@ pub(super) struct CanvasContextState {
     #[no_trace]
     global_composition: CompositionOrBlending,
     image_smoothing_enabled: bool,
+    /// Only kept for scripts.
+    image_smoothing_quality: ImageSmoothingQuality,
     fill_style: CanvasFillOrStrokeStyle,
     stroke_style: CanvasFillOrStrokeStyle,
     line_width: f64,
@@ -137,12 +141,19 @@ pub(super) struct CanvasContextState {
     shadow_blur: f64,
     #[no_trace]
     shadow_color: AbsoluteColor,
+    /// Added for Sanderling: what `filter` says, as the page wrote it.
+    filter: DOMString,
+    #[no_trace]
+    filters: Vec<CanvasFilter>,
     #[no_trace]
     #[conditional_malloc_size_of]
     font_style: Option<ServoArc<Font>>,
     text_align: CanvasTextAlign,
     text_baseline: CanvasTextBaseline,
     direction: CanvasDirection,
+    letter_spacing: TextSpacing,
+    word_spacing: TextSpacing,
+    font_kerning: CanvasFontKerning,
     /// The number of clips pushed onto the context while in this state.
     /// When restoring old state, same number of clips will be popped to restore state.
     clips_pushed: usize,
@@ -158,6 +169,7 @@ impl CanvasContextState {
             global_alpha: 1.0,
             global_composition: CompositionOrBlending::default(),
             image_smoothing_enabled: true,
+            image_smoothing_quality: ImageSmoothingQuality::Low,
             fill_style: CanvasFillOrStrokeStyle::Color(AbsoluteColor::BLACK),
             stroke_style: CanvasFillOrStrokeStyle::Color(AbsoluteColor::BLACK),
             line_width: 1.0,
@@ -169,10 +181,15 @@ impl CanvasContextState {
             shadow_offset_y: 0.0,
             shadow_blur: 0.0,
             shadow_color: AbsoluteColor::TRANSPARENT_BLACK,
+            filter: "none".into(),
+            filters: Vec::new(),
             font_style: None,
             text_align: CanvasTextAlign::Start,
             text_baseline: CanvasTextBaseline::Alphabetic,
             direction: CanvasDirection::Inherit,
+            letter_spacing: Default::default(),
+            word_spacing: Default::default(),
+            font_kerning: CanvasFontKerning::Auto,
             line_dash: Vec::new(),
             line_dash_offset: 0.0,
             clips_pushed: 0,
@@ -192,6 +209,7 @@ impl CanvasContextState {
             offset_y: self.shadow_offset_y,
             blur: self.shadow_blur,
             color: self.shadow_color,
+            filters: self.filters.clone(),
         }
     }
 
@@ -205,6 +223,70 @@ impl CanvasContextState {
             dash_offset: self.line_dash_offset,
         }
     }
+}
+
+/// Added for Sanderling: what `letterSpacing` or `wordSpacing` says.
+#[derive(Clone, Copy, Debug, Default, JSTraceable, MallocSizeOf, PartialEq)]
+struct TextSpacing {
+    number: f32,
+    unit: SpacingUnit,
+}
+
+/// The units that a page can use without a style around it.
+#[derive(Clone, Copy, Debug, Default, JSTraceable, MallocSizeOf, PartialEq)]
+enum SpacingUnit {
+    #[default]
+    Px,
+    Pt,
+    Em,
+    Rem,
+}
+
+impl TextSpacing {
+    const UNITS: [(&'static str, SpacingUnit); 4] = [
+        ("px", SpacingUnit::Px),
+        ("pt", SpacingUnit::Pt),
+        ("rem", SpacingUnit::Rem),
+        ("em", SpacingUnit::Em),
+    ];
+
+    fn parse(text: &str) -> Option<TextSpacing> {
+        let text = text
+            .trim_matches(|c: char| c.is_ascii_whitespace())
+            .to_ascii_lowercase();
+        let (number, unit) = Self::UNITS
+            .iter()
+            .find_map(|(name, unit)| Some((text.strip_suffix(name)?, *unit)))
+            .or((text.trim_start_matches(['+', '-']) == "0").then_some(("0", SpacingUnit::Px)))?;
+        // Rust would also take words such as `inf`.
+        if !number.ends_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let number = number.parse::<f32>().ok().filter(|n| n.is_finite())?;
+        Some(TextSpacing { number, unit })
+    }
+
+    fn write(&self) -> String {
+        let unit = Self::UNITS.iter().find(|(_, unit)| *unit == self.unit);
+        format!("{}{}", self.number, unit.map_or("px", |(name, _)| name))
+    }
+
+    fn to_au(self, font_size: Au) -> Au {
+        Au::from_f32_px(match self.unit {
+            SpacingUnit::Px => self.number,
+            SpacingUnit::Pt => self.number * 96. / 72.,
+            SpacingUnit::Em => self.number * font_size.to_f32_px(),
+            SpacingUnit::Rem => self.number * 16.,
+        })
+    }
+}
+
+/// What a canvas says about the distances in its text.
+#[derive(Clone, Copy)]
+struct TextSpacings {
+    letters: Au,
+    words: Au,
+    has_kerning: bool,
 }
 
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -1169,7 +1251,8 @@ impl CanvasState {
 
         let state = self.state.borrow();
         let is_simple = state.global_composition == CompositionOrBlending::default() &&
-            !state.shadow_options().need_to_draw_shadow();
+            !state.shadow_options().need_to_draw_shadow() &&
+            state.filters.is_empty();
         // The picture is cut between whole pixels, or it would be drawn a little differently.
         if !is_simple || source != source.round_out() || source.area() < MIN_AREA {
             return None;
@@ -1479,6 +1562,24 @@ impl CanvasState {
         ))
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createconicgradient>
+    pub(super) fn create_conic_gradient(
+        &self,
+        global: &GlobalScope,
+        cx: &mut JSContext,
+        angle: Finite<f64>,
+        x: Finite<f64>,
+        y: Finite<f64>,
+    ) -> DomRoot<CanvasGradient> {
+        let style = ConicGradientStyle {
+            x: *x,
+            y: *y,
+            angle: *angle,
+            stops: Vec::new(),
+        };
+        CanvasGradient::new(global, cx, CanvasGradientStyle::Conic(style))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createpattern>
     pub(super) fn create_pattern(
         &self,
@@ -1622,6 +1723,74 @@ impl CanvasState {
         self.state.borrow_mut().image_smoothing_enabled = value;
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    pub(super) fn image_smoothing_quality(&self) -> ImageSmoothingQuality {
+        self.state.borrow().image_smoothing_quality
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-imagesmoothingquality>
+    pub(super) fn set_image_smoothing_quality(&self, value: ImageSmoothingQuality) {
+        self.state.borrow_mut().image_smoothing_quality = value;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    pub(super) fn filter(&self) -> DOMString {
+        self.state.borrow().filter.clone()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    pub(super) fn set_filter(&self, value: DOMString) {
+        let filters = parse_filters(&value.str());
+        if let Some(filters) = filters {
+            let mut state = self.state.borrow_mut();
+            state.filters = filters;
+            state.filter = value;
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    pub(super) fn letter_spacing(&self) -> DOMString {
+        self.state.borrow().letter_spacing.write().into()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-letterspacing>
+    pub(super) fn set_letter_spacing(&self, value: DOMString) {
+        if let Some(spacing) = TextSpacing::parse(&value.str()) {
+            self.state.borrow_mut().letter_spacing = spacing;
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    pub(super) fn word_spacing(&self) -> DOMString {
+        self.state.borrow().word_spacing.write().into()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-wordspacing>
+    pub(super) fn set_word_spacing(&self, value: DOMString) {
+        if let Some(spacing) = TextSpacing::parse(&value.str()) {
+            self.state.borrow_mut().word_spacing = spacing;
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
+    pub(super) fn font_kerning(&self) -> CanvasFontKerning {
+        self.state.borrow().font_kerning
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
+    pub(super) fn set_font_kerning(&self, value: CanvasFontKerning) {
+        self.state.borrow_mut().font_kerning = value;
+    }
+
+    fn text_spacings(&self, font_size: Au) -> TextSpacings {
+        let state = self.state.borrow();
+        TextSpacings {
+            letters: state.letter_spacing.to_au(font_size),
+            words: state.word_spacing.to_au(font_size),
+            has_kerning: state.font_kerning != CanvasFontKerning::None,
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filltext>
     #[expect(clippy::too_many_arguments)]
     pub(super) fn fill_text(
@@ -1750,6 +1919,8 @@ impl CanvasState {
 
         let font_context = &global.font_context();
         let font_style = self.font_style();
+        let font_size = font_style.font_size.computed_size().px();
+        let spacings = self.text_spacings(Au::from_f32_px(font_size));
         let font_group = font_context.font_group(font_style);
         let Some(font) = font_group.first(font_context) else {
             warn!("Could not measure canvas text, because there was no first font.");
@@ -1763,7 +1934,7 @@ impl CanvasState {
         let shaped_runs: Vec<_> = runs
             .into_iter()
             .filter_map(|unshaped_text_run| {
-                let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
+                let text_run = unshaped_text_run.into_shaped_text_run(total_advance, spacings)?;
                 total_advance += text_run.advance;
                 Some(text_run)
             })
@@ -2345,6 +2516,23 @@ impl CanvasState {
         path.is_point_in_path(x, y, fill_rule)
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub(super) fn is_point_in_stroke(&self, x: f64, y: f64) -> bool {
+        let path = self.current_default_path.borrow().clone();
+        self.is_point_in_stroke_(path, x, y)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinstroke>
+    pub(super) fn is_point_in_stroke_(&self, path: Path, x: f64, y: f64) -> bool {
+        let state = self.state.borrow();
+        // The transformation also changes the shape of the line, but not where the point is.
+        let Some(inverse) = state.transform.inverse() else {
+            return false;
+        };
+        let point = inverse.transform_point(Point2D::new(x, y));
+        path.is_point_in_stroke(point.x, point.y, &state.line_options())
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-scale>
     pub(super) fn scale(&self, x: f64, y: f64) {
         if !(x.is_finite() && y.is_finite()) {
@@ -2572,6 +2760,7 @@ impl CanvasState {
         // > Step 3: Let font be the current font of target, as given by that object's font
         // > attribute.
         let font_style = self.font_style();
+        let spacings = self.text_spacings(Au::from_f64_px(size));
         let font_group = font_context.font_group_with_size(font_style, Au::from_f64_px(size));
         let Some(first_font) = font_group.first(font_context) else {
             warn!("Could not render canvas text, because there was no first font.");
@@ -2586,7 +2775,7 @@ impl CanvasState {
         let mut shaped_runs: Vec<_> = runs
             .into_iter()
             .filter_map(|unshaped_text_run| {
-                let text_run = unshaped_text_run.into_shaped_text_run(total_advance)?;
+                let text_run = unshaped_text_run.into_shaped_text_run(total_advance, spacings)?;
                 total_advance += text_run.advance;
                 Some(text_run)
             })
@@ -2779,17 +2968,24 @@ impl UnshapedTextRun<'_> {
         }
     }
 
-    fn into_shaped_text_run(self, previous_advance: f32) -> Option<TextRun> {
+    fn into_shaped_text_run(
+        self,
+        previous_advance: f32,
+        spacings: TextSpacings,
+    ) -> Option<TextRun> {
         debug_assert!(!self.string.is_empty() && self.font.is_some());
         let font = self.font?;
 
         let options = ShapingOptions {
-            letter_spacing: Au::zero(),
-            word_spacing: Au::zero(),
+            letter_spacing: spacings.letters,
+            word_spacing: spacings.words,
             script: self.script,
             language: self.language,
             language_override: None,
-            flags: ShapingFlags::empty(),
+            flags: match spacings.has_kerning {
+                true => ShapingFlags::empty(),
+                false => ShapingFlags::DISABLE_KERNING_SHAPING_FLAG,
+            },
             ligatures: FontVariantLigatures::NORMAL,
             numeric: FontVariantNumeric::NORMAL,
             east_asian: FontVariantEastAsian::NORMAL,
@@ -3008,6 +3204,110 @@ fn replace_ascii_whitespace(text: &str) -> String {
         .collect()
 }
 
+/// Added for Sanderling: reads a value of the property `filter`. Lengths have no style to refer to.
+fn parse_filters(text: &str) -> Option<Vec<CanvasFilter>> {
+    let context = parser_context_for_anonymous_content(
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &ANONYMOUS_CONTENT_URL_DATA,
+    );
+    let filters = Parser::new(text)
+        .parse_entirely(|parser| filter::parse(&context, parser))
+        .ok()?;
+    let mut result = Vec::new();
+    for filter in filters.0.iter() {
+        let matrix = match filter.to_computed_value_without_context().ok()? {
+            Filter::Blur(radius) => {
+                result.push(CanvasFilter::Blur(radius.px() as f64));
+                continue;
+            },
+            Filter::DropShadow(shadow) => {
+                result.push(CanvasFilter::DropShadow {
+                    offset_x: shadow.horizontal.px() as f64,
+                    offset_y: shadow.vertical.px() as f64,
+                    deviation: shadow.blur.px() as f64,
+                    color: shadow.color.resolve_to_absolute(&AbsoluteColor::BLACK),
+                });
+                continue;
+            },
+            // TODO: Support the filters of SVG.
+            Filter::Url(_) => continue,
+            Filter::Brightness(amount) => scale_colors(amount.0, 0.),
+            Filter::Contrast(amount) => scale_colors(amount.0, 0.5 - 0.5 * amount.0),
+            Filter::Invert(amount) => scale_colors(1. - 2. * amount.0, amount.0),
+            Filter::Opacity(amount) => {
+                let mut matrix = scale_colors(1., 0.);
+                matrix[18] = amount.0;
+                matrix
+            },
+            Filter::Grayscale(amount) => {
+                let rest = 1. - amount.0;
+                mix_colors([
+                    [0.2126 + 0.7874 * rest, 0.7152 - 0.7152 * rest, 0.0722 - 0.0722 * rest],
+                    [0.2126 - 0.2126 * rest, 0.7152 + 0.2848 * rest, 0.0722 - 0.0722 * rest],
+                    [0.2126 - 0.2126 * rest, 0.7152 - 0.7152 * rest, 0.0722 + 0.9278 * rest],
+                ])
+            },
+            Filter::Sepia(amount) => {
+                let rest = 1. - amount.0;
+                mix_colors([
+                    [0.393 + 0.607 * rest, 0.769 - 0.769 * rest, 0.189 - 0.189 * rest],
+                    [0.349 - 0.349 * rest, 0.686 + 0.314 * rest, 0.168 - 0.168 * rest],
+                    [0.272 - 0.272 * rest, 0.534 - 0.534 * rest, 0.131 + 0.869 * rest],
+                ])
+            },
+            Filter::Saturate(amount) => {
+                let amount = amount.0;
+                mix_colors([
+                    [0.213 + 0.787 * amount, 0.715 - 0.715 * amount, 0.072 - 0.072 * amount],
+                    [0.213 - 0.213 * amount, 0.715 + 0.285 * amount, 0.072 - 0.072 * amount],
+                    [0.213 - 0.213 * amount, 0.715 - 0.715 * amount, 0.072 + 0.928 * amount],
+                ])
+            },
+            Filter::HueRotate(angle) => {
+                let (sin, cos) = angle.radians().sin_cos();
+                mix_colors([
+                    [
+                        0.213 + cos * 0.787 - sin * 0.213,
+                        0.715 - cos * 0.715 - sin * 0.715,
+                        0.072 - cos * 0.072 + sin * 0.928,
+                    ],
+                    [
+                        0.213 - cos * 0.213 + sin * 0.143,
+                        0.715 + cos * 0.285 + sin * 0.140,
+                        0.072 - cos * 0.072 - sin * 0.283,
+                    ],
+                    [
+                        0.213 - cos * 0.213 - sin * 0.787,
+                        0.715 - cos * 0.715 + sin * 0.715,
+                        0.072 + cos * 0.928 + sin * 0.072,
+                    ],
+                ])
+            },
+        };
+        result.push(CanvasFilter::Colors(matrix));
+    }
+    Some(result)
+}
+
+/// The matrix that multiplies each color with a number and adds another.
+fn scale_colors(factor: f32, added: f32) -> [f32; 20] {
+    let mut matrix = mix_colors([[factor, 0., 0.], [0., factor, 0.], [0., 0., factor]]);
+    matrix[4] = added;
+    matrix[9] = added;
+    matrix[14] = added;
+    matrix
+}
+
+fn mix_colors(rows: [[f32; 3]; 3]) -> [f32; 20] {
+    let mut matrix = [0.; 20];
+    for (index, row) in rows.iter().enumerate() {
+        matrix[index * 5..index * 5 + 3].copy_from_slice(row);
+    }
+    matrix[18] = 1.;
+    matrix
+}
+
 /// Same as stylo's private LARGER_FONT_SIZE_RATIO (style/values/specified/font.rs),
 /// the ratio Firefox and Chrome use for larger/smaller.
 const LARGER_FONT_SIZE_RATIO: f32 = 1.2;
@@ -3155,4 +3455,29 @@ fn calculate_derived_offscreen_font_size(
         used_size: size,
         keyword_info: keyword_info.unwrap_or_else(KeywordInfo::none),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use app_units::Au;
+
+    use super::TextSpacing;
+
+    #[test]
+    fn spacing_is_read_and_written() {
+        for (text, written, pixels) in [
+            ("3px", "3px", 3.),
+            ("-1.5PX", "-1.5px", -1.5),
+            (" 0.5em ", "0.5em", 10.),
+            ("2rem", "2rem", 32.),
+            ("0", "0px", 0.),
+        ] {
+            let spacing = TextSpacing::parse(text).unwrap();
+            assert_eq!(spacing.write(), written);
+            assert_eq!(spacing.to_au(Au::from_px(20)), Au::from_f32_px(pixels));
+        }
+        for wrong in ["", "3", "px", "infpx", "1px 2px", "10%"] {
+            assert_eq!(TextSpacing::parse(wrong), None, "{wrong}");
+        }
+    }
 }

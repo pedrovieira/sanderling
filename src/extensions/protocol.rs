@@ -14,7 +14,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
     CredentialsMode, Destination, Origin, Referrer, RequestMode, ResponseTainting,
 };
-use percent_encoding::percent_decode_str;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::json;
 use servo::ServoUrl;
 use servo::extension_clipboard::ClipboardAccess;
@@ -33,7 +33,8 @@ use crate::downloads::Downloads;
 
 pub const SCHEME: &str = "chrome-extension";
 
-/// Where an extension's pages reach sites through. See `api.js`.
+/// Where an extension's pages reach sites through that it has permission for. See
+/// `Rules::way_for_extension`.
 const FETCH_PATH: &str = "_sanderling/fetch";
 /// Where they save files through.
 const DOWNLOAD_PATH: &str = "_sanderling/download";
@@ -72,11 +73,17 @@ impl Served {
     }
 
     pub fn add(&self, extension: Arc<Extension>, nonce: String) {
+        let known = self.rules.extensions.write();
+        let mut known = known.unwrap_or_else(PoisonError::into_inner);
+        known.insert(extension.id.clone(), extension.clone());
+        drop(known);
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.insert(extension.id.clone(), Arc::new(Entry { extension, nonce }));
     }
 
     pub fn remove(&self, id: &str) {
+        let known = self.rules.extensions.write();
+        known.unwrap_or_else(PoisonError::into_inner).remove(id);
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.remove(id);
     }
@@ -164,7 +171,7 @@ impl ProtocolHandler for Served {
                 .query()
                 .and_then(|query| percent_decode_str(query).decode_utf8().ok())
                 .and_then(|target| ServoUrl::parse(&target).ok())
-                .filter(|target| entry.may_fetch(target));
+                .filter(|target| may_fetch(&entry.extension, target));
             let (true, Some(target)) = (is_own_page, target) else {
                 return Box::pin(ready(failure(
                     "the extension has no access to this address",
@@ -177,7 +184,7 @@ impl ProtocolHandler for Served {
             let mut context = context.clone();
             // The site can send it on to another one.
             context.may_follow = Some(Arc::new(move |url| {
-                let may_follow = entry.may_fetch(url);
+                let may_follow = may_fetch(&entry.extension, url);
                 if may_follow {
                     local_network.allow(url.host_str().unwrap_or_default());
                 }
@@ -253,10 +260,6 @@ impl ProtocolHandler for Served {
 }
 
 impl Entry {
-    fn may_fetch(&self, url: &ServoUrl) -> bool {
-        matches!(url.scheme(), "http" | "https") && self.extension.has_access_to(url.as_url())
-    }
-
     fn is_worker(&self, path: &str) -> bool {
         let background = self.extension.background.as_ref();
         background.is_some_and(|it| it.worker.is_some() && it.page == path)
@@ -433,6 +436,17 @@ fn request_through(request: &Request, target: ServoUrl) -> Request {
     }
     request.response_tainting = ResponseTainting::Basic;
     request
+}
+
+/// Whether an extension's pages can read what this address answers.
+pub(super) fn may_fetch(extension: &Extension, url: &ServoUrl) -> bool {
+    matches!(url.scheme(), "http" | "https") && extension.has_access_to(url.as_url())
+}
+
+/// The address of the extension's own through which its pages reach this one.
+pub(super) fn way_through(id: &str, url: &ServoUrl) -> ServoUrl {
+    let target = utf8_percent_encode(url.as_str(), NON_ALPHANUMERIC);
+    ServoUrl::parse(&format!("{SCHEME}://{id}/{FETCH_PATH}?{target}")).expect("it is an address")
 }
 
 fn failure(reason: &str) -> Response {

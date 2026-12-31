@@ -47,7 +47,7 @@ use style::values::computed::{Float, Size};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
-use style::values::specified::box_::DisplayInside;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_traits::{CSSPixel, ParsingMode, ToCss};
 use webrender_api::units::{LayoutPixel, LayoutVector2D};
 
@@ -103,6 +103,58 @@ bitflags! {
     }
 }
 
+/// Added for Sanderling: the blocks inside of an inline box, which break its lines, such as those of a
+/// link around a whole card. They count as part of it.
+/// <https://drafts.csswg.org/cssom-view/#dom-element-getclientrects>
+fn blocks_in_inline_box(
+    layout_thread: &LayoutThread,
+    node: ServoLayoutNode<'_>,
+    area: BoxAreaType,
+) -> Vec<Rect<Au, CSSPixel>> {
+    fn is_inline_box(node: ServoLayoutNode<'_>) -> bool {
+        node.with_fragments(|fragments| {
+            fragments
+                .first()
+                .and_then(Fragment::retrieve_box_fragment)
+                .is_some_and(|fragment| fragment.with_style().is_inline_box())
+        })
+        .unwrap_or_default()
+    }
+    fn collect(
+        layout_thread: &LayoutThread,
+        node: ServoLayoutNode<'_>,
+        area: BoxAreaType,
+        found: &mut Vec<Rect<Au, CSSPixel>>,
+    ) {
+        for child in node.flat_tree_children() {
+            if is_inline_box(child) {
+                collect(layout_thread, child, area, found);
+                continue;
+            }
+            child.with_fragments(|fragments| {
+                let blocks = fragments.iter().filter(|fragment| {
+                    matches!(fragment, Fragment::Box(_) | Fragment::LayoutRoot(_)) &&
+                        fragment.retrieve_box_fragment().is_some_and(|fragment| {
+                            let fragment = fragment.with_style();
+                            let style = fragment.style();
+                            style.get_box().display.outside() == DisplayOutside::Block &&
+                                !style.get_box().position.is_absolutely_positioned()
+                        })
+                });
+                found.extend(blocks.filter_map(|block| {
+                    block.cumulative_box_area_rect(area, layout_thread.into())
+                }));
+            });
+        }
+    }
+
+    let mut found = Vec::new();
+    if is_inline_box(node) {
+        collect(layout_thread, node, area, &mut found);
+    }
+    found
+}
+
 pub(crate) fn process_box_area_request(
     layout_thread: &LayoutThread,
     movement: &Movement<'_>,
@@ -110,6 +162,10 @@ pub(crate) fn process_box_area_request(
     area: BoxAreaType,
     inclusion: BoxAreaInclusion,
 ) -> Option<Rect<Au, CSSPixel>> {
+    let blocks = match inclusion.contains(BoxAreaInclusion::Inlines) {
+        true => blocks_in_inline_box(layout_thread, node, area),
+        false => Vec::new(),
+    };
     // Borrow fragments to avoid cloning on this hot path for accessibility and
     // `getBoundingClientRect()`.
     node.with_fragments(|fragments| {
@@ -122,6 +178,7 @@ pub(crate) fn process_box_area_request(
                         .is_none_or(|fragment| !fragment.with_style().is_inline_box())
             })
             .filter_map(|node| node.cumulative_box_area_rect(area, layout_thread.into()))
+            .chain(blocks)
             .peekable();
 
         rects.peek()?;
@@ -150,7 +207,8 @@ pub(crate) fn process_box_areas_request(
 
     let rects = fragments
         .into_iter()
-        .filter_map(move |fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()));
+        .filter_map(move |fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()))
+        .chain(blocks_in_inline_box(layout_thread, node, area));
 
     let Some(transform) = transform else {
         return rects
@@ -191,7 +249,6 @@ pub fn process_current_css_zoom_query(node: ServoLayoutNode<'_>) -> f32 {
 
 /// <https://drafts.csswg.org/cssom-view/#scrolling-area>
 pub fn process_node_scroll_area_request(
-    layout_thread: &LayoutThread,
     requested_node: Option<ServoLayoutNode<'_>>,
     fragment_tree: Option<Rc<FragmentTree>>,
 ) -> Rect<i32, CSSPixel> {
@@ -203,7 +260,7 @@ pub fn process_node_scroll_area_request(
         Some(node) => node
             .fragments_for_pseudo(None)
             .first()
-            .map(|fragment| fragment.scrolling_area(layout_thread))
+            .map(|fragment| fragment.scrolling_area())
             .unwrap_or_default(),
         None => tree
             .scrollable_overflow()
@@ -290,7 +347,10 @@ pub fn process_resolved_style_request(
         // >   ↪ If transform is a 2D matrix: Serialize transform to a <matrix()> function.
         // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function. Chose between
         // >     <matrix()> or <matrix3d()> serialization:
-        let matrix = Matrix3D::from(transform);
+        let mut matrix = Matrix3D::from(transform);
+        matrix.m41 = style.effective_zoom.unzoom(matrix.m41);
+        matrix.m42 = style.effective_zoom.unzoom(matrix.m42);
+        matrix.m43 = style.effective_zoom.unzoom(matrix.m43);
         if !is_3d {
             Ok(matrix.into_2d()?.to_css_string())
         } else {
@@ -324,6 +384,18 @@ pub fn process_resolved_style_request(
     // properties we might need to walk the Fragment tree to figure those out. We always
     // fall back to returning the computed value.
 
+    // Sanderling: used values are without the CSS `zoom`.
+    // <https://drafts.csswg.org/css-viewport/#zoom-om>
+    let zoom = style.effective_zoom;
+    let unzoomed = |length: Au| {
+        if zoom.is_one() {
+            length
+        } else {
+            Au::from_f32_px(zoom.unzoom(length.to_f32_px()))
+        }
+    };
+    let unzoomed_inset = |inset: AuOrAuto| inset.map(unzoomed);
+
     // For line height, the resolved value is the computed value if it
     // is "normal" and the used value otherwise.
     if longhand_id == LonghandId::LineHeight {
@@ -333,8 +405,8 @@ pub fn process_resolved_style_request(
             // There could be a fragment, but it's only interesting for `min-width` and `min-height`,
             // so just pass None.
             LineHeight::Normal => computed_style(None),
-            LineHeight::Number(value) => (font_size * value.0).to_css_string(),
-            LineHeight::Length(value) => value.0.to_css_string(),
+            LineHeight::Number(value) => unzoomed(Au::from(font_size * value.0)).to_css_string(),
+            LineHeight::Length(value) => unzoomed(Au::from(value.0)).to_css_string(),
         };
     }
 
@@ -360,10 +432,10 @@ pub fn process_resolved_style_request(
             )
         {
             match longhand_id {
-                LonghandId::Top => return insets.top.to_css_string(),
-                LonghandId::Right => return insets.right.to_css_string(),
-                LonghandId::Bottom => return insets.bottom.to_css_string(),
-                LonghandId::Left => return insets.left.to_css_string(),
+                LonghandId::Top => return unzoomed_inset(insets.top).to_css_string(),
+                LonghandId::Right => return unzoomed_inset(insets.right).to_css_string(),
+                LonghandId::Bottom => return unzoomed_inset(insets.bottom).to_css_string(),
+                LonghandId::Left => return unzoomed_inset(insets.left).to_css_string(),
                 _ => unreachable!("Should be impossible by matches! above"),
             }
         }
@@ -424,7 +496,7 @@ pub fn process_resolved_style_request(
                 .map(|fragment| fragment.padding())
                 .unwrap_or_default()
         });
-        match longhand_id {
+        let length = match longhand_id {
             LonghandId::Width if resolved_size_should_be_used_value(fragment) => {
                 content_rect.size.width
             },
@@ -440,8 +512,8 @@ pub fn process_resolved_style_request(
             LonghandId::PaddingLeft => padding.left,
             LonghandId::PaddingRight => padding.right,
             _ => return computed_style(Some(fragment)),
-        }
-        .to_css_string()
+        };
+        unzoomed(length).to_css_string()
     };
 
     node.fragments_for_pseudo(*pseudo)

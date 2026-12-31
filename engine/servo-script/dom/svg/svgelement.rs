@@ -2,18 +2,25 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
 use script_bindings::str::DOMString;
+use servo_arc::Arc;
 use style::attr::AttrValue;
 use style::parser::ParserContext;
-use style::properties::{PropertyDeclaration, PropertyId, SourcePropertyDeclaration, longhands};
+use style::properties::{
+    Importance, PropertyDeclaration, PropertyDeclarationBlock, PropertyDeclarationId, PropertyId,
+    SourcePropertyDeclaration, longhands, parse_one_declaration_into,
+};
+use style::shared_lock::Locked;
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::generics::NonNegative;
 use style::values::specified;
@@ -37,6 +44,7 @@ use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage, NodeTraits};
 use crate::dom::svg::geometry;
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
@@ -50,6 +58,112 @@ pub(crate) struct SVGElement {
     element: Element,
     style_decl: MutNullableDom<CSSStyleDeclaration>,
     dataset: MutNullableDom<DOMStringMap>,
+    class_name: MutNullableDom<SVGAnimatedString>,
+    /// Sanderling: what `<animate>` and its like make of the attributes now.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Only there while something moves"]
+    animated: DomRefCell<Option<Box<Animated>>>,
+}
+
+/// Attributes with their values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SVGValues(pub Vec<(String, String)>);
+
+impl SVGValues {
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(other, _)| other == name)
+            .map(|(_, value)| &**value)
+    }
+}
+
+struct Animated {
+    values: SVGValues,
+    /// What the attributes would be without the animations.
+    bases: Vec<(String, Option<String>)>,
+    /// Those of them that are properties.
+    declarations: Arc<Locked<PropertyDeclarationBlock>>,
+}
+
+/// The attributes that are properties of CSS on every element.
+const PROPERTIES: [&str; 45] = [
+    "clip-path",
+    "clip-rule",
+    "color",
+    "color-interpolation",
+    "color-interpolation-filters",
+    "cursor",
+    "direction",
+    "display",
+    "dominant-baseline",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "filter",
+    "flood-color",
+    "flood-opacity",
+    "font-family",
+    "font-size",
+    "font-stretch",
+    "font-style",
+    "font-weight",
+    "letter-spacing",
+    "lighting-color",
+    "marker-end",
+    "marker-mid",
+    "marker-start",
+    "mask",
+    "opacity",
+    "overflow",
+    "paint-order",
+    "pointer-events",
+    "shape-rendering",
+    "stop-color",
+    "stop-opacity",
+    "stroke",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "stroke-width",
+    "text-anchor",
+    "text-decoration",
+    "vector-effect",
+    "visibility",
+];
+
+/// The property that an attribute of an element stands for, if it is one.
+fn property_of(element: &Element, name: &str) -> Option<PropertyId> {
+    let element_name = &**element.local_name();
+    let is_property = match name {
+        "x" | "y" | "width" | "height" => {
+            matches!(element_name, "rect" | "image" | "foreignObject") ||
+                element_name == "svg" && matches!(name, "width" | "height")
+        },
+        "cx" | "cy" => matches!(element_name, "circle" | "ellipse"),
+        "r" => element_name == "circle",
+        "rx" | "ry" => matches!(element_name, "rect" | "ellipse"),
+        name => PROPERTIES.contains(&name),
+    };
+    is_property
+        .then(|| PropertyId::parse_enabled_for_all_content(name).ok())
+        .flatten()
+}
+
+/// The value of an attribute that the drawing has now, which can come from an animation.
+pub(crate) fn drawn_attribute(element: &Element, name: &LocalName) -> Option<String> {
+    if let Some(svg_element) = element.downcast::<SVGElement>() &&
+        let Some(animated) = &*svg_element.animated.borrow() &&
+        let Some(value) = animated.values.get(name)
+    {
+        return Some(value.to_owned());
+    }
+    element
+        .get_attribute_string_value(name)
+        .map(|value| value.to_string())
 }
 
 impl SVGElement {
@@ -71,7 +185,99 @@ impl SVGElement {
             element: Element::new_inherited_with_state(state, tag_name, ns!(svg), prefix, document),
             style_decl: Default::default(),
             dataset: Default::default(),
+            class_name: Default::default(),
+            animated: Default::default(),
         }
+    }
+
+    pub(crate) fn animated_values(&self) -> SVGValues {
+        match &*self.animated.borrow() {
+            Some(animated) => animated.values.clone(),
+            None => SVGValues::default(),
+        }
+    }
+
+    /// The value that an attribute has without animations. For properties, stylesheets count too.
+    pub(crate) fn base_value(&self, name: &str) -> Option<String> {
+        if let Some(animated) = &*self.animated.borrow() &&
+            let Some((_, base)) = animated.bases.iter().find(|(other, _)| other == name)
+        {
+            return base.clone();
+        }
+        let element = self.as_element();
+        if let Some(property) = property_of(element, name) &&
+            let Some(longhand) = property.longhand_id() &&
+            let Some(style) = element.style_without_reflow()
+        {
+            let value =
+                style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand));
+            // Numbers without a unit are pixels here.
+            return Some(match value.strip_suffix("px") {
+                Some(number) if number.parse::<f64>().is_ok() => number.to_owned(),
+                _ => value,
+            });
+        }
+        element
+            .get_attribute_string_value(&LocalName::from(name))
+            .map(|value| value.to_string())
+    }
+
+    /// Takes over what the animations make of the attributes. Returns whether that is new.
+    pub(crate) fn set_animated_values(&self, no_gc: &NoGC, values: SVGValues) -> bool {
+        let element = self.as_element();
+        if values == self.animated_values() {
+            return false;
+        }
+        let animated = (!values.0.is_empty()).then(|| {
+            let document = element.owner_document();
+            let url_data = UrlExtraData(document.url().get_arc());
+            let mut block = PropertyDeclarationBlock::new();
+            for (name, value) in &values.0 {
+                let is_path = name == "d" && element.is::<SVGPathElement>();
+                let property = if is_path {
+                    PropertyId::parse_enabled_for_all_content(name).ok()
+                } else {
+                    property_of(element, name)
+                };
+                let Some(property) = property else {
+                    continue;
+                };
+                // Stylesheets write it in another way than the attribute.
+                let value = &*if is_path {
+                    Cow::Owned(format!("path(\"{value}\")"))
+                } else {
+                    Cow::Borrowed(&**value)
+                };
+                let mut declarations = SourcePropertyDeclaration::default();
+                if parse_one_declaration_into(
+                    &mut declarations,
+                    property,
+                    value,
+                    Origin::Author,
+                    &url_data,
+                    None,
+                    ParsingMode::ALLOW_UNITLESS_LENGTH | ParsingMode::ALLOW_ALL_NUMERIC_VALUES,
+                    document.quirks_mode(),
+                    CssRuleType::Style,
+                )
+                .is_ok()
+                {
+                    block.extend(declarations.drain(), Importance::Normal);
+                }
+            }
+            Box::new(Animated {
+                bases: values
+                    .0
+                    .iter()
+                    .map(|(name, _)| (name.clone(), self.base_value(name)))
+                    .collect(),
+                declarations: Arc::new(document.style_shared_author_lock().wrap(block)),
+                values,
+            })
+        });
+        *self.animated.borrow_mut() = animated;
+        element.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+        true
     }
 
     pub(crate) fn new(
@@ -109,6 +315,14 @@ impl VirtualMethods for SVGElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
         let element = self.as_element();
+        if let Some(animated) = &mut *self.animated.borrow_mut() &&
+            let Some((_, base)) = animated
+                .bases
+                .iter_mut()
+                .find(|(name, _)| **name == **attr.local_name())
+        {
+            *base = mutation.new_value(attr).map(|value| value.to_string());
+        }
         // Sanderling: layout finds out in which drawing this is, and has it drawn again. Classes
         // and inline styles only matter if they change the computed style.
         let name = &**attr.local_name();
@@ -179,7 +393,8 @@ impl VirtualMethods for SVGElement {
                 "stop-color" |
                 "stop-opacity" |
                 "text-anchor"
-        ) || self
+        ) || &**attr.local_name() == "transform" && self.is::<SVGSVGElement>() ||
+            self
             .super_type()
             .unwrap()
             .attribute_affects_presentational_hints(attr)
@@ -187,6 +402,12 @@ impl VirtualMethods for SVGElement {
 }
 
 impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__className>
+    fn ClassName(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.class_name
+            .or_init(|| SVGAnimatedString::new(cx, self, local_name!("class")))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
     fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleDeclaration> {
         self.style_decl.or_init(|| {
@@ -309,6 +530,15 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
 }
 
 impl<'dom> LayoutDom<'dom, SVGElement> {
+    /// The properties that animations change now.
+    #[expect(unsafe_code)]
+    pub(crate) fn animated_declarations(
+        self,
+    ) -> Option<&'dom Arc<Locked<PropertyDeclarationBlock>>> {
+        let animated = unsafe { self.unsafe_get().animated.borrow_for_layout() };
+        animated.as_ref().map(|animated| &animated.declarations)
+    }
+
     pub(crate) fn synthesize_presentational_hints(
         self,
         document: LayoutDom<'dom, Document>,
@@ -333,6 +563,14 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
                     specified::Size::LengthPercentage(NonNegative(height.clone())),
                 ));
             }
+        }
+        // The layout of the page transforms drawings. For what is inside them, it is enough to read the
+        // attribute when they are drawn.
+        if element.is::<SVGSVGElement>() &&
+            let Some(value) =
+                element.get_attr_val_for_layout(&ns!(), &LocalName::from("transform"))
+        {
+            push(PropertyDeclaration::Transform(geometry::css_matrix(value)));
         }
         let url_data = UrlExtraData(document.url_for_layout().get_arc());
         let parsing_mode =

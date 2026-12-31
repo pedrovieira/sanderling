@@ -201,6 +201,10 @@ pub(crate) struct BoxFragment {
     scrollable_overflow: SyncPhysicalRectAu,
     scrollable_overflow_is_up_to_date: AtomicBool,
 
+    /// Sanderling: see [`Self::painted_area_for_parent`].
+    painted_area: SyncPhysicalRectAu,
+    painted_area_is_up_to_date: AtomicBool,
+
     pub background_mode: BackgroundMode,
 
     /// Rare data that not all kinds of [`BoxFragment`] would have.
@@ -261,9 +265,51 @@ impl BoxFragment {
             baselines: Baselines::default(),
             scrollable_overflow: Default::default(),
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
+            painted_area: Default::default(),
+            painted_area_is_up_to_date: AtomicBool::new(false),
             background_mode: BackgroundMode::Normal,
             rare_data,
             block_level_layout_info: None,
+            spatial_tree_node: Default::default(),
+        }
+    }
+
+    /// Added for Sanderling: the part of this fragment that is in one of several columns.
+    /// <https://drafts.csswg.org/css-break/#break-decoration>
+    pub(crate) fn piece(
+        &self,
+        children: Vec<Fragment>,
+        content_rect: PhysicalRect<Au>,
+        is_first: bool,
+        is_last: bool,
+    ) -> Self {
+        let mut sides = self.sides;
+        for sides in [&mut sides.padding, &mut sides.border, &mut sides.margin] {
+            if !is_first {
+                sides.top = Au(0);
+            }
+            if !is_last {
+                sides.bottom = Au(0);
+            }
+        }
+        let base_fragment_info = BaseFragmentInfo {
+            tag: self.base.tag,
+            flags: self.base.flags,
+        };
+        Self {
+            base: BaseFragment::new(base_fragment_info, content_rect),
+            style: self.style().clone().into(),
+            children,
+            cumulative_parent_content_rect: Default::default(),
+            sides,
+            baselines: self.baselines,
+            scrollable_overflow: Default::default(),
+            scrollable_overflow_is_up_to_date: AtomicBool::new(false),
+            painted_area: Default::default(),
+            painted_area_is_up_to_date: AtomicBool::new(false),
+            background_mode: self.background_mode.clone(),
+            rare_data: Default::default(),
+            block_level_layout_info: self.block_level_layout_info.clone(),
             spatial_tree_node: Default::default(),
         }
     }
@@ -401,6 +447,52 @@ impl BoxFragment {
     pub(crate) fn clear_scrollable_overflow(&self) {
         self.scrollable_overflow_is_up_to_date
             .store(false, Ordering::Release);
+        self.painted_area_is_up_to_date
+            .store(false, Ordering::Release);
+    }
+
+    /// Sanderling: A rectangle around this box and everything in it, in the coordinates of its
+    /// containing block. What can't be scrolled to is part of it too, unlike in the scrollable
+    /// overflow. Transforms and filters don't count, as they make a stacking context, which is
+    /// painted by itself.
+    pub(crate) fn painted_area_for_parent(&self) -> PhysicalRect<Au> {
+        // It is kept relative to this box, which may be moved as a whole later on.
+        let origin = self.base.rect().origin.to_vector();
+        if self.painted_area_is_up_to_date.load(Ordering::Acquire) {
+            return self.painted_area.get().translate(origin);
+        }
+        let area = self.calculate_painted_area();
+        self.painted_area.set(area.translate(-origin));
+        self.painted_area_is_up_to_date
+            .store(true, Ordering::Release);
+        area
+    }
+
+    fn calculate_painted_area(&self) -> PhysicalRect<Au> {
+        let style = self.style();
+        let mut area = self.border_rect();
+        for shadow in style
+            .get_effects()
+            .box_shadow
+            .0
+            .iter()
+            .filter(|shadow| !shadow.inset)
+        {
+            let reach = shadow.base.blur.px() * 2. + shadow.spread.px().max(0.);
+            let reach = |distance: f32| Au::from_f32_px(distance.abs() + reach);
+            area = area.union(&self.border_rect().inflate(
+                reach(shadow.base.horizontal.px()),
+                reach(shadow.base.vertical.px()),
+            ));
+        }
+        let overflow = style.effective_overflow(self.base.flags);
+        if overflow.x != ComputedOverflow::Visible && overflow.y != ComputedOverflow::Visible {
+            return area;
+        }
+        let content_origin = self.content_rect().origin.to_vector();
+        self.children.iter().fold(area, |area, child| {
+            area.union(&child.painted_area_for_parent().translate(content_origin))
+        })
     }
 
     #[inline]
@@ -716,6 +808,7 @@ impl<'a> BoxFragmentWithStyle<'a> {
             rect
         }
     }
+
     /// This is an implementation of:
     /// - <https://drafts.csswg.org/css-overflow-3/#scrollable>.
     /// - <https://drafts.csswg.org/cssom-view/#scrolling-area>

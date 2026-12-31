@@ -10,9 +10,9 @@ use std::time::Instant;
 use sanderling::ad_block::AdBlocker;
 use sanderling::ad_block::lists::Folders;
 use sanderling::downloads::Downloads;
-use sanderling::extensions::{self, Extensions, TabPlace};
+use sanderling::extensions::{self, EmptyTab, Extensions, TabPlace};
 use sanderling::proxy::{Proxies, Runner};
-use servo::{Servo, UserContentManager, WebView, WebViewId};
+use servo::{ScreenGeometry, Servo, UserContentManager, WebView, WebViewId};
 use url::Url;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
@@ -20,6 +20,7 @@ use super::extension_moves::Moves;
 use super::moving_tabs::Travel;
 use super::updating::{OpenTabs, Restart};
 use super::{Browser, pop_ups};
+use crate::ahead::Ahead;
 use crate::address;
 use crate::appearance::SystemTheme;
 use crate::history::{History, News};
@@ -30,6 +31,7 @@ use crate::settings_page::Question;
 use crate::tabs::{TabId, Tabs};
 use crate::text_size::TextSize;
 use crate::updates::Updates;
+use sanderling::extensions::Updater;
 use crate::usage::Usage;
 use crate::window::Window;
 
@@ -55,6 +57,8 @@ pub struct Shared {
     pub history: Option<Rc<RefCell<History>>>,
     /// None in private windows, while measuring, and if nobody updates this copy.
     pub updates: Option<Updates>,
+    /// Those of extensions. None in private windows and while measuring.
+    pub extension_updates: Option<Updater>,
     /// None where nobody is counted.
     pub usage: Option<Usage>,
     /// Whether a window is telling the user about that, or has.
@@ -78,6 +82,8 @@ pub struct Shared {
     pub questions: Receiver<Question>,
     /// Whether they show something that has changed since.
     pub are_settings_stale: Cell<bool>,
+    /// The page that is loaded before the user opens it.
+    pub ahead: Rc<Ahead>,
     /// Extensions on their way from other browsers.
     pub moves: Moves,
     /// The tab that the mouse is taking from one window to another.
@@ -235,6 +241,13 @@ impl Windows {
         Some(found?.1.clone())
     }
 
+    /// The window that shows this tab, which has no page yet.
+    fn with_empty(&self, key: u64) -> Result<Rc<Tabs>, String> {
+        let mut windows = self.list().into_iter();
+        let found = windows.find(|(_, tabs)| tabs.empty_key() == Some(key));
+        Ok(found.ok_or("There is no such tab.")?.1)
+    }
+
     fn with_tab(&self, tab: WebViewId) -> Option<(u64, Rc<Tabs>)> {
         self.list().into_iter().find(|(_, tabs)| tabs.has(tab))
     }
@@ -266,7 +279,7 @@ impl extensions::Tabs for Windows {
         let (window, tabs) = self.with_tab(tab)?;
         Some(TabPlace {
             window,
-            index: tabs.all().iter().position(|other| other.id() == tab)?,
+            index: tabs.index(tab)?,
             is_active: tabs.active() == Some(tab),
         })
     }
@@ -299,6 +312,42 @@ impl extensions::Tabs for Windows {
     fn activate(&self, tab: WebViewId) -> Result<(), String> {
         let (_, tabs) = self.with_tab(tab).ok_or("There is no such tab.")?;
         extensions::Tabs::activate(&*tabs, tab)
+    }
+
+    fn key(&self, tab: WebViewId) -> Option<u64> {
+        self.with_tab(tab)?.1.key(tab)
+    }
+
+    fn empty(&self) -> Vec<EmptyTab> {
+        let windows = self.list().into_iter();
+        windows
+            .filter_map(|(window, tabs)| {
+                Some(EmptyTab {
+                    key: tabs.empty_key()?,
+                    window,
+                    index: tabs.active_index(),
+                })
+            })
+            .collect()
+    }
+
+    fn fill(&self, key: u64, url: Url) -> Result<(), String> {
+        self.with_empty(key)?.load(url);
+        Ok(())
+    }
+
+    fn close_empty(&self, key: u64) -> Result<(), String> {
+        let tabs = self.with_empty(key)?;
+        tabs.close(tabs.active_index());
+        Ok(())
+    }
+
+    fn screen(&self) -> Option<ScreenGeometry> {
+        self.current_tabs()?.screen()
+    }
+
+    fn search(&self, words: &str) -> Option<Url> {
+        address::search(words)
     }
 
     fn open_popup(&self, extension_id: &str) -> Result<(), String> {
@@ -351,6 +400,7 @@ impl Browser {
         self.zoom_pages(zoom);
         self.resize_interface();
         self.tabs.sleep_after.set(self.settings.sleep_after());
+        self.tabs.want_ahead(self.settings.gmail_ahead);
         pop_ups::choose(&self.tabs, &self.settings);
         self.apply_appearance();
         self.arrange_tabs();

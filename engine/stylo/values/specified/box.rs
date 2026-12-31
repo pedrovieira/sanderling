@@ -927,8 +927,8 @@ pub enum ScrollSnapStrictness {
 #[repr(C)]
 #[typed(todo_derive_fields)]
 pub struct ScrollSnapType {
-    axis: ScrollSnapAxis,
-    strictness: ScrollSnapStrictness,
+    pub axis: ScrollSnapAxis,
+    pub strictness: ScrollSnapStrictness,
 }
 
 impl ScrollSnapType {
@@ -1021,8 +1021,8 @@ pub enum ScrollSnapAlignKeyword {
 #[repr(C)]
 #[typed(todo_derive_fields)]
 pub struct ScrollSnapAlign {
-    block: ScrollSnapAlignKeyword,
-    inline: ScrollSnapAlignKeyword,
+    pub block: ScrollSnapAlignKeyword,
+    pub inline: ScrollSnapAlignKeyword,
 }
 
 impl ScrollSnapAlign {
@@ -2005,6 +2005,12 @@ pub enum BreakBetween {
     Avoid,
     Left,
     Right,
+    /// Added for Sanderling.
+    #[cfg(feature = "servo")]
+    Column,
+    /// Added for Sanderling.
+    #[cfg(feature = "servo")]
+    AvoidColumn,
 }
 
 impl BreakBetween {
@@ -2021,6 +2027,10 @@ impl BreakBetween {
                 Ok(break_value)
             },
             BreakBetween::Page => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
+            #[cfg(feature = "servo")]
+            BreakBetween::Column | BreakBetween::AvoidColumn => {
+                Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+            },
         }
     }
 
@@ -2038,6 +2048,8 @@ impl BreakBetween {
             },
             BreakBetween::Page => dest.write_str("always"),
             BreakBetween::Always => Ok(()),
+            #[cfg(feature = "servo")]
+            BreakBetween::Column | BreakBetween::AvoidColumn => Ok(()),
         }
     }
 }

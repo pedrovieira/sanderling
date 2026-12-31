@@ -74,6 +74,22 @@ const MASKS: &str = "
     document.body.replaceChildren(...masks);
 ";
 
+/// Four black squares cut to shapes. The middle of the first and the third is outside.
+const SHAPES: &str = "
+    window.shapes = ['polygon(20% 0, 100% 0, 100% 80%)', 'polygon(0 0, 100% 20%, 0 100%)',
+        'path(evenodd, \"M0 0H100V100h-100zM30 30h40v40h-40z\")',
+        'shape(from 0 0, hline to 100%, vline by 100%, curve to 0 0 with 0 100%)',
+    ].map((shape, index) => {
+        const square = document.createElement('div');
+        square.className = 'square';
+        square.style.left = index * 100 + 'px';
+        square.style.background = 'black';
+        square.style.clipPath = shape;
+        return square;
+    });
+    document.body.replaceChildren(...shapes);
+";
+
 /// Four masks that let half through, with a black canvas in each. The canvases have an opacity, a
 /// filter, and a blend mode, which all need a picture of their own. The last one has the mask itself.
 /// WebRender used to apply the mask to the canvas as well, and crashed.
@@ -492,6 +508,15 @@ fn drawings_and_text_look_right() {
     browser.check(
         "masks[0].style.mask = 'linear-gradient(90deg, #000 152px, #0000 152px)'",
         [0, 0, 255, 255],
+    );
+    browser.check(SHAPES, [255, 0, 255, 0]);
+    // Another shape for one, a mask beside it for another, and a drawing in the third.
+    browser.check(
+        "shapes[0].style.clipPath = 'polygon(0 20%, 100% 100%, 0 100%, 0 0, 100% 0)';
+        shapes[1].style.mask = 'linear-gradient(#0003, #0003)';
+        shapes[2].style.clipPath = 'path(\"M0 50A50 50 0 0 1 100 50V60H0z\")';
+        shapes[3].style.clipPath = 'polygon(0 0, 40% 0, 40% 100%, 0 100%)'",
+        [255, 204, 0, 255],
     );
     browser.check(MASKED_PICTURES, [191, 191, 127, 191]);
     browser.check(MASKED_IN_3D, [127; 4]);

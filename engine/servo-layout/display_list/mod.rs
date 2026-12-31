@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use app_units::{AU_PER_PX, Au};
 use clip::Clip;
-pub(crate) use clip::ClipId;
+pub(crate) use clip::{ClipId, outline_of_float};
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
@@ -84,6 +84,8 @@ mod masks;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
+mod scroll_bars;
+mod scrolled_away;
 mod stacking_context;
 
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
@@ -91,6 +93,9 @@ pub(crate) use masks::Masks;
 pub(crate) use paint_timing_handler::{
     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
 };
+pub(crate) use scroll_bars::ScrollBarStyles;
+use scroll_bars::{Scroller, scrollable_axes};
+pub(crate) use scrolled_away::PaintedParts;
 pub(crate) use stacking_context::*;
 
 const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
@@ -179,6 +184,19 @@ pub(crate) struct DisplayListBuilder<'a> {
 
     /// Sanderling: where the frames are that have been painted so far.
     painted_frames: Vec<(ScrollTreeNodeId, LayoutRect)>,
+
+    /// Sanderling: what pages say about their scroll bars.
+    scroll_bar_styles: &'a ScrollBarStyles<'a>,
+    /// Sanderling: where scroll bars are that have been painted so far, on the page as it is
+    /// scrolled now.
+    covered_bars: Vec<LayoutRect>,
+    /// Sanderling: how many stacking contexts and containers the current box is in.
+    stacking_depth: usize,
+
+    /// Sanderling: what is painted of long things that scroll, see [`scrolled_away`].
+    near_parts: Vec<Option<LayoutRect>>,
+    /// Sanderling: how many of the current stacking contexts have a filter.
+    filters: usize,
 }
 
 struct InspectorHighlight {
@@ -240,6 +258,8 @@ impl DisplayListBuilder<'_> {
         // Sanderling: kept from frame to frame, as it makes room at once for as much as last time.
         // Otherwise a long list is copied many times while it grows.
         webrender_display_list_builder: &mut Option<wr::DisplayListBuilder>,
+        painted_parts: &mut PaintedParts,
+        scroll_bar_styles: &ScrollBarStyles<'_>,
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -269,6 +289,8 @@ impl DisplayListBuilder<'_> {
         };
 
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
+        let near_parts = scrolled_away::near_parts(&paint_info.scroll_tree);
+        *painted_parts = PaintedParts::new(&paint_info.scroll_tree, &near_parts);
         let mut builder = DisplayListBuilder {
             fragment_tree,
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
@@ -293,10 +315,16 @@ impl DisplayListBuilder<'_> {
             caret_place,
             glyph_buffer: Vec::new(),
             painted_frames: Vec::new(),
+            scroll_bar_styles,
+            covered_bars: Vec::new(),
+            stacking_depth: 0,
+            near_parts,
+            filters: 0,
         };
 
         // Clear any caret color from previous display list constructions.
         builder.paint_info.caret_property_binding = None;
+        builder.paint_info.scroll_bars.clear();
 
         builder.add_all_spatial_nodes();
 
@@ -318,6 +346,7 @@ impl DisplayListBuilder<'_> {
         );
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
+        builder.push_page_scroll_bars();
         builder.paint_dom_inspector_highlight();
 
         webrender_display_list_builder.end().1
@@ -327,6 +356,15 @@ impl DisplayListBuilder<'_> {
         self.webrender_display_list_builder
     }
 
+    /// Sanderling: the name that the opacity of an element has if it fades.
+    fn fading_key(fragment: &BoxFragment) -> Option<u64> {
+        fragment
+            .base
+            .tag
+            .filter(|tag| tag.pseudo_element_chain.secondary.is_none())
+            .and_then(|tag| fades::key(tag.node, tag.pseudo_element_chain.primary.as_ref()))
+    }
+
     /// Sanderling: names the opacity of an element that fades, see [`crate::fades`].
     fn opacity_binding(
         &mut self,
@@ -334,12 +372,7 @@ impl DisplayListBuilder<'_> {
         stacking_context: &StackingContext,
         opacity: f32,
     ) -> wr::PropertyBinding<f32> {
-        let key = fragment
-            .base
-            .tag
-            .filter(|tag| tag.pseudo_element_chain.secondary.is_none())
-            .and_then(|tag| fades::key(tag.node, tag.pseudo_element_chain.primary.as_ref()))
-            .filter(|key| self.fading_names.contains(*key));
+        let key = Self::fading_key(fragment).filter(|key| self.fading_names.contains(*key));
         let Some(key) = key else {
             return opacity.into();
         };
@@ -366,10 +399,9 @@ impl DisplayListBuilder<'_> {
             return;
         };
         if !self.frame_focused ||
-            fragment
-                .base
-                .tag
-                .is_none_or(|tag| tag.node != place.node() || !tag.pseudo_element_chain.is_empty())
+            fragment.base.tag.is_none_or(|tag| {
+                tag.node != place.node() || !tag.pseudo_element_chain.is_empty()
+            })
         {
             return;
         }
@@ -530,11 +562,12 @@ impl DisplayListBuilder<'_> {
         let spatial_id = self.spatial_id(clip.parent_scroll_node_id);
         let new_clip_ids: SmallVec<[wr::ClipId; 2]> = if let Some(masked_box) = &clip.mask {
             self.define_mask_clips(masked_box, spatial_id)
+        } else if let Some(outline) = &clip.outline {
+            smallvec![self.define_outline_clip(outline, spatial_id)]
         } else if clip.radii.is_zero() {
             smallvec![self.wr().define_clip_rect(spatial_id, clip.rect)]
         } else {
-            smallvec![
-            self.wr().define_clip_rounded_rect(
+            smallvec![self.wr().define_clip_rounded_rect(
                 spatial_id,
                 ComplexClipRegion {
                     rect: clip.rect,
@@ -580,6 +613,7 @@ impl DisplayListBuilder<'_> {
             parent_scroll_node_id: state.spatial_id,
             parent_clip_id: state.clip_id,
             mask: None,
+            outline: None,
         }))
     }
 
@@ -753,9 +787,24 @@ impl DisplayListBuilder<'_> {
             .painted_frames
             .iter()
             .any(|(spatial_id, frame)| *spatial_id != state.spatial_id || frame.intersects(&rect));
-        if may_cover && style.get_inherited_ui().pointer_events != PointerEvents::None {
+        if (may_cover || self.covers_scroll_bar(state, rect)) &&
+            style.get_inherited_ui().pointer_events != PointerEvents::None {
             self.push_hit_test(state, rect, style);
         }
+    }
+
+    /// Sanderling: the same for scroll bars, which the painter also finds by itself. Only what has a
+    /// position can lie on top of one, such as a menu.
+    fn covers_scroll_bar(&self, state: &TraversalState, rect: LayoutRect) -> bool {
+        if self.covered_bars.is_empty() || self.stacking_depth < 2 {
+            return false;
+        }
+        let tree = &self.paint_info.scroll_tree;
+        let origin = tree.reference_frame_offset(state.spatial_id);
+        tree.cumulative_node_to_root_transform(state.spatial_id)
+            .to_transform()
+            .outer_transformed_box2d(&rect.translate(origin.to_vector()))
+            .is_none_or(|rect| self.covered_bars.iter().any(|bar| bar.intersects(&rect)))
     }
 
     fn push_hit_test(&mut self, state: &TraversalState, rect: LayoutRect, style: &ComputedValues) {
@@ -1006,8 +1055,8 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     /// A tuple composed of the number of real WebRender stacking contexts pushed
     /// and the previous `Self::current_reference_frame_scroll_node_id` value of
     /// the `DisplayListBuilder` when a stacking context was visited (or `None` if
-    /// the value was unmodified).
-    type StackingContextState = (usize, Option<ScrollTreeNodeId>);
+    /// the value was unmodified), and whether there is a filter.
+    type StackingContextState = (usize, Option<ScrollTreeNodeId>, bool);
 
     fn visit_stacking_context(
         &mut self,
@@ -1021,7 +1070,12 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         if self.push_webrender_stacking_context_if_necessary(stacking_context) {
             stacking_contexts_pushed += 1;
         }
-        (stacking_contexts_pushed, old_reference_frame)
+        let has_filter = stacking_context
+            .fragment()
+            .is_some_and(|fragment| !fragment.style().get_effects().filter.0.is_empty());
+        self.filters += has_filter as usize;
+        self.stacking_depth += 1;
+        (stacking_contexts_pushed, old_reference_frame, has_filter)
     }
 
     fn leave_stacking_context(
@@ -1029,7 +1083,9 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         _: &TraversalState,
         stacking_context_state: Self::StackingContextState,
     ) {
-        let (stacking_contexts_pushed, old_reference_frame) = stacking_context_state;
+        let (stacking_contexts_pushed, old_reference_frame, has_filter) = stacking_context_state;
+        self.filters -= has_filter as usize;
+        self.stacking_depth -= 1;
         for _ in 0..stacking_contexts_pushed {
             self.wr().pop_stacking_context();
         }
@@ -1039,11 +1095,82 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         }
     }
 
+    fn leaves_out(
+        &mut self,
+        state: &TraversalState,
+        area: PhysicalRect<Au>,
+        stacking_context: Option<&BoxFragment>,
+    ) -> bool {
+        let Some(Some(near_part)) = self.near_parts.get(state.spatial_id.index) else {
+            return false;
+        };
+        // Filters can bring things from far away into view.
+        if self.filters > 0 {
+            return false;
+        }
+        let area = area.translate(state.origin.to_vector()).to_webrender();
+        if near_part.intersects(&area) {
+            return false;
+        }
+        // The painter has to know what fades, or each step takes a new display list.
+        !stacking_context
+            .and_then(Self::fading_key)
+            .is_some_and(|key| self.fading_names.contains(key))
+    }
+
+    fn has_scroll_bars(&self, fragment: &BoxFragment) -> bool {
+        fragment
+            .generated_scroll_tree_node_id()
+            .and_then(|node| self.scroll_node_info(node))
+            .is_some_and(|info| {
+                scrollable_axes(info) != (false, false) &&
+                    fragment.style().get_inherited_box().visibility == Visibility::Visible
+            })
+    }
+
+    fn visit_scroll_bars(&mut self, state: &TraversalState, fragment: &Arc<BoxFragment>) {
+        let Some(node) = fragment.generated_scroll_tree_node_id() else {
+            return;
+        };
+        let clip = fragment.generated_clip_id().unwrap_or(state.clip_id);
+        let radii = BuilderForBoxFragment::new(&fragment.with_style(), state.origin).border_radius();
+        let corner = [
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_left,
+            radii.bottom_right,
+        ]
+        .iter()
+        .fold(0.0_f32, |largest, radius| largest.max(radius.width.min(radius.height)));
+        let element = fragment
+            .base
+            .tag
+            .filter(|tag| tag.pseudo_element_chain.is_empty())
+            .map(|tag| tag.node);
+        let style = fragment.style();
+        self.push_scroll_bars(Scroller {
+            node,
+            clip: self.clip_chain_id(clip),
+            corner,
+            style: &style,
+            elements: element.as_slice(),
+            is_page: false,
+        });
+    }
+
+    fn parent_in_scroll_tree(&self, node: ScrollTreeNodeId) -> Option<ScrollTreeNodeId> {
+        self.paint_info.scroll_tree.get_node(node).parent
+    }
+
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
         fragment.base.visit_fragment(self);
 
-        if let Some(mut inspector_highlight) = self.inspector_highlight.take() &&
-            fragment.base.tag == Some(inspector_highlight.tag)
+        // Changed for Sanderling: Servo forgets the node at the first fragment of another one.
+        if self
+            .inspector_highlight
+            .as_ref()
+            .is_some_and(|highlight| fragment.base.tag == Some(highlight.tag)) &&
+            let Some(mut inspector_highlight) = self.inspector_highlight.take()
         {
             inspector_highlight.register_fragment_of_highlighted_dom_node(self, state, fragment);
             self.inspector_highlight = Some(inspector_highlight);
@@ -2008,8 +2135,7 @@ impl<'a> BuilderForBoxFragment<'a> {
         let scrolls_via_user_input =
             |overflow| matches!(overflow, ComputedOverflow::Scroll | ComputedOverflow::Auto);
         if (scrolls_via_user_input(overflow.x) || scrolls_via_user_input(overflow.y)) &&
-            self.fragment.style().get_inherited_ui().pointer_events !=
-                PointerEvents::None
+            self.fragment.style().get_inherited_ui().pointer_events != PointerEvents::None
         {
             let mut inner_state = state.clone();
             inner_state.spatial_id = self
@@ -2630,23 +2756,50 @@ impl<'a> BuilderForBoxFragment<'a> {
         // > negative values. User agents should apply this constraint independently in
         // > each dimension. If the outline is drawn as multiple disconnected shapes, this
         // > constraint applies to each shape separately.
-        let offset = outline.outline_offset.to_f32_px() + width;
-        let outline_rect = self.border_rect.inflate(
-            offset.max(-self.border_rect.width() / 2.0 + width),
-            offset.max(-self.border_rect.height() / 2.0 + width),
-        );
-        let common = builder.common_properties(state, outline_rect, style);
-        let widths = SideOffsets2D::new_all_same(width);
+        //
+        // Changed for Sanderling: the browser's own ring around what has the focus is dark with a
+        // light edge, as in Chromium. In the colour of the text, it could not be seen where that is
+        // the colour of what is behind, such as for a button on a black page.
+        if matches!(outline.outline_style, OutlineStyle::Auto) &&
+            outline.outline_color.is_currentcolor()
+        {
+            let offset = outline.outline_offset.to_f32_px();
+            let light = width / 3.0;
+            let dark = width - light;
+            let dark_color = AbsoluteColor::srgb_legacy(16, 16, 16, 1.0);
+            self.build_ring(builder, state, offset + dark, dark, BorderStyle::Solid, dark_color);
+            let light_color = AbsoluteColor::WHITE;
+            self.build_ring(builder, state, offset + width, light, BorderStyle::Solid, light_color);
+            return;
+        }
         let border_style = match outline.outline_style {
             // TODO: treating 'auto' as 'solid' is allowed by the spec,
             // but we should do something better.
             OutlineStyle::Auto => BorderStyle::Solid,
             OutlineStyle::BorderStyle(s) => s,
         };
-        let side = self.build_border_side(BorderStyleColor {
-            style: border_style,
-            color: style.painted_color(|style| &style.get_outline().outline_color),
-        });
+        let color = style.painted_color(|style| &style.get_outline().outline_color);
+        let offset = outline.outline_offset.to_f32_px() + width;
+        self.build_ring(builder, state, offset, width, border_style, color);
+    }
+
+    /// Sanderling: one line around the border, `offset` from it to its outer edge.
+    fn build_ring(
+        &self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        offset: f32,
+        width: f32,
+        style: BorderStyle,
+        color: AbsoluteColor,
+    ) {
+        let outline_rect = self.border_rect.inflate(
+            offset.max(-self.border_rect.width() / 2.0 + width),
+            offset.max(-self.border_rect.height() / 2.0 + width),
+        );
+        let common = builder.common_properties(state, outline_rect, self.fragment.style());
+        let widths = SideOffsets2D::new_all_same(width);
+        let side = self.build_border_side(BorderStyleColor { style, color });
         let details = wr::BorderDetails::Normal(wr::NormalBorder {
             top: side,
             right: side,

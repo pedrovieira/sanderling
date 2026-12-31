@@ -89,15 +89,26 @@ impl DiskCacheInner {
     fn open(store: Arc<Store>, cache_assignment: HttpCacheAssignment) -> Result<Self, Error> {
         let change = store.change()?;
         let mut index = DiskCacheIndex::default();
+        let mut is_old = false;
         {
             change.open_table(DATA)?;
             for entry in change.open_table(ENTRIES)?.iter()? {
                 let (key, entry) = entry?;
                 let (place, size) = entry.value();
-                if let Some(key) = CacheKey::from_text(key.value()) {
-                    index.insert(key, place, size as usize);
-                }
+                let Some(key) = CacheKey::from_text(key.value()) else {
+                    is_old = true;
+                    break;
+                };
+                index.insert(key, place, size as usize);
             }
+        }
+        if is_old {
+            // From a version whose keys do not say who may use an entry. Nobody will ask for them.
+            index = DiskCacheIndex::default();
+            change.delete_table(ENTRIES)?;
+            change.delete_table(DATA)?;
+            change.open_table(ENTRIES)?;
+            change.open_table(DATA)?;
         }
         store.commit(change)?;
         Ok(Self {
@@ -117,12 +128,12 @@ impl DiskCacheInner {
         Ok(bytes)
     }
 
-    fn write(&self, key: &CacheKey, place: u64, data: &[u8]) -> Result<(), Error> {
+    fn write(&self, key: &str, place: u64, data: &[u8]) -> Result<(), Error> {
         let change = self.store.change()?;
         {
             let mut entries = change.open_table(ENTRIES)?;
             let mut parts = change.open_table(DATA)?;
-            let before = entries.insert(&*key.to_text(), (place, data.len() as u64))?;
+            let before = entries.insert(key, (place, data.len() as u64))?;
             if let Some(before) = before {
                 let before = before.value().0;
                 parts.retain_in((before, 0)..(before + 1, 0), |_, _| false)?;
@@ -145,7 +156,9 @@ impl DiskCacheInner {
                 let mut table = change.open_table(ENTRIES)?;
                 let mut data = change.open_table(DATA)?;
                 for (key, place) in entries {
-                    table.remove(&*key.to_text())?;
+                    if let Some(key) = key.to_text() {
+                        table.remove(&*key)?;
+                    }
                     data.retain_in((place, 0)..(place + 1, 0), |_, _| false)?;
                 }
             }
@@ -220,7 +233,7 @@ impl DiskCache {
             };
 
             // Changed for Sanderling: without the file, the browser still starts.
-            let inner = Store::open(&disk_cache_path, CACHE_SIZE)
+            let inner = Store::open_cache(&disk_cache_path, CACHE_SIZE)
                 .and_then(|store| DiskCacheInner::open(store, cache_assignment));
             let inner = match inner {
                 Ok(inner) => inner,
@@ -290,6 +303,9 @@ impl DiskCache {
         if !request_filter::may_keep(key.url()) {
             return;
         }
+        let Some(text) = key.to_text() else {
+            return;
+        };
         let entry = entry.read().await;
         let data_to_serialize: Vec<&CachedResource> = entry
             .iter()
@@ -304,7 +320,7 @@ impl DiskCache {
             let mut inner = self.inner.lock().await;
             let place = inner.index.next_place;
             // This also replaces what was there with the same key.
-            match inner.write(&key, place, &data) {
+            match inner.write(&text, place, &data) {
                 Ok(()) => {
                     inner.taken.remove(&key);
                     inner.index.insert(key, place, data.len());

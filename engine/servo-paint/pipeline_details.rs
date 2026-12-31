@@ -6,14 +6,15 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use euclid::Scale;
-use paint_api::display_list::{PaintTimingInfo, ScrollTree};
+use paint_api::display_list::{PaintTimingInfo, ScrollTree, ScrollType};
+use paint_api::scroll_bars::ScrollBar;
 use paint_api::{CompositionPipeline, PipelineExitSource, VisibleArea};
 use rustc_hash::FxHashMap;
 use servo_base::Epoch;
 use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, ScrollTreeNodeId};
 use style_traits::CSSPixel;
-use webrender_api::units::{DevicePixel, LayoutRect};
-use webrender_api::{Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
+use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
+use webrender_api::{Epoch as WebRenderEpoch, ExternalScrollId, PipelineId as WebRenderPipelineId};
 
 use crate::painter::PaintMetricState;
 use crate::web_content_animation::PipelineAnimations;
@@ -46,6 +47,9 @@ pub(crate) struct PipelineDetails {
     /// nodes in `Paint` before forwarding new offsets to WebRender.
     pub scroll_tree: ScrollTree,
 
+    /// Sanderling: the scroll bars in the current display list.
+    pub scroll_bars: Vec<ScrollBar>,
+
     /// The paint metric status of the first paint.
     pub first_paint_metric: PaintMetricState,
 
@@ -70,6 +74,9 @@ pub(crate) struct PipelineDetails {
     /// The [`Epoch`] of the latest display list received for this `Pipeline` or `None` if no
     /// display list has been received.
     pub display_list_epoch: Option<Epoch>,
+
+    /// Added for Sanderling: that of the last display list. Later ones came without a list.
+    pub last_list_epoch: Option<Epoch>,
 
     /// Sanderling: whether there was a display list from layout, not only the empty first one.
     pub has_display_list: bool,
@@ -114,12 +121,14 @@ impl PipelineDetails {
             animation_callbacks_running: false,
             throttled: false,
             scroll_tree: ScrollTree::default(),
+            scroll_bars: Vec::new(),
             first_paint_metric: PaintMetricState::Waiting,
             first_contentful_paint_metric: PaintMetricState::Waiting,
             lcp_candidates: VecDeque::new(),
             container_timing_candidates: VecDeque::new(),
             exited: PipelineExitSource::empty(),
             display_list_epoch: None,
+            last_list_epoch: None,
             has_display_list: false,
             has_content_since: None,
             visible_area: VisibleArea::default(),
@@ -132,10 +141,20 @@ impl PipelineDetails {
         &mut self,
         new_scroll_tree: ScrollTree,
         iframes: FxHashMap<WebRenderPipelineId, (ScrollTreeNodeId, LayoutRect)>,
+        early_scroll: Option<(ExternalScrollId, LayoutVector2D)>,
     ) {
         let old_scroll_offsets = self.scroll_tree.scroll_offsets();
         self.scroll_tree = new_scroll_tree;
         self.scroll_tree.set_all_scroll_offsets(&old_scroll_offsets);
+        // Sanderling: together with the display list. A frame between the two would show an empty
+        // place, as the old place is not in the list any more.
+        if let Some((id, offset)) = early_scroll {
+            self.scroll_tree.set_scroll_offset_for_node_with_external_scroll_id(
+                id,
+                offset,
+                ScrollType::Script,
+            );
+        }
         self.iframes = iframes;
     }
 }

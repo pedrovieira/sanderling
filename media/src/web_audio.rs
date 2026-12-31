@@ -608,7 +608,8 @@ mod tests {
             let decoded = decode_file(std::fs::read(&name).unwrap().into(), 48_000);
             // How long it is, and how much longer it may be, as not all say what to leave out.
             let (seconds, more) = match short {
-                "video.frag.mp4" | "large.frag.mp4" | "alpha.webm" | "second.webm" => {
+                "video.frag.mp4" | "large.frag.mp4" | "alpha.webm" | "second.webm" | "vp9.webm"
+                | "av1.mp4" => {
                     assert!(decoded.is_err());
                     continue;
                 },

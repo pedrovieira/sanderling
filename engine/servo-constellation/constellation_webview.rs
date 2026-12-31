@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
@@ -108,6 +108,9 @@ pub(crate) struct ConstellationWebView {
     /// and [`crate::Constellation::set_frame_tree_for_webview()`].
     pub accessibility_active: bool,
 
+    /// Sanderling: the pages in frames that were told to describe themselves too.
+    pub accessible_frames: HashSet<PipelineId>,
+
     /// Pending screenshot readiness requests. These are collected until the screenshot is
     /// ready to take place, at which point the Constellation informs the renderer that it
     /// can start the process of taking the screenshot.
@@ -140,6 +143,7 @@ impl ConstellationWebView {
             hidden: false,
             has_system_focus: true,
             accessibility_active: false,
+            accessible_frames: Default::default(),
             screenshot_readiness_requests: Default::default(),
         }
     }
@@ -193,7 +197,7 @@ impl ConstellationWebView {
         old_has_system_focus != self.has_system_focus
     }
 
-    fn target_pipeline_id_for_input_event(
+    pub(crate) fn target_pipeline_id_for_input_event(
         &self,
         event: &ConstellationInputEvent,
         browsing_contexts: &FxHashMap<BrowsingContextId, BrowsingContext>,

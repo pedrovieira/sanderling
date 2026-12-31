@@ -27,6 +27,8 @@ pub enum TabAction {
     Reload,
     Duplicate,
     Pin(bool),
+    /// Gives it the next colour, as a double click does.
+    Color,
     Close,
     CloseOthers,
     CloseRight,
@@ -177,6 +179,7 @@ impl Browser {
             } else {
                 action("Pin", TabAction::Pin(true), has_url)
             });
+            rows.push(action("Change color", TabAction::Color, true));
             rows.push(Row::separator());
             rows.push(action("Move to new window", TabAction::MoveTo(None), count > 1));
             let others = self.shared.windows.list().into_iter();
@@ -261,6 +264,7 @@ impl Browser {
                 }
             }
             TabAction::Pin(is_pinned) => self.tabs.set_pinned(index, is_pinned),
+            TabAction::Color => self.tabs.change_color(index),
             TabAction::Close => self.tabs.close(index),
             TabAction::CloseOthers => {
                 self.tabs.activate(index);
@@ -392,6 +396,31 @@ impl Browser {
             &mut self.fonts,
             room,
         ));
+    }
+
+    /// The key for the files is not to be had, which usually means that nobody has typed the password
+    /// of the keyring.
+    pub(super) fn say_locked(&mut self) {
+        let text = if cfg!(target_os = "linux") {
+            "The keyring is locked. You are signed out everywhere until you unlock it and restart."
+        } else {
+            "The system does not give out the key for your data. You are signed out until it does."
+        };
+        self.say_about_key(text);
+    }
+
+    /// The key is gone for good, such as after the keyring was deleted.
+    pub(super) fn say_key_lost(&mut self) {
+        self.say_about_key(
+            "Your system lost the key for your data. Sign-ins, site data and history are gone.",
+        );
+    }
+
+    fn say_about_key(&mut self, text: &str) {
+        let room = self.room();
+        let (context, fonts) = (self.context.clone(), &mut self.fonts);
+        self.notice = Some(Notice::new(context, text, &["OK"], fonts, room));
+        self.is_note_on_key = true;
     }
 
     pub(super) fn tab_target(target: Target) -> Option<usize> {

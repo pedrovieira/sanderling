@@ -62,6 +62,14 @@ pub mod cell;
 mod consts;
 pub mod context;
 pub mod conversions;
+/// Scripts that stand still for the developer tools. See [`debug::Host`].
+pub mod debug {
+    pub use crate::engine::debug::{
+        serve, use_for_next_runtime, Action, CallFrame, Host, Location, Nudge, Order, Pause,
+        PauseOnExceptions, Primitive, Property, Reason, Remote, ScopeKind, Script, ScriptKind,
+        ScriptText,
+    };
+}
 pub mod error;
 pub mod gc;
 pub mod offthread;

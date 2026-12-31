@@ -171,6 +171,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         }
     }
 
+    fn smil_override(&self) -> Option<ArcBorrow<'_, StyleLocked<PropertyDeclarationBlock>>> {
+        self.element
+            .animated_declarations()
+            .map(|declarations| declarations.borrow_arc())
+    }
+
     fn may_have_animations(&self) -> bool {
         unsafe { self.as_node().node.get_flag(NodeFlags::HAS_EVER_ANIMATED) }
     }
@@ -827,6 +833,8 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
         match *pseudo_class {
+            // Sanderling: only for parts of scroll bars.
+            NonTSPseudoClass::Horizontal | NonTSPseudoClass::Vertical => false,
             NonTSPseudoClass::AnyLink => self.is_link(),
             // Sanderling: whether the link was visited must not decide here, or pages could find
             // out. A link gets a style for each case, see `is_visited_link`.

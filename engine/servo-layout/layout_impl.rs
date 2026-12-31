@@ -10,13 +10,13 @@ use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use accesskit::{ActionRequest, Node};
 use app_units::Au;
 use bitflags::bitflags;
 use embedder_traits::{
-    EmbedderMsg, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails, opacities,
+    EmbedderMsg, REDUCES_MOTION, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails, opacities,
     transforms,
 };
 use encoding_rs::ISO_8859_8;
@@ -97,8 +97,9 @@ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{ImageResolver, LayoutContext, StyleImage};
 use crate::display_list::{
-    DisplayListBuilder, HitTest, Masks, PaintTimingHandler, StackingContextTree, ToWebRender,
-    TopLayerContents,
+    ScrollBarStyles,
+    DisplayListBuilder, HitTest, Masks, PaintTimingHandler, PaintedParts, StackingContextTree,
+    ToWebRender, TopLayerContents,
 };
 use crate::disposal::{collect_unused_rules, dispose};
 use crate::dom::NodeExt;
@@ -218,6 +219,9 @@ pub struct LayoutThread {
     /// paint them yet.
     has_new_opacities: Cell<bool>,
 
+    /// Sanderling: What the current display list has of long things that scroll.
+    painted_parts: RefCell<PaintedParts>,
+
     /// Sanderling: Whether there are changes since the last display list that the painter cannot
     /// make without a new one, see [`moves`].
     needs_whole_display_list: Cell<bool>,
@@ -249,6 +253,9 @@ pub struct LayoutThread {
 
     /// Sanderling: The texts of counters, list items and quotes, if there are any.
     numbering: RefCell<Option<Arc<Numbering>>>,
+
+    /// Whether stylesheets had `@counter-style` rules in the last layout.
+    has_counter_styles: Cell<bool>,
 
     /// Sanderling: The result of [`Self::has_scrolled`], until something may have been scrolled.
     has_scrolled: Cell<Option<bool>>,
@@ -311,6 +318,11 @@ pub struct LayoutThread {
     /// Layout's internal representation of its accessibility tree.
     /// This is `None` if accessibility is not active.
     accessibility_tree: RefCell<Option<AccessibilityTree>>,
+
+    /// Added for Sanderling: whether something may have another place now than the accessibility tree
+    /// says, and when that was last looked at, with the time it took.
+    accessibility_places_are_old: Cell<bool>,
+    last_accessibility_places: Cell<Option<(Instant, Duration)>>,
 
     /// See [Layout::force_accessibility_update()].
     force_accessibility_update_if_active: Cell<bool>,
@@ -708,7 +720,7 @@ impl Layout for LayoutThread {
     fn query_scrolling_area(&self, node: Option<TrustedNodeAddress>) -> Rect<i32, CSSPixel> {
         with_layout_state(|| {
             let node = node.map(|node| unsafe { ServoLayoutNode::new(&node) });
-            process_node_scroll_area_request(self, node, self.fragment_tree.borrow().clone())
+            process_node_scroll_area_request(node, self.fragment_tree.borrow().clone())
         })
     }
 
@@ -915,6 +927,7 @@ impl Layout for LayoutThread {
             .paint_info
             .scroll_tree
             .set_all_scroll_offsets(scroll_states);
+        self.note_scrolling(&stacking_context_tree.paint_info.scroll_tree);
 
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
         // makes every one of them stale without any reflow occurring. Requesting an accessibility
@@ -969,6 +982,8 @@ impl Layout for LayoutThread {
     fn set_accessibility_active(&self, active: bool, epoch: Epoch) {
         self.accessibility_active.set(active);
         if !active {
+            self.accessibility_places_are_old.set(false);
+            self.last_accessibility_places.set(None);
             self.accessibility_tree.replace(None);
             self.pending_accessibility_actions.borrow_mut().clear();
             return;
@@ -996,7 +1011,7 @@ impl Layout for LayoutThread {
             return true;
         }
 
-        false
+        self.accessibility_places_are_old.get()
     }
 
     fn set_force_accessibility_update_if_active(&self) {
@@ -1051,7 +1066,12 @@ impl LayoutThread {
                 all_pointer_capabilities: PointerCapabilities::default(),
                 // TODO: Obtain these from the embedder via a delegate or preferences.
                 prefers_contrast: PrefersContrast::NoPreference,
-                prefers_reduced_motion: PrefersReducedMotion::NoPreference,
+                // Changed for Sanderling: what the system says.
+                prefers_reduced_motion: if REDUCES_MOTION.load(Ordering::Relaxed) {
+                    PrefersReducedMotion::Reduce
+                } else {
+                    PrefersReducedMotion::NoPreference
+                },
                 prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
             },
         );
@@ -1089,6 +1109,7 @@ impl LayoutThread {
             fading_names: Default::default(),
             fading_fragments: Default::default(),
             has_new_opacities: Cell::new(false),
+            painted_parts: Default::default(),
             needs_whole_display_list: Cell::new(true),
             moving_nodes: Default::default(),
             new_moves: Default::default(),
@@ -1096,6 +1117,7 @@ impl LayoutThread {
             viewport_details: Cell::new(config.viewport_details),
             has_containers: Cell::new(false),
             numbering: Default::default(),
+            has_counter_styles: Cell::new(false),
             has_scrolled: Cell::new(None),
             old_fragments: Default::default(),
             box_tree: Default::default(),
@@ -1114,6 +1136,8 @@ impl LayoutThread {
             user_stylesheets: config.user_stylesheets,
             accessibility_active: Cell::new(false),
             accessibility_tree: Default::default(),
+            accessibility_places_are_old: Cell::new(false),
+            last_accessibility_places: Cell::new(None),
             force_accessibility_update_if_active: Cell::new(false),
             pending_accessibility_actions: RefCell::new(vec![]),
             web_font_finished_loading_callback,
@@ -1226,7 +1250,10 @@ impl LayoutThread {
         let Some(damage) = accessibility_damage else {
             return false;
         };
-        if !self.needs_accessibility_update() && damage.is_empty() {
+        if damage.is_empty() &&
+            !self.force_accessibility_update_if_active.get() &&
+            self.pending_accessibility_actions.borrow().is_empty()
+        {
             return false;
         }
 
@@ -1295,6 +1322,13 @@ impl LayoutThread {
         self.maybe_print_reflow_event(&reflow_request);
         self.viewport_details.set(reflow_request.viewport_details);
 
+        // Sanderling: what a script scrolls to may not be painted yet.
+        if !self.needs_stacking_context_tree() &&
+            self.has_to_paint_before_scrolling(&reflow_request)
+        {
+            self.set_needs_new_display_list();
+        }
+
         if self.can_skip_reflow_request_entirely(&reflow_request) {
             // We can skip layout, but we might need to update a scroll node.
             return self
@@ -1324,6 +1358,7 @@ impl LayoutThread {
             pending_svg_elements_for_serialization: Mutex::default(),
             animating_images: reflow_request.animating_images.clone(),
             animation_timeline_value: reflow_request.animation_timeline_value,
+            device_pixel_ratio: self.device().device_pixel_ratio().get(),
         });
         let mut reflow_statistics = Default::default();
 
@@ -1376,7 +1411,25 @@ impl LayoutThread {
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
-        if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
+        let mut early_scroll = None;
+        if self.has_to_paint_before_scrolling(&reflow_request) &&
+            let ReflowGoal::UpdateScrollNode(id, offset) = reflow_request.reflow_goal
+        {
+            self.set_needs_new_display_list();
+            early_scroll = self
+                .scroll_in_scroll_tree(id, offset)
+                .map(|offset| (id, offset));
+        }
+        if let Some(tree) = self.stacking_context_tree.borrow_mut().as_mut() {
+            tree.paint_info.early_scroll = early_scroll;
+        }
+        if self.build_display_list(
+            &reflow_request,
+            document,
+            root_element,
+            &image_resolver,
+            &mut reflow_statistics,
+        ) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
         }
         if self.has_new_opacities.get() &&
@@ -1387,8 +1440,28 @@ impl LayoutThread {
             // What this asks for is a new frame, nothing more.
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedImageData);
         }
-        if self.handle_update_scroll_node_request(&reflow_request) {
+        if let Some((id, offset)) = early_scroll {
+            self.pass_on_scroll_offset(id, offset);
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
+        } else if self.handle_update_scroll_node_request(&reflow_request) {
+            reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
+        }
+        // Changed for Sanderling: to ask for the place of everything takes long on a large page, and
+        // pages with something moving are laid out all the time. So most of the time stays theirs.
+        let is_due = (self.last_accessibility_places.get())
+            .is_none_or(|(at, took)| at.elapsed() >= (took * 8).max(Duration::from_millis(50)));
+        let mut places_since = None;
+        if is_due &&
+            self.accessibility_places_are_old.get() &&
+            let Some(damage) = accessibility_damage.as_mut()
+        {
+            let node = root_element.as_node();
+            damage
+                .entry(node.opaque())
+                .or_insert((node, AccessibilityDamage::empty()))
+                .1
+                .insert(AccessibilityDamage::Layout);
+            places_since = Some(Instant::now());
         }
         let mut pending_accessibility_actions = vec![];
         if self.handle_accessibility_tree_update(
@@ -1399,6 +1472,11 @@ impl LayoutThread {
             &mut reflow_statistics,
         ) {
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedAccessibilityTree);
+            if let Some(since) = places_since {
+                self.accessibility_places_are_old.set(false);
+                self.last_accessibility_places
+                    .set(Some((Instant::now(), since.elapsed())));
+            }
         }
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::FlowTree) &&
@@ -1680,7 +1758,11 @@ impl LayoutThread {
 
         let root_node = root_element.as_node();
         let numbering = &layout_context.numbering;
-        if numbering.has_box_changes.load(Ordering::Relaxed) &&
+        let has_new_counter_styles = have_stylesheets_affected && {
+            let has_counter_styles = layout_context.style_context.stylist.has_counter_styles();
+            self.has_counter_styles.replace(has_counter_styles) || has_counter_styles
+        };
+        if (numbering.has_box_changes.load(Ordering::Relaxed) || has_new_counter_styles) &&
             (numbering.has_numbers.load(Ordering::Relaxed) || self.numbering.borrow().is_some())
         {
             let _span = profile_traits::trace_span!("Numbering").entered();
@@ -1743,8 +1825,17 @@ impl LayoutThread {
                     .or_insert((node, AccessibilityDamage::empty()))
                     .1
                     .insert(AccessibilityDamage::Layout);
+            } else if self.accessibility_active() {
+                self.accessibility_places_are_old.set(true);
             }
         };
+        // For what only becomes visible or invisible, without another place for anything.
+        if damage.contains(LayoutDamage::Repaint) &&
+            self.accessibility_active() &&
+            !layout_context.fades.only_moves()
+        {
+            self.accessibility_places_are_old.set(true);
+        }
 
         if !damage.contains(LayoutDamage::Relayout) {
             if damage.contains(LayoutDamage::RecalculateOverflow) {
@@ -1792,7 +1883,9 @@ impl LayoutThread {
             }
         }
 
-        insert_accessibility_damage_if_necessary(root_node);
+        if self.accessibility_active() {
+            self.accessibility_places_are_old.set(true);
+        }
 
         let box_tree = &*box_tree;
         let viewport_size = self.stylist.device().au_viewport_size();
@@ -2071,6 +2164,8 @@ impl LayoutThread {
     fn build_display_list(
         &self,
         reflow_request: &ReflowRequest,
+        document: ServoDangerousStyleDocument<'_>,
+        root_element: ServoLayoutElement<'_>,
         image_resolver: &Arc<ImageResolver>,
         reflow_statistics: &mut ReflowStatistics,
     ) -> bool {
@@ -2133,6 +2228,35 @@ impl LayoutThread {
             },
         };
 
+        let shared_locks = document.shared_style_locks();
+        let guards = StylesheetGuards {
+            author: &shared_locks.author.read(),
+            ua_or_user: &shared_locks.ua_or_user.read(),
+        };
+        let snapshot_map = SnapshotMap::new();
+        let style_context = self.build_shared_style_context(
+            guards,
+            &snapshot_map,
+            reflow_request.animation_timeline_value,
+            &reflow_request.animations,
+            TraversalFlags::empty(),
+        );
+        let root_node = root_element.as_node();
+        let body = root_node.dom_children().find(|child| {
+            child
+                .as_html_element()
+                .is_some_and(|element| element.is_body_element_of_html_element_root())
+        });
+        let scroll_bar_styles = ScrollBarStyles {
+            root_style: root_element.style(&style_context),
+            root_nodes: body
+                .into_iter()
+                .chain([root_node])
+                .map(|node| node.opaque())
+                .collect(),
+            context: style_context,
+        };
+
         let build_started = Instant::now();
         let mut fading = Vec::new();
         let built_display_list = DisplayListBuilder::build(
@@ -2152,6 +2276,8 @@ impl LayoutThread {
             &mut fading,
             &mut self.masks.borrow_mut(),
             &mut self.display_list_builder.borrow_mut(),
+            &mut self.painted_parts.borrow_mut(),
+            &scroll_bar_styles,
         );
         image_resolver.forget_old_images(build_started);
         let opacities = fading
@@ -2214,13 +2340,23 @@ impl LayoutThread {
         external_scroll_id: ExternalScrollId,
         offset: LayoutVector2D,
     ) -> bool {
-        self.has_scrolled.set(None);
-        let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
-        let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
+        let Some(offset) = self.scroll_in_scroll_tree(external_scroll_id, offset) else {
             return false;
         };
+        self.pass_on_scroll_offset(external_scroll_id, offset);
+        true
+    }
 
-        if let Some(offset) = stacking_context_tree
+    /// Sets a scroll offset in our own tree. Returns what it is now, if it has changed.
+    fn scroll_in_scroll_tree(
+        &self,
+        external_scroll_id: ExternalScrollId,
+        offset: LayoutVector2D,
+    ) -> Option<LayoutVector2D> {
+        self.has_scrolled.set(None);
+        self.stacking_context_tree
+            .borrow_mut()
+            .as_mut()?
             .paint_info
             .scroll_tree
             .set_scroll_offset_for_node_with_external_scroll_id(
@@ -2228,26 +2364,52 @@ impl LayoutThread {
                 offset,
                 ScrollType::Script,
             )
+    }
+
+    /// Tells the painter and the accessibility tree how far a script has scrolled something.
+    fn pass_on_scroll_offset(&self, external_scroll_id: ExternalScrollId, offset: LayoutVector2D) {
+        self.paint_api.scroll_node_by_delta(
+            self.webview_id,
+            self.id.into(),
+            offset,
+            external_scroll_id,
+        );
+
+        if self.accessibility_active() &&
+            let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
         {
-            self.paint_api.scroll_node_by_delta(
-                self.webview_id,
-                self.id.into(),
-                offset,
-                external_scroll_id,
-            );
+            accessibility_tree.add_pending_scroll_update(external_scroll_id, offset);
 
-            if self.accessibility_active() &&
-                let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
-            {
-                accessibility_tree.add_pending_scroll_update(external_scroll_id, offset);
+            // Ensure the scroll updates are applied in the accessibility tree and sent to the
+            // embedder, even if there are no other changes which affect the accessibility tree.
+            self.set_force_accessibility_update_if_active();
+        }
+    }
 
-                // Ensure the scroll updates are applied in the accessibility tree and sent to the
-                // embedder, even if there are no other changes which affect the accessibility tree.
-                self.set_force_accessibility_update_if_active();
-            }
-            true
-        } else {
-            false
+    /// Sanderling: Whether this asks to scroll to something that the painter doesn't have. The
+    /// display list then goes out first, already made for the new offset.
+    fn has_to_paint_before_scrolling(&self, reflow_request: &ReflowRequest) -> bool {
+        let ReflowGoal::UpdateScrollNode(id, offset) = reflow_request.reflow_goal else {
+            return false;
+        };
+        self.stacking_context_tree
+            .borrow()
+            .as_ref()
+            .is_some_and(|tree| {
+                !self.painted_parts.borrow().are_enough_for_scroll(
+                    &tree.paint_info.scroll_tree,
+                    id,
+                    offset,
+                    self.need_new_display_list.get(),
+                )
+            })
+    }
+
+    /// Sanderling: Asks for a new display list if something is scrolled so far that the current
+    /// one soon doesn't have what is shown.
+    fn note_scrolling(&self, scroll_tree: &ScrollTree) {
+        if !self.painted_parts.borrow().are_enough(scroll_tree) {
+            self.set_needs_new_display_list();
         }
     }
 
@@ -2308,6 +2470,7 @@ impl LayoutThread {
         opacities::remove(self.id);
         transforms::remove(self.id);
         self.fading_fragments.borrow_mut().clear();
+        *self.painted_parts.borrow_mut() = Default::default();
         self.last_display_list_was_empty.set(true);
         self.have_ever_generated_display_list.set(true);
 

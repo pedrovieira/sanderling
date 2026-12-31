@@ -104,6 +104,24 @@ fn parts(pattern: &str) -> Option<(&str, &str)> {
     Some((scheme, rest.split('/').next()?))
 }
 
+/// What a new version of an extension may do and the old one may not, each to go after "can". Sites
+/// are compared one by one, since [`wishes`] does not name them all.
+pub fn added(old: &Access, new: &Access) -> Vec<String> {
+    let is_new = |origin: &&String| !are_covered(origin, &old.origins);
+    let more = Access {
+        permissions: new.permissions.clone(),
+        origins: new.origins.iter().filter(is_new).cloned().collect(),
+    };
+    let known = wishes(&Access {
+        permissions: old.permissions.clone(),
+        origins: Vec::new(),
+    });
+    let mut wishes = wishes(&more);
+    let has_history = known.iter().any(|wish| wish == CHANGE_HISTORY);
+    wishes.retain(|wish| !known.contains(wish) && !(has_history && wish == READ_HISTORY));
+    wishes
+}
+
 /// The question to the user, as sentences.
 pub fn describe(access: &Access) -> String {
     match wishes(access).as_slice() {

@@ -14,7 +14,9 @@ use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, FilePickerRequest, GenericEmbedderProxy,
     SelectedFile,
 };
-use headers::{ContentLength, ContentRange, ContentType, HeaderMap, HeaderMapExt, Range};
+use headers::{ContentLength, ContentRange, HeaderMap, HeaderMapExt, Range};
+use http::HeaderValue;
+use http::header::CONTENT_TYPE;
 use log::warn;
 use mime::Mime;
 use net_traits::blob_url_store::{BlobBuf, BlobTokenCommunicator, BlobURLStoreError};
@@ -951,7 +953,10 @@ fn set_blob_response_headers(
     if let Some(content_range) = content_range {
         headers.typed_insert(content_range);
     }
-    headers.typed_insert(ContentType::from(mime));
+    // Changed for Sanderling: a page can give a Blob a type that no header can have.
+    if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
+        headers.insert(CONTENT_TYPE, value);
+    }
 }
 
 /// Returns `(absolute path, path relative to root)` for each regular file under `root`.

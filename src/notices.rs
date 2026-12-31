@@ -12,6 +12,7 @@ use winit::window::Theme;
 
 use crate::canvas::Canvas;
 use crate::overlay::{Room, wrap};
+use crate::parts::{Kind, Part};
 use crate::picture;
 use crate::strip::{self, CROSS, draw_lines, rounded, scaled};
 use crate::text::Fonts;
@@ -41,9 +42,16 @@ pub enum Wish {
 #[derive(Default)]
 pub struct Notices {
     notices: Vec<Notice>,
+    /// How many there have been.
+    count: usize,
 }
 
+/// How many numbers the parts of one have.
+pub const PARTS: usize = 16;
+
 struct Notice {
+    /// No other one has it.
+    number: usize,
     notification: Rc<Notification>,
     canvas: Canvas,
     /// On the window, in pixels of the screen. Empty without room for it.
@@ -67,6 +75,10 @@ impl Notices {
             let notice = match old.iter().position(same) {
                 Some(index) => old.swap_remove(index),
                 None => Notice {
+                    number: {
+                        self.count += 1;
+                        self.count
+                    },
                     notification,
                     canvas: Canvas::new(window.clone()),
                     place: Rect::ZERO,
@@ -81,6 +93,35 @@ impl Notices {
 
     pub fn contains(&self, point: DevicePoint) -> bool {
         self.at(point).is_some()
+    }
+
+    /// Those that show, with the latest first. Each has `PARTS` numbers: its text comes first, then
+    /// the cross, and then the buttons.
+    pub fn parts(&self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        for notice in self.notices.iter().rev().filter(|notice| notice.place.area() > 0.0) {
+            let notification = &notice.notification;
+            let (first, scale) = (notice.number * PARTS, notice.scale);
+            let height = notice.place.height() / scale;
+            let part = |id, kind, name: &str, place| {
+                Part::new(first + id, kind, name, place, notice.place.origin(), scale)
+            };
+            let texts = [&notification.message, &notification.context];
+            let texts: Vec<_> = texts.into_iter().filter(|text| !text.is_empty()).cloned().collect();
+            // A click on the browser's own questions is no answer.
+            let kind = match notification.extension_id.is_empty() {
+                true => Kind::Text,
+                false => Kind::Button,
+            };
+            let whole = Rect::new(0.0, 0.0, WIDTH, height);
+            let text = part(0, kind, &notification.title, whole).with_value(&texts.join("\n"));
+            parts.push(text.with_others_on_it());
+            for (index, label) in notification.buttons.iter().take(PARTS - 2).enumerate() {
+                parts.push(part(index + 2, Kind::Button, label, button_area(index, height)));
+            }
+            parts.push(part(1, Kind::Button, "Close", close_area()));
+        }
+        parts
     }
 
     fn at(&self, point: DevicePoint) -> Option<&Notice> {

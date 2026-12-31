@@ -18,7 +18,7 @@ use crate::properties::{
     restyle_damage_repaint, style_structs,
 };
 use crate::values::computed::{ContainerType, Image, Perspective};
-use crate::values::specified::box_::DisplayInside;
+use crate::values::specified::box_::{DisplayInside, Overflow};
 use crate::values::computed::basic_shape::ClipPath;
 use crate::values::generics::transform::{GenericRotate, GenericScale, GenericTranslate};
 use std::fmt;
@@ -119,6 +119,13 @@ impl ServoRestyleDamage {
         } else {
             StyleChange::Unchanged
         };
+
+        // Sanderling: the rules for its scroll bars may have changed, as with
+        // `.list:hover::-webkit-scrollbar-thumb`. Only layout asks for their styles, when it paints.
+        let scrolls = |overflow| matches!(overflow, Overflow::Scroll | Overflow::Auto);
+        if scrolls(new.get_box().overflow_x) || scrolls(new.get_box().overflow_y) {
+            damage.insert(ServoRestyleDamage::REPAINT);
+        }
 
         StyleDifference { damage, change }
     }

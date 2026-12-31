@@ -63,6 +63,8 @@ pub struct VectorImage {
     /// size of its `viewBox`, of which only the aspect ratio matters.
     pub has_width: bool,
     pub has_height: bool,
+    /// Whether it has an aspect ratio.
+    pub has_ratio: bool,
 }
 
 impl Image {
@@ -246,10 +248,12 @@ pub trait ImageCache: Sync + Send {
     /// If a notification is needed after rasterization is completed, the `add_rasterization_complete_listener`
     /// API below can be used to add a listener.
     /// Returns `RasterizationResult::InvalidSvgParameters` if the parameters were invalid & no job was started.
+    /// `scale` says how many device pixels a CSS pixel has, for drawings that go by their size.
     fn rasterize_vector_image(
         &self,
         image_id: VectorImageId,
         size: DeviceIntSize,
+        scale: f32,
         svg_id: Option<Uuid>,
     ) -> RasterizationResult;
 

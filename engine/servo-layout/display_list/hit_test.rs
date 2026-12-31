@@ -27,7 +27,9 @@ use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, RectExt};
 use crate::display_list::clip::{Clip, ClipId};
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler};
 use crate::display_list::{StackingContext, StackingContextTree, ToWebRender, TraversalState};
-use crate::fragment_tree::{BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment};
+use crate::fragment_tree::{
+    BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, TextFragment,
+};
 use crate::geom::PhysicalRect;
 
 struct DomPositionCandidate {
@@ -205,6 +207,26 @@ impl PaintTraversalHandler for HitTest<'_> {
         }
     }
 
+    fn leaves_out(
+        &mut self,
+        state: &TraversalState,
+        area: PhysicalRect<Au>,
+        _stacking_context: Option<&BoxFragment>,
+    ) -> bool {
+        if !self.hit_test_clip_id(state.clip_id) {
+            return true;
+        }
+        self.location_in_spatial_node(state.spatial_id)
+            .is_some_and(|(point, _)| {
+                !area
+                    .translate(state.origin.to_vector())
+                    .to_webrender()
+                    // Rectangles are rounded when they get to the painter.
+                    .inflate(1., 1.)
+                    .contains(point)
+            })
+    }
+
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
         Fragment::Box(fragment.box_fragment.clone()).hit_test(state, self);
     }
@@ -221,7 +243,10 @@ impl PaintTraversalHandler for HitTest<'_> {
 
 impl Clip {
     fn contains(&self, point: LayoutPoint) -> bool {
-        rounded_rect_contains_point(self.rect, &self.radii, point)
+        rounded_rect_contains_point(self.rect, &self.radii, point) &&
+            self.outline
+                .as_ref()
+                .is_none_or(|outline| outline.contains(point))
     }
 }
 
@@ -555,7 +580,11 @@ impl ClosestFragmentSearch {
                 .base()
                 .map(|base| base.rect().origin)
                 .unwrap_or_default();
-            self.collect_scrolled_children(stacking_context_tree, child, point - offset.to_vector());
+            self.collect_scrolled_children(
+                stacking_context_tree,
+                child,
+                point - offset.to_vector(),
+            );
         }
     }
 

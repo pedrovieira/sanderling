@@ -10,7 +10,7 @@ pub mod font_feature_values;
 mod font_store;
 mod fonts_on_demand;
 mod glyph;
-#[expect(unsafe_code)]
+#[cfg_attr(not(windows), expect(unsafe_code))]
 pub mod platform; // Public because integration tests need this
 mod shapers;
 mod system_font_service;

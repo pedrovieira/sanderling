@@ -156,13 +156,16 @@ No extension is included. [You add the ones you want](docs/guide.md#extensions),
 | ✅ | The basics | Bookmarks, downloads, uploads, search on the page, zoom, your tabs back after a crash |
 | 🔨 | Protected video | [Open Netflix and Disney+ links in an Edge or Chrome player window](docs/guide.md#protected-video). Native playback still needs a licensed decoder |
 | 🔨 | Developer tools | [F12 console, element picker and optional local chat](docs/guide.md#developer-tools-f12) |
+| 🧪 | Screen readers and keyboard | [Everything works by keyboard](docs/guide.md#using-the-keyboard). Pages and the window [describe themselves to screen readers](docs/guide.md#using-a-screen-reader): new, not yet tried with each of them |
 | | **For AI agents** | |
 | ✅ | A browser your agent can drive | An [MCP](https://modelcontextprotocol.io/) server is built in: pages as text, clicks, forms, screenshots. No port is opened, and the agent never sees your tabs or cookies |
+| 🧪 | Selenium and other test tools | `sanderling --webdriver` speaks [WebDriver](https://www.w3.org/TR/webdriver2/). Off unless you start it, only for this computer, and each session has an empty profile |
+| 🧪 | Playwright and Puppeteer | `sanderling --remote-debugging-port` speaks the main parts of Chrome's DevTools protocol, for [`connectOverCDP` and `connect`](docs/guide.md#playwright-and-puppeteer). Off unless you start it, only for this computer |
 | | **Systems** | |
 | ✅ | Windows 10 and 11 | Where we test the most |
 | 🧪 | macOS | macOS 12 or later, on Apple silicon |
 | 🧪 | Linux | Packages for Ubuntu, Debian and Fedora |
-| 🧪 | Installer and automatic updates | The installer is for Windows, and copies from it update themselves. Every update is signed |
+| 🧪 | Installer and automatic updates | The installer is for Windows. Copies from it, the Mac app and the AppImage update themselves. Every update is signed |
 
 ## Install
 
@@ -172,10 +175,10 @@ Get it from [Releases](../../releases) and compare its SHA-256 with the one in `
 |---|---|---|
 | Windows 10 and 11, 64-bit | `setup.exe` | Installs it for you alone, without an administrator, and will keep itself up to date |
 | | `.zip` | Unpack the whole folder and open `sanderling.exe`. Does not update itself |
-| macOS 12 or later, Apple silicon | `.dmg` | Drag Sanderling to Applications |
+| macOS 12 or later, Apple silicon | `.dmg` | Drag Sanderling to Applications. It keeps itself up to date there |
 | Ubuntu 22.04, Debian 12, Mint and later | `.deb` | `sudo apt install ./FILE.deb` |
 | Fedora 36 and later | `.rpm` | `sudo dnf install ./FILE.rpm` |
-| Other Linux, glibc 2.35 or later | `.AppImage` | One file that runs without installing: `chmod +x FILE.AppImage`, then open it |
+| Other Linux, glibc 2.35 or later | `.AppImage` | One file that runs without installing: `chmod +x FILE.AppImage`, then open it. Keeps itself up to date |
 | | `.tar.xz` | Unpack it and run `./install.sh`, which adds it to the menu |
 
 The Windows program is signed by James Merket. It is new, so Windows may still say that it does not recognise it. Linux needs a 64-bit Intel or AMD processor, and uses your system's FFmpeg for most videos. The AppImage needs FUSE, which most desktops have. Without it, take the `.tar.xz`.
@@ -187,9 +190,9 @@ The Windows program is signed by James Merket. It is new, so Windows may still s
 - Some bot checks, such as Cloudflare Turnstile, can refuse to let you in.
 - Some sites notice the ad blocker. Ads in YouTube videos are skipped, but YouTube then can hold the video back, for 5 to 15 seconds when we measured it before the first preview.
 - Our JavaScript engine is slower than Firefox's on heavy pages. Large news sites take longer to load, and big 3D games run at fewer frames a second and take longer to start. One of them needed up to 3.6 GB of memory in preview.11.
-- Pages run in a sandbox, but drawing and video still happen outside of it. A malicious page that finds a bug there could reach your files.
+- Pages run in a sandbox. Decoding video and sound, WebGL and reading what servers send have sandboxed processes of their own from preview.27 on, except for VP9 and AV1 video on Windows, if its decoders don't work there. Putting the finished page on the screen, with the driver of the graphics card, still happens outside of the sandbox. A malicious page that finds a bug there could reach your files.
 - One playing YouTube video took about 720 MB of memory in preview.11, and Fox News about 830 MB after scrolling. Several videos in a row can take much more.
-- Many Chromium extensions do not work yet. On 28 December 2026 we tried the 200 most popular ones on Linux with an earlier build: 30 worked, 17 worked in part, 51 did not, 35 needed a companion program, and 67 we could not judge.
+- Many Chromium extensions do not work yet. Of the 200 most used ones, tried on Linux on 31 December 2026, 23 did their job, 5 did it in part and 10 did not work. 38 need a program of their own on the computer, and 124 start but could not be judged, mostly because they need an account or a server that our tests cannot reach.
 - Protected video does not play in Sanderling itself. For Netflix and Disney+, the menu can open the page in an Edge or Chrome window.
 
 ## How it is built

@@ -12,6 +12,7 @@ use style::stylesheets::{CssRule as StyleCssRule, CssRuleType};
 
 use super::csscontainerrule::CSSContainerRule;
 use super::cssfontfacerule::CSSFontFaceRule;
+use super::csscounterstylerule::CSSCounterStyleRule;
 use super::cssfontfeaturevaluesrule::CSSFontFeatureValuesRule;
 use super::cssimportrule::CSSImportRule;
 use super::csskeyframerule::CSSKeyframeRule;
@@ -90,6 +91,8 @@ impl CSSRule {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSFontFeatureValuesRule>() {
             rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSCounterStyleRule>() {
+            rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
             rule as &dyn SpecificCSSRule
         } else {
@@ -132,7 +135,7 @@ impl CSSRule {
             StyleCssRule::FontFeatureValues(rule) => DomRoot::upcast(
                 CSSFontFeatureValuesRule::new(cx, window, parent_rule, parent_stylesheet, rule),
             ),
-            rule @ StyleCssRule::CounterStyle(_) => DomRoot::upcast(CSSUnsupportedRule::new(
+            StyleCssRule::CounterStyle(rule) => DomRoot::upcast(CSSCounterStyleRule::new(
                 cx,
                 window,
                 parent_rule,
@@ -310,9 +313,9 @@ impl CSSRule {
                 // Sanderling: a CSSFontFeatureValuesRule has no live update path yet. Leaving the
                 // already-parsed rule in place is safe.
             },
-            StyleCssRule::CounterStyle(_) => {
-                if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
-                    rule.update_rule(style_rule.clone());
+            StyleCssRule::CounterStyle(s) => {
+                if let Some(rule) = self.downcast::<CSSCounterStyleRule>() {
+                    rule.update_rule(s.clone());
                 }
             },
             StyleCssRule::Keyframes(s) => {

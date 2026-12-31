@@ -496,6 +496,11 @@ impl<'scope> Scope<'scope, '_> {
     }
 
     pub fn own_property_keys(&mut self, o: JsObject<'scope>) -> Result<Vec<PropertyKey<'scope>>, Error> {
+        self.first_property_keys(o, usize::MAX)
+    }
+
+    /// As [`Scope::own_property_keys`], but of the indices and of the names only the first `most` each: a typed array can have millions, and each takes a string.
+    pub fn first_property_keys(&mut self, o: JsObject<'scope>, most: usize) -> Result<Vec<PropertyKey<'scope>>, Error> {
         if let Some(by) = o.exotic() {
             return by.own_keys(self, o);
         }
@@ -504,7 +509,7 @@ impl<'scope> Scope<'scope, '_> {
             return self.proxy_own_keys(t, h);
         }
         if let Some(o) = self.undeferred(o, None)? {
-            return self.own_property_keys(o);
+            return self.first_property_keys(o, most);
         }
         if let Some(keys) = Self::namespace_keys(o) {
             return Ok(keys);
@@ -521,25 +526,27 @@ impl<'scope> Scope<'scope, '_> {
         let mut strings = Vec::new();
         match &d.kind {
             ObjectKind::Array => {
-                indices.extend((0..u32::try_from(d.object().elements().len()).unwrap_or(u32::MAX)).map(|i| (i, None)));
+                indices.extend((0..u32::try_from(d.object().elements().len()).unwrap_or(u32::MAX)).take(most).map(|i| (i, None)));
                 indices.extend(d.object().indices_between_gaps().into_iter().map(|i| (i, None)));
                 strings.push(PropertyKey::String(self.string("length")));
             }
             ObjectKind::Primitive(v) if let ValueKind::String(s) = v.kind() => {
-                indices.extend((0..u32::try_from(s.utf16_len()).unwrap_or(u32::MAX)).map(|i| (i, None)));
+                indices.extend((0..u32::try_from(s.utf16_len()).unwrap_or(u32::MAX)).take(most).map(|i| (i, None)));
                 strings.push(PropertyKey::String(self.string("length")));
             }
             ObjectKind::TypedArray(k, v) => {
                 let len = Self::view_length(v, k.size()).unwrap_or(0);
-                indices.extend((0..u32::try_from(len).unwrap_or(u32::MAX)).map(|i| (i, None)));
+                indices.extend((0..u32::try_from(len).unwrap_or(u32::MAX)).take(most).map(|i| (i, None)));
             }
             _ => {}
         }
         d.object().props().each_key(|k, _| match index_of_str(k) {
             Some(i) => indices.push((i, None)),
-            None => strings.push(PropertyKey::String(self.name_text(k))),
+            None if strings.len() < most => strings.push(PropertyKey::String(self.name_text(k))),
+            None => {}
         });
         indices.sort_unstable_by_key(|&(i, _)| i);
+        indices.truncate(most);
         let mut keys: Vec<PropertyKey<'scope>> = indices.into_iter().map(|(i, k)| PropertyKey::String(k.unwrap_or_else(|| self.string(&format!("{i}"))))).collect();
         keys.extend(strings);
         keys.extend(d.symbols.iter().map(|&(s, _)| PropertyKey::Symbol(s)));

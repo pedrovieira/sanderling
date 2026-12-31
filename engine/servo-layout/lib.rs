@@ -39,6 +39,7 @@ mod query;
 mod quotes;
 mod replaced;
 mod selection;
+mod shapes;
 mod sizing;
 mod style_ext;
 pub mod table;

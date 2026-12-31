@@ -159,6 +159,9 @@ impl PrivateWindows {
 
     fn start(&mut self, url: Option<Url>) -> Result<(), Box<dyn Error>> {
         let mut process = Command::new(std::env::current_exe()?)
+            // The driver of the graphics card would keep what it has made for pages with WebGL.
+            .env("MESA_SHADER_CACHE_DISABLE", "true")
+            .env("__GL_SHADER_DISK_CACHE", "0")
             .args([OPTION, TALK_OPTION])
             .args(&self.options)
             .stdin(Stdio::piped())

@@ -48,6 +48,7 @@ use crate::dom::testbinding::TestBindingCallback;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::types::Window;
 use crate::dom::xmlhttprequest::XHRTimeoutCallback;
+use crate::event_loop::recording::{self, Kind};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::ScriptFetchOptions;
@@ -1009,6 +1010,7 @@ fn invoke_js_timer(
     timers.nesting_level.set(data.nesting_level);
 
     let _guard = ScriptThread::user_interacting_guard();
+    let _note = recording::note(Kind::Timer, || ("timer".into(), String::new()));
     match callback {
         RootedInternalTimerCallback::StringTimerCallback(ref code_str, ref fetch_info) => {
             // Step 6.4. Let settings object be global's relevant settings object.

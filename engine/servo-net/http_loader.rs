@@ -84,7 +84,7 @@ use uuid::Uuid;
 
 use crate::async_runtime::spawn_task;
 use crate::connector::{
-    CertificateErrorOverrideManager, Clients, ServoClient, TlsHandshakeInfo, create_tls_config,
+    CertificateErrorOverrideManager, Network, TlsHandshakeInfo, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -108,7 +108,8 @@ use crate::http_cache::{
     invalidate_cached_resources, is_early_page, refresh,
 };
 use crate::page_order::wait_for_more_important_files;
-use crate::proxy::{self, Server};
+use crate::proxy::{self, Routes, Server};
+use crate::inspector;
 use crate::request_filter::{self, Action, Stage};
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
@@ -138,7 +139,7 @@ pub struct HttpState {
     pub cors_cache: RwLock<CorsCache>,
     pub history_states: RwLock<FxHashMap<HistoryStateId, Vec<u8>>>,
     /// Changed for Sanderling: one for each proxy.
-    pub client: StdArc<Clients>,
+    pub client: StdArc<Network>,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
     /// Sanderling: whether this state belongs to private (incognito) windows. Used to clear only
@@ -654,13 +655,15 @@ const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 async fn obtain_response(
     fetch_params: &mut FetchParams,
     // Changed for Sanderling: with what a proxy wants to know.
-    (client, proxy_authorization): (&ServoClient, Option<HeaderValue>),
+    (client, routes, proxy_authorization): (&Network, &Routes, Option<HeaderValue>),
     url: &ServoUrl,
     body_sender: Option<StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>>,
     request_id: Option<&Uuid>,
     context: &FetchContext,
     fetch_terminated: UnboundedSender<bool>,
 ) -> Result<(HyperResponse<Decoder>, DevtoolsResponse), NetworkError> {
+    let post = inspector::post(&fetch_params.request);
+    let meter = inspector::meter(fetch_params.request.id);
     #[cfg(feature = "devtools")]
     let (destination, pipeline_id, browsing_context_id) = {
         let request = &fetch_params.request;
@@ -708,13 +711,14 @@ async fn obtain_response(
         #[cfg(feature = "devtools")]
         obtain_response_setup_router_callback(
             Some(devtools_bytes.clone()),
+            post,
             chunk_requester,
             sink,
             fetch_terminated,
         )?;
 
         #[cfg(not(feature = "devtools"))]
-        obtain_response_setup_router_callback(None, chunk_requester, sink, fetch_terminated)?;
+        obtain_response_setup_router_callback(None, post, chunk_requester, sink, fetch_terminated)?;
 
         let body = match stream {
             BodyStream::Chunked(receiver) => {
@@ -778,6 +782,9 @@ async fn obtain_response(
     if let Some(value) = proxy_authorization {
         request.headers_mut().insert(header::PROXY_AUTHORIZATION, value);
     }
+    if let Some(meter) = meter {
+        request.extensions_mut().insert(meter);
+    }
 
     let connect_end = CrossProcessInstant::now();
     fetch_params
@@ -805,8 +812,10 @@ async fn obtain_response(
         .set_attribute(ResourceAttribute::RequestStart);
 
     let client_future = client
-        .request(request)
-        .and_then(move |res| {
+        .request(routes, request, is_secure_scheme, move || {
+            override_manager.remove_certificate_failing_verification(host.as_str())
+        })
+        .map_ok(move |res| {
             // TODO(#21271) response_start: immediately after receiving first byte of response
             #[cfg(feature = "devtools")]
             let msg = if let Some(request_id) = request_id {
@@ -849,27 +858,12 @@ async fn obtain_response(
                 None
             };
 
-            future::ready(Ok((
-                Decoder::detect(res.map(|r| r.boxed()), is_secure_scheme),
+            (
+                res,
                 #[cfg(feature = "devtools")]
                 msg,
                 #[cfg(not(feature = "devtools"))]
                 None,
-            )))
-        })
-        .map_err(move |error| {
-            warn!("network error: {error:?}");
-            if let Some(failure) = proxy::failure_in(&error) {
-                return match failure.reason {
-                    proxy::Reason::NeedsSignIn(ref words) => NetworkError::ResourceLoadError(
-                        format!("{PROXY_CHALLENGE}{}\n{words}", failure.server),
-                    ),
-                    _ => NetworkError::HttpError(failure.to_string()),
-                };
-            }
-            NetworkError::from_hyper_error(
-                &error,
-                override_manager.remove_certificate_failing_verification(host.as_str()),
             )
         });
 
@@ -884,9 +878,20 @@ async fn obtain_response(
     }
 }
 
+/// The words of a proxy that wants a name and a password come back as an error with them in it.
+pub(crate) fn describe_proxy_failure(failure: &proxy::Failure) -> NetworkError {
+    match failure.reason {
+        proxy::Reason::NeedsSignIn(ref words) => {
+            NetworkError::ResourceLoadError(format!("{PROXY_CHALLENGE}{}\n{words}", failure.server))
+        },
+        _ => NetworkError::HttpError(failure.to_string()),
+    }
+}
+
 /// Setup the callback mechanism to forward chunks from the request received to the `chunk_requester`.
 fn obtain_response_setup_router_callback(
     devtools_bytes: Option<StdArc<Mutex<Vec<u8>>>>,
+    post: Option<inspector::Post>,
     chunk_requester: StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>,
     sink: BodySink,
     fetch_terminated: UnboundedSender<bool>,
@@ -971,6 +976,10 @@ fn obtain_response_setup_router_callback(
             #[cfg(feature = "devtools")]
             if let Some(devtools_bytes) = &devtools_bytes {
                 devtools_bytes.lock().extend_from_slice(&bytes);
+            }
+
+            if let Some(post) = &post {
+                post.add(&bytes);
             }
 
             // Step 5.1.2.2, transmit chunk over the network,
@@ -1498,6 +1507,7 @@ pub async fn http_redirect_fetch(
         describe(&response, moment);
         moment.redirect_url = Some(&location_url);
     });
+    inspector::redirected(request, &response, &location_url);
 
     // Step 7: If request’s redirect count is 20, then return a network error.
     if request.redirect_count >= 20 {
@@ -2342,6 +2352,8 @@ fn spawn_stale_while_revalidate(
     // By setting `CacheMode::NoCache` to the cloned request,
     // we ensure that the background revalidation fetch will always go to the network, and preventing an inifinite loop.
     let mut revalidation_request = http_request.clone();
+    // Sanderling: it is a request of its own, and can take longer than this one.
+    revalidation_request.id = Default::default();
     revalidation_request.cache_mode = CacheMode::NoCache;
 
     // A background revalidation must not itself spin up service workers
@@ -2628,6 +2640,7 @@ async fn http_network_fetch(
         request_filter::notify(Stage::SendHeaders, request, |moment| {
             moment.headers = Some(&moment.request.headers);
         });
+        inspector::sent(request);
     }
 
     // The receiver will receive true if there has been an error streaming the request body.
@@ -2703,10 +2716,13 @@ async fn http_network_fetch(
                 Ok(routes) => routes,
                 Err(reason) => return Response::network_error(NetworkError::HttpError(reason)),
             };
-            let client = context.state.client.client(&routes);
             let response_future = obtain_response(
                 fetch_params,
-                (&client, proxy::authorization(url.as_url(), &routes)),
+                (
+                    &context.state.client,
+                    &routes,
+                    proxy::authorization(url.as_url(), &routes),
+                ),
                 &url,
                 body,
                 Some(&request_id),
@@ -2833,6 +2849,7 @@ async fn http_network_fetch(
     response.headers.remove(EXTENSION_REDIRECT);
     response.headers.remove(PROXY_CHALLENGE);
     if !is_preflight {
+        inspector::received(request, response_stream.version(), &response.headers);
         let reply = request_filter::tell(Stage::HeadersReceived, request, |moment| {
             describe(&response, moment)
         })
@@ -3389,6 +3406,8 @@ pub fn serialize_origin(origin: &ImmutableOrigin) -> headers::Origin {
             // use the port number when a default port is used.
             let port = match (scheme.as_ref(), port) {
                 ("http" | "ws", 80) | ("https" | "wss", 443) | ("ftp", 21) => None,
+                // Sanderling: extensions have none. Servers look for the address of theirs.
+                ("chrome-extension", _) => None,
                 _ => Some(*port),
             };
 

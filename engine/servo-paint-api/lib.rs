@@ -14,7 +14,7 @@ use euclid::{Rect, Scale, Size2D};
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::Epoch;
 use servo_base::id::{PainterId, PipelineId, WebViewId};
 use smallvec::SmallVec;
@@ -24,6 +24,7 @@ use webrender_api::{DocumentId, FontInstancePlatformOptions, FontVariation};
 
 pub mod display_list;
 pub mod rendering_context;
+pub mod scroll_bars;
 pub mod viewport_description;
 
 use std::sync::{Arc, Mutex};
@@ -125,6 +126,8 @@ pub enum PaintMessage {
     /// the frame is ready. It contains a bool to indicate if it needs to composite, the
     /// `DocumentId` of the new frame and the `PainterId` of the associated painter.
     NewWebRenderFrameReady(PainterId, DocumentId, bool),
+    /// Sanderling: the process that draws for this painter is gone, and whether it was able to draw.
+    DrawingProcessEnded(PainterId, bool),
     /// Script or the Constellation is notifying the renderer that a Pipeline has finished
     /// shutting down. The renderer will not discard the Pipeline until both report that
     /// they have fully shut it down, to avoid recreating it due to any subsequent
@@ -174,6 +177,8 @@ pub enum PaintMessage {
     /// Create a new image key. The result will be returned via the
     /// provided channel sender.
     GenerateImageKey(WebViewId, GenericSender<ImageKey>),
+    /// Sanderling: the same for a canvas with WebGL. The process with WebGL gets no other names.
+    GenerateWebGLImageKey(WebViewId, GenericSender<ImageKey>),
     /// Sanderling: create this many image keys, but at most [`MAX_IMAGE_KEYS`].
     GenerateImageKeys(WebViewId, usize, GenericSender<Vec<ImageKey>>),
     /// The same as the above but it will be forwarded to the pipeline instead
@@ -432,6 +437,15 @@ impl CrossProcessPaintApi {
         receiver.recv().ok()
     }
 
+    /// Added for Sanderling: create an image key for WebGL. Blocks until it is available.
+    pub fn generate_webgl_image_key_blocking(&self, webview_id: WebViewId) -> Option<ImageKey> {
+        let (sender, receiver) = generic_channel::channel()?;
+        self.0
+            .send(PaintMessage::GenerateWebGLImageKey(webview_id, sender))
+            .ok()?;
+        receiver.recv().ok()
+    }
+
     /// Added for Sanderling: create several image keys. Blocks until they are available.
     pub fn generate_image_keys_blocking(
         &self,
@@ -638,7 +652,12 @@ struct WebRenderExternalImageIdManagerInner {
     /// Id generator for the next external image identifier.
     next_image_id: u64,
     secret: RandomState,
+    /// Sanderling: names of images for WebGL that it has not used yet.
+    webgl_keys: FxHashSet<ImageKey>,
 }
+
+/// Sanderling: far more than a page has canvases that are just being made.
+const MOST_WEBGL_KEYS: usize = 16384;
 
 #[derive(Default, Clone)]
 pub struct WebRenderExternalImageIdManager(Arc<RwLock<WebRenderExternalImageIdManagerInner>>);
@@ -657,6 +676,19 @@ impl WebRenderExternalImageIdManager {
         };
         inner.external_images.insert(key, handler_type);
         key
+    }
+
+    /// Sanderling: WebGL may make an image with this name, once.
+    pub fn expect_webgl_key(&self, key: ImageKey) {
+        let mut inner = self.0.write();
+        if inner.webgl_keys.len() < MOST_WEBGL_KEYS {
+            inner.webgl_keys.insert(key);
+        }
+    }
+
+    /// Sanderling: whether WebGL may make an image with this name. After that it may not again.
+    pub fn take_webgl_key(&self, key: &ImageKey) -> bool {
+        self.0.write().webgl_keys.remove(key)
     }
 
     pub fn remove(&mut self, key: &ExternalImageId) {
@@ -875,6 +907,8 @@ pub trait WebViewTrait {
     fn id(&self) -> WebViewId;
     fn screen_geometry(&self) -> Option<ScreenGeometry>;
     fn set_animating(&self, new_value: bool);
+    /// Sanderling: over a scroll bar the mouse is an arrow, whatever the page has below it.
+    fn set_mouse_on_scroll_bar(&self, is_on_bar: bool);
     /// Notify the embedding layer that this `WebView`'s viewport geometry changed — its size, page
     /// or pinch zoom, or HiDPI scale — so it can refresh geometry, such as the accessibility root
     /// node, that the embedder derives from the viewport rather than from a pipeline update.

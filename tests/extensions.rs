@@ -744,6 +744,15 @@ fn check_blocker(browser: &Browser, site: &Url, id: &str) {
         0
     ]);
     assert_eq!(crate::ask(browser, "'locks'"), expected);
+    let expected = serde_json::json!({
+        "missing": "undefined,undefined,undefined,undefined,undefined",
+        "replaced": true,
+        "isWorker": true,
+        "name": "[object ServiceWorkerGlobalScope]",
+        "canvas": true,
+        "worker": "function"
+    });
+    assert_eq!(crate::ask(browser, "'surroundings'"), expected);
 
     // A page that is not to be opened.
     browser.open(site.join("strict/page").unwrap());

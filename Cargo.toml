@@ -14,9 +14,16 @@ webgl = ["servo/webgl"]
 test-updates = ["sanderling-updater/test-updates"]
 
 [dependencies]
+# Hands what is in the window to screen readers. Its version has to fit the engine's `accesskit`.
+accesskit_winit = { version = "0.33.2", default-features = false, features = ["accesskit_unix", "rwh_06", "tokio"] }
 arboard = { version = "3", default-features = false }
+# For programs that speak Chrome's protocol. The versions that Servo uses.
+async-tungstenite = { version = "0.35", default-features = false, features = ["tokio-runtime"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 base64 = "0.22"
 bytes = "1"
+crossbeam-channel = "0.5"
 # For dates. The version that Servo uses.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Servo's own version, for what it calls when it saves a file.
@@ -37,7 +44,7 @@ harfrust = "0.15"
 http = "1"
 # Reuse Servo's HTTP stack for the optional loopback chat client.
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Takes accents off letters. The version that `url` uses.
 icu_normalizer = "2"
@@ -70,6 +77,7 @@ servo = { version = "=0.9.0", default-features = false, features = [
     "multiprocess",
 ] }
 # Servo's global allocator. Our own, in memory/, makes pages load faster than the system's.
+servo-webdriver-server = "=0.9.0"
 servo-allocator = { version = "=0.9.0", features = ["use-sanderling-memory"] }
 # The network part of the engine, so that extension pages can read from other sites.
 servo-net = "=0.9.0"
@@ -81,6 +89,9 @@ sanderling-store = { path = "store" }
 # Their newer versions pack values with Zstandard.
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 sanderling-updater = { path = "updater" }
+sanderling-vault = { path = "vault" }
+# What the servers with newer versions of extensions answer.
+roxmltree = "0.21"
 sha2 = "0.10"
 # Servo's own version, for what pages draw on and for `declare_surfman!` in main.rs.
 stylo_static_prefs = "0.25"
@@ -135,8 +146,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Servo's own version. Encrypts cookies.
-aes-gcm = "0.11"
 libc = "0.2"
 # The versions that winit uses.
 block2 = "0.5"
@@ -156,7 +165,6 @@ objc2-app-kit = { version = "0.2", features = [
     "block2",
 ] }
 objc2-foundation = { version = "0.2", features = ["NSArray", "NSGeometry", "NSString", "NSURL"] }
-security-framework = "3"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # Finds the fonts for the browser's interface.
@@ -178,6 +186,8 @@ name = "other_apps"
 harness = false
 
 [dev-dependencies]
+# What screen readers see, for src/browser/accessible/tree.rs.
+accesskit_consumer = "0.38"
 # For the ids of tabs.
 servo-base = "=0.9.0"
 # For tests/channels.rs.
@@ -206,8 +216,10 @@ members = [
     "memory",
     "passkeys",
     "store",
+    "tools/wpt",
     "updater",
     "updater/release",
+    "vault",
     "webgl",
     "webgl/checker",
     "webgl/picture",
@@ -258,6 +270,7 @@ servo-url = { path = "engine/servo-url" }
 mozjs = { path = "js/servo/mozjs" }
 # The channels between processes, changed so that pages can run in a sandbox on Windows.
 ipc-channel = { path = "engine/ipc-channel" }
+servo-webdriver-server = { path = "engine/servo-webdriver-server" }
 servo-webgl = { path = "engine/servo-webgl" }
 # The clipboard, changed so that other programs on Windows find the end of copied HTML.
 arboard = { path = "engine/arboard" }
@@ -348,6 +361,7 @@ ruzstd = { opt-level = 3 }
 sanderling-media = { opt-level = 3 }
 sanderling-memory = { opt-level = 3 }
 sanderling-picture = { opt-level = 3 }
+sanderling-vault = { opt-level = 3 }
 sanderling-webgl = { opt-level = 3 }
 selectors = { opt-level = 3 }
 servo-canvas = { opt-level = 3 }

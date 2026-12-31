@@ -662,6 +662,16 @@ impl Node {
         cx: &mut JSContext,
         event_type: Atom,
     ) {
+        self.fire_synthetic_pointer_event(cx, event_type, false);
+    }
+
+    /// Changed for Sanderling: a click with the keyboard is one of the user, and trusted.
+    pub(crate) fn fire_synthetic_pointer_event(
+        &self,
+        cx: &mut JSContext,
+        event_type: Atom,
+        is_trusted: bool,
+    ) {
         // Spec says the choice of which global to create the pointer event
         // on is not well-defined,
         // and refers to heycam/webidl#135
@@ -704,7 +714,7 @@ impl Node {
         pointer_event.upcast::<Event>().set_composed(true);
 
         // Step 5. If the not trusted flag is set, initialize event's isTrusted attribute to false.
-        pointer_event.upcast::<Event>().set_trusted(false);
+        pointer_event.upcast::<Event>().set_trusted(is_trusted);
 
         // Step 6,8. TODO keyboard modifiers
 
@@ -756,6 +766,24 @@ impl Node {
                 .node_rendering_type(self.to_trusted_node_address(), pseudo_element),
             NodeRenderingType::Rendered
         )
+    }
+
+    /// Added for Sanderling: has assistive technology told about this element again, also where
+    /// nothing else has to be done.
+    pub(crate) fn note_for_accessibility(&self, damage: AccessibilityDamage) {
+        if !self.is_connected() {
+            return;
+        }
+        let document = self.owner_doc();
+        if document.accessibility_active() {
+            document
+                .accessibility_data_mut()
+                .add_pending_accessibility_damage_for_node(self, damage);
+            document
+                .window()
+                .layout()
+                .set_force_accessibility_update_if_active();
+        }
     }
 
     pub(crate) fn add_pending_accessibility_damage(
@@ -1961,7 +1989,6 @@ impl Node {
     }
 
     /// Returns the node's `unique_id` if it has been computed before and `None` otherwise.
-    #[cfg(feature = "devtools")]
     pub(crate) fn unique_id_if_already_present(&self) -> Option<String> {
         Ref::filter_map(self.rare_data.borrow(), |rare_data| {
             rare_data
@@ -3406,6 +3433,11 @@ impl Node {
             .node_iterators()
             .for_each(|iterator| iterator.pre_remove_steps(node));
 
+        // Added for Sanderling.
+        if parent.is_connected() {
+            document.focus_handler().node_will_be_removed(node);
+        }
+
         // Step 5.
         let old_previous_sibling = node.GetPreviousSibling();
 
@@ -4836,7 +4868,10 @@ impl VirtualMethods for Node {
             return;
         }
 
-        if event.type_() == atom!("keydown") &&
+        // Changed for Sanderling: letting go of the space bar clicks, not pressing it. What a script
+        // sends does nothing, as in other browsers.
+        if (event.type_() == atom!("keydown") || &*event.type_() == "keyup") &&
+            event.IsTrusted() &&
             let Some(event) = event.downcast::<KeyboardEvent>()
         {
             self.owner_document()

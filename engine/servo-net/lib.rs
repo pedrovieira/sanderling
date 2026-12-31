@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod apart;
 pub mod async_runtime;
 pub mod connector;
 pub mod cookie_access;
@@ -21,6 +22,7 @@ pub mod http_cache;
 pub mod http_loader;
 pub mod image_cache;
 mod inline_svg;
+pub mod inspector;
 pub mod link_guesses;
 pub mod local_directory_listing;
 mod outside_links;

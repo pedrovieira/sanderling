@@ -43,6 +43,7 @@ use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
 use crate::dom::focusevent::FocusEvent;
+use crate::event_loop::recording::{self, Kind};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
 use crate::dom::html::htmllabelelement::HTMLLabelElement;
@@ -330,6 +331,16 @@ impl Event {
             if let Some(window) = target.global().downcast::<Window>() {
                 window.mark_has_dispatched_input_event();
             }
+        }
+
+        // Sanderling: animations of drawings can begin with an event.
+        if let Some(node) = target.downcast::<Node>() {
+            node.owner_doc().animation_manager().drawings().hear_of_event(
+                cx,
+                node,
+                &self.type_(),
+                self.bubbles.get(),
+            );
         }
 
         let mut target = DomRoot::from_ref(target);
@@ -1506,6 +1517,7 @@ fn inner_invoke(
         //     Step 2.10.2 Set legacyOutputDidListenersThrowFlag if given.
         #[cfg(feature = "devtools")]
         let marker = TimelineMarker::start("DOMEvent".to_owned());
+        let _note = recording::note(Kind::Event, || (event.type_().to_string(), String::new()));
         if compiled_listener
             .call_or_handle_event(cx, &event_target, event, ExceptionHandling::Report)
             .is_err() &&

@@ -36,6 +36,7 @@ mod meter;
 mod module;
 mod naming;
 pub use module::ModuleHooks;
+mod sampling;
 mod scopes;
 mod source;
 mod tails;
@@ -44,7 +45,7 @@ mod wasm;
 use module::EVAL_FILE;
 
 pub use cache::CodeCache;
-pub use debug::{Action, Breakpoint, BreakpointId, Debugger, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
+pub use debug::{Action, Breakpoint, BreakpointId, Debugger, Location, PauseOnExceptions, Paused, Reason, ScopeKind, ScopeView};
 pub use event_loop::{CHECK, EventLoop, EventLoopSet, Reclaimer, SLICE, Ticket};
 pub use interrupt::Interrupter;
 pub use jit::{CallSeen, Compiled, DeoptFrame, Entry, Function as JitFunction, GlobalFeedback, Nature, PropertyFeedback, ScopeLayout, Shelf, StringFeedback, Tier, Tiered, TypeHistory};
@@ -52,6 +53,7 @@ pub use bindings::Import;
 pub use machine::{CacheLayout, CallLayout, Called, Direct, Gives, GlobalLayout, Helpers, Hint, InContext, Launcher, Machine, MachineCtx, MachineJob, Marked, Site, Source, set_trusts};
 pub use ic::{Case, Reaches, Shapes, What};
 pub use meter::{Meter, Purse, Usage, Verdict};
+pub use sampling::SampledFunction;
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
     WasmInstantiateError, WasmField, WasmJitFunction, WasmLinkError, WasmMake, WasmMachine, WasmMemory, WasmMemoryOwner, WasmObject, WasmRef, WasmShared, WasmStore, WasmSupertypes, WasmTable, WasmTableLayout, WasmTag, WasmThrow, WasmTrap, WasmTypeOf, WasmTypes, WasmValue, WebAssembly,
@@ -375,6 +377,8 @@ struct Loaded {
     /// It is to see an object as `this`, unless it does not look, as is known once its code is there.
     wraps_this: Cell<bool>,
     strict: bool,
+    /// Its `this` is the one of the function around it.
+    arrow: bool,
     /// Its code was left for its first call.
     waits: bool,
     /// It does what a native function would: see [`twins`].
@@ -553,6 +557,7 @@ impl Loaded {
             tier: Cell::new(0),
             relied: OnceCell::new(),
             strict: func.strict,
+            arrow: matches!(k, F::ArrowFunction | F::AsyncArrowFunction),
             waits,
             twin: Cell::new(false),
             source: func.source.unwrap_or(u32::MAX..u32::MAX),
@@ -1208,6 +1213,8 @@ pub struct Executor<'p> {
     interrupts: interrupt::Interrupts<'p>,
     /// The scripts that made others by `eval`, if the embedder has an import hook.
     origins: RefCell<alloc::collections::BTreeMap<u32, u32>>,
+    /// The bits of the last value that was thrown, only to be compared, and the script that threw it.
+    thrown: Cell<Option<(u64, u32)>>,
     evals: RefCell<evals::Evals>,
     /// The scripts with functions left for their first call that have not run yet.
     fresh: RefCell<Vec<(FuncId, Arc<dyn j8bytecode::Deferred>)>>,
@@ -2568,6 +2575,28 @@ impl Executor<'_> {
         self.origins.borrow().get(&base).copied().unwrap_or(base)
     }
 
+    /// The script that threw what is thrown now, or was last. One that catches a value and throws it again counts, one that only runs a `finally` block does not.
+    pub fn thrower(&self) -> Option<u32> {
+        self.thrown.get().map(|(_, base)| base)
+    }
+
+    /// The script that threw `v`, if that was thrown last.
+    pub fn thrower_of(&self, v: Value<'_>) -> Option<u32> {
+        self.thrown.get().filter(|(bits, _)| *bits == v.bits()).map(|(_, base)| base)
+    }
+
+    /// The script of a function that an error remembers.
+    pub fn script_of(&self, frame: &j8framework::Captured) -> u32 {
+        let loaded: &Loaded = unsafe { frame.code.get() };
+        loaded.base
+    }
+
+    fn note_thrower<'scope>(&self, st: &State<'scope>, v: Value<'scope>) {
+        if let Some(f) = st.frames.last() {
+            self.thrown.set(Some((v.bits(), unsafe { f.loaded.get() }.base)));
+        }
+    }
+
     /// Remembers that the running script made `main` by `eval` or `Function`, for an embedder that asks where an import is from.
     fn remember_origin(&self, main: FuncId) {
         if let Some(running) = self.running_script() {
@@ -2617,7 +2646,7 @@ impl Executor<'_> {
     /// Runs `st` until its bottom frame returns; `None` if it paused before that.
     fn execute_in<'scope>(&self, a: &mut Scope<'scope, '_>, st: &mut State<'scope>, budget: &mut Option<usize>) -> Result<Option<Value<'scope>>, Error> {
         if self.debug.is_some() {
-            self.debug_new_code(a);
+            self.debug_new_code();
         }
         st.outer = self.depth.get();
         let _depth = self.at_depth(st.outer);
@@ -2667,10 +2696,13 @@ impl Executor<'_> {
                 Ok(None | Some(Outcome::Paused(_))) if budget.terminated => return Err(Error::Terminated),
                 Ok(v) => return Ok(v.map(Outcome::returned)),
                 Err(Error::Exception) => {
-                    let reported = self.debug.is_none() || a.mc.rethrown();
+                    let again = a.mc.rethrown();
                     let v = a.take_exception();
-                    if !reported {
-                        self.debug_throw(a, v, st.level());
+                    if !again {
+                        self.note_thrower(st, v);
+                        if self.debug.is_some() {
+                            self.debug_throw(a, v, st.level());
+                        }
                     }
                     if !Self::unwind(st, v) {
                         return Err(a.rethrow(v));
@@ -2878,6 +2910,7 @@ impl Executor<'_> {
             states.push(running.state.cast());
             at = running.outer;
         }
+        let rethrown = a.mc.rethrown();
         let pending = a.mc.take_exception();
         let mut values: Vec<Value<'scope>> = Vec::new();
         for st in &states {
@@ -2927,7 +2960,7 @@ impl Executor<'_> {
             c.set(a.mc, Value::Undefined);
         }
         if pending.is_some() {
-            let _ = a.mc.raise(thrown);
+            let _ = if rethrown { a.mc.rethrow(thrown) } else { a.mc.raise(thrown) };
         }
         a.context = a.mc.fetch(&context);
         drop(codes);
@@ -3597,6 +3630,10 @@ impl Executor<'_> {
                 };
                 let main = self.load(a.mc, module, "", ScriptText::from(&*src));
                 self.remember_origin(main);
+                // It runs in this execution, so no other place would tell the debugger before it does.
+                if self.debug.is_some() {
+                    self.debug_new_code();
+                }
                 let closure = Closure::new(main, arg(6).as_context());
                 Ok(self.function_object(a, closure).into())
             }

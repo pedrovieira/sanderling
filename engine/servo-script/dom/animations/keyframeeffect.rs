@@ -39,15 +39,17 @@ use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use servo_arc::Arc as ServoArc;
-use style::animation::AnimationSetKey;
+use style::animation::{AnimationSetKey, KeyframeForScript};
 use style::computed_values::animation_composition::single_value::T as AnimationComposition;
 use style::parser::ParserContext;
 use style::properties::generated::PropertyDeclaration;
+use style::properties::PropertyDeclarationId;
 use style::properties::{
     Importance, LonghandId, NonCustomPropertyId, PropertyDeclarationBlock, PropertyId,
     SourcePropertyDeclaration,
 };
 use style::selector_parser::PseudoElement;
+use style::servo::scripted_animation::ScriptedTiming;
 use style::stylesheets::CssRuleType;
 use style::stylesheets::keyframes_rule::KeyframesAnimation;
 use style_traits::{CssWriter, ParsingMode, ToCss};
@@ -104,6 +106,49 @@ impl KeyframeEffect {
         proto: Option<HandleObject>,
     ) -> DomRoot<Self> {
         reflect_dom_object_with_proto(cx, Box::new(Self::new_inherited(window)), window, proto)
+    }
+
+    /// The effect of an animation or a transition in a stylesheet.
+    pub(crate) fn of_stylesheet(
+        cx: &mut JSContext,
+        window: &Window,
+        target: &Element,
+        pseudo_element: Option<PseudoElement>,
+        keyframes: Vec<KeyframeForScript>,
+        timing: &ScriptedTiming,
+    ) -> DomRoot<Self> {
+        let effect = Self::new_with_proto(cx, window, None);
+        effect.target_element.set(Some(target));
+        effect.pseudo_element.set(pseudo_element);
+        effect.upcast::<AnimationEffect>().read_timing(timing);
+        *effect.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes
+            .into_iter()
+            .map(|(offset, easing, values)| Keyframe {
+                offset: Some(Finite::wrap(offset)),
+                easing_function: easing.to_css_string().into(),
+                composite: CompositeOperationOrAuto::Auto,
+                declarations: values
+                    .iter()
+                    .map(|value| {
+                        let declaration = value.uncompute();
+                        let property_id = match declaration.id() {
+                            PropertyDeclarationId::Longhand(id) => {
+                                PropertyId::NonCustom(id.into())
+                            },
+                            PropertyDeclarationId::Custom(name) => PropertyId::Custom(name.clone()),
+                        };
+                        let mut block = PropertyDeclarationBlock::new();
+                        block.push(declaration, Importance::Normal);
+                        KeyframePropertyDeclaration { property_id, block }
+                    })
+                    .collect(),
+            })
+            .collect();
+        effect
+    }
+
+    pub(crate) fn pseudo_element(&self) -> Option<PseudoElement> {
+        self.pseudo_element.get()
     }
 
     pub(crate) fn target(&self) -> Option<DomRoot<Element>> {

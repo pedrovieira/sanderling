@@ -9,6 +9,7 @@
 //! is probably a better fit for the `servo_constellation_traits` crate.
 
 pub mod blocking_wheel;
+pub mod debugging;
 pub mod extension_clipboard;
 pub mod opacities;
 pub mod page_errors;
@@ -496,6 +497,14 @@ pub struct WorldDocumentId(pub PipelineId);
 /// Sanderling: whether a program drives the browser. Pages are told so with `navigator.webdriver`.
 /// Set it before the first page.
 pub static IS_AUTOMATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sanderling: whether the user has switched off animations in the system, for the media query
+/// `prefers-reduced-motion`. Pages see it as it was when their process was started.
+pub static REDUCES_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Sanderling: whether that program is an AI agent, which does not wait for short animations. Tests
+/// of web sites see them as people do.
+pub static SKIPS_ANIMATIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Added for Sanderling: why the process of a page could not be locked into the sandbox, if the last
 /// one that was started could not. It got no page then.
@@ -1108,6 +1117,9 @@ pub struct PaintHitTestResult {
 
     /// The [`ExternalScrollId`] of the scroll tree node associated with this hit test item.
     pub external_scroll_id: ExternalScrollId,
+
+    /// Sanderling: if this is a scroll bar of the page, its number, counted from 1.
+    pub scroll_bar: u16,
 }
 
 /// For a given pipeline, whether any animations are currently running

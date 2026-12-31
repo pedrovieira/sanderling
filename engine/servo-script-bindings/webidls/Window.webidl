@@ -113,10 +113,10 @@ partial interface Window {
   [Replaceable] readonly attribute long innerHeight;
 
   // viewport scrolling
-  [Replaceable] readonly attribute long scrollX;
-  [Replaceable] readonly attribute long pageXOffset;
-  [Replaceable] readonly attribute long scrollY;
-  [Replaceable] readonly attribute long pageYOffset;
+  [Replaceable] readonly attribute unrestricted double scrollX;
+  [Replaceable] readonly attribute unrestricted double pageXOffset;
+  [Replaceable] readonly attribute unrestricted double scrollY;
+  [Replaceable] readonly attribute unrestricted double pageYOffset;
   undefined scroll(optional ScrollToOptions options = {});
   undefined scroll(unrestricted double x, unrestricted double y);
   undefined scrollTo(optional ScrollToOptions options = {});

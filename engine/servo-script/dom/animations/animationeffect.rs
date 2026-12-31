@@ -21,6 +21,7 @@ use style::computed_values::animation_fill_mode::single_value::T as AnimationFil
 use style::parser::Parse;
 use style::servo::scripted_animation::ScriptedTiming;
 use style::stylesheets::CssRuleType;
+use style::values::computed::ToComputedValue;
 use style::values::generics::easing::TimingKeyword;
 use style::values::specified::TimingFunction;
 use style_traits::{ParsingMode, ToCss};
@@ -131,6 +132,41 @@ impl AnimationEffect {
         timing.easing = specified.easing_function.to_computed_value_without_context();
     }
 
+    /// Takes the timing properties over from the style threads.
+    pub(crate) fn read_timing(&self, timing: &ScriptedTiming) {
+        let milliseconds = |seconds: f64| Finite::new(seconds * 1000.).unwrap_or_default();
+        *self.specified_timing_properties.borrow_mut() = SpecifiedTimingProperties {
+            start_delay: milliseconds(timing.delay),
+            end_delay: milliseconds(timing.end_delay),
+            fill_mode: match timing.fill_mode {
+                AnimationFillMode::None => FillMode::None,
+                AnimationFillMode::Forwards => FillMode::Forwards,
+                AnimationFillMode::Backwards => FillMode::Backwards,
+                AnimationFillMode::Both => FillMode::Both,
+            },
+            iteration_count: timing.iterations,
+            iteration_start: Finite::new(timing.iteration_start).unwrap_or_default(),
+            iteration_duration: IterationDurationOrAuto::Duration(timing.duration * 1000.),
+            playback_direction: match timing.direction {
+                AnimationDirection::Normal => PlaybackDirection::Normal,
+                AnimationDirection::Reverse => PlaybackDirection::Reverse,
+                AnimationDirection::Alternate => PlaybackDirection::Alternate,
+                AnimationDirection::AlternateReverse => PlaybackDirection::Alternate_reverse,
+            },
+            easing_function: TimingFunction::from_computed_value(&timing.easing),
+        };
+    }
+
+    /// The styles may have changed the timing since the script asked.
+    fn follow_style(&self) {
+        if let Some(animation) = self.animation.get() &&
+            animation.id_in_style().is_some()
+        {
+            let timing = animation.timing().read().clone();
+            self.read_timing(&timing);
+        }
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#update-the-timing-properties-of-an-animation-effect>
     pub(crate) fn update_the_timing_properties(
         &self,
@@ -213,6 +249,8 @@ impl AnimationEffect {
             ));
         };
 
+        self.follow_style();
+
         // Step 5. Assign each member that exists in input to the corresponding timing property of effect as follows:
         // delay → start delay
         let mut specified_timing_properties = self.specified_timing_properties.borrow_mut();
@@ -262,6 +300,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-gettiming>
     fn GetTiming(&self) -> EffectTiming {
         // > Returns the specified timing properties for this animation effect.
+        self.follow_style();
         let specified_timing_properties = self.specified_timing_properties.borrow();
         EffectTiming {
             delay: specified_timing_properties.start_delay,
@@ -281,6 +320,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-getcomputedtiming>
     fn GetComputedTiming(&self) -> ComputedEffectTiming {
         // > Returns the calculated timing properties for this animation effect.
+        self.follow_style();
         let specified_timing_properties = self.specified_timing_properties.borrow();
 
         // > while getTiming() can return the string auto, getComputedTiming() must return a number

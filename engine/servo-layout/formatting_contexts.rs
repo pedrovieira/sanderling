@@ -24,7 +24,7 @@ use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
 use crate::dom_traversal::{Contents, NodeAndStyleInfo, NonReplacedContents};
 use crate::flexbox::FlexContainer;
 use crate::flow::inline::InlineFormattingContext;
-use crate::flow::{BlockFormattingContext, ContentAlignment};
+use crate::flow::{columns, BlockFormattingContext, ContentAlignment};
 use crate::foreign_objects::ForeignObjects;
 use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
 use crate::geom::LogicalVec2;
@@ -338,8 +338,14 @@ impl IndependentFormattingContext {
         layout_context: &LayoutContext,
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
-        self.base
-            .inline_content_sizes(layout_context, constraint_space, &self.contents)
+        let mut result =
+            self.base
+                .inline_content_sizes(layout_context, constraint_space, &self.contents);
+        // Sanderling
+        if matches!(self.contents, IndependentFormattingContextContents::Flow(..)) {
+            result.sizes = columns::content_sizes(self.style(), result.sizes);
+        }
+        result
     }
 
     /// Computes the tentative intrinsic block sizes that may be needed while computing

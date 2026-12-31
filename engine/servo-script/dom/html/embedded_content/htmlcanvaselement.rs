@@ -206,14 +206,19 @@ impl HTMLCanvasElement {
         };
 
         let get_image_key = || self.owner_window().image_cache().get_image_key();
+        #[cfg(feature = "webgl")]
+        let get_webgl_image_key = || {
+            let window = self.owner_window();
+            window.paint_api().generate_webgl_image_key_blocking(window.webview_id())
+        };
         let image_key = match rendering_context {
             RenderingContext::Placeholder(..) => None,
             RenderingContext::Context2d(..) => get_image_key(),
             RenderingContext::BitmapRenderer(..) => get_image_key(),
             #[cfg(feature = "webgl")]
-            RenderingContext::WebGL(..) => get_image_key(),
+            RenderingContext::WebGL(..) => get_webgl_image_key(),
             #[cfg(feature = "webgl")]
-            RenderingContext::WebGL2(..) => get_image_key(),
+            RenderingContext::WebGL2(..) => get_webgl_image_key(),
             #[cfg(feature = "webgpu")]
             RenderingContext::WebGPU(..) => get_image_key(),
         };

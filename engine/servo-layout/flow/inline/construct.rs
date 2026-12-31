@@ -13,6 +13,7 @@ use icu_properties::props::BidiClass;
 use layout_api::LayoutNode;
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf32CodeUnits};
 use style::computed_values::direction::T as Direction;
+use style::computed_values::unicode_bidi::T as UnicodeBidi;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::NodeInfo;
 use style::selector_parser::PseudoElement;
@@ -139,7 +140,7 @@ impl InlineFormattingContextBuilder {
         should_process_first_letter: bool,
     ) -> Self {
         let has_right_to_left_content = info.style.get_inherited_box().direction == Direction::Rtl;
-        Self {
+        let mut builder = Self {
             // For the purposes of `text-transform: capitalize` the start of the IFC is a word boundary.
             on_word_boundary: true,
             is_empty: true,
@@ -149,7 +150,19 @@ impl InlineFormattingContextBuilder {
             has_right_to_left_content,
             should_process_first_letter,
             ..Default::default()
+        };
+        // Sanderling: a block changes the order of all of its text. Its text ends where the
+        // characters that say so would be closed.
+        if matches!(
+            info.style.get_text().unicode_bidi,
+            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
+        ) {
+            builder.push_control_character_string(match info.style.get_inherited_box().direction {
+                Direction::Ltr => "\u{202d}",
+                Direction::Rtl => "\u{202e}",
+            });
         }
+        builder
     }
 
     pub(crate) fn currently_processing_inline_box(&self) -> bool {
@@ -525,7 +538,7 @@ impl InlineFormattingContextBuilder {
         layout_context: &LayoutContext,
         has_first_formatted_line: bool,
         is_single_line_text_input: bool,
-        default_bidi_level: Level,
+        default_bidi_level: Option<Level>,
     ) -> Option<InlineFormattingContext> {
         if self.is_empty {
             return None;

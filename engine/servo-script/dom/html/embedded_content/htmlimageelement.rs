@@ -1590,6 +1590,27 @@ impl HTMLImageElement {
         // Step 6. If intrinsicHeight is not absent, then set intrinsicHeight to intrinsicHeight divided by density.
         // Step 7. Return the result of applying the default sizing algorithm with intrinsicWidth,
         // intrinsicHeight, and intrinsicRatio, using a default object size of 300 by 150.
+        // Changed for Sanderling: a drawing may only have a `viewBox`, which gives nothing but a ratio.
+        if let (Some(Image::Vector(image)), Some(metadata)) =
+            (&current_request.image, current_request.metadata) &&
+            !(image.has_width && image.has_height)
+        {
+            let (width, height) = (metadata.width as f64, metadata.height as f64);
+            let (width, height) = match (image.has_width, image.has_height) {
+                (has_width, has_height) if !image.has_ratio => (
+                    if has_width { width / density } else { 300. },
+                    if has_height { height / density } else { 150. },
+                ),
+                (false, false) if width > 0. && height > 0. => {
+                    // The largest of this shape inside the default size.
+                    let scale = (300. / width).min(150. / height);
+                    (width * scale, height * scale)
+                },
+                (false, false) => (300., 150.),
+                _ => (width / density, height / density),
+            };
+            return (width.round() as u32, height.round() as u32);
+        }
         let intrinsic_width = current_request
             .metadata
             .map(|metadata| (metadata.width as f64 / density) as u32)
@@ -1714,7 +1735,56 @@ impl<'dom> LayoutDom<'dom, HTMLImageElement> {
     }
 }
 
+impl HTMLImageElement {
+    /// Added for Sanderling: the left top corner, seen from that of the page. Nothing for a picture
+    /// without a box.
+    fn place_on_page(&self, cx: &mut JSContext) -> (i32, i32) {
+        let Some(rect) = self.upcast::<Node>().border_box(cx) else {
+            return (0, 0);
+        };
+        let scrolled = self.owner_window().scroll_offset(cx);
+        (
+            (rect.origin.x.to_f32_px() + scrolled.x).round() as i32,
+            (rect.origin.y.to_f32_px() + scrolled.y).round() as i32,
+        )
+    }
+}
+
 impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x>
+    fn X(&self, cx: &mut JSContext) -> i32 {
+        self.place_on_page(cx).0
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y>
+    fn Y(&self, cx: &mut JSContext) -> i32 {
+        self.place_on_page(cx).1
+    }
+
+    // https://html.spec.whatwg.org/multipage/#dom-image-decoding
+    make_enumerated_getter!(
+        Decoding,
+        "decoding",
+        "sync" | "async" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetDecoding, "decoding");
+
+    // https://html.spec.whatwg.org/multipage/#dom-image-fetchpriority
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    make_setter!(SetFetchPriority, "fetchpriority");
+
+    // https://html.spec.whatwg.org/multipage/#dom-image-lowsrc
+    make_url_getter!(Lowsrc, "lowsrc");
+    make_url_setter!(SetLowsrc, "lowsrc");
+
     // https://html.spec.whatwg.org/multipage/#dom-img-alt
     make_getter!(Alt, "alt");
 

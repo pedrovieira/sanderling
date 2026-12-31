@@ -42,6 +42,7 @@ use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue, MutableHandleValue, document_all_value};
 use layout_api::{
+    QueryMsg,
     ContainerTimingRecord, LCPCandidate, PendingRestyle, ReflowGoal, ReflowPhasesRun,
     ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, TrustedNodeAddress,
 };
@@ -91,7 +92,7 @@ use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::invalidation::stylesheets::RuleChangeKind;
-use style::selector_parser::Snapshot;
+use style::selector_parser::{PseudoElement, Snapshot};
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
@@ -114,7 +115,7 @@ use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::BeforeUnloadEventBinding::BeforeUnloadEvent_Binding::BeforeUnloadEventMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
-    DocumentMethods, DocumentReadyState, DocumentVisibilityState, ElementCreationOptions,
+    CaretPositionFromPointOptions, DocumentMethods, DocumentReadyState, DocumentVisibilityState, ElementCreationOptions,
     NamedPropertyValue,
 };
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
@@ -223,6 +224,7 @@ use crate::dom::performance::performancecontainertiming::PerformanceContainerTim
 use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performancepainttiming::PerformancePaintTiming;
 use crate::dom::processinginstruction::ProcessingInstruction;
+use crate::dom::caretposition::CaretPosition;
 use crate::dom::range::Range;
 use crate::dom::resizeobserver::{ResizeObservationDepth, ResizeObserver};
 use crate::dom::rich_text::{Column, Composition};
@@ -230,6 +232,7 @@ use crate::dom::sanitizer::Sanitizer;
 use crate::dom::selection::Selection;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
+use crate::dom::window::scrolling::{OngoingScroll, SnappedBox};
 use crate::dom::storageevent::StorageEvent;
 use crate::dom::svg::sprite::SpriteFiles;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
@@ -248,6 +251,7 @@ use crate::dom::xpathexpression::XPathExpression;
 use crate::dom::{FlatTreeParent, RootedPromise, WeakRangeVec};
 use crate::event_loop::document_loader::{DocumentLoader, LoadType};
 use crate::event_loop::known_cookies;
+use crate::event_loop::recording::{self, Kind};
 use crate::event_loop::script_thread::{ScriptThread, SharedRwLocks, with_script_thread};
 use crate::event_loop::slow_steps::Step;
 use crate::event_loop::timers::{OneshotTimerCallback, OneshotTimers};
@@ -758,6 +762,10 @@ pub(crate) struct Document {
     /// > Each Document has an associated list of pending scroll events, which stores
     /// > pairs of (EventTarget, DOMString), initially empty.
     pending_scroll_events: DomRefCell<Vec<PendingScrollEvent>>,
+    /// Added for Sanderling: what scrolls smoothly, or is scrolled by the user.
+    ongoing_scrolls: DomRefCell<Vec<OngoingScroll>>,
+    /// Added for Sanderling: the boxes that rest at a snap position.
+    snapped_boxes: DomRefCell<Vec<SnappedBox>>,
     /// Other reasons that a rendering update might be required for this [`Document`].
     rendering_update_reasons: Cell<RenderingUpdateReason>,
     /// Whether or not this [`Document`] is waiting on canvas image updates. If it is
@@ -959,6 +967,11 @@ impl Document {
             .indexeddb_factory()
             .is_some_and(|factory| factory.is_in_the_way())
         {
+            self.salvageable.set(false);
+        }
+
+        // Sanderling: a page that is only kept for going back must not keep others waiting.
+        if self.window.as_global_scope().give_locks_back() {
             self.salvageable.set(false);
         }
 
@@ -1428,6 +1441,8 @@ impl Document {
                 self.window().suspend(cx);
                 self.window().tell_host_of_absence();
             }
+            self.event_handler()
+                .clear_pending_events_and_notify_embedder(cx.no_gc());
             media.suspend(&client_context_id);
             return;
         }
@@ -1954,15 +1969,10 @@ impl Document {
     /// Handles any updates when the document's title has changed.
     pub(crate) fn title_changed(&self) {
         if self.browsing_context().is_some() {
-            self.send_title_to_embedder();
-            let title = String::from(self.Title());
-            self.window
-                .send_to_constellation(ScriptToConstellationMessage::TitleChanged(
-                    self.window.pipeline_id(),
-                    title.clone(),
-                ));
+            self.send_title();
             #[cfg(feature = "devtools")]
             if let Some(chan) = self.window.as_global_scope().devtools_chan() {
+                let title = String::from(self.Title());
                 let _ = chan.send(ScriptToDevtoolsControlMsg::TitleChanged(
                     self.window.pipeline_id(),
                     title,
@@ -1999,13 +2009,16 @@ impl Document {
         })
     }
 
-    /// Sends this document's title to the constellation.
-    pub(crate) fn send_title_to_embedder(&self) {
-        let window = self.window();
-        if window.is_top_level() {
-            let title = self.title().map(String::from);
-            self.send_to_embedder(EmbedderMsg::ChangePageTitle(self.webview_id(), title));
-        }
+    /// Sends this document's title to the constellation. Changed for Sanderling: that tells the
+    /// embedder, as only the constellation knows whether the tab still shows this document. One
+    /// that was left can run on for a while.
+    pub(crate) fn send_title(&self) {
+        let title = self.title().map(String::from);
+        self.window
+            .send_to_constellation(ScriptToConstellationMessage::TitleChanged(
+                self.window.pipeline_id(),
+                title,
+            ));
     }
 
     pub(crate) fn send_to_embedder(&self, msg: EmbedderMsg) {
@@ -2028,6 +2041,9 @@ impl Document {
         {
             if let Some(element) = node.downcast::<Element>() {
                 element.restyle(no_gc, NodeDamage::Other);
+                if let Some(svg) = element.downcast::<SVGSVGElement>() {
+                    svg.fonts_changed();
+                }
             } else {
                 node.dirty_if_text(no_gc);
             }
@@ -2061,11 +2077,7 @@ impl Document {
     pub(crate) fn run_the_scroll_steps(&self, cx: &mut JSContext) {
         // Step 1: For each scrolling box `box` that was scrolled:
         //
-        // Note: Since scrolling is currently synchronous (no scroll animations /
-        // smooth scrolling), we consider any box event target that had a scroll
-        // event to be a box that scrolled. Once scrolling is asynchronous this
-        // should reflect scrolling targets which have finished their scroll
-        // animation.
+        // Changed for Sanderling: boxes that are still moving have not been scrolled yet.
         let boxes_that_were_scrolled: Vec<_> = self
             .pending_scroll_events
             .borrow()
@@ -2080,36 +2092,13 @@ impl Document {
             .collect();
 
         for target in boxes_that_were_scrolled.into_iter() {
-            // Step 1.1: If box belongs to a viewport, let doc be the viewport’s associated
-            // Document and target be the viewport. If box belongs to a VisualViewport,
-            // let doc be the VisualViewport’s associated document and target be the
-            // VisualViewport. Otherwise, box belongs to an element and let doc be the
-            // element’s node document and target be the element.
-            let Some(element) = target.downcast::<Element>() else {
-                continue;
-            };
-            let document = element.owner_document();
-
             // Step 1.2: If box belongs to a snap container, snapcontainer, run the
             // update scrollsnapchange targets steps for snapcontainer.
             // TODO: Implement this.
 
-            // Step 1.3: If (target, "scrollend") is already in doc’s pending scroll
-            // events, abort these steps.
-            let mut pending_scroll_events = document.pending_scroll_events.borrow_mut();
-            let event = "scrollend".into();
-            if pending_scroll_events
-                .iter()
-                .any(|existing| existing.equivalent(&target, &event))
-            {
-                continue;
+            if !self.is_scrolling(&target) {
+                self.add_scroll_end(&target);
             }
-
-            // > Step 1.4: Append (target, "scrollend") to doc’s pending scroll events.
-            pending_scroll_events.push(PendingScrollEvent {
-                target: target.as_traced(),
-                event: "scrollend".into(),
-            });
         }
 
         // Step 2: For each item (target, type) in doc’s pending scroll events, in
@@ -2137,6 +2126,34 @@ impl Document {
 
         // Step 3. Empty doc’s pending scroll events.
         // Note: This is done above.
+    }
+
+    /// Steps 1.3 and 1.4 of <https://drafts.csswg.org/cssom-view/#document-run-the-scroll-steps>
+    pub(crate) fn add_scroll_end(&self, target: &EventTarget) {
+        // Step 1.3: If (target, "scrollend") is already in doc’s pending scroll
+        // events, abort these steps.
+        let mut pending_scroll_events = self.pending_scroll_events.borrow_mut();
+        let event = "scrollend".into();
+        if pending_scroll_events
+            .iter()
+            .any(|existing| existing.equivalent(target, &event))
+        {
+            return;
+        }
+
+        // > Step 1.4: Append (target, "scrollend") to doc’s pending scroll events.
+        pending_scroll_events.push(PendingScrollEvent {
+            target: Dom::from_ref(target),
+            event,
+        });
+    }
+
+    pub(crate) fn ongoing_scrolls(&self) -> &DomRefCell<Vec<OngoingScroll>> {
+        &self.ongoing_scrolls
+    }
+
+    pub(crate) fn snapped_boxes(&self) -> &DomRefCell<Vec<SnappedBox>> {
+        &self.snapped_boxes
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
@@ -2971,6 +2988,7 @@ impl Document {
 
                 // Step 9.8. Set the Document's load timing info's load event end time to the current high resolution time given window.
                 update_with_current_instant(&document.navigation_timing.load_event_end);
+                recording::moment(Kind::Moment, || "load".into());
 
                 // Step 9.9. Assert: Document's page showing is false.
                 // TODO: Adding this assert fails a lot of tests
@@ -3224,6 +3242,7 @@ impl Document {
                 let document = document.root();
                 update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_start);
                 // Step 6.2. Fire an event named DOMContentLoaded at the Document object, with its bubbles attribute initialized to true.
+                recording::moment(Kind::Moment, || "DOMContentLoaded".into());
                 document.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("DOMContentLoaded"));
                 document.return_to_scroll_position(cx, false);
                 // Sanderling: content scripts for `document_end`, then those for `document_idle`.
@@ -3825,6 +3844,9 @@ impl Document {
         if self.has_pending_scroll_events() {
             return true;
         }
+        if self.time_until_next_scroll_step() == Some(Duration::ZERO) {
+            return true;
+        }
         if self.overlay_handler().has_pending_fullscreen_events() {
             return true;
         }
@@ -3838,6 +3860,9 @@ impl Document {
             return true;
         }
         if self.window().has_pending_media_query_evaluation() {
+            return true;
+        }
+        if !self.window().layout_blocked() && self.focus_handler.can_flush_autofocus_candidates() {
             return true;
         }
         if self
@@ -4017,14 +4042,14 @@ impl Document {
     /// <https://drafts.csswg.org/resize-observer/#has-active-resize-observations>
     pub(crate) fn gather_active_resize_observations_at_depth(
         &self,
-        no_gc: &NoGC,
+        cx: &mut JSContext,
         depth: &ResizeObservationDepth,
     ) -> bool {
         // This does not trigger a creation of ResizeObservers, so we can take a simple borrow.
         let mut has_active_resize_observations = false;
         for observer in self.resize_observers.borrow().iter() {
             observer.gather_active_resize_observations_at_depth(
-                no_gc,
+                cx,
                 depth,
                 &mut has_active_resize_observations,
             );
@@ -4055,7 +4080,7 @@ impl Document {
 
             // Step 16.2.5. Gather active resize observations at depth resizeObserverDepth for doc.
             let has_active_resize_observers =
-                self.gather_active_resize_observations_at_depth(cx.no_gc(), &resize_observer_depth);
+                self.gather_active_resize_observations_at_depth(cx, &resize_observer_depth);
             // Step 16.2.6. If doc has active resize observations:
             if has_active_resize_observers {
                 // Step 16.2.6.1. Set resizeObserverDepth to the result of broadcasting active resize
@@ -4403,7 +4428,9 @@ impl Document {
         let metrics = self.interactive_time.borrow();
         let entry = match event {
             PaintMetricEvent::FirstPaint(paint_timing_info, first_reflow) => {
-                metrics.set_first_paint(paint_timing_info.default_paint_timestamp(), first_reflow);
+                let time = paint_timing_info.default_paint_timestamp();
+                recording::between(Kind::Moment, || "first paint".into(), time, time);
+                metrics.set_first_paint(time, first_reflow);
                 DomRoot::upcast::<PerformanceEntry>(PerformancePaintTiming::new(
                     cx,
                     self.window.as_global_scope(),
@@ -4412,6 +4439,8 @@ impl Document {
                 ))
             },
             PaintMetricEvent::FirstContentfulPaint(paint_timing_info, first_reflow) => {
+                let time = paint_timing_info.default_paint_timestamp();
+                recording::between(Kind::Moment, || "first contentful paint".into(), time, time);
                 metrics.set_first_contentful_paint(
                     paint_timing_info.default_paint_timestamp(),
                     first_reflow,
@@ -4992,6 +5021,8 @@ impl Document {
             adopted_stylesheets: Default::default(),
             stylesheet_adopters: Default::default(),
             pending_scroll_events: Default::default(),
+            ongoing_scrolls: Default::default(),
+            snapped_boxes: Default::default(),
             rendering_update_reasons: Default::default(),
             waiting_on_canvas_image_updates: Cell::new(false),
             root_removal_noted: Cell::new(true),
@@ -5587,6 +5618,8 @@ impl Document {
         }
         if attr.local_name() == &local_name!("style") {
             entry.hint.insert(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+            // Sanderling: keyframes can take values from it.
+            self.animation_manager.style_attribute_changes(el.upcast());
         }
 
         let affects_presentational_hints =
@@ -5640,6 +5673,21 @@ impl Document {
 
     pub(crate) fn get_referrer_policy(&self) -> ReferrerPolicy {
         self.policy_container.borrow().get_referrer_policy()
+    }
+
+    /// Added for Sanderling: whether the address names an element. The target element is only set
+    /// once the page has loaded.
+    pub(crate) fn has_indicated_element(&self, cx: &mut JSContext) -> bool {
+        self.target_element.get().is_some() ||
+            self.url().fragment().is_some_and(|fragment| {
+                self.select_indicated_part(cx, fragment)
+                    .is_some_and(|part| *part != *self.upcast::<Node>())
+            })
+    }
+
+    /// Added for Sanderling: whether the parser is still at work.
+    pub(crate) fn is_loading(&self) -> bool {
+        self.ready_state.get() == DocumentReadyState::Loading
     }
 
     pub(crate) fn set_target_element(&self, no_gc: &NoGC, node: Option<&Element>) {
@@ -5902,6 +5950,29 @@ impl Document {
         &self.animation_manager
     }
 
+    /// The animations on elements, or `::before` and `::after` of them, that fulfill a condition.
+    pub(crate) fn relevant_animations(
+        &self,
+        cx: &mut JSContext,
+        condition: impl Fn(&Element, Option<PseudoElement>) -> bool,
+    ) -> Vec<DomRoot<Animation>> {
+        self.window.layout_reflow(cx, QueryMsg::CurrentCSSZoomQuery);
+        let now = self.current_animation_timeline_value();
+        self.animation_manager
+            .relevant_animations(cx, &self.window, now, condition)
+    }
+
+    /// The object for the animation or transition of a stylesheet that an event is about.
+    pub(crate) fn animation_of_event(
+        &self,
+        cx: &mut JSContext,
+        target: &EventTarget,
+        id: u64,
+    ) -> Option<DomRoot<Animation>> {
+        self.animation_manager
+            .animation_of_event(cx, &self.window, target, id)
+    }
+
     pub(crate) fn update_animations_post_reflow(&self) {
         let current_timeline_value = self.current_animation_timeline_value();
         self.animation_manager
@@ -5961,6 +6032,8 @@ impl Document {
         self.animation_manager
             .update_for_new_timeline_value(&self.window, current_timeline_value);
         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
+        self.animation_manager
+            .update_drawings(cx, &self.window, current_timeline_value);
 
         // > 3. Perform a microtask checkpoint.
         self.window().perform_a_microtask_checkpoint(cx);
@@ -6255,7 +6328,6 @@ impl Document {
         Some(top_level_site)
     }
 
-    #[cfg(feature = "devtools")]
     pub(crate) fn highlight_dom_node(&self, node: Option<&Node>) {
         self.highlighted_dom_node.set(node);
         self.add_restyle_reason(RestyleReason::HighlightedDOMNodeChanged);
@@ -6488,12 +6560,8 @@ impl Document {
 
 impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://drafts.csswg.org/web-animations-1/#dom-documentorshadowroot-getanimations>
-    fn GetAnimations(&self) -> Vec<DomRoot<Animation>> {
-        self.animation_manager.scripted_animations(|effect| {
-            effect
-                .target()
-                .is_some_and(|target| target.upcast::<Node>().is_connected())
-        })
+    fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<Animation>> {
+        self.relevant_animations(cx, |target, _| target.upcast::<Node>().is_connected())
     }
 
     // https://html.spec.whatwg.org/multipage/#globaleventhandlers
@@ -7161,11 +7229,9 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 // Step 5.3. If registry's is scoped is false and registry is not
                 // this's custom element registry, then throw a "NotSupportedError" DOMException.
                 if registry.as_ref().is_some_and(|registry| {
-                    let this_registry = self
-                        .custom_element_registry()
-                        .expect("Document must have a custom element registry");
-
-                    !registry.is_scoped() && *registry != this_registry
+                    // Changed for Sanderling: documents without a window have none.
+                    !registry.is_scoped() &&
+                        self.custom_element_registry().as_ref() != Some(registry)
                 }) {
                     return Err(Error::NotSupported(Some(
                             "Imported customElementRegistry is not scoped and does not match existing registry.".into()
@@ -7964,6 +8030,29 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         )
     }
 
+    /// <https://drafts.csswg.org/cssom-view/#dom-document-caretpositionfrompoint>
+    fn CaretPositionFromPoint(
+        &self,
+        cx: &mut JSContext,
+        x: Finite<f64>,
+        y: Finite<f64>,
+        options: &CaretPositionFromPointOptions,
+    ) -> Option<DomRoot<CaretPosition>> {
+        let place =
+            self.caret_from_point(cx, euclid::default::Point2D::new(*x as f32, *y as f32))?;
+        let (mut node, mut offset) = (place.container, place.offset);
+        // What is inside a shadow tree that the page doesn't name counts as its host.
+        while let Some(shadow_root) = node.containing_shadow_root() {
+            if options.shadowRoots.iter().any(|root| **root == *shadow_root) {
+                break;
+            }
+            let host = DomRoot::upcast::<Node>(shadow_root.upcast::<DocumentFragment>().host()?);
+            offset = host.index();
+            node = host.GetParentNode()?;
+        }
+        Some(CaretPosition::new(cx, &node, offset))
+    }
+
     /// Sanderling: This is not in any standard, but Chromium, Safari and Firefox have it.
     fn CaretRangeFromPoint(
         &self,
@@ -8101,6 +8190,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         // then erase all event listeners and handlers given document's relevant global object.
         if self.window.Document() == DomRoot::from_ref(self) {
             self.window.upcast::<EventTarget>().remove_all_listeners(cx);
+            // Sanderling: it follows how far the page is.
+            self.window.call_inspector(cx, c"inspectorReopened", &[]);
         }
 
         // Step 11. Replace all with null within document.

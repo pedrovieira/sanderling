@@ -23,7 +23,7 @@ use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::node::NodeTraits;
 use crate::dom::types::Element;
 use crate::dom::window::windowproxy::WindowOpenType;
-use crate::navigation::{fetch_next_page_early, navigate};
+use crate::navigation::{fetch_next_page_early, navigate, navigate_elsewhere};
 
 bitflags::bitflags! {
     /// Describes the different relations that can be specified on elements using the `rel`
@@ -510,8 +510,10 @@ pub(crate) fn follow_hyperlink(
         None => return,
     };
 
-    if let Some(target_document) = chosen.document() {
-        let target_window = target_document.window();
+    // Changed for Sanderling: without a document, the page there is of another process, such as the
+    // one around this frame. Links did nothing then.
+    let target_document = chosen.document();
+    {
         // Step 9: Let urlString be the result of applying the URL serializer to urlRecord.
         // TODO: Implement this.
 
@@ -536,13 +538,16 @@ pub(crate) fn follow_hyperlink(
         let referrer = if relations.contains(LinkRelations::NO_REFERRER) {
             Referrer::NoReferrer
         } else {
-            target_window.as_global_scope().get_referrer()
+            // Changed for Sanderling: it was the target, which is empty if the link opens a tab.
+            window.as_global_scope().get_referrer()
         };
 
         // Step 13: Navigate targetNavigable to urlString using subject's node document,
         //          with referrerPolicy set to referrerPolicy, userInvolvement set to
         //          userInvolvement, and sourceElement set to subject.
-        let secure = target_window.as_global_scope().is_secure_context();
+        let secure = target_document
+            .as_ref()
+            .is_none_or(|document| document.window().as_global_scope().is_secure_context());
         let upgrade_insecure_navigations_set = window
             .as_global_scope()
             .upgrade_insecure_navigations_set()
@@ -561,6 +566,17 @@ pub(crate) fn follow_hyperlink(
             document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
         debug!("following hyperlink to {}", load_data.url);
-        navigate(cx, target_window, history_handling, false, load_data);
-    };
+        match target_document {
+            Some(target_document) => navigate(
+                cx,
+                target_document.window(),
+                history_handling,
+                false,
+                load_data,
+            ),
+            None => {
+                navigate_elsewhere(&document, &chosen, history_handling, load_data);
+            },
+        }
+    }
 }

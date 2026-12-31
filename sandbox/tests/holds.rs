@@ -27,7 +27,7 @@ mod windows {
     use std::time::{Duration, Instant};
     use std::{env, ptr};
 
-    use ipc_channel::ipc::{self, IpcReceiver, IpcSender, IpcSharedMemory};
+    use ipc_channel::ipc::{self, IpcReceiver, IpcSender, IpcSharedMemory, SystemHandle};
     use sanderling_sandbox::{Child, Policy, spawn};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::Graphics::Gdi::{GetDC, GetStockObject};
@@ -62,7 +62,8 @@ mod windows {
         IpcSender<Answer>,
         IpcSender<Results>,
     );
-    type Answer = (Results, Results, IpcSharedMemory);
+    /// The last one travels as the graphics card's memory does.
+    type Answer = (Results, Results, IpcSharedMemory, SystemHandle);
 
     pub fn main() {
         let arguments: Vec<String> = env::args().collect();
@@ -175,7 +176,7 @@ mod windows {
             println!("FAILED  could not send: {error}");
         }
         let answer = receiver.try_recv_timeout(TIMEOUT);
-        let (works, mut attacks, memory) = match answer {
+        let (works, mut attacks, memory, system) = match answer {
             Ok(answer) => answer,
             Err(error) => {
                 page.child.end();
@@ -213,6 +214,10 @@ mod windows {
                 Err(error) => println!("held    {name}: {error}"),
             }
         }
+        if system.take().is_none() {
+            println!("FAILED  memory of the graphics card would not get to the browser");
+            ok = false;
+        }
         if memory[..] != [9; 100_000] {
             ok = false;
             println!("FAILED  shared memory");
@@ -248,7 +253,12 @@ mod windows {
             let works = works(&font);
             let attacks = attacks(&secret, port, browser, other);
             answers
-                .send((works, attacks, IpcSharedMemory::from_bytes(&[9; 100_000])))
+                .send((
+                    works,
+                    attacks,
+                    IpcSharedMemory::from_bytes(&[9; 100_000]),
+                    SystemHandle::new(some_memory().unwrap()).unwrap(),
+                ))
                 .unwrap();
             // The browser ends the link after this one, so it cannot send handles any more.
             let mut results = Results::new();
@@ -258,6 +268,27 @@ mod windows {
                 || deposit_special(content_end, -1),
             );
             last_answer.send(results).unwrap();
+        }
+    }
+
+    fn some_memory() -> io::Result<OwnedHandle> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE};
+        // SAFETY: the handle is checked, and nobody else has it.
+        unsafe {
+            let memory = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                ptr::null(),
+                PAGE_READWRITE,
+                0,
+                4096,
+                ptr::null(),
+            );
+            if memory.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(OwnedHandle::from_raw_handle(memory))
         }
     }
 

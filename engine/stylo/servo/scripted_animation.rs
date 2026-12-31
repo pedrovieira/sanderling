@@ -87,6 +87,36 @@ impl ScriptedTiming {
         })
     }
 
+    /// Whether the time before the first iteration is over.
+    pub fn has_started(&self, now: f64) -> bool {
+        self.current_time(now)
+            .is_some_and(|time| time >= self.delay)
+    }
+
+    /// Whether the animation has an effect, or will have one.
+    ///
+    /// <https://drafts.csswg.org/web-animations-1/#relevant-animations-section>
+    pub fn is_relevant(&self, now: f64) -> bool {
+        self.is_play_pending
+            || self.is_in_effect(now)
+            || self.current_time(now).is_some() && !self.has_ended(now)
+    }
+
+    /// Stops it where it is, or lets it go on.
+    pub fn set_paused(&mut self, is_paused: bool, now: f64) {
+        let Some(time) = self.current_time(now) else {
+            return;
+        };
+        if is_paused {
+            self.hold_time = Some(time);
+            self.start_time = None;
+            self.is_play_pending = false;
+        } else if self.start_time.is_none() && self.playback_rate != 0. {
+            self.hold_time = None;
+            self.start_time = Some(now - time / self.playback_rate);
+        }
+    }
+
     /// Whether the picture changes with time.
     pub fn is_running(&self, now: f64) -> bool {
         self.is_play_pending
@@ -266,49 +296,60 @@ impl ScriptedAnimation {
 
     /// Adds the values that the properties have at a time.
     pub(super) fn add_values(&self, now: f64, map: &mut AnimationValueMap) {
-        let Some(steps) = self.steps.as_deref().filter(|steps| steps.len() > 1) else {
-            return;
-        };
-        let timing = self.timing.read();
-        let Some((progress, _)) = timing.progress(now) else {
-            return;
-        };
-        // Timing functions can go beyond the first and last keyframe.
-        for index in 0..steps[0].values.len() {
-            let value_at = |step: &ComputedKeyframe| match &step.values[index] {
-                AnimationValueOrReference::AnimationValue(value) => Some(value.clone()),
-                AnimationValueOrReference::NotDefinedHere(..) => None,
-            };
-            let mut from: Option<(&ComputedKeyframe, AnimationValue)> = None;
-            let mut to = None;
-            for step in steps {
-                let Some(value) = value_at(step) else {
-                    continue;
-                };
-                if from.is_none() || step.start_percentage <= progress && step.start_percentage < 1.
-                {
-                    from = Some((step, value));
-                } else {
-                    to = Some((step, value));
-                    break;
-                }
-            }
-            let (Some((start, from)), Some((end, to))) = (from, to) else {
-                continue;
-            };
-            let length = end.start_percentage - start.start_percentage;
-            if length <= 0. {
-                map.insert(to.id().to_owned(), to);
-                continue;
-            }
-            let value = PropertyAnimation {
-                from,
-                to,
-                timing_function: start.timing_function.clone(),
-                duration: (length * timing.duration).max(0.001),
-            }
-            .calculate_value((progress - start.start_percentage) / length);
-            map.insert(value.id().to_owned(), value);
+        if let Some(steps) = self.steps.as_deref() {
+            add_values(steps, &self.timing.read(), now, map);
         }
+    }
+}
+
+/// Adds the values that the properties in the keyframes have at a time.
+pub(super) fn add_values(
+    steps: &[ComputedKeyframe],
+    timing: &ScriptedTiming,
+    now: f64,
+    map: &mut AnimationValueMap,
+) {
+    if steps.len() < 2 {
+        return;
+    }
+    let Some((progress, _)) = timing.progress(now) else {
+        return;
+    };
+    // Timing functions can go beyond the first and last keyframe.
+    for index in 0..steps[0].values.len() {
+        let value_at = |step: &ComputedKeyframe| match &step.values[index] {
+            AnimationValueOrReference::AnimationValue(value) => Some(value.clone()),
+            AnimationValueOrReference::NotDefinedHere(..) => None,
+        };
+        let mut from: Option<(&ComputedKeyframe, AnimationValue)> = None;
+        let mut to = None;
+        for step in steps {
+            let Some(value) = value_at(step) else {
+                continue;
+            };
+            if from.is_none() || step.start_percentage <= progress && step.start_percentage < 1.
+            {
+                from = Some((step, value));
+            } else {
+                to = Some((step, value));
+                break;
+            }
+        }
+        let (Some((start, from)), Some((end, to))) = (from, to) else {
+            continue;
+        };
+        let length = end.start_percentage - start.start_percentage;
+        if length <= 0. {
+            map.insert(to.id().to_owned(), to);
+            continue;
+        }
+        let value = PropertyAnimation {
+            from,
+            to,
+            timing_function: start.timing_function.clone(),
+            duration: (length * timing.duration).max(0.001),
+        }
+        .calculate_value((progress - start.start_percentage) / length);
+        map.insert(value.id().to_owned(), value);
     }
 }

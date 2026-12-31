@@ -327,7 +327,10 @@ impl Browser {
                     title,
                     about,
                     is_typed,
-                } => history.visit(&url, &title, &about, is_typed),
+                } => {
+                    history.visit(&url, &title, &about, is_typed);
+                    self.extensions.visited(&url, &title);
+                }
                 Seen::Describe { url, title, about } => history.describe(&url, &title, &about),
             }
         }

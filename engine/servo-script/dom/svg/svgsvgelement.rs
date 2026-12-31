@@ -17,6 +17,7 @@ use kurbo::Affine;
 use layout_api::SVGElementData;
 use net_traits::image_cache::{InlineSvgSource, SvgFit};
 use rustc_hash::FxHasher;
+use style::Atom;
 use style::attr::{AttrValue, parse_double};
 use style::parser::ParserContext;
 use style::str::char_is_whitespace;
@@ -25,8 +26,11 @@ use style::values::specified::LengthPercentage;
 use style_traits::ParsingMode;
 use uuid::Uuid;
 
+use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
+use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
@@ -37,11 +41,17 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::geometry::dommatrix::DOMMatrix;
 use crate::dom::geometry::dompoint::DOMPoint;
 use crate::dom::geometry::domrect::DOMRect;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{ChildrenMutation, Node, NodeDamage, NodeTraits, UnbindContext};
+use crate::dom::svg::geometry::TransformFunction;
 use crate::dom::svg::inline_svg;
 use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, svg_length_attributes};
+use crate::dom::svg::svganimatedrect::SVGAnimatedRect;
+use crate::dom::svg::svganimationelement::outermost_svg;
+use crate::dom::svg::svgelement::drawn_attribute;
 use crate::dom::svg::svggraphicselement::{SVGGraphicsElement, new_matrix};
+use crate::dom::svg::svgtransform::{SVGTransform, matrix_function};
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -59,9 +69,41 @@ pub(crate) struct SVGSVGElement {
     is_undrawn: Cell<bool>,
     /// A hash of what the image cache was told last.
     serialized_hash: Cell<Option<u64>>,
+    view_box_object: MutNullableDom<SVGAnimatedRect>,
+    /// When the clock of the drawing began, in seconds of the document's timeline. Only the clock
+    /// of the outermost `<svg>` counts.
+    clock_start: Cell<Option<f64>>,
+    /// The time at which the clock stands still.
+    paused_at: Cell<Option<f64>>,
 }
 
 impl SVGSVGElement {
+    /// Seconds since the beginning of the drawing. The clock starts when it is asked first.
+    pub(crate) fn drawing_time(&self) -> f64 {
+        if let Some(paused_at) = self.paused_at.get() {
+            return paused_at;
+        }
+        let now = self.owner_document().current_animation_timeline_value();
+        let start = self.clock_start.get().unwrap_or(now);
+        self.clock_start.set(Some(start));
+        now - start
+    }
+
+    pub(crate) fn has_stopped_clock(&self) -> bool {
+        self.paused_at.get().is_some()
+    }
+
+    fn outermost(&self) -> DomRoot<SVGSVGElement> {
+        outermost_svg(self.upcast()).unwrap_or_else(|| DomRoot::from_ref(self))
+    }
+
+    fn wake_animations(&self) {
+        self.owner_document()
+            .animation_manager()
+            .drawings()
+            .wake(&self.owner_window());
+    }
+
     /// Sanderling: what the image cache knows this element by. Pages can be full of small icons,
     /// and a random number for each would have to come from the system.
     fn next_id() -> Uuid {
@@ -87,6 +129,9 @@ impl SVGSVGElement {
             is_serialized: Default::default(),
             is_undrawn: Default::default(),
             serialized_hash: Default::default(),
+            view_box_object: Default::default(),
+            clock_start: Default::default(),
+            paused_at: Default::default(),
         }
     }
 
@@ -114,6 +159,11 @@ impl SVGSVGElement {
         let mut hasher = FxHasher::default();
         xml.hash(&mut hasher);
         format!("{fit:?}").hash(&mut hasher);
+        if xml.contains("<text") {
+            // The same text looks different once its font has arrived.
+            let fonts = self.global().font_context().web_fonts_version();
+            fonts.hash(&mut hasher);
+        }
         let hash = Some(hasher.finish());
         self.is_serialized.set(true);
         (self.serialized_hash.replace(hash) != hash).then_some(InlineSvgSource {
@@ -153,6 +203,11 @@ impl SVGSVGElement {
         is_there
     }
 
+    /// The fonts of the page have changed, so text in this can look different.
+    pub(crate) fn fonts_changed(&self) {
+        self.is_serialized.set(false);
+    }
+
     pub(crate) fn write_down_again(&self, no_gc: &NoGC) {
         self.is_serialized.set(false);
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
@@ -164,10 +219,15 @@ impl SVGSVGElement {
         Some((width, height))
     }
 
-    fn view_box(&self) -> Option<[f32; 4]> {
-        let view_box = self
-            .upcast::<Element>()
-            .get_attribute_string_value_with_namespace(&ns!(), &local_name!("viewBox"))?;
+    pub(crate) fn view_box(&self) -> Option<[f32; 4]> {
+        let view_box = drawn_attribute(self.upcast(), &local_name!("viewBox"))?;
+        view_box_from_attribute(&view_box)
+    }
+
+    /// The same without what animations make of it.
+    pub(crate) fn own_view_box(&self) -> Option<[f32; 4]> {
+        let element = self.upcast::<Element>();
+        let view_box = element.get_attribute_string_value(&local_name!("viewBox"))?;
         view_box_from_attribute(&view_box)
     }
 
@@ -348,6 +408,96 @@ impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
     /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGRect>
     fn CreateSVGRect(&self, cx: &mut JSContext) -> DomRoot<DOMRect> {
         DOMRect::new(cx, &self.global(), 0., 0., 0., 0.)
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransform>
+    fn CreateSVGTransform(&self, cx: &mut JSContext) -> DomRoot<SVGTransform> {
+        let function = TransformFunction::from_matrix(Affine::IDENTITY);
+        SVGTransform::new(cx, &self.owner_window(), function)
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGTransformFromMatrix>
+    fn CreateSVGTransformFromMatrix(
+        &self,
+        cx: &mut JSContext,
+        matrix: &DOMMatrix2DInit,
+    ) -> Fallible<DomRoot<SVGTransform>> {
+        let function = matrix_function(matrix)?;
+        Ok(SVGTransform::new(cx, &self.owner_window(), function))
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__getElementById>
+    fn GetElementById(&self, id: DOMString) -> Option<DomRoot<Element>> {
+        let id = Atom::from(id);
+        if id.is_empty() {
+            return None;
+        }
+        self.upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+            .skip(1)
+            .filter_map(DomRoot::downcast::<Element>)
+            .find(|element| element.get_id().is_some_and(|other| other == id))
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__suspendRedraw>
+    fn SuspendRedraw(&self, _: u32) -> u32 {
+        1
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__unsuspendRedraw>
+    fn UnsuspendRedraw(&self, _: u32) {}
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__unsuspendRedrawAll>
+    fn UnsuspendRedrawAll(&self) {}
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__forceRedraw>
+    fn ForceRedraw(&self) {}
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__pauseAnimations>
+    fn PauseAnimations(&self) {
+        let svg = self.outermost();
+        svg.paused_at.set(Some(svg.drawing_time()));
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__unpauseAnimations>
+    fn UnpauseAnimations(&self) {
+        let svg = self.outermost();
+        if let Some(time) = svg.paused_at.take() {
+            let now = svg.owner_document().current_animation_timeline_value();
+            svg.clock_start.set(Some(now - time));
+            svg.wake_animations();
+        }
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__animationsPaused>
+    fn AnimationsPaused(&self) -> bool {
+        self.outermost().has_stopped_clock()
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__getCurrentTime>
+    fn GetCurrentTime(&self) -> Finite<f32> {
+        Finite::new(self.outermost().drawing_time() as f32).unwrap_or_default()
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__setCurrentTime>
+    fn SetCurrentTime(&self, cx: &mut JSContext, seconds: Finite<f32>) {
+        let svg = self.outermost();
+        let time = f64::from(*seconds).max(0.);
+        if svg.has_stopped_clock() {
+            svg.paused_at.set(Some(time));
+        } else {
+            let now = svg.owner_document().current_animation_timeline_value();
+            svg.clock_start.set(Some(now - time));
+        }
+        let document = self.owner_document();
+        document.animation_manager().drawings().seek(cx, &svg);
+        svg.wake_animations();
+    }
+
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGFitToViewBox__viewBox>
+    fn ViewBox(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedRect> {
+        self.view_box_object
+            .or_init(|| SVGAnimatedRect::new(cx, self))
     }
 }
 

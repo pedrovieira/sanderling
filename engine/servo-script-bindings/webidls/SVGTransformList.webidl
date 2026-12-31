@@ -3,12 +3,18 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://svgwg.org/svg2-draft/coords.html#InterfaceSVGTransformList
-// TODO: The methods that change the list.
 [Exposed=Window]
 interface SVGTransformList {
   readonly attribute unsigned long length;
   readonly attribute unsigned long numberOfItems;
 
-  [NewObject, Throws] SVGTransform getItem(unsigned long index);
+  undefined clear();
+  SVGTransform initialize(SVGTransform newItem);
+  [Throws] SVGTransform getItem(unsigned long index);
+  SVGTransform insertItemBefore(SVGTransform newItem, unsigned long index);
+  [Throws] SVGTransform replaceItem(SVGTransform newItem, unsigned long index);
+  [Throws] SVGTransform removeItem(unsigned long index);
+  SVGTransform appendItem(SVGTransform newItem);
+  [NewObject, Throws] SVGTransform createSVGTransformFromMatrix(optional DOMMatrix2DInit matrix = {});
   SVGTransform? consolidate();
 };

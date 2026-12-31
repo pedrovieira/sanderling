@@ -21,9 +21,9 @@ use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_url::ServoUrl;
 use style;
 use style::context::SharedStyleContext;
-use style::dom::{LayoutIterator, NodeInfo};
+use style::dom::{LayoutIterator, NodeInfo, OpaqueNode};
 use style::properties::ComputedValues;
-use style::selector_parser::PseudoElement;
+use style::selector_parser::{NonTSPseudoClass, PseudoElement};
 
 use super::ServoLayoutElement;
 use crate::dom::bindings::root::LayoutDom;
@@ -75,6 +75,43 @@ impl<'dom> ServoLayoutNode<'dom> {
     /// Sanderling: the address that [`Self::new`] makes this node from.
     pub fn trusted_address(&self) -> TrustedNodeAddress {
         TrustedNodeAddress(std::ptr::from_ref(self.node.unsafe_get()).cast())
+    }
+
+    /// Sanderling: the node that has this as its [`LayoutNode::opaque`].
+    ///
+    /// # Safety
+    ///
+    /// The node has to be alive still.
+    pub unsafe fn from_opaque(node: OpaqueNode) -> Self {
+        unsafe { Self::new(&TrustedNodeAddress(node.0 as *const _)) }
+    }
+
+    /// Sanderling: the style that a page gives to a part of the scroll bars of this element, such as
+    /// `::-webkit-scrollbar-thumb`. `is_in_state` answers for `:hover` and the like.
+    pub fn scroll_bar_part_style(
+        &self,
+        context: &SharedStyleContext,
+        part: PseudoElement,
+        is_in_state: &dyn Fn(&NonTSPseudoClass) -> bool,
+    ) -> Option<Arc<ComputedValues>> {
+        // What scrolls in a `<textarea>` is inside it, where rules of the page do not reach.
+        if self.node.is_in_ua_widget() &&
+            let Some(shadow_root) = self.node.containing_shadow_root_for_layout()
+        {
+            return Self::from(shadow_root.get_host_for_layout().upcast())
+                .scroll_bar_part_style(context, part, is_in_state);
+        }
+        let element = self.as_element()?;
+        element.style_data()?;
+        let data = element.element_data();
+        let style = data.styles.get_primary()?;
+        context.stylist.scroll_bar_part_style(
+            &context.guards,
+            unsafe { element.dangerous_style_element() },
+            &part,
+            style,
+            is_in_state,
+        )
     }
 
     /// Get the first child of this node.

@@ -203,7 +203,7 @@ impl Document {
                 let size = DeviceIntSize::new(250, 250);
 
                 let image_cache = window.image_cache();
-                match image_cache.rasterize_vector_image(vector_image.id, size, None) {
+                match image_cache.rasterize_vector_image(vector_image.id, size, 1., None) {
                     RasterizationResult::Image(raster_image) => {
                         send_rasterized_favicon_to_embedder(&raster_image);
                     },

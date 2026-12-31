@@ -96,8 +96,13 @@ pub fn search_for(typed: &str) -> Option<Url> {
     if typed.is_empty() || as_address(typed).is_some() {
         return None;
     }
+    search(typed)
+}
+
+/// The search for these words, whatever they look like.
+pub fn search(words: &str) -> Option<Url> {
     let engine = SEARCH.read().unwrap_or_else(PoisonError::into_inner);
-    let words = utf8_percent_encode(typed, NON_ALPHANUMERIC).to_string();
+    let words = utf8_percent_encode(words, NON_ALPHANUMERIC).to_string();
     Url::parse(
         &engine
             .as_deref()

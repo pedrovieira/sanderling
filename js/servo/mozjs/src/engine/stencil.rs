@@ -12,6 +12,7 @@ struct Stencil {
     count: AtomicU32,
     file: String,
     made: Made,
+    is_muted: bool,
 }
 
 /// What a `JS::FrontendContext*` points to: what went wrong in it.
@@ -81,7 +82,7 @@ unsafe fn compile(
     let line = options.base.lineno;
     let file = options.filename.to_string_lossy().into_owned();
     match make(&options.cache, line, &utf8_text(srcBuf), &file) {
-        Ok(made) => Box::into_raw(Box::new(Stencil { count: AtomicU32::new(1), file, made })).cast(),
+        Ok(made) => Box::into_raw(Box::new(Stencil { count: AtomicU32::new(1), file, made, is_muted: options.base._base.mutedErrors_ })).cast(),
         Err(e) => {
             (*fc.cast::<Frontend>()).failed = Some((e, file, line));
             ptr::null_mut()
@@ -111,9 +112,13 @@ pub(crate) unsafe fn InstantiateGlobalStencil(
     _: *mut root::JS::InstantiationStorage,
 ) -> *mut root::JSScript {
     let cx = Cx::from_raw(cx);
-    let Stencil { file, made, .. } = &*stencil.cast::<Stencil>();
+    let Stencil { file, made, is_muted, .. } = &*stencil.cast::<Stencil>();
     let (unit, text) = (made.unit(), made.text.clone());
     let main = (*cx.executor).load_script(cx.scope().mc, unit, file, text);
+    if *is_muted {
+        cx.mute(main);
+    }
+    cx.note_script(main, debug::ScriptKind::Script);
     cx.add_script(main).cast()
 }
 

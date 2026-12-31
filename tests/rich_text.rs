@@ -293,7 +293,8 @@ fn rich_text_can_be_edited() {
     // A click in a box that was scrolled.
     browser.evaluate("paragraphs.style.cssText += '; min-height: 0; height: 30px; overflow: auto'");
     browser.evaluate("paragraphs.scrollTop = 24");
-    browser.click(310., 32.);
+    // Beside the scroll bar, which is at the right.
+    browser.click(290., 32.);
     assert_eq!(browser.evaluate("selected()"), "four蚊:5 four蚊:5");
 
     // An editor that prevents all changes and makes them itself.

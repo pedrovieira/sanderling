@@ -23,10 +23,10 @@ use profile_traits::mem::{
 use profile_traits::path;
 use rustc_hash::FxHashMap;
 use sanderling_store::Store;
+use sanderling_vault::{read_json, write_json};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::WebViewId;
-use servo_base::{read_json_from_file, write_json_to_file};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
 use uuid::Uuid;
@@ -236,7 +236,7 @@ impl WebStorageManager {
     ) -> WebStorageManager {
         let local_storage_origins = config_dir
             .as_ref()
-            .and_then(|config_dir| read_json_from_file(config_dir, "localstorage.json").ok())
+            .and_then(|config_dir| read_json(&config_dir.join("localstorage.json")))
             .unwrap_or_default();
 
         WebStorageManager {
@@ -338,7 +338,10 @@ impl WebStorageManager {
 
     fn save_local_storage_origins(&self) {
         if let Some(ref config_dir) = self.config_dir {
-            write_json_to_file(&self.local_storage_origins, config_dir, "localstorage.json");
+            write_json(
+                &config_dir.join("localstorage.json"),
+                &self.local_storage_origins,
+            );
         }
     }
 
@@ -705,6 +708,7 @@ impl WebStorageManager {
             let Some(origin_location) = self.get_origin_location(&origin) else {
                 continue;
             };
+            sanderling_store::were_deleted(&origin_location);
             let result = match std::fs::remove_dir_all(&origin_location) {
                 Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
                 _ => self.delete_file(&origin).map_err(|error| error.to_string()),

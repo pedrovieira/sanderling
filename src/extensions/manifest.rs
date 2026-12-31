@@ -20,20 +20,14 @@ use super::permissions::are_covered;
 use super::protocol::SCHEME;
 
 /// Manifest keys that do something Sanderling cannot do yet.
-const UNSUPPORTED_KEYS: [&str; 3] = ["devtools_page", "externally_connectable", "omnibox"];
+const UNSUPPORTED_KEYS: [&str; 2] = ["devtools_page", "omnibox"];
 
 /// The user can also give this one to an extension that does not have it in its manifest. As in
 /// Chrome, any page of an extension can ask to read the clipboard.
 pub(super) const CLIPBOARD_READ: &str = "clipboardRead";
 
 /// Permissions for functions that Sanderling does not have yet.
-const UNSUPPORTED_PERMISSIONS: [&str; 5] = [
-    "debugger",
-    "desktopCapture",
-    "history",
-    "identity",
-    "tabCapture",
-];
+const UNSUPPORTED_PERMISSIONS: [&str; 3] = ["debugger", "desktopCapture", "tabCapture"];
 
 pub struct Extension {
     pub manifest_version: u32,
@@ -76,6 +70,8 @@ pub struct Extension {
     pub(super) folder: PathBuf,
     /// Files that web pages may load.
     pub(super) accessible: Vec<AccessibleFiles>,
+    /// Websites whose own scripts may send messages to the extension.
+    pub(super) connectable: Vec<MatchPattern>,
     /// For the extension's own pages.
     pub(super) content_security_policy: String,
     /// Pages that get no API and an origin of their own, so that they can run what the
@@ -190,6 +186,8 @@ struct Manifest {
     commands: BTreeMap<String, ManifestCommand>,
     #[serde(default)]
     web_accessible_resources: Vec<Resources>,
+    #[serde(default)]
+    externally_connectable: Connectable,
     content_security_policy: Option<Policy>,
     #[serde(default)]
     sandbox: Sandbox,
@@ -210,6 +208,13 @@ struct Overrides {
 struct Sandbox {
     #[serde(default)]
     pages: Vec<String>,
+}
+
+/// Messages between extensions, which `ids` is for, do not exist yet.
+#[derive(Default, Deserialize)]
+struct Connectable {
+    #[serde(default)]
+    matches: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -358,9 +363,6 @@ impl Extension {
             "debugger" => "controlling pages as a developer tool",
             "desktopCapture" => "recording the screen",
             "devtools_page" => "developer tools",
-            "externally_connectable" => "messages from websites",
-            "history" => "your browsing history",
-            "identity" => "signing in through the browser",
             "omnibox" => "words of its own in the address bar",
             "tabCapture" => "recording a tab",
             other => other,
@@ -384,8 +386,9 @@ impl Extension {
         }
         let (namespace, name) = api.split_once('.').unwrap_or((api, ""));
         match namespace {
-            "alarms" | "bookmarks" | "contextMenus" | "cookies" | "downloads" | "fontSettings"
-            | "idle" | "notifications" | "offscreen" | "proxy" | "sidePanel" | "userScripts"
+            "alarms" | "bookmarks" | "browsingData" | "contextMenus" | "cookies" | "downloads"
+            | "fontSettings" | "history" | "identity" | "idle" | "management" | "notifications"
+            | "offscreen" | "proxy" | "search" | "sidePanel" | "topSites" | "userScripts"
             | "webNavigation" | "webRequest" => self.has_permission(namespace),
             "declarativeNetRequest" => {
                 self.has_permission(namespace)
@@ -584,6 +587,11 @@ impl Extension {
             .into_iter()
             .map(Resources::load)
             .collect::<Result<_, _>>()?;
+        // One that is not valid does not keep the others, or the extension, from working.
+        let connectable = (manifest.externally_connectable.matches.iter())
+            .filter_map(|pattern| parse_patterns(std::slice::from_ref(pattern)).ok())
+            .flatten()
+            .collect();
         let action = manifest
             .action
             .or(manifest.browser_action)
@@ -611,6 +619,7 @@ impl Extension {
             icon,
             title,
             rule_files: manifest.declarative_net_request.rule_resources,
+            connectable,
             name: json["name"].as_str().unwrap_or(&manifest.name).to_owned(),
             content_scripts,
             background: manifest
@@ -688,10 +697,13 @@ impl ManifestBackground {
             Some("module") => " type=\"module\"",
             _ => "",
         };
-        let scripts: String = self
-            .scripts
+        // Next to a service worker, the scripts are for Firefox. Chrome leaves them out too.
+        let scripts = match &self.service_worker {
+            Some(worker) => std::slice::from_ref(worker),
+            None => &self.scripts,
+        };
+        let scripts: String = scripts
             .iter()
-            .chain(&self.service_worker)
             .map(|script| {
                 let script = script
                     .trim_start_matches('/')
@@ -823,11 +835,11 @@ pub(super) fn best_icon(icons: &Value) -> Option<String> {
 pub(super) fn parse_patterns(patterns: &[String]) -> Result<Vec<MatchPattern>, Box<dyn Error>> {
     patterns
         .iter()
-        // Chrome skips patterns for schemes that it does not know, such as ftp.
+        // Chrome skips patterns for schemes that it does not know, such as ftp and urn.
         // An extension's pages are not for other extensions, and `chrome://favicon/` is for
         // pictures alone, see `permissions::ICONS`.
         .filter(|pattern| {
-            !["ftp://", "chrome-extension://", "chrome://"]
+            !["ftp://", "chrome-extension://", "chrome://", "urn:"]
                 .iter()
                 .any(|scheme| pattern.starts_with(scheme))
         })

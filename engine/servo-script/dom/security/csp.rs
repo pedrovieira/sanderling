@@ -137,6 +137,9 @@ impl CspReporting for Option<CspList> {
         let Some(csp_list) = self else {
             return true;
         };
+        if crate::dom::inspector_agent::runs_for_inspector() {
+            return true;
+        }
 
         let source = source.str();
         let (is_js_evaluation_allowed, violations) = csp_list.is_js_evaluation_allowed(&source);

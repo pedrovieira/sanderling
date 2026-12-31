@@ -438,11 +438,14 @@ impl Executor<'_> {
         for d in it {
             self.push_deopt(a, &mut st, d);
         }
-        if let Some(v) = throw
-            && !Self::unwind(&mut st, v)
-        {
-            self.recycle(a, st);
-            return Err(a.throw_value(v));
+        if let Some(v) = throw {
+            if !a.mc.rethrown() {
+                self.note_thrower(&st, v);
+            }
+            if !Self::unwind(&mut st, v) {
+                self.recycle(a, st);
+                return Err(a.rethrow(v));
+            }
         }
         self.run_frame(a, st, level)
     }

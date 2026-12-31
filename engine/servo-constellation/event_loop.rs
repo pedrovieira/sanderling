@@ -14,9 +14,9 @@ use std::sync::atomic::Ordering;
 
 use background_hang_monitor_api::{BackgroundHangMonitorControlMsg, HangAlert};
 #[cfg(feature = "multiprocess")]
-use embedder_traits::IS_AUTOMATED;
+use embedder_traits::{IS_AUTOMATED, REDUCES_MOTION, SKIPS_ANIMATIONS};
 use embedder_traits::ScriptToEmbedderChan;
-use embedder_traits::remote_page_filter;
+use embedder_traits::{debugging, remote_page_filter};
 #[cfg(feature = "multiprocess")]
 use embedder_traits::resources::ResourceBytes;
 use layout_api::ScriptThreadFactory;
@@ -71,6 +71,7 @@ impl EventLoop {
         constellation: &mut Constellation<STF, SWF>,
         is_private: bool,
         url: &ServoUrl,
+        debugger: Option<debugging::Connection>,
     ) -> Result<Rc<Self>, SendError> {
         let (script_chan, script_port) =
             servo_base::generic_channel::channel().expect("Pipeline script chan");
@@ -150,6 +151,7 @@ impl EventLoop {
             privileged_urls: constellation.privileged_urls.clone(),
             user_contents_for_manager_id: constellation.user_contents_for_manager_id.clone(),
             online: constellation.online(),
+            debugger,
         };
 
         #[cfg(feature = "multiprocess")]
@@ -225,8 +227,10 @@ impl EventLoop {
                 prefs: Box::new(prefs::get().clone()),
                 style_settings: StyleSettings::current(),
                 is_automated: IS_AUTOMATED.load(Ordering::Relaxed),
+                reduces_motion: REDUCES_MOTION.load(Ordering::Relaxed),
+                skips_animations: SKIPS_ANIMATIONS.load(Ordering::Relaxed),
                 broken_image_icon_data: constellation.broken_image_icon_data.clone(),
-                media_host: sanderling_media::Host::new(),
+                media_host: sanderling_media::Host::new(Some(crate::sandboxing::start_decoders)),
                 page_filter: remote_page_filter::answer(webviews.clone()),
             }),
         )?;
@@ -264,6 +268,11 @@ impl EventLoop {
     /// Sanderling: whether a process that has no pages yet can be for this address.
     pub(crate) fn is_right_kind_for(&self, url: &ServoUrl) -> bool {
         (self.rights.as_ref()).is_some_and(|rights| rights.is_same_kind(&Rights::for_url(url)))
+    }
+
+    /// Sanderling: whether this page can go here without two sites sharing a process.
+    pub(crate) fn has_room_for(&self, load: &LoadData) -> bool {
+        (self.rights.as_ref()).is_none_or(|rights| rights.has_room_for(load))
     }
 
     /// Sanderling: gives the process the site of this page. Call this before it hears of the page.
@@ -363,8 +372,12 @@ pub struct NewScriptEventLoopProcessInfo {
     pub opts: Opts,
     pub prefs: Box<Preferences>,
     pub style_settings: StyleSettings,
+    /// Sanderling: [`SKIPS_ANIMATIONS`] in the browser.
+    pub skips_animations: bool,
     /// Sanderling: [`IS_AUTOMATED`] in the browser.
     pub is_automated: bool,
+    /// Sanderling: [`REDUCES_MOTION`] in the browser.
+    pub reduces_motion: bool,
     /// The broken image icon data that is used to create an image to show in place of broken images.
     pub broken_image_icon_data: ResourceBytes,
     /// Sanderling: the process has no decoders and no device for sound.

@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use sanderling_media::{Host, MediaPlayer, MediaSource, Type, parser, use_host};
+use sanderling_media::{
+    Host, MediaPlayer, MediaSource, StartDecoders, Type, parser, use_host,
+};
 use servo_base::generic_channel::GenericCallback;
 use servo_config::opts;
 use servo_malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
@@ -15,15 +17,26 @@ use servo_media_player::metadata::Metadata;
 use servo_media_player::video::{VideoFrame, VideoFrameRenderer};
 use servo_media_player::{PlaybackState, Player, PlayerError, PlayerEvent};
 
+#[path = "start/mod.rs"]
+mod start;
+
+fn use_channels_between_processes() {
+    opts::initialize_options(opts::Opts { force_ipc: true, ..Default::default() });
+}
+
 /// The same tests also run with the decoders where pages in processes of their own have them, see
-/// `host.rs`.
+/// `host.rs` and `apart.rs`.
 fn prepare() {
     static HOST: Once = Once::new();
     HOST.call_once(|| {
-        if module_path!().starts_with("host") {
-            opts::initialize_options(opts::Opts { force_ipc: true, ..Default::default() });
-            use_host(Host::new().unwrap());
-        }
+        start::show_warnings();
+        let start: Option<StartDecoders> = match module_path!().split("::").next() {
+            Some("host") => None,
+            Some("apart") => Some(start::start),
+            _ => return,
+        };
+        use_channels_between_processes();
+        use_host(Host::new(start).unwrap());
     });
 }
 
@@ -55,7 +68,10 @@ fn waits_end_late() -> bool {
 }
 
 fn read(name: &str) -> Vec<u8> {
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files").join(name)).unwrap()
+    // The program can also be tried on another computer, with the files beside it.
+    let beside = std::env::current_exe().unwrap().with_file_name("files").join(name);
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files").join(name);
+    std::fs::read(beside).or_else(|_| std::fs::read(here)).unwrap()
 }
 
 /// Everywhere but on some Macs.
@@ -63,6 +79,26 @@ fn has_vp9() -> bool {
     let has = Type::parse("video/webm; codecs=vp9").can_append();
     assert!(has || cfg!(target_os = "macos"), "no decoder for VP9");
     has
+}
+
+#[test]
+pub fn newer_kinds_of_video() {
+    let _alone = alone();
+    // Without sound, for computers that somebody is using.
+    for (name, kind) in [("vp9.webm", "vp9"), ("av1.mp4", "av01.0.00M.08")] {
+        let container = if name.ends_with("mp4") { "video/mp4" } else { "video/webm" };
+        if !Type::parse(&format!("{container}; codecs=\"{kind}\"")).can_append() {
+            println!("NO DECODER for {kind}");
+            continue;
+        }
+        let mut element = Element::new(None, read(name), true);
+        element.until("being ready", |element| element.ready);
+        element.player.play().unwrap();
+        element.until("the end", |element| element.ended);
+        let (frames, late) = element.player.frame_counts();
+        println!("{kind}: {frames} pictures, {late} late, {} shown", element.frames());
+        assert!(frames > 30, "{frames} pictures of {name}");
+    }
 }
 
 /// The size of each frame, and how bright it is on average.
@@ -215,7 +251,8 @@ fn files() {
         element.player.play().unwrap();
         element.until("a second", |element| element.position >= 1.0);
         let time = start.elapsed().as_secs_f64();
-        assert!((0.8..1.6).contains(&time), "a second took {time}");
+        let longest = if waits_late { 3.0 } else { 1.6 };
+        assert!((0.8..longest).contains(&time), "a second took {time}");
         let (frames, late) = element.player.frame_counts();
         assert!((20..32).contains(&frames), "{frames} pictures, {late} late");
         let shown = element.frames();

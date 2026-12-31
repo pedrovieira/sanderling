@@ -37,8 +37,14 @@ pub fn supports(codec: Codec) -> bool {
             let format = Format::of(kCMVideoCodecType_VP9, 640, 360, Some(("vpcC", &VP9_SMALL)));
             format.is_ok_and(|format| Session::new(&format, false).is_ok())
         },
-        // SAFETY: no preconditions. There is no decoder for the processor.
-        Codec::Av1 => unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) },
+        Codec::Av1 => {
+            // There is no decoder for the processor. A virtual Mac says yes to this although it has
+            // none, so here too only an attempt tells.
+            // SAFETY: no preconditions.
+            let in_chip = unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) };
+            let format = Format::of(kCMVideoCodecType_AV1, 320, 180, Some(("av1C", &AV1_SMALL)));
+            in_chip && format.is_ok_and(|format| Session::new(&format, false).is_ok())
+        },
         Codec::Opus => {
             let input = opus_format(960, 2);
             Converter::new(&input, 48_000, 2).is_ok()
@@ -305,6 +311,11 @@ fn sample_buffer(
         Ok(CFRetained::from_raw(made))
     }
 }
+
+/// `av1C` of a film with 320 x 180 pixels, 8 bits each, with its sequence header.
+const AV1_SMALL: [u8; 17] = [
+    0x81, 0, 0x0c, 0, 0x0a, 0x0b, 0, 0, 0, 4, 0x3c, 0xfe, 0xcc, 2, 0xf8, 0, 0x40,
+];
 
 /// Contents of `vpcC` for 8 bits and colours at half the size, of a small picture. The
 /// three numbers before the zeros say that the colours are not known.

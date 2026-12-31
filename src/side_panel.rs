@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use euclid::{Point2D, Rect as Area, Scale, Size2D};
 use sanderling::extensions::{self, Extensions, PanelId, SCHEME};
+use servo::accesskit::TreeUpdate;
 use servo::{
     ConsoleLogLevel, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
     EmbedderControlId, InputEvent, LoadStatus, MouseLeftViewportEvent, NavigationRequest, OutsideLink,
@@ -19,6 +20,7 @@ use vello_cpu::Pixmap;
 use vello_cpu::kurbo::{Point, Rect};
 use winit::dpi::PhysicalSize;
 
+use crate::browser::accessible;
 use crate::canvas::Canvas;
 use crate::on_screen;
 use crate::strip::{CROSS, colors, draw_icon, draw_lines, mix, rounded, scaled};
@@ -176,6 +178,10 @@ struct State {
 }
 
 impl WebViewDelegate for State {
+    fn notify_accessibility_tree_update(&self, webview: WebView, update: TreeUpdate) {
+        accessible::pages::note(&webview, update);
+    }
+
     fn screen_geometry(&self, _: WebView) -> Option<ScreenGeometry> {
         on_screen::geometry(&self.window)
     }
@@ -213,7 +219,7 @@ impl WebViewDelegate for State {
         if matches!(url.scheme(), "http" | "https")
             && let Some(tabs) = self.tabs.upgrade()
         {
-            tabs.open(Some(url.clone()), true);
+            tabs.open_new(Some(url.clone()), true);
         }
         request.deny();
     }
@@ -362,6 +368,10 @@ impl SidePanel {
 
     pub fn page_id(&self) -> Option<WebViewId> {
         Some(self.page()?.webview.id())
+    }
+
+    pub fn webview(&self) -> Option<WebView> {
+        Some(self.page()?.webview.clone())
     }
 
     pub fn is_focused(&self) -> bool {

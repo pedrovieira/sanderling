@@ -12,13 +12,20 @@
 use euclid::default::{Point2D as UntypedPoint2D, Rect as UntypedRect, Size2D as UntypedSize2D};
 use html5ever::LocalName;
 use js::context::JSContext;
-use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveNearest, Point, Rect, Shape};
+use kurbo::{
+    Affine, BezPath, Cap, Join, ParamCurve, ParamCurveArclen, ParamCurveNearest, Point, Rect, Shape,
+    Stroke, StrokeOpts,
+};
 use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::visibility::T as Visibility;
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::servo_arc::Arc as ServoArc;
 use style::values::generics::svg::SVGPaintKind;
-use svgtypes::{PointsParser, TransformListParser, TransformListToken};
+use style::values::generics::transform::{GenericMatrix, GenericTransform, GenericTransformOperation};
+use style::values::specified;
+use svgtypes::{
+    PointsParser, SimplePathSegment, SimplifyingPathParser, TransformListParser, TransformListToken,
+};
 
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
@@ -29,6 +36,8 @@ use crate::dom::element::Element;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::svg::inline_svg;
+use crate::dom::svg::svganimationelement::MOTION;
+use crate::dom::svg::svgelement::drawn_attribute;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 /// Elements below this are left out, so that a page cannot use up the stack.
@@ -36,6 +45,9 @@ const MAX_DEPTH: usize = 200;
 
 /// How exact lengths and distances are, in units of the drawing.
 const ACCURACY: f64 = 0.01;
+
+/// Lines with more parts than this are looked at without their corners and ends.
+const MAX_STROKED_ELEMENTS: usize = 2000;
 
 type Style = Option<ServoArc<ComputedValues>>;
 
@@ -99,7 +111,7 @@ fn parse_length(value: &str, percentage_basis: f64) -> Option<f64> {
 }
 
 fn attribute_length(element: &Element, name: &str, percentage_basis: f64) -> Option<f64> {
-    let value = element.get_attribute_string_value(&LocalName::from(name))?;
+    let value = drawn_attribute(element, &LocalName::from(name))?;
     parse_length(&value, percentage_basis)
 }
 
@@ -154,8 +166,7 @@ fn outline(element: &Element, style: &Style, viewport: (f64, f64)) -> Option<Bez
             path
         },
         "polyline" | "polygon" => {
-            let points = element
-                .get_attribute_string_value(&LocalName::from("points"))
+            let points = drawn_attribute(element, &LocalName::from("points"))
                 .unwrap_or_default();
             let mut path = BezPath::new();
             for (index, (x, y)) in PointsParser::from(&*points).enumerate() {
@@ -171,13 +182,35 @@ fn outline(element: &Element, style: &Style, viewport: (f64, f64)) -> Option<Bez
             path
         },
         "path" => {
-            let data = element
-                .get_attribute_string_value(&LocalName::from("d"))
+            let data = drawn_attribute(element, &LocalName::from("d"))
                 .unwrap_or_default();
-            BezPath::from_svg(&data).unwrap_or_default()
+            path_outline(&data)
         },
         _ => return None,
     })
+}
+
+/// The outline that the data of a path describes. After a mistake, what comes before it counts.
+/// <https://svgwg.org/svg2-draft/paths.html#PathDataErrorHandling>
+pub(crate) fn path_outline(data: &str) -> BezPath {
+    let mut path = BezPath::new();
+    for segment in SimplifyingPathParser::from(data).map_while(Result::ok) {
+        match segment {
+            SimplePathSegment::MoveTo { x, y } => path.move_to((x, y)),
+            SimplePathSegment::LineTo { x, y } => path.line_to((x, y)),
+            SimplePathSegment::Quadratic { x1, y1, x, y } => path.quad_to((x1, y1), (x, y)),
+            SimplePathSegment::CurveTo {
+                x1,
+                y1,
+                x2,
+                y2,
+                x,
+                y,
+            } => path.curve_to((x1, y1), (x2, y2), (x, y)),
+            SimplePathSegment::ClosePath => path.close_path(),
+        }
+    }
+    path
 }
 
 pub(crate) fn outline_of(cx: &mut JSContext, element: &Element) -> BezPath {
@@ -300,6 +333,8 @@ fn own_transform(cx: &mut JSContext, element: &Element, viewport: (f64, f64)) ->
         );
         return Affine::translate((x, y)) * svg.view_box_transform(width, height);
     }
+    let motion = drawn_attribute(element, &LocalName::from(MOTION))
+        .map_or(Affine::IDENTITY, |motion| matrix_of_attribute(&motion));
     if let Some(style) = element.style_without_reflow() {
         let boundaries = |cx: &mut JSContext| {
             let bounds = bounds(cx, element, viewport, 1).unwrap_or(Rect::ZERO);
@@ -310,10 +345,10 @@ fn own_transform(cx: &mut JSContext, element: &Element, viewport: (f64, f64)) ->
         };
         let size = (viewport.0 as f32, viewport.1 as f32);
         if let Some(matrix) = inline_svg::css_transform(&style, size, || boundaries(cx)) {
-            return Affine::new(matrix.map(f64::from));
+            return motion * Affine::new(matrix.map(f64::from));
         }
     }
-    product(&transform_attribute(element))
+    motion * product(&transform_attribute(element))
 }
 
 fn product(items: &[TransformItem]) -> Affine {
@@ -325,6 +360,19 @@ fn product(items: &[TransformItem]) -> Affine {
 /// The matrix that an attribute `transform` with this value stands for.
 pub(crate) fn matrix_of_attribute(value: &str) -> Affine {
     product(&parse_transforms(value))
+}
+
+/// The same for stylesheets, where there are other rules for numbers and commas.
+pub(crate) fn css_matrix(value: &str) -> specified::Transform {
+    let items = parse_transforms(value);
+    if items.is_empty() {
+        return specified::Transform::none();
+    }
+    let [a, b, c, d, e, f] = product(&items)
+        .as_coeffs()
+        .map(|number| specified::Number::new(number as f32));
+    let matrix = GenericTransformOperation::Matrix(GenericMatrix { a, b, c, d, e, f });
+    GenericTransform(vec![matrix].into())
 }
 
 fn parse_transforms(value: &str) -> Vec<TransformItem> {
@@ -363,14 +411,65 @@ impl TransformItem {
     }
 }
 
-/// What the attribute `transform` says. Nothing if there is a mistake in it.
-pub(crate) fn transform_attribute(element: &Element) -> Vec<TransformItem> {
-    let name = match &**element.local_name() {
+/// One function in the attribute `transform`, as scripts see it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TransformFunction {
+    /// The number of its kind in `SVGTransform`.
+    pub(crate) kind: u16,
+    /// In degrees, zero for functions without one.
+    pub(crate) angle: f64,
+    pub(crate) matrix: Affine,
+    pub(crate) text: String,
+}
+
+impl TransformFunction {
+    pub(crate) fn from_matrix(matrix: Affine) -> TransformFunction {
+        let [a, b, c, d, e, f] = matrix.as_coeffs().map(|number| number as f32);
+        TransformFunction {
+            kind: 1,
+            angle: 0.,
+            matrix,
+            text: format!("matrix({a} {b} {c} {d} {e} {f})"),
+        }
+    }
+}
+
+/// The functions in the value of an attribute `transform`. Nothing if there is a mistake in it.
+pub(crate) fn transform_functions(value: &str) -> Vec<TransformFunction> {
+    if parse_transforms(value).is_empty() {
+        return Vec::new();
+    }
+    value
+        .split_inclusive(')')
+        .filter_map(|text| {
+            let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+            // A rotation around a point is three items here, but only one for scripts.
+            let items = parse_transforms(text);
+            let is_kind = |item: &&TransformItem| item.kind_and_angle().0 == 4;
+            let named = items.iter().find(is_kind).or(items.first())?;
+            let (kind, angle) = named.kind_and_angle();
+            Some(TransformFunction {
+                kind,
+                angle,
+                matrix: product(&items),
+                text: text.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// The name of the attribute with an element's `transform`.
+pub(crate) fn transform_name(element: &Element) -> LocalName {
+    LocalName::from(match &**element.local_name() {
         "linearGradient" | "radialGradient" => "gradientTransform",
         "pattern" => "patternTransform",
         _ => "transform",
-    };
-    let Some(value) = element.get_attribute_string_value(&LocalName::from(name)) else {
+    })
+}
+
+/// What the attribute `transform` says. Nothing if there is a mistake in it.
+fn transform_attribute(element: &Element) -> Vec<TransformItem> {
+    let Some(value) = drawn_attribute(element, &transform_name(element)) else {
         return Vec::new();
     };
     parse_transforms(&value)
@@ -483,7 +582,13 @@ fn child_at(
                     Some(svg) => viewport_size(cx, svg),
                     None => viewport,
                 };
-                child_at(cx, &child, viewport, point, depth + 1)
+                child_at(cx, &child, viewport, point, depth + 1).or_else(|| {
+                    // Only with this value, the space between its parts belongs to a group.
+                    (pointer_events(&child).as_deref() == Some("bounding-box") &&
+                        bounds(cx, &child, viewport, 0)
+                            .is_some_and(|bounds| bounds.contains(point)))
+                    .then_some(child)
+                })
             },
             _ => is_hit(cx, &child, &style, viewport, point).then_some(child),
         };
@@ -529,6 +634,10 @@ fn is_hit(
         return false;
     }
 
+    if mode == "bounding-box" {
+        return bounds(cx, element, viewport, 0).is_some_and(|bounds| bounds.contains(point));
+    }
+
     let svg = style_values.get_inherited_svg();
     let has_fill = !matches!(svg.fill.kind, SVGPaintKind::None);
     let has_stroke = !matches!(svg.stroke.kind, SVGPaintKind::None);
@@ -554,7 +663,15 @@ fn is_hit(
     } else {
         0.
     };
-    let box_with_stroke = outline.bounding_box().inflate(half_width, half_width);
+    // Corners and ends of lines can go further out than the middle of the line.
+    let joins = property_length(
+        element,
+        style,
+        ("stroke-miterlimit", LonghandId::StrokeMiterlimit),
+        0.,
+    );
+    let reach = half_width * joins.unwrap_or(4.).clamp(std::f64::consts::SQRT_2, 100.);
+    let box_with_stroke = outline.bounding_box().inflate(reach, reach);
     if !box_with_stroke.contains(point) {
         return false;
     }
@@ -564,7 +681,7 @@ fn is_hit(
     if fill && name != "line" && is_inside(&outline, style, point) {
         return true;
     }
-    half_width > 0. && is_near(&outline, point, half_width)
+    half_width > 0. && is_on_stroke(&outline, style, point, half_width * 2.)
 }
 
 fn is_inside(outline: &BezPath, style: &Style, point: Point) -> bool {
@@ -580,10 +697,37 @@ fn is_inside(outline: &BezPath, style: &Style, point: Point) -> bool {
     }
 }
 
-fn is_near(outline: &BezPath, point: Point, distance: f64) -> bool {
-    outline
-        .segments()
-        .any(|segment| segment.nearest(point, ACCURACY).distance_sq <= distance * distance)
+/// Whether a point is on the line that is drawn along an outline, with its corners, ends and gaps.
+fn is_on_stroke(outline: &BezPath, style: &Style, point: Point, width: f64) -> bool {
+    if outline.elements().len() > MAX_STROKED_ELEMENTS {
+        // Good enough for maps and the like, and much faster.
+        let distance = width / 2.;
+        return outline
+            .segments()
+            .any(|segment| segment.nearest(point, ACCURACY).distance_sq <= distance * distance);
+    }
+    let value = |longhand| {
+        style
+            .as_ref()
+            .map(|style| style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand)))
+            .unwrap_or_default()
+    };
+    let mut stroke = Stroke::new(width)
+        .with_caps(match &*value(LonghandId::StrokeLinecap) {
+            "round" => Cap::Round,
+            "square" => Cap::Square,
+            _ => Cap::Butt,
+        })
+        .with_join(match &*value(LonghandId::StrokeLinejoin) {
+            "round" => Join::Round,
+            "bevel" => Join::Bevel,
+            _ => Join::Miter,
+        });
+    if let Ok(limit) = value(LonghandId::StrokeMiterlimit).parse() {
+        stroke = stroke.with_miter_limit(limit);
+    }
+    let tolerance = (width / 100.).clamp(0.001, 0.25);
+    kurbo::stroke(outline.iter(), &stroke, &StrokeOpts::default(), tolerance).winding(point) != 0
 }
 
 /// Whether a point is on the filled part of a shape, whatever its paint.
@@ -598,14 +742,14 @@ pub(crate) fn is_point_in_stroke(cx: &mut JSContext, element: &Element, x: f64, 
         let stroke_width = PropertyDeclarationId::Longhand(LonghandId::StrokeWidth);
         parse_length(&style.computed_value_to_string(stroke_width), 0.)
     });
-    is_near(&outline, Point::new(x, y), width.unwrap_or(1.) / 2.)
+    let style = element.style_without_reflow();
+    is_on_stroke(&outline, &style, Point::new(x, y), width.unwrap_or(1.))
 }
 
 pub(crate) fn length(outline: &BezPath) -> f64 {
     outline
         .segments()
-        .map(|segment| segment.arclen(ACCURACY))
-        .sum()
+        .fold(0., |all, segment| all + segment.arclen(ACCURACY))
 }
 
 /// The point that is so far along an outline.

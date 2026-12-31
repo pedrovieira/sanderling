@@ -50,10 +50,6 @@ impl Browser {
         let wish = match &event.logical_key {
             Key::Named(NamedKey::Enter) => window.enter(),
             Key::Named(NamedKey::Escape) => Wish::Cancel,
-            Key::Named(NamedKey::Tab) => {
-                window.next_field();
-                Wish::Nothing
-            }
             _ => {
                 edit(window.field(), event, modifiers);
                 Wish::Nothing

@@ -241,6 +241,20 @@ impl PositioningContext {
         )
     }
 
+    /// Added for Sanderling: tells where the boxes from `index` on would be now that what is around
+    /// them has been put into columns.
+    pub(crate) fn move_static_positions(
+        &mut self,
+        index: PositioningContextLength,
+        moved: impl Fn(LogicalVec2<Au>) -> LogicalVec2<Au>,
+    ) {
+        for hoisted_box in &mut self.absolutes[index.0..] {
+            let mut rect = hoisted_box.static_position_rect();
+            rect.rect.start_corner = moved(rect.rect.start_corner);
+            hoisted_box.adjusted_static_position_rect = Some(rect);
+        }
+    }
+
     /// See documentation for [PositioningContext::adjust_static_position_of_hoisted_fragments].
     pub(crate) fn adjust_static_position_of_hoisted_fragments_in_range(
         &mut self,

@@ -1142,6 +1142,22 @@ impl EventTarget {
         CONTENT_EVENT_HANDLER_NAMES.contains(&name)
     }
 
+    /// Sanderling: the types that this target listens for, each after `c` for the capturing phase
+    /// or `b`.
+    pub(crate) fn listeners_for_inspector(&self) -> Vec<String> {
+        let handlers = self.handlers.borrow();
+        let handlers = handlers.as_ref().into_iter().flat_map(|handlers| &handlers.0);
+        handlers
+            .flat_map(|(event_type, listeners)| {
+                listeners.iter().map(move |listener| {
+                    let is_capturing = listener.borrow().phase() == ListenerPhase::Capturing;
+                    let phase = if is_capturing { 'c' } else { 'b' };
+                    format!("{phase}{}", &**event_type)
+                })
+            })
+            .collect()
+    }
+
     #[cfg(feature = "devtools")]
     pub(crate) fn summarize_event_listeners_for_devtools(
         &self,

@@ -40,6 +40,44 @@ pub struct Identity {
     pub driver: [u8; vk::UUID_SIZE],
 }
 
+/// Memory on its way to another process, with all that is needed to open it there.
+pub struct Passport {
+    pub handle: Handle,
+    pub bytes: u64,
+    pub dedicated: bool,
+    pub device: [u8; vk::UUID_SIZE],
+    pub driver: [u8; vk::UUID_SIZE],
+}
+
+impl Passport {
+    /// None if there is no more room for open files.
+    pub fn new(export: &Export, identity: Identity) -> Option<Self> {
+        Some(Self {
+            handle: export.handle.try_clone().ok()?,
+            bytes: export.bytes,
+            dedicated: export.dedicated,
+            device: identity.device,
+            driver: identity.driver,
+        })
+    }
+
+    pub fn open(self) -> Option<(Export, Identity)> {
+        let Self {
+            handle,
+            bytes,
+            dedicated,
+            device,
+            driver,
+        } = self;
+        let export = Export {
+            handle,
+            bytes,
+            dedicated,
+        };
+        Some((export, Identity { device, driver }))
+    }
+}
+
 /// Which graphics card this is, if its memory can be exported.
 pub fn identity(device: &wgpu::Device) -> Option<Identity> {
     // SAFETY: the raw handles are only used while `device` is borrowed.

@@ -19,6 +19,7 @@ use servo::{
 use url::Url;
 
 use super::requests::{self, Requests};
+use super::window::Shown;
 
 /// The name of the world that `page.js` runs in.
 const WORLD: &str = "agent";
@@ -353,6 +354,30 @@ impl Document {
     }
 }
 
+impl Shown for Pages {
+    const WHO: &str = "an AI agent";
+
+    fn page(&self) -> Option<WebView> {
+        self.page()
+    }
+
+    fn is_frame_ready(&self) -> &Cell<bool> {
+        &self.is_frame_ready
+    }
+
+    fn scale(&self) -> f32 {
+        self.scale()
+    }
+
+    fn set_scale(&self, scale: f32) {
+        self.set_scale(scale);
+    }
+
+    fn note_input(&self, id: InputEventId, is_down: bool) {
+        self.note_input(id, is_down);
+    }
+}
+
 impl WebViewDelegate for Pages {
     fn handle_world_message(
         &self,
@@ -543,7 +568,7 @@ impl Pages {
 
 /// What pages copy, which stays among them. The real one holds what the person has copied.
 #[derive(Default)]
-struct Clipboard {
+pub struct Clipboard {
     text: RefCell<String>,
 }
 

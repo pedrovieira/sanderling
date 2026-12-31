@@ -27,17 +27,27 @@ interface SVGSVGElement : SVGGraphicsElement {
   [NewObject] DOMPoint createSVGPoint();
   [NewObject] DOMMatrix createSVGMatrix();
   [NewObject] DOMRect createSVGRect();
-  //SVGTransform createSVGTransform();
-  //SVGTransform createSVGTransformFromMatrix(DOMMatrixReadOnly matrix);
+  [NewObject] SVGTransform createSVGTransform();
+  [NewObject, Throws] SVGTransform createSVGTransformFromMatrix(optional DOMMatrix2DInit matrix = {});
 
-  //Element getElementById(DOMString elementId);
+  Element? getElementById(DOMString elementId);
+
+  // From SVG Animations.
+  undefined pauseAnimations();
+  undefined unpauseAnimations();
+  boolean animationsPaused();
+  float getCurrentTime();
+  undefined setCurrentTime(float seconds);
 
   // Deprecated methods that have no effect when called,
   // but which are kept for compatibility reasons.
-  //unsigned long suspendRedraw(unsigned long maxWaitMilliseconds);
-  //void unsuspendRedraw(unsigned long suspendHandleID);
-  //void unsuspendRedrawAll();
-  //void forceRedraw();
+  unsigned long suspendRedraw(unsigned long maxWaitMilliseconds);
+  undefined unsuspendRedraw(unsigned long suspendHandleID);
+  undefined unsuspendRedrawAll();
+  undefined forceRedraw();
+
+  // From SVGFitToViewBox.
+  [SameObject] readonly attribute SVGAnimatedRect viewBox;
 };
 
 //SVGSVGElement includes SVGFitToViewBox;

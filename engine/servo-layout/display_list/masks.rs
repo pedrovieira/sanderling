@@ -38,6 +38,7 @@ use crate::context::{ResolveImageError, ResolvedImage};
 use crate::fragment_tree::{BoxFragment, Fragment, Tag};
 use crate::geom::PhysicalPoint;
 use crate::replaced::NaturalSizes;
+use crate::shapes::Outline;
 
 /// The largest width and height of a mask in pixels. Larger ones are stretched, which does not show
 /// in gradients.
@@ -45,6 +46,9 @@ const MAX_SIZE: f32 = 2048.;
 
 /// The same for text that a background shows through.
 const MAX_TEXT_SIZE: f32 = 8192.;
+
+/// The most pixels in the image of a `clip-path`, about those of a large window on a sharp screen.
+const MAX_OUTLINE_PIXELS: f32 = 6e6;
 
 /// How many pixels of the image each change in a gradient spreads over at least. Up to there, the
 /// image is made smaller and WebRender stretches it.
@@ -125,6 +129,8 @@ enum Content {
     Layers(SmallVec<[Layer; 1]>),
     /// The text of a box with `background-clip: text`.
     Text(Vec<TextRun>),
+    /// The shape of a `clip-path`, in pixels of the image.
+    Outline(Outline),
 }
 
 /// Glyphs of one font. Their places are in pixels of the image.
@@ -139,9 +145,10 @@ struct DrawnMask {
     size: DeviceIntSize,
     content: Content,
     key: ImageKey,
-    /// The boxes that use it in the display list that is being built, and in the one before.
-    users: Vec<Tag>,
-    previous_users: Vec<Tag>,
+    /// The boxes that use it in the display list that is being built, and in the one before. Some
+    /// uses are not known by their box.
+    users: Vec<Option<Tag>>,
+    previous_users: Vec<Option<Tag>>,
 }
 
 /// All masks of a document.
@@ -230,9 +237,12 @@ impl DisplayListBuilder<'_> {
                 .masks
                 .drawn
                 .iter_mut()
-                .find(|mask| mask.previous_users.contains(&tag))
+                .find(|mask| {
+                    matches!(mask.content, Content::Layers(_)) &&
+                        mask.previous_users.contains(&Some(tag))
+                })
                 .map(|mask| {
-                    mask.users.push(tag);
+                    mask.users.push(Some(tag));
                     mask.key
                 }),
             Layers::Ready(layers) if layers.iter().all(|layer| layer.picture.is_none()) => None,
@@ -383,7 +393,7 @@ impl DisplayListBuilder<'_> {
         layers: SmallVec<[Layer; 1]>,
         tag: Tag,
     ) -> Option<ImageKey> {
-        self.draw_mask_content(size, Content::Layers(layers), tag, |content| {
+        self.draw_mask_content(size, Content::Layers(layers), Some(tag), |content| {
             let (width, height) = (size.width as usize, size.height as usize);
             let step = LayoutVector2D::new(
                 rect.width() / size.width as f32,
@@ -391,7 +401,7 @@ impl DisplayListBuilder<'_> {
             );
             match content {
                 Content::Layers(layers) => combine(layers, width, height, step),
-                Content::Text(_) => unreachable!("These are layers"),
+                _ => unreachable!("These are layers"),
             }
         })
     }
@@ -400,7 +410,7 @@ impl DisplayListBuilder<'_> {
         &mut self,
         size: DeviceIntSize,
         content: Content,
-        tag: Tag,
+        tag: Option<Tag>,
         draw: impl FnOnce(&Content) -> Vec<u8>,
     ) -> Option<ImageKey> {
         let same = |mask: &&mut DrawnMask| mask.size == size && mask.content == content;
@@ -435,6 +445,59 @@ impl DisplayListBuilder<'_> {
             previous_users: Vec::new(),
         });
         Some(key)
+    }
+
+    /// Defines the clip that cuts to an outline.
+    pub(super) fn define_outline_clip(
+        &mut self,
+        outline: &Outline,
+        spatial_id: SpatialId,
+    ) -> ClipId {
+        // The image covers whole pixels, so that upright edges are sharp.
+        let bounds = outline.bounds();
+        let mut scale = self.device_pixel_ratio.get();
+        let largest = bounds.width().max(bounds.height());
+        scale = scale.min(MAX_TEXT_SIZE / largest);
+        let pixels = bounds.width() * bounds.height() * scale * scale;
+        if pixels > MAX_OUTLINE_PIXELS {
+            scale *= (MAX_OUTLINE_PIXELS / pixels).sqrt();
+        }
+        let area = (bounds * scale).round_out();
+        let size = DeviceIntSize::new(area.width() as i32, area.height() as i32);
+        let image = if area.is_empty() {
+            None
+        } else {
+            let outline = Outline {
+                lines: outline
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        line.iter()
+                            .map(|point| *point * scale - area.min.to_vector())
+                            .collect()
+                    })
+                    .collect(),
+                is_even_odd: outline.is_even_odd,
+            };
+            self.draw_mask_content(size, Content::Outline(outline), None, |content| {
+                let mut mask = Mask::new(size.width as u32, size.height as u32)
+                    .expect("The size is neither zero nor very large");
+                if let Content::Outline(outline) = content {
+                    draw_outline(&mut mask, outline);
+                }
+                mask.take()
+            })
+        };
+        let Some(image) = image else {
+            let nothing = LayoutRect::from_origin_and_size(bounds.min, Default::default());
+            return self.wr().define_clip_rect(spatial_id, nothing);
+        };
+        let mask = ImageMask {
+            image,
+            rect: area / scale,
+        };
+        self.wr()
+            .define_clip_image_mask(spatial_id, mask, &[], FillRule::Nonzero)
     }
 
     /// The clip for `background-clip: text`: the shapes of the glyphs in the box.
@@ -491,7 +554,7 @@ impl DisplayListBuilder<'_> {
         }
 
         let size = DeviceIntSize::new(area.width() as i32, area.height() as i32);
-        let image = self.draw_mask_content(size, Content::Text(runs), tag, |content| {
+        let image = self.draw_mask_content(size, Content::Text(runs), Some(tag), |content| {
             let mut mask = Mask::new(size.width as u32, size.height as u32)
                 .expect("The size is neither zero nor very large");
             if let Content::Text(runs) = content {
@@ -505,6 +568,28 @@ impl DisplayListBuilder<'_> {
             image,
             rect: area / scale,
         })
+    }
+}
+
+fn draw_outline(mask: &mut Mask, outline: &Outline) {
+    let mut path = PathBuilder::new();
+    for line in &outline.lines {
+        for (index, point) in line.iter().enumerate() {
+            if index == 0 {
+                path.move_to(point.x, point.y);
+            } else {
+                path.line_to(point.x, point.y);
+            }
+        }
+        path.close();
+    }
+    let rule = if outline.is_even_odd {
+        tiny_skia::FillRule::EvenOdd
+    } else {
+        tiny_skia::FillRule::Winding
+    };
+    if let Some(path) = path.finish() {
+        mask.fill_path(&path, rule, true, Transform::identity());
     }
 }
 
@@ -554,7 +639,7 @@ impl TextRun {
     fn draw(&self, mask: &mut Mask, scale: f32) {
         let (width, height) = (mask.width() as f32, mask.height() as f32);
         for glyph in &self.glyphs {
-            let mut outline = Outline(PathBuilder::new());
+            let mut outline = GlyphOutline(PathBuilder::new());
             self.font.draw_outline(glyph.index, &mut outline);
             // Outlines have their y axis up.
             let transform =
@@ -583,9 +668,9 @@ impl TextRun {
     }
 }
 
-struct Outline(PathBuilder);
+struct GlyphOutline(PathBuilder);
 
-impl PathSink for Outline {
+impl PathSink for GlyphOutline {
     fn move_to(&mut self, x: f32, y: f32) {
         self.0.move_to(x, y);
     }

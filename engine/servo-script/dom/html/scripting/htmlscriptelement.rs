@@ -64,6 +64,7 @@ use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::window::Window;
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
+use crate::event_loop::recording::{self, Kind};
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 use crate::runtime::script_runtime::IntroductionType;
@@ -1099,6 +1100,17 @@ impl HTMLScriptElement {
             };
 
         let document = self.owner_document();
+        let _note = recording::note(Kind::Script, || {
+            let source = self.upcast::<Element>().get_string_attribute(&local_name!("src"));
+            let source = match source.is_empty() {
+                true => document.url().to_string(),
+                false => document.base_url().join(&source.str()).map_or_else(
+                    |_| source.to_string(),
+                    |url| url.to_string(),
+                ),
+            };
+            ("script".into(), source)
+        });
 
         match script {
             Script::Classic(script) => {

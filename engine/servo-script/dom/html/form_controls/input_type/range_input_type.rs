@@ -18,6 +18,7 @@ use style::logical_geometry::PhysicalSide;
 use style::selector_parser::PseudoElement;
 use style_traits::CSSPixel;
 
+use crate::dom::document::control_keys::without_rest;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::PointerEventBinding::PointerEventMethods;
@@ -205,6 +206,8 @@ impl SpecificInputType for RangeInputType {
             // Spec does not describe this in a way that lends itself to
             // reproducible handling of floating-point rounding;
             // Servo may fail a WPT test because .1 * 6 == 6.000000000000001
+            //
+            // Changed for Sanderling: a step of 0.1 gives 0.6, as in other browsers.
             if let Some(allowed_value_step) = input.allowed_value_step() {
                 let step_base = input.step_base();
                 let steps_from_base = (fval - step_base) / allowed_value_step;
@@ -213,7 +216,7 @@ impl SpecificInputType for RangeInputType {
                     // round the number of steps...
                     let int_steps = round_halves_positive(steps_from_base);
                     // and snap the value to that rounded value...
-                    fval = int_steps * allowed_value_step + step_base;
+                    fval = without_rest(int_steps * allowed_value_step + step_base);
 
                     // but if after snapping we're now outside min..max
                     // we have to adjust! (adjusting to min last because

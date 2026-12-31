@@ -51,10 +51,11 @@ use servo_base::id::WebViewId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::Mutex as TokioMutex;
 
+use crate::apart::{self, Desk};
 use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
-    CACertificates, CertificateErrorOverrideManager, create_http_client, create_public_http_client,
-    create_tls_config,
+    CACertificates, CertificateErrorOverrideManager, CertificateVerificationOverrideVerifier,
+    Network, create_http_client, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -105,9 +106,12 @@ pub fn new_resource_threads(
     certificate_path: Option<String>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
+    start: Option<apart::Start>,
 ) -> (ResourceThreads, ResourceThreads, Box<dyn AsyncRuntime>) {
     // Initialize the async runtime, and get a handle to it for use in clean shutdown.
     let async_runtime = init_async_runtime();
+    // Sanderling: as early as possible, as the first page needs it.
+    let desk = start.map(Desk::new);
 
     let ca_certificates = certificate_path
         .and_then(|path| {
@@ -126,6 +130,7 @@ pub fn new_resource_threads(
         ca_certificates,
         ignore_certificate_errors,
         protocols,
+        desk,
     );
     (
         ResourceThreads::new(public_core),
@@ -145,6 +150,7 @@ pub fn new_core_resource_thread(
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     protocols: Arc<ProtocolRegistry>,
+    desk: Option<Arc<Desk>>,
 ) -> (CoreResourceThread, CoreResourceThread) {
     let (public_setup_chan, public_setup_port) = generic_channel::channel().unwrap();
     let (private_setup_chan, private_setup_port) = generic_channel::channel().unwrap();
@@ -176,6 +182,7 @@ pub fn new_core_resource_thread(
                 cancellation_listeners: Default::default(),
                 link_guesses: None,
                 early_pages: Vec::new(),
+                desk,
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -212,6 +219,8 @@ struct ResourceChannelManager {
     /// Added for Sanderling: the requests for pages behind links that nobody had opened yet, with the
     /// tab.
     early_pages: Vec<(WebViewId, ServoUrl, Weak<CancellationListener>)>,
+    /// Sanderling: the process that talks to servers, unless this one does.
+    desk: Option<Arc<Desk>>,
 }
 
 /// This returns a tuple HttpState and a private HttpState.
@@ -220,18 +229,40 @@ fn create_http_states(
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    desk: Option<&Arc<Desk>>,
 ) -> (Arc<HttpState>, Arc<HttpState>) {
+    let managers = [(); 2].map(|()| CertificateErrorOverrideManager::new());
+    if let Some(desk) = desk {
+        desk.use_verifiers(managers.each_ref().map(|manager| {
+            CertificateVerificationOverrideVerifier::new(
+                ca_certificates.clone(),
+                ignore_certificate_errors,
+                manager.clone(),
+            )
+        }));
+    }
+    let [public_manager, private_manager] = managers;
+    let client = |manager: &CertificateErrorOverrideManager, is_private| match desk {
+        Some(desk) => Arc::new(Network::Apart(apart::Client { desk: desk.clone(), is_private })),
+        None => create_http_client(create_tls_config(
+            ca_certificates.clone(),
+            ignore_certificate_errors,
+            manager.clone(),
+        )),
+    };
     // Changed for Sanderling: passwords for HTTP sign-in are not kept on disk, as in Chrome.
     let auth_cache = AuthCache::default();
     let hsts_list = config_dir
-        .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "hsts_list.json").ok())
+        // Changed for Sanderling: it says which sites were visited, so it is encrypted.
+        .and_then(|config_dir| sanderling_vault::read_json(&config_dir.join("hsts_list.json")))
         .unwrap_or_default();
     let cookie_jar = config_dir
         .and_then(crate::saved_cookies::load)
         .unwrap_or_else(|| CookieStorage::new(MAX_COOKIES))
         .watched();
 
-    let override_manager = CertificateErrorOverrideManager::new();
+    let public_client = client(&public_manager, false);
+    crate::preconnect::make_public(&public_client);
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
@@ -239,17 +270,12 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Public),
-        client: create_public_http_client(create_tls_config(
-            ca_certificates.clone(),
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
-        override_manager,
+        client: public_client,
+        override_manager: public_manager,
         embedder_proxy: embedder_proxy.clone(),
         is_private: false,
     };
 
-    let override_manager = CertificateErrorOverrideManager::new();
     let private_http_state = HttpState {
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(MAX_COOKIES)),
@@ -257,12 +283,8 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Private),
-        client: create_http_client(create_tls_config(
-            ca_certificates,
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
-        override_manager,
+        client: client(&private_manager, true),
+        override_manager: private_manager,
         embedder_proxy,
         is_private: true,
     };
@@ -289,6 +311,7 @@ impl ResourceChannelManager {
             self.ca_certificates.clone(),
             self.ignore_certificate_errors,
             embedder_proxy,
+            self.desk.as_ref(),
         );
         if let Some(folder) = &self.config_dir {
             crate::saved_cookies::keep_saved(Arc::downgrade(&public_http_state), folder.clone());
@@ -803,7 +826,7 @@ impl ResourceChannelManager {
                 if let Some(ref config_dir) = self.config_dir {
                     crate::saved_cookies::save(&http_state.cookie_jar, config_dir);
                     let hsts = http_state.hsts_list.read();
-                    servo_base::write_json_to_file(&*hsts, config_dir, "hsts_list.json");
+                    sanderling_vault::write_json(&config_dir.join("hsts_list.json"), &*hsts);
                 }
                 if let Some((guesses, _)) = &self.link_guesses {
                     guesses.lock().save();
@@ -1057,6 +1080,7 @@ impl CoreResourceManager {
                         &context,
                     )
                     .await;
+                    crate::inspector::ended(&fetch_params.request, &response);
                     if transfers_request_body_stream_to_later_manual_redirect(
                         &fetch_params.request,
                         &response,

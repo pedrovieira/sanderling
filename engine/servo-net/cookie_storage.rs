@@ -129,6 +129,31 @@ impl CookieStorage {
         cookies
     }
 
+    /// The same with those that are only for frames in the tabs of some site.
+    pub(crate) fn all_with_partitions(&self) -> Vec<&ServoCookie> {
+        let mut cookies: Vec<_> = self.cookies_map.values().flatten().collect();
+        cookies.sort_by(|a, b| Self::cookie_comparator(a, b));
+        cookies
+    }
+
+    /// Returns how many there were.
+    pub(crate) fn remove_where(&mut self, is_meant: impl Fn(&ServoCookie) -> bool) -> usize {
+        let cookies = self.cookies_map.values_mut();
+        let removed = cookies.flat_map(|cookies| cookies.extract_if(.., |cookie| is_meant(cookie)));
+        let changes: Vec<_> = removed
+            .map(|mut cookie| {
+                cookie.set_expiry_time_in_past();
+                ServoCookieChange {
+                    cookie,
+                    type_: CookieChangeType::Deleted,
+                }
+            })
+            .collect();
+        self.changes += changes.len() as u64;
+        self.process_cookie_changes(&changes);
+        changes.len()
+    }
+
     /// What a request to this address would have.
     pub(crate) fn stored_for_url(&self, url: &ServoUrl) -> Vec<&ServoCookie> {
         let domain = reg_host(url.host_str().unwrap_or(""));

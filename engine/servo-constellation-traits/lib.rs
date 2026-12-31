@@ -10,6 +10,7 @@
 
 mod from_script_message;
 mod structured_data;
+pub mod web_locks;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -68,6 +69,8 @@ pub enum EmbedderToConstellationMessage {
     ChangeViewportDetails(WebViewId, ViewportDetails, WindowSizeType),
     /// Inform the constellation of a theme change.
     ThemeChange(WebViewId, Theme),
+    /// Sanderling: this page has to say again what it looks like, as the painter has lost it.
+    PaintAgain(WebViewId),
     /// Requests that the constellation instruct script/layout to try to layout again and tick
     /// animations.
     TickAnimation(Vec<WebViewId>),

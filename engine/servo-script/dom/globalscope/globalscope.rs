@@ -124,6 +124,7 @@ use crate::dom::globalscope::listeners::{
     MessageListener, MessagePortState,
 };
 use crate::dom::idbfactory::IDBFactory;
+use crate::dom::lockmanager::LockManager;
 use crate::dom::mediasource::MediaSource;
 use crate::dom::messageport::MessagePort;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
@@ -207,6 +208,9 @@ pub(crate) struct GlobalScope {
 
     /// <https://w3c.github.io/IndexedDB/#factory-interface>
     indexeddb: MutNullableDom<IDBFactory>,
+
+    /// Added for Sanderling: <https://w3c.github.io/web-locks/#lock-managers>
+    lock_manager: MutNullableDom<LockManager>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map>
     worker_map: DomRefCell<HashMapTracedValues<ServiceWorkerId, Dom<ServiceWorker>, FxBuildHasher>>,
@@ -447,6 +451,7 @@ impl GlobalScope {
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
+            lock_manager: Default::default(),
             worker_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             console_timers: DomRefCell::new(Default::default()),
             #[cfg(feature = "devtools")]
@@ -746,6 +751,7 @@ impl GlobalScope {
     pub(crate) fn remove_web_messaging_and_dedicated_workers_infra(&self) {
         self.remove_message_ports_router();
         self.remove_broadcast_channel_router();
+        self.give_locks_back();
 
         // Drop each ref to a worker explicitly now,
         // which will send a shutdown signal,
@@ -961,7 +967,8 @@ impl GlobalScope {
             &mut *self.message_port_state.borrow_mut()
         {
             let entangled_port = match message_ports.get_mut(&port_id) {
-                None => panic!("post_messageport_msg called on an unknown port."),
+                // Changed for Sanderling: a getter in the message has transferred the port meanwhile.
+                None => return,
                 Some(managed_port) => {
                     if let Some(port_impl) = managed_port.port_impl.as_mut() {
                         port_impl.entangled_port_id()
@@ -2606,15 +2613,23 @@ impl GlobalScope {
 
     /// <https://html.spec.whatwg.org/multipage/#report-an-exception>
     pub(crate) fn report_an_exception(&self, cx: &mut JSContext, error: HandleValue) {
-        // Step 2. Let errorInfo be the result of extracting error information from exception.
-        let error_info = ErrorInfo::from_value(cx, error);
-
         // Step 3. Let script be a script found in an implementation-defined way, or null.
         // This should usually be the running script (most notably during run a classic script).
         // Step 4. If script is a classic script and script's muted errors is true, then set
         // errorInfo[error] to null, errorInfo[message] to "Script error.", errorInfo[filename]
         // to the empty string, errorInfo[lineno] to 0, and errorInfo[colno] to 0.
-        // Note: This is handled in 'run_a_classic_script'.
+        // Note: For what scripts throw this is handled in 'run_a_classic_script' and where
+        // the pending exception is taken.
+        if js::rust::is_scripted_caller_muted(cx) {
+            let error_info = ErrorInfo {
+                message: "Script error.".into(),
+                ..Default::default()
+            };
+            return self.report_an_error(cx, error_info, HandleValue::null());
+        }
+
+        // Step 2. Let errorInfo be the result of extracting error information from exception.
+        let error_info = ErrorInfo::from_value(cx, error);
 
         // Step 5. If omitError is true, then set errorInfo[error] to null.
         //
@@ -2934,6 +2949,17 @@ impl GlobalScope {
     }
 
     /// Potentially instantiate and return this [`GlobalScope`]'s [`IDBFactory`].
+    pub(crate) fn ensure_lock_manager(&self, cx: &mut JSContext) -> DomRoot<LockManager> {
+        self.lock_manager.or_init(|| LockManager::new(cx, self))
+    }
+
+    /// Gives back all locks of this page or worker. Returns whether there were any.
+    pub(crate) fn give_locks_back(&self) -> bool {
+        self.lock_manager
+            .get()
+            .is_some_and(|manager| manager.give_all_back())
+    }
+
     pub(crate) fn ensure_indexeddb_factory(&self, cx: &mut JSContext) -> DomRoot<IDBFactory> {
         self.indexeddb.or_init(|| IDBFactory::new(cx, self))
     }

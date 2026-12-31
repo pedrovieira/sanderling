@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use app_units::Au;
+use app_units::{Au, MAX_AU};
 use atomic_refcell::AtomicRef;
 use euclid::{Point2D, Rect, Size2D};
 use fonts::{FontMetrics, FontRef, ShapedTextSlice};
@@ -29,7 +29,9 @@ use crate::SharedStyle;
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::FragmentStatus;
-use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect};
+use crate::geom::{
+    LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize,
+};
 use crate::layout_impl::LayoutThread;
 
 #[derive(Clone, MallocSizeOf)]
@@ -230,14 +232,15 @@ impl Fragment {
         }
     }
 
-    pub(crate) fn scrolling_area(&self, layout_thread: &LayoutThread) -> PhysicalRect<Au> {
+    /// Changed for Sanderling: relative to the padding box, which says how far the box scrolls. In
+    /// Servo, it is relative to the page, and nobody uses that.
+    pub(crate) fn scrolling_area(&self) -> PhysicalRect<Au> {
         self.retrieve_box_fragment().map_or_else(
             || self.scrollable_overflow_for_parent(),
             |box_fragment| {
-                box_fragment.offset_by_cumulative_content_offset(
-                    &box_fragment.with_style().scrollable_overflow(),
-                    layout_thread.into(),
-                )
+                let mut area = box_fragment.with_style().scrollable_overflow();
+                area.origin -= box_fragment.padding_rect().origin.to_vector();
+                area
             },
         )
     }
@@ -271,6 +274,47 @@ impl Fragment {
             Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
             Fragment::Image(..) |
             Fragment::IFrame(..) => self.base().map(|base| base.rect()).unwrap_or_default(),
+        }
+    }
+
+    /// Sanderling: see [`BoxFragment::painted_area_for_parent`].
+    pub(crate) fn painted_area_for_parent(&self) -> PhysicalRect<Au> {
+        match self {
+            Fragment::LayoutRoot(layout_root) => layout_root.inner().painted_area_for_parent(),
+            Fragment::Box(fragment) | Fragment::Float(fragment) => {
+                fragment.painted_area_for_parent()
+            },
+            Fragment::Positioning(fragment) => fragment.painted_area_for_parent(),
+            Fragment::Text(fragment) => {
+                let rect = fragment.base.rect();
+                fragment
+                    .style()
+                    .get_inherited_text()
+                    .text_shadow
+                    .0
+                    .iter()
+                    .fold(rect, |area, shadow| {
+                        let reach =
+                            |distance: f32| Au::from_f32_px(distance.abs() + shadow.blur.px() * 2.);
+                        area.union(
+                            &rect.inflate(
+                                reach(shadow.horizontal.px()),
+                                reach(shadow.vertical.px()),
+                            ),
+                        )
+                    })
+            },
+            // The painter has to know of all frames, wherever they are.
+            Fragment::IFrame(..) => {
+                const FAR: Au = Au(MAX_AU.0 / 4);
+                PhysicalRect::new(
+                    PhysicalPoint::new(-FAR, -FAR),
+                    PhysicalSize::new(FAR * 2, FAR * 2),
+                )
+            },
+            Fragment::Image(..) => self.base().map(|base| base.rect()).unwrap_or_default(),
+            // What this stands for is painted by itself.
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) => PhysicalRect::zero(),
         }
     }
 

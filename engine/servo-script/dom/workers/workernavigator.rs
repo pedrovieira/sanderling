@@ -18,6 +18,7 @@ use crate::dom::navigator::hardware_concurrency;
 use crate::dom::navigatorinfo;
 use crate::dom::permissions::Permissions;
 use crate::dom::storagemanager::StorageManager;
+use crate::dom::lockmanager::LockManager;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::gpu::GPU;
 use crate::dom::workerglobalscope::WorkerGlobalScope;
@@ -121,6 +122,11 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
     fn Permissions(&self, cx: &mut JSContext) -> DomRoot<Permissions> {
         self.permissions
             .or_init(|| Permissions::new(cx, &self.global()))
+    }
+
+    /// <https://w3c.github.io/web-locks/#dom-navigatorlocks-locks>
+    fn Locks(&self, cx: &mut JSContext) -> DomRoot<LockManager> {
+        self.global().ensure_lock_manager(cx)
     }
 
     /// <https://storage.spec.whatwg.org/#api>

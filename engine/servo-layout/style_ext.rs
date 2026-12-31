@@ -393,7 +393,7 @@ pub(crate) trait ComputedValuesExt {
     fn is_inline_box(&self, fragment_flags: FragmentFlags) -> bool;
     fn is_atomic_inline_level(&self, fragment_flags: FragmentFlags) -> bool;
     fn overflow_direction(&self) -> OverflowDirection;
-    fn to_bidi_level(&self) -> Level;
+    fn to_bidi_level(&self) -> Option<Level>;
     /// Whether or not this style causes conditional hanging in inline layout
     /// i.e. if it is `white-space-collapse: preserve` and `text-wrap-mode: wrap`.
     fn white_space_may_hang_conditionally(&self) -> bool;
@@ -1197,12 +1197,15 @@ impl ComputedValuesExt for ComputedValues {
 
     /// The default bidirectional embedding level for the writing mode of this style.
     ///
-    /// Returns bidi level 0 if the mode is LTR, or 1 otherwise.
-    fn to_bidi_level(&self) -> Level {
-        if self.writing_mode.is_bidi_ltr() {
-            Level::ltr()
+    /// Returns bidi level 0 if the mode is LTR, or 1 otherwise, and nothing if each paragraph
+    /// finds its direction in its own text.
+    fn to_bidi_level(&self) -> Option<Level> {
+        if self.get_text().unicode_bidi == UnicodeBidi::Plaintext {
+            None
+        } else if self.writing_mode.is_bidi_ltr() {
+            Some(Level::ltr())
         } else {
-            Level::rtl()
+            Some(Level::rtl())
         }
     }
 

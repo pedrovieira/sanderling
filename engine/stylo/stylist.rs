@@ -1360,11 +1360,45 @@ impl Stylist {
             is_probe,
             rule_inclusion,
             matching_fn,
+            None,
         )?;
 
         Some(self.compute_pseudo_element_style_with_inputs(
             cascade_inputs,
             pseudo,
+            guards,
+            Some(originating_element_style),
+            Some(element),
+        ))
+    }
+
+    /// Sanderling: the style of a part of a scroll bar, or `None` if no rule is for it. `is_in_state`
+    /// answers for what follows the name of the part, such as `:hover` and `:vertical`.
+    pub fn scroll_bar_part_style<E>(
+        &self,
+        guards: &StylesheetGuards,
+        element: E,
+        part: &PseudoElement,
+        originating_element_style: &ComputedValues,
+        is_in_state: &dyn Fn(&NonTSPseudoClass) -> bool,
+    ) -> Option<Arc<ComputedValues>>
+    where
+        E: TElement,
+    {
+        debug_assert!(part.is_scroll_bar_part());
+        let cascade_inputs = self.lazy_pseudo_rules(
+            guards,
+            element,
+            originating_element_style,
+            part,
+            /* is_probe = */ true,
+            RuleInclusion::All,
+            None,
+            Some(is_in_state),
+        )?;
+        Some(self.compute_pseudo_element_style_with_inputs(
+            cascade_inputs,
+            part,
             guards,
             Some(originating_element_style),
             Some(element),
@@ -1583,6 +1617,7 @@ impl Stylist {
         is_probe: bool,
         rule_inclusion: RuleInclusion,
         matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
+        state_fn: Option<&dyn Fn(&NonTSPseudoClass) -> bool>,
     ) -> Option<CascadeInputs>
     where
         E: TElement,
@@ -1610,6 +1645,7 @@ impl Stylist {
         );
 
         matching_context.pseudo_element_matching_fn = matching_fn;
+        matching_context.pseudo_element_state_fn = state_fn;
         matching_context.extra_data.originating_element_style = Some(originating_element_style);
 
         self.push_applicable_declarations(
@@ -1855,6 +1891,18 @@ impl Stylist {
         E: TElement + 'a,
     {
         self.lookup_element_dependent_at_rule(element, |data| data.animations.get(name))
+    }
+
+    /// Sanderling: the `@counter-style` rule for the specified name.
+    pub fn lookup_counter_style(&self, name: &Atom) -> Option<&Arc<Locked<CounterStyleRule>>> {
+        self.iter_extra_data_origins()
+            .find_map(|(data, _)| data.counter_styles.get(name))
+    }
+
+    /// Sanderling: whether there are `@counter-style` rules.
+    pub fn has_counter_styles(&self) -> bool {
+        self.iter_extra_data_origins()
+            .any(|(data, _)| !data.counter_styles.0.is_empty())
     }
 
     /// Returns the last @view-transition rule
