@@ -19,7 +19,7 @@ use std::vec::Vec;
 use j8bytecode::{Code, Constant};
 use j8executor::{Helpers, Machine, Nature, Shelf, Site, Source};
 use j8framework::ScriptText;
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use sha2::{Digest as _, Sha256};
 
 use crate::Executable;
@@ -414,31 +414,127 @@ impl Again {
         order.sort_unstable_by_key(|&(_, total_hits, total_size, _)| {
             (core::cmp::Reverse(total_hits), core::cmp::Reverse(total_size))
         });
+        // Sanderling: deduplicate by `Digest` across all `self.scripts`, ensuring the best copy
+        // (`opted == true` preferred over `false`, then highest `hits`, then lowest `age`) is
+        // emitted once under the highest-priority script that references it.
+        let mut best_info: FxHashMap<Digest, (usize, usize, bool, u32, u8)> = FxHashMap::default();
+        for (idx, (_, _, _, kept)) in order.iter().enumerate() {
+            let functions = kept.functions();
+            for (&digest, f) in functions.all.iter().flatten() {
+                if f.age >= Kept::OLD {
+                    continue;
+                }
+                best_info
+                    .entry(digest)
+                    .and_modify(|entry| {
+                        let cand = (f.opted, f.hits, core::cmp::Reverse(f.age));
+                        let cur = (entry.2, entry.3, core::cmp::Reverse(entry.4));
+                        if cand > cur {
+                            entry.1 = idx;
+                            entry.2 = f.opted;
+                            entry.3 = f.hits;
+                            entry.4 = f.age;
+                        }
+                    })
+                    .or_insert((idx, idx, f.opted, f.hits, f.age));
+            }
+        }
+        let mut upgrades_by_owner: FxHashMap<usize, Vec<Digest>> = FxHashMap::default();
+        for (&digest, &(first_idx, best_idx, ..)) in &best_info {
+            if best_idx != first_idx {
+                upgrades_by_owner.entry(best_idx).or_default().push(digest);
+            }
+        }
+        let mut upgrades: FxHashMap<Digest, Function> = FxHashMap::default();
+        for (best_idx, digests) in upgrades_by_owner {
+            let functions = order[best_idx].3.functions();
+            if let Some(all_fns) = &functions.all {
+                for digest in digests {
+                    if let Some(f) = all_fns.get(&digest) {
+                        upgrades.insert(digest, f.clone());
+                    }
+                }
+            }
+        }
+
+        let mut seen_digests: FxHashSet<Digest> = FxHashSet::default();
         let mut all = build()?.to_vec();
         for (key, _, _, kept) in order {
             let mut functions = kept.functions();
             functions.new = false;
             functions.new_count = 0;
             functions.new_opted = false;
-            let functions = functions.write(most.saturating_sub(all.len().saturating_add(Self::HEAD)));
-            Self::add(&mut all, most, key, &functions);
+            let budget = most.saturating_sub(all.len().saturating_add(Self::HEAD));
+            let encoded = functions.write_dedup(budget, &mut seen_digests, &upgrades);
+            Self::add(&mut all, most, key, &encoded);
         }
         // The next page may be one that loads these. None if there is only the mark of the build, as when all noted code is gone.
+        // Sanderling: stream-scan un-taken `given.scripts` record headers (zero `Executable`
+        // allocations), skipping digests already written or age-expired (`age >= Kept::OLD`) and
+        // bumping the serialized `age` byte on surviving records.
         if let Some(given) = &self.given {
             let bytes = (*given.bytes).as_ref();
-            for script in &given.scripts {
-                if !script.taken_by_key
-                    && let Some(slice) = bytes.get(script.place.clone())
-                {
-                    Self::add(&mut all, most, script.key, slice);
+            let mut script_buf = Vec::new();
+            for (script_idx, script) in given.scripts.iter().enumerate() {
+                if script.taken_by_key {
+                    continue;
                 }
+                let budget = most.saturating_sub(all.len().saturating_add(Self::HEAD));
+                if budget < 45 {
+                    break;
+                }
+                let Some(slice) = bytes.get(script.place.clone()) else {
+                    continue;
+                };
+                script_buf.clear();
+                let mut rest = slice;
+                while !rest.is_empty() {
+                    let record_start = rest;
+                    let Some((digest, after)) = rest.split_first_chunk::<32>() else { break };
+                    let Some((&raw_age, after)) = after.split_first() else { break };
+                    let Some((entries, after)) = number(after) else { break };
+                    let Some((merged, after)) = number(after) else { break };
+                    let Some((size, after)) = number(after) else { break };
+                    let Some(skip) = entries
+                        .checked_mul(4)
+                        .and_then(|n| merged.checked_mul(36).and_then(|m| n.checked_add(m)))
+                        .and_then(|n| n.checked_add(size))
+                    else {
+                        break;
+                    };
+                    let Some((_, next)) = after.split_at_checked(skip) else { break };
+                    let record_len = record_start.len() - next.len();
+                    rest = next;
+
+                    let age = (raw_age & Kept::AGE_MASK).saturating_add(1);
+                    if age >= Kept::OLD || seen_digests.contains(digest) {
+                        continue;
+                    }
+                    // Prefer a fresher / `opted` non-expired copy in another un-taken script if one exists.
+                    if given.by_digest.get(digest).is_some_and(|&(best_idx, best_raw_age)| {
+                        best_idx != script_idx
+                            && !given.scripts[best_idx].taken_by_key
+                            && (best_raw_age & Kept::AGE_MASK).saturating_add(1) < Kept::OLD
+                    }) {
+                        continue;
+                    }
+                    if script_buf.len().saturating_add(record_len) > budget {
+                        continue;
+                    }
+                    seen_digests.insert(*digest);
+                    let new_raw_age = (raw_age & Kept::OPTED) | age;
+                    script_buf.extend_from_slice(&record_start[..32]);
+                    script_buf.push(new_raw_age);
+                    script_buf.extend_from_slice(&record_start[33..record_len]);
+                }
+                Self::add(&mut all, most, script.key, &script_buf);
             }
         }
         (all.len() > size_of::<Digest>()).then_some(all)
     }
 
     fn add(to: &mut Vec<u8>, most: usize, (hash, length): Key, functions: &[u8]) {
-        if !functions.is_empty() && to.len() + Self::HEAD + functions.len() <= most {
+        if !functions.is_empty() && to.len().saturating_add(Self::HEAD).saturating_add(functions.len()) <= most {
             to.extend_from_slice(&hash.to_le_bytes());
             to.extend_from_slice(&(length as u64).to_le_bytes());
             to.extend_from_slice(&u32::try_from(functions.len()).unwrap_or(u32::MAX).to_le_bytes());
@@ -579,14 +675,37 @@ impl Functions {
 
     /// The functions that are still there and were called not too long ago, for [`Kept::parse`], as far as `most` bytes last.
     fn write(&self, most: usize) -> Vec<u8> {
-        let mut order: Vec<_> = self.all.iter().flatten().filter(|(_, f)| f.age < Kept::OLD).collect();
+        let mut seen = FxHashSet::default();
+        let upgrades = FxHashMap::default();
+        self.write_dedup(most, &mut seen, &upgrades)
+    }
+
+    /// Sanderling: writes non-expired functions not already in `seen` (substituting any better
+    /// cross-script copy from `upgrades`), recording emitted digests into `seen`.
+    fn write_dedup(&self, most: usize, seen: &mut FxHashSet<Digest>, upgrades: &FxHashMap<Digest, Function>) -> Vec<u8> {
+        if most < 45 {
+            return Vec::new();
+        }
+        let mut order: Vec<(&Digest, &Function)> = self
+            .all
+            .iter()
+            .flatten()
+            .filter(|&(digest, _)| !seen.contains(digest))
+            .map(|(digest, f)| (digest, upgrades.get(digest).unwrap_or(f)))
+            .filter(|&(_, f)| f.age < Kept::OLD)
+            .collect();
         // Sanderling: preserve freshest, Tier-2 `opted`, and hottest functions first.
         order.sort_unstable_by_key(|&(digest, f)| (f.age, core::cmp::Reverse(f.opted), core::cmp::Reverse(f.hits), *digest));
         let mut bytes = Vec::new();
         for (digest, f) in order {
-            if bytes.len() + 45 + 4 * f.entries.len() + 36 * f.merged.len() + f.size > most {
-                break;
+            let record_len = 45 + 4 * f.entries.len() + 36 * f.merged.len() + f.size;
+            if bytes.len() + record_len > most {
+                if bytes.len() + 45 > most {
+                    break;
+                }
+                continue;
             }
+            seen.insert(*digest);
             bytes.extend_from_slice(digest);
             let raw_age = ((f.age + 1) & Kept::AGE_MASK) | if f.opted { Kept::OPTED } else { 0 };
             bytes.push(raw_age);

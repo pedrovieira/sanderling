@@ -215,6 +215,14 @@ unsafe_no_jsmanaged_fields!(TaskQueue<MainThreadScriptMsg>);
 /// Added for Sanderling: the shortest time between two pictures of the page while messages wait.
 const PAUSE_BETWEEN_RENDERINGS: Duration = Duration::from_millis(50);
 
+/// Sanderling: longer minimum pause between incremental renders while a top-level page is still
+/// loading, freeing `Script#1` to drain JS/network bursts faster.
+const PAUSE_BETWEEN_RENDERINGS_WHILE_LOADING: Duration = Duration::from_millis(120);
+
+/// Sanderling: frame cadence (~18 FPS) for pure CSS animations (no pending rAF callbacks) while
+/// a top-level page is still loading.
+const LOADING_CSS_ANIMATION_CADENCE: Duration = Duration::from_millis(55);
+
 /// Added for Sanderling: how long the scripts of a page wait for the fonts and pictures of its first
 /// drawing, and how long for the next one of them. Those in the cache are there by then.
 const FIRST_PICTURES_LIMIT: Duration = Duration::from_millis(30);
@@ -489,6 +497,10 @@ pub struct ScriptThread {
     #[no_trace]
     scheduled_update_the_rendering: RefCell<Option<TimerId>>,
 
+    /// Sanderling: whether `scheduled_update_the_rendering` is a 55 ms loading CSS-animation
+    /// pacing timer that should be cancelled immediately if rAF, input, or load completion arrives.
+    is_paced_css_animation_timer: Cell<bool>,
+
     /// Whether an animation tick or ScriptThread-triggered rendering update is pending. This might
     /// either be because the Servo renderer is managing animations and the [`ScriptThread`] has
     /// received a [`ScriptThreadMessage::TickAllAnimations`] message, because the [`ScriptThread`]
@@ -506,6 +518,10 @@ pub struct ScriptThread {
 
     /// Set when it is time for [`Self::tidy_up_after_load`].
     needs_tidy_up: Arc<AtomicBool>,
+
+    /// Sanderling: set when a non-internal (JS/script) timer fires in `dispatch_completed_timers`,
+    /// so `setTimeout`-driven SPA hydration counts as recent activity in `tidy_up_after_load`.
+    script_timer_fired: Arc<AtomicBool>,
 
     /// The bytes in the JavaScript heap when the memory was last tidied up.
     tidied_heap: Cell<u32>,
@@ -872,7 +888,21 @@ impl ScriptThread {
     }
 
     /// Schedule a [`TimerEventRequest`] on this [`ScriptThread`]'s [`TimerScheduler`].
-    pub(crate) fn schedule_timer(&self, request: TimerEventRequest) -> TimerId {
+    pub(crate) fn schedule_timer(&self, mut request: TimerEventRequest) -> TimerId {
+        // Sanderling: track non-internal (JS/script) timer firings so `dispatch_completed_timers`
+        // updates `last_activity` for `setTimeout`-driven SPA hydration.
+        let script_timer_fired = self.script_timer_fired.clone();
+        let callback = request.callback;
+        request.callback = Box::new(move || {
+            script_timer_fired.store(true, Ordering::Relaxed);
+            callback();
+        });
+        self.timer_scheduler.borrow_mut().schedule_timer(request)
+    }
+
+    /// Sanderling: schedule an internal `ScriptThread` housekeeping timer (rendering or post-load
+    /// tidy-up) without setting `script_timer_fired`.
+    fn schedule_internal_timer(&self, request: TimerEventRequest) -> TimerId {
         self.timer_scheduler.borrow_mut().schedule_timer(request)
     }
 
@@ -1298,10 +1328,12 @@ impl ScriptThread {
                     gpu_id_hub,
                     layout_factory,
                     scheduled_update_the_rendering: Default::default(),
+                    is_paced_css_animation_timer: Default::default(),
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
                     is_rendering_update_overdue: Default::default(),
                     is_tidy_up_scheduled: Default::default(),
                     needs_tidy_up: Default::default(),
+                    script_timer_fired: Default::default(),
                     tidied_heap: Default::default(),
                     heap_at_timer: Default::default(),
                     collection_count: Default::default(),
@@ -1389,19 +1421,20 @@ impl ScriptThread {
     }
 
     fn cancel_scheduled_update_the_rendering(&self) {
+        self.is_paced_css_animation_timer.set(false);
         if let Some(timer_id) = self.scheduled_update_the_rendering.borrow_mut().take() {
             self.timer_scheduler.borrow_mut().cancel_timer(timer_id);
         }
     }
 
-    fn schedule_update_the_rendering_timer_if_necessary(&self, delay: Duration) {
+    fn schedule_update_the_rendering_timer_if_necessary(&self, delay: Duration) -> bool {
         if self.scheduled_update_the_rendering.borrow().is_some() {
-            return;
+            return false;
         }
 
         debug!("Scheduling ScriptThread animation frame.");
         let trigger_script_thread_animation = self.needs_rendering_update.clone();
-        let timer_id = self.schedule_timer(TimerEventRequest {
+        let timer_id = self.schedule_internal_timer(TimerEventRequest {
             callback: Box::new(move || {
                 trigger_script_thread_animation.store(true, Ordering::Relaxed);
             }),
@@ -1409,6 +1442,7 @@ impl ScriptThread {
         });
 
         *self.scheduled_update_the_rendering.borrow_mut() = Some(timer_id);
+        true
     }
 
     /// Changed for Sanderling: loading a page leaves a lot of memory that nothing uses. Give it back
@@ -1448,7 +1482,7 @@ impl ScriptThread {
         self.heap_at_timer.set(heap);
         self.collections_at_timer.set(self.collection_count.get());
         let needs_tidy_up = self.needs_tidy_up.clone();
-        self.schedule_timer(TimerEventRequest {
+        self.schedule_internal_timer(TimerEventRequest {
             callback: Box::new(move || needs_tidy_up.store(true, Ordering::Relaxed)),
             duration: delay,
         });
@@ -1464,6 +1498,12 @@ impl ScriptThread {
                     document.is_fully_active() &&
                     document.ReadyState() != DocumentReadyState::Complete
             })
+    }
+
+    /// Sanderling: whether a top-level page in this script thread is currently loading or still
+    /// settling after initial load.
+    pub(crate) fn is_loading_or_settling(&self) -> bool {
+        self.is_loading_a_page() || self.is_settling.get()
     }
 
     /// Whether a garbage collection by [`Self::collect_garbage`] would be seen as a hitch: it takes
@@ -1587,17 +1627,18 @@ impl ScriptThread {
         // Sanderling: treat heap growth, a large drop, an automatic GC running since the timer was
         // armed, or recent script/network/rendering activity as busy — otherwise an automatic J8 GC
         // lowering `JSGC_BYTES` or steady SPA hydration fools `tidy_up_after_load` into running
-        // `collect_garbage()` mid-load. Respect the `u32::MAX` sentinel (used by deferred /
-        // second-look timers) and `MOST_PUT_OFF` cap so `is_settling` always terminates once
-        // scripts settle.
+        // `collect_garbage()` mid-load. Keep `recently_active` deferring while `is_settling` even
+        // when `heap_at_timer == u32::MAX` (e.g. after a `next_collection` deferral), bounded by
+        // `MOST_PUT_OFF` so `is_settling` always terminates once scripts settle.
         let heap_at_timer = self.heap_at_timer.get();
         let collected_since_timer = self.collection_count.get() != self.collections_at_timer.get();
         let recently_active = self.last_activity.get().elapsed() < SOON;
-        let is_busy = heap_at_timer != u32::MAX &&
-            (heap > heap_at_timer.saturating_add(BUSY) ||
-                collected_since_timer ||
-                heap_at_timer.saturating_sub(heap) > BUSY ||
-                recently_active);
+        let is_busy = (self.is_settling.get() && recently_active) ||
+            (heap_at_timer != u32::MAX &&
+                (heap > heap_at_timer.saturating_add(BUSY) ||
+                    collected_since_timer ||
+                    heap_at_timer.saturating_sub(heap) > BUSY ||
+                    recently_active));
         if is_busy && self.times_put_off.get() < MOST_PUT_OFF {
             self.times_put_off.set(self.times_put_off.get() + 1);
             self.schedule_tidy_up(heap, SOON);
@@ -1621,9 +1662,12 @@ impl ScriptThread {
         const CHECK_AFTER: Duration = Duration::from_secs(1);
         const MIN_GROWTH: usize = 64 * 1024 * 1024;
         const MAX_GROWTH: usize = 128 * 1024 * 1024;
-        // Sanderling: allow 512 MiB growth while loading/settling so large SPAs do not trigger
+        // Sanderling: allow 768 MiB growth while loading/settling so large SPAs do not trigger
         // mid-load `collect_garbage()` cascades; idle tidy-up still shrinks afterwards.
-        const GROWTH_WHILE_LOADING: usize = 512 * 1024 * 1024;
+        const GROWTH_WHILE_LOADING: usize = 768 * 1024 * 1024;
+        // Sanderling: require far more closed frames while loading/settling before iframe teardown
+        // bypasses `GROWTH_WHILE_LOADING` and triggers a mid-load `collect_garbage()`.
+        const MAX_CLOSED_PAGES_WHILE_LOADING: usize = 32;
         /// A collection takes up to a quarter of a second, which can be seen while a page animates.
         const MAX_GROWTH_WHILE_ANIMATING: usize = 512 * 1024 * 1024;
         const GROWTH_IN_A_GAME: usize = 512 * 1024 * 1024;
@@ -1663,7 +1707,8 @@ impl ScriptThread {
         // Sanderling: keep loading headroom while `is_settling` is true (matching
         // `leave_room_while_loading`), so SPAs finishing their initial HTML shell do not plunge
         // from 256 MiB to 64 MiB and trigger a mid-load `collect_garbage()` cascade.
-        let allowed = if self.is_loading_a_page() || self.is_settling.get() {
+        let is_loading_or_settling = self.is_loading_or_settling();
+        let allowed = if is_loading_or_settling {
             GROWTH_WHILE_LOADING
         } else if self.would_collecting_stop_a_game() {
             // The engine itself collects in time what scripts make for each frame.
@@ -1673,7 +1718,13 @@ impl ScriptThread {
         } else {
             (lowest / 10).clamp(MIN_GROWTH, MAX_GROWTH)
         };
-        let has_garbage = memory - lowest >= allowed || self.closed_pages.get() >= MAX_CLOSED_PAGES;
+        let closed_pages_limit = if is_loading_or_settling {
+            MAX_CLOSED_PAGES_WHILE_LOADING
+        } else {
+            MAX_CLOSED_PAGES
+        };
+        let has_garbage =
+            memory - lowest >= allowed || self.closed_pages.get() >= closed_pages_limit;
         if !has_garbage ||
             self.next_collection.get().is_some_and(|next| now < next) ||
             self.puts_off_collection()
@@ -2033,6 +2084,25 @@ impl ScriptThread {
         should_generate_frame
     }
 
+    /// Sanderling: whether pure CSS-animation vsync ticks should be paced to ~55 ms (~18 FPS)
+    /// while a top-level page is still loading. Always returns `false` if any document has pending
+    /// `requestAnimationFrame` callbacks or pending input events.
+    fn should_pace_loading_css_animation(&self) -> bool {
+        if !self.is_loading_a_page() || crate::dom::userscripts::is_agent_waiting() {
+            return false;
+        }
+        let has_raf_or_input = self.documents.borrow().iter().any(|(_, document)| {
+            document.has_active_request_animation_frame_callbacks() ||
+                document.event_handler().has_pending_input_events()
+        });
+        if has_raf_or_input {
+            return false;
+        }
+        self.last_render_opportunity_time
+            .get()
+            .is_some_and(|last| last.elapsed() < LOADING_CSS_ANIMATION_CADENCE)
+    }
+
     /// Schedule a rendering update ("update the rendering"), if necessary. This
     /// can be necessary for a couple reasons. For instance, when the DOM
     /// changes a scheduled rendering update becomes necessary if one isn't
@@ -2044,9 +2114,11 @@ impl ScriptThread {
         no_gc: &NoGC,
         built_any_display_lists: bool,
     ) {
-        // Sanderling: fuse all three document scans into a single `self.documents` borrow/pass.
+        // Sanderling: fuse all document scans into a single `self.documents` borrow/pass.
         let mut needs_rendering_update = false;
         let mut running_animations = false;
+        let mut has_raf_callbacks = false;
+        let mut has_pending_input = false;
         // Changed for Sanderling: the first layout is due a moment after the parser reaches the
         // `<body>`, also if nothing else happens until then.
         let mut first_layout_delay: Option<Duration> = None;
@@ -2054,11 +2126,17 @@ impl ScriptThread {
             if !needs_rendering_update && document.needs_rendering_update(no_gc) {
                 needs_rendering_update = true;
             }
+            let doc_has_raf = document.has_active_request_animation_frame_callbacks();
+            if doc_has_raf {
+                has_raf_callbacks = true;
+            }
+            if !has_pending_input && document.event_handler().has_pending_input_events() {
+                has_pending_input = true;
+            }
             if !running_animations &&
                 document.is_fully_active() &&
                 !document.window().throttled() &&
-                (document.animation_manager().running_animation_count() != 0 ||
-                    document.has_active_request_animation_frame_callbacks())
+                (document.animation_manager().running_animation_count() != 0 || doc_has_raf)
             {
                 running_animations = true;
             }
@@ -2087,6 +2165,15 @@ impl ScriptThread {
             return;
         }
 
+        let is_loading = self.is_loading_a_page();
+        // Sanderling: if a 55 ms pure-CSS pacing timer is armed and rAF, input, or load
+        // completion arrives, cancel it so the rendering opportunity is never delayed.
+        if self.is_paced_css_animation_timer.get() &&
+            (has_raf_callbacks || has_pending_input || !is_loading)
+        {
+            self.cancel_scheduled_update_the_rendering();
+        }
+
         // There are two possibilities: rendering needs to be updated or we are
         // scheduling a new animation tick because animations are running, but
         // not changing the DOM. In the later case we can wait a bit longer
@@ -2094,14 +2181,21 @@ impl ScriptThread {
         // slow down rAFs that don't change the DOM.
         //
         // TODO: Should either of these delays be reduced to also reduce update latency?
+        let mut paced_css_animation = false;
         let animation_delay = if crate::dom::userscripts::is_agent_waiting() {
             Duration::from_millis(2)
+        } else if is_loading && running_animations && !has_raf_callbacks && !has_pending_input {
+            // Sanderling: while loading a top-level page, pace pure CSS animations (such as
+            // loading progress bars) to ~55 ms (~18 FPS) instead of full vsync. Never throttle
+            // when any `requestAnimationFrame` callback is pending.
+            paced_css_animation = true;
+            LOADING_CSS_ANIMATION_CADENCE
         } else if running_animations && !needs_rendering_update {
             // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
             // so it isn't a problem to slow down rAF callback calls. In addition, this allows
             // renderer-based ticks to arrive first.
             Duration::from_millis(30)
-        } else if !self.is_loading_a_page() {
+        } else if !is_loading {
             // Changed for Sanderling: a click or a key should show at once. Leave at least half of the
             // time to other work, though, and while a page loads most of it.
             (self.last_rendering_duration.get() * 2)
@@ -2118,9 +2212,11 @@ impl ScriptThread {
             .map(|last_render_opportunity_time| Instant::now() - last_render_opportunity_time)
             .unwrap_or(Duration::MAX)
             .min(animation_delay);
-        self.schedule_update_the_rendering_timer_if_necessary(
+        if self.schedule_update_the_rendering_timer_if_necessary(
             animation_delay - time_since_last_rendering_opportunity,
-        );
+        ) {
+            self.is_paced_css_animation_timer.set(paced_css_animation);
+        }
     }
 
     /// Fulfill the possibly-pending pending `document.fonts.ready` promise if
@@ -2176,7 +2272,7 @@ impl ScriptThread {
             document.use_arrived_fonts();
             script_thread.render_without_scripts(cx, document);
             script_thread.last_rendering_duration.set(started.elapsed());
-            script_thread.wait_for_first_pictures(cx, true);
+            script_thread.wait_for_first_pictures(cx, true, false);
         });
     }
 
@@ -2194,8 +2290,15 @@ impl ScriptThread {
 
     fn is_time_to_render_while_loading(&self) -> bool {
         let duration = self.last_rendering_duration.get();
+        // Sanderling: raise the shortest pause between mid-load renders from 50 ms to 120 ms
+        // while a top-level page is still loading, restoring 50 ms once load finishes.
+        let shortest = if self.is_loading_a_page() {
+            PAUSE_BETWEEN_RENDERINGS_WHILE_LOADING
+        } else {
+            PAUSE_BETWEEN_RENDERINGS
+        };
         let longest = LONGEST_PAUSE_BETWEEN_RENDERINGS.max(duration * 2);
-        let pause = (duration * 4).clamp(PAUSE_BETWEEN_RENDERINGS, longest);
+        let pause = (duration * 4).clamp(shortest, longest);
         self.last_render_opportunity_time
             .get()
             .is_none_or(|last| last.elapsed() >= pause)
@@ -2226,7 +2329,12 @@ impl ScriptThread {
     /// Those that are in the cache come within a few milliseconds, so take them first and draw again.
     ///
     /// No script may run if `is_parsing`.
-    fn wait_for_first_pictures(&self, cx: &mut JSContext, is_parsing: bool) {
+    fn wait_for_first_pictures(
+        &self,
+        cx: &mut JSContext,
+        is_parsing: bool,
+        has_queued_messages: bool,
+    ) {
         let document = self
             .documents
             .borrow()
@@ -2238,10 +2346,18 @@ impl ScriptThread {
         let Some(document) = document else {
             return;
         };
-        let _step = Step::new("first pictures");
         // The page may have been drawn in the middle of parsing. Images hear of their address only
         // after that.
         document.load_lazy_images_in_view(cx);
+        // Sanderling: do not block `Script#1` for up to 30 ms waiting on first-paint images/fonts
+        // while a page is still loading or messages/tasks are already queued.
+        if has_queued_messages ||
+            self.is_loading_a_page() ||
+            document.ReadyState() == DocumentReadyState::Loading
+        {
+            return;
+        }
+        let _step = Step::new("first pictures");
         let end = Instant::now() + FIRST_PICTURES_LIMIT;
         document
             .window()
@@ -2306,6 +2422,12 @@ impl ScriptThread {
             self.timer_scheduler
                 .borrow_mut()
                 .dispatch_completed_timers();
+            // Sanderling: count real JS/script timer firings (excluding internal tidy-up and
+            // rendering timers) as recent activity for `tidy_up_after_load`.
+            if self.script_timer_fired.swap(false, Ordering::Relaxed) {
+                had_activity = true;
+                self.last_activity.set(Instant::now());
+            }
 
             had_activity |= self.sort_in(cx, event, &mut sequential);
 
@@ -2345,7 +2467,7 @@ impl ScriptThread {
                 self.turns.last_input.set(Some(Instant::now()));
             }
             self.render_between_messages(cx);
-            self.wait_for_first_pictures(cx, false);
+            self.wait_for_first_pictures(cx, false, !sequential.is_empty());
             self.take_new_messages(
                 cx,
                 &mut sequential,
@@ -2369,7 +2491,7 @@ impl ScriptThread {
             self.last_rendering_duration.set(started.elapsed());
             built_any_display_lists
         };
-        self.wait_for_first_pictures(cx, false);
+        self.wait_for_first_pictures(cx, false, false);
 
         // Sanderling: bump `last_activity` at most once per event-loop round that processed real
         // script/network/input/rendering work (ignoring bare tidy-up timer wakeups).
@@ -2431,8 +2553,9 @@ impl ScriptThread {
     }
 
     /// Sanderling: whether `message` may reflect external or HTTP `Set-Cookie` mutations.
-    /// Avoids wiping `known_cookies` on unrelated timer, image, font, animation, or non-network
-    /// script tasks.
+    /// Regular HTTP/subresource responses only invalidate `known_cookies` when `Set-Cookie`
+    /// actually arrived (handled in `NetworkListener`, `handle_fetch_metadata`,
+    /// `handle_navigation_redirect`, and here for `NavigationResponse`).
     fn message_may_change_cookies(message: &MixedMessage) -> bool {
         match message {
             MixedMessage::FromConstellation(inner) => !matches!(
@@ -2445,7 +2568,12 @@ impl ScriptThread {
                     ScriptThreadMessage::SetScrollStates(..) |
                     ScriptThreadMessage::RefreshCursor(..)
             ),
-            MixedMessage::FromScript(MainThreadScriptMsg::NavigationResponse { .. }) => true,
+            MixedMessage::FromScript(MainThreadScriptMsg::NavigationResponse { message, .. }) => {
+                matches!(
+                    message.as_ref(),
+                    FetchResponseMsg::ProcessResponse(_, Ok(metadata)) if metadata.has_set_cookie()
+                )
+            },
             MixedMessage::FromScript(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
                 category,
                 _,
@@ -2454,17 +2582,13 @@ impl ScriptThread {
             ))) => {
                 matches!(
                     category,
-                    ScriptThreadEventCategory::NetworkEvent |
-                        ScriptThreadEventCategory::StylesheetLoad |
-                        ScriptThreadEventCategory::WebSocketEvent |
+                    ScriptThreadEventCategory::WebSocketEvent |
                         ScriptThreadEventCategory::NavigationAndTraversalEvent |
                         ScriptThreadEventCategory::ServiceWorkerEvent |
                         ScriptThreadEventCategory::WorkerEvent
                 ) || matches!(
                     task_source,
-                    TaskSourceName::Networking |
-                        TaskSourceName::DeferredFetch |
-                        TaskSourceName::WebSocket |
+                    TaskSourceName::WebSocket |
                         TaskSourceName::NavigationAndTraversal |
                         TaskSourceName::RemoteEvent
                 )
@@ -2563,6 +2687,10 @@ impl ScriptThread {
                 self.timer_scheduler
                     .borrow_mut()
                     .dispatch_completed_timers();
+                if self.script_timer_fired.swap(false, Ordering::Relaxed) {
+                    *had_activity = true;
+                    self.last_activity.set(Instant::now());
+                }
                 let fully_active = self.get_fully_active_document_ids();
                 while let Some(message) = self.receivers.try_recv(&self.task_queue, &fully_active) {
                     *had_activity |= self.sort_in(cx, message, sequential);
@@ -3068,7 +3196,11 @@ impl ScriptThread {
                 *self.receivers.webgpu_receiver.borrow_mut() = port.route_preserving_errors();
             },
             ScriptThreadMessage::TickAllAnimations(_webviews) => {
-                self.set_needs_rendering_update();
+                // Sanderling: pace pure CSS-animation vsync ticks during page load when no
+                // `requestAnimationFrame` callback is pending.
+                if !self.should_pace_loading_css_animation() {
+                    self.set_needs_rendering_update();
+                }
             },
             ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(pipeline_id) => {
                 if let Some(document) = self.documents.borrow().find_document(pipeline_id) {
@@ -4563,9 +4695,23 @@ impl ScriptThread {
         discard_browsing_context: DiscardBrowsingContext,
     ) {
         debug!("{pipeline_id}: Starting pipeline exit.");
-        // Added for Sanderling: the code of a script that was loaded once goes with its page.
-        let browser = &self.senders.pipeline_to_constellation_sender;
-        machine_code::store(browser, webview_id, pipeline_id);
+        // Sanderling: only flush compiled machine code synchronously when the last document/load
+        // in this script thread is exiting (or the thread is closing), avoiding hundreds of ms of
+        // synchronous serialization/memcpy stalls on hidden iframe teardowns during page load.
+        let is_last_doc = self.closing.load(Ordering::SeqCst) ||
+            (self
+                .documents
+                .borrow()
+                .iter()
+                .all(|(id, _)| id == pipeline_id) &&
+                self.incomplete_loads
+                    .borrow()
+                    .iter()
+                    .all(|load| load.pipeline_id == pipeline_id));
+        if is_last_doc {
+            let browser = &self.senders.pipeline_to_constellation_sender;
+            machine_code::store(browser, webview_id, pipeline_id);
+        }
         self.closed_pages.set(self.closed_pages.get() + 1);
         self.has_closed_page.set(true);
 
@@ -4662,21 +4808,29 @@ impl ScriptThread {
     fn handle_exit_script_thread_msg(&self, cx: &mut JSContext) {
         debug!("Exiting script thread.");
 
+        let first_load = self
+            .incomplete_loads
+            .borrow()
+            .iter()
+            .next()
+            .map(|load| (load.webview_id(), load.pipeline_id));
+        let first_doc = self
+            .documents
+            .borrow()
+            .iter()
+            .next()
+            .map(|(pipeline_id, document)| (document.webview_id(), pipeline_id));
+
+        // Sanderling: flush compiled machine code once unconditionally before tearing down
+        // pipelines and shutting down `ROUTER`, so multi-pipeline shutdowns still persist code.
+        if let Some((webview_id, pipeline_id)) = first_doc.or(first_load) {
+            let browser = &self.senders.pipeline_to_constellation_sender;
+            machine_code::store(browser, webview_id, pipeline_id);
+        }
+
         let mut webview_and_pipeline_ids = Vec::new();
-        webview_and_pipeline_ids.extend(
-            self.incomplete_loads
-                .borrow()
-                .iter()
-                .next()
-                .map(|load| (load.webview_id(), load.pipeline_id)),
-        );
-        webview_and_pipeline_ids.extend(
-            self.documents
-                .borrow()
-                .iter()
-                .next()
-                .map(|(pipeline_id, document)| (document.webview_id(), pipeline_id)),
-        );
+        webview_and_pipeline_ids.extend(first_load);
+        webview_and_pipeline_ids.extend(first_doc);
 
         for (webview_id, pipeline_id) in webview_and_pipeline_ids {
             self.handle_exit_pipeline_msg(cx, webview_id, pipeline_id, DiscardBrowsingContext::Yes);
@@ -5646,7 +5800,7 @@ impl ScriptThread {
                 self.handle_fetch_metadata(cx, pipeline_id, metadata)
             },
             FetchResponseMsg::ProcessResponseChunk(_request_id, chunk) => {
-                self.handle_fetch_chunk(cx, pipeline_id, chunk)
+                self.handle_fetch_chunk(cx, pipeline_id, chunk.into_bytes())
             },
             FetchResponseMsg::ProcessResponseEOF(_request_id, eof, timing) => {
                 self.handle_fetch_eof(cx, pipeline_id, eof, timing)
@@ -5665,6 +5819,13 @@ impl ScriptThread {
         id: PipelineId,
         fetch_metadata: Result<FetchMetadata, NetworkError>,
     ) {
+        if let Ok(ref metadata) = fetch_metadata &&
+            metadata.has_set_cookie()
+        {
+            // Sanderling: invalidate cached `document.cookie` when a navigation response carried
+            // `Set-Cookie`.
+            known_cookies::forget();
+        }
         match fetch_metadata {
             Ok(_) => (),
             Err(NetworkError::Crash(..)) => (),
@@ -5761,6 +5922,10 @@ impl ScriptThread {
     }
 
     fn handle_navigation_redirect(&self, id: PipelineId, metadata: &Metadata) {
+        // Sanderling: invalidate cached `document.cookie` if the redirect carried `Set-Cookie`.
+        if metadata.has_set_cookie {
+            known_cookies::forget();
+        }
         // TODO(mrobinson): This tries to accomplish some steps from
         // <https://html.spec.whatwg.org/multipage/#process-a-navigate-fetch>, but it's
         // very out of sync with the specification.

@@ -21,7 +21,7 @@ mod pieces;
 mod stmt;
 
 pub use lazy::forget_late_trees;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -379,6 +379,9 @@ pub(crate) struct Compiler<'a, 's> {
     declared: Vec<(&'a str, u32)>,
     /// The functions left for later that hold most of the program.
     ahead: Vec<Arc<lazy::Stub>>,
+    /// Sanderling: weak references to every deferred stub created during this pass (and `ahead`)
+    /// for async background Tree 0 pre-compilation.
+    deferred_stubs: Vec<Weak<lazy::Stub>>,
     /// All that were found in the syntax tree.
     found: Vec<lazy::Found<'a>>,
     /// The syntax tree, of those `lazy` had.
@@ -460,6 +463,7 @@ impl<'a, 's> Compiler<'a, 's> {
             declared: Vec::new(),
             around: None,
             ahead: Vec::new(),
+            deferred_stubs: Vec::new(),
             found: Vec::new(),
             tree: 0,
             at_once: false,
@@ -582,6 +586,8 @@ struct Written {
     shared: Option<Arc<lazy::Shared>>,
     /// Those functions in the tree: to be looked at only while it is there.
     found: Vec<lazy::Found<'static>>,
+    /// Sanderling: deferred stubs collected from `functions` and `ahead`-expanded bundles.
+    stubs: Vec<Weak<lazy::Stub>>,
 }
 
 impl Written {
@@ -589,6 +595,11 @@ impl Written {
     fn unit(self, alloc: Box<Allocator>, pieces: Option<&Pieces<'_>>) -> Option<Unit> {
         if let Some(s) = self.shared {
             s.keep(alloc, pieces.map(Pieces::trees).unwrap_or_default(), self.found, self.tables);
+            // Sanderling: asynchronously pre-compile deferred stubs using Tree 0 on background
+            // threads for large lazy scripts (`>= 32 KiB`, `>= 16` stubs) while `Script#1` runs.
+            if !self.overflow && s.text_len() >= 32 * 1024 && self.stubs.len() >= 16 {
+                lazy::precompile(&s, self.stubs);
+            }
         }
         (!self.overflow).then_some(Unit { functions: self.functions })
     }
@@ -844,16 +855,16 @@ impl Compiler<'_, '_> {
 
     /// What the first pass made, with the functions around most of the program compiled too: those are what a bundle calls first.
     fn written(self, text: Option<(&ScriptText, usize)>) -> Written {
-        let Self { src, alloc, mut unit, overflow, mut tables, lazy, ahead, found, .. } = self;
+        let Self { src, alloc, mut unit, overflow, mut tables, lazy, ahead, mut deferred_stubs, found, .. } = self;
         // SAFETY: as `Written::found` says.
         let mut found = unsafe { core::mem::transmute::<Vec<lazy::Found<'_>>, Vec<lazy::Found<'static>>>(found) };
         if let (Some(shared), Some((_, levels)), false) = (&lazy, text, overflow) {
-            lazy::ahead(shared, src, alloc, &mut tables, levels, &mut found, ahead);
+            lazy::ahead(shared, src, alloc, &mut tables, levels, &mut found, ahead, &mut deferred_stubs);
         }
         if lazy.is_some() {
             unit.iter_mut().for_each(Function::settle);
         }
-        Written { functions: unit, overflow, tables, shared: lazy, found }
+        Written { functions: unit, overflow, tables, shared: lazy, found, stubs: deferred_stubs }
     }
 }
 

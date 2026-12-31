@@ -288,10 +288,15 @@ impl DiskCache {
         self.store.commit_now(change)
     }
 
-    async fn flush_taken(&self) {
+    async fn flush_taken(self: &Arc<Self>) {
         let _write = self.write_lock.lock().await;
         let taken = std::mem::take(&mut self.state.lock().taken);
-        self.delete_sync(taken);
+        if taken.is_empty() {
+            return;
+        }
+        // Sanderling: offload synchronous redb delete onto Tokio's blocking pool.
+        let this = self.clone();
+        let _ = tokio::task::spawn_blocking(move || this.delete_sync(taken)).await;
     }
 
     /// Restores a cache entry from the disk if it exists, and removes it there.
@@ -311,7 +316,8 @@ impl DiskCache {
         // An entry that may not be used is not loaded, and goes.
         if !request_filter::check_kept(key.url()) {
             let _write = self.write_lock.lock().await;
-            self.delete_sync([(key, place)]);
+            let this = self.clone();
+            let _ = tokio::task::spawn_blocking(move || this.delete_sync([(key, place)])).await;
             return None;
         }
         // Sanderling: offload synchronous redb page reads and `postcard` deserialization onto
@@ -354,52 +360,64 @@ impl DiskCache {
 
     /// Stores a [`CacheEntry`]` to disk.
     #[servo_tracing::instrument(skip(self))]
-    pub(crate) async fn store(&self, key: CacheKey, entry: CacheEntry) {
+    pub(crate) async fn store(self: &Arc<Self>, key: CacheKey, entry: CacheEntry) {
         // Added for Sanderling.
         if !request_filter::may_keep(key.url()) {
             return;
         }
-        let data = {
-            let entry = entry.read().await;
+        // Sanderling: offload `postcard` serialization and redb writes/evictions onto Tokio's
+        // blocking pool so async network workers stay free for HTTP I/O.
+        let entry = entry.read_owned().await;
+        let Ok(Some(data)) = tokio::task::spawn_blocking(move || {
             let data_to_serialize: Vec<&CachedResource> = entry
                 .iter()
                 .filter(|cached_resource| cached_resource.may_be_saved())
                 .collect();
-            let Ok(data) = postcard::to_stdvec(&*data_to_serialize) else {
-                error!("Could not deserialize value");
-                return;
-            };
-            data
+            match postcard::to_stdvec(&*data_to_serialize) {
+                Ok(data) => Some(data),
+                Err(_) => {
+                    error!("Could not deserialize value");
+                    None
+                },
+            }
+        })
+        .await
+        else {
+            return;
         };
 
         let _write = self.write_lock.lock().await;
-        let (place, generation) = {
-            let mut state = self.state.lock();
-            let place = state.index.next_place;
-            state.index.next_place += 1;
-            (place, state.generation)
-        };
-        // This also replaces what was there with the same key.
-        match self.write_bytes(&key, place, &data) {
-            Ok(()) => {
-                let to_delete = {
-                    let mut state = self.state.lock();
-                    if state.generation == generation {
-                        state.taken.remove(&key);
-                        state.index.insert(key, place, data.len());
-                    }
-                    let mut to_delete = vec![];
-                    while self.max_size < state.index.size &&
-                        let Some(entry) = state.index.remove_oldest()
-                    {
-                        to_delete.push(entry);
-                    }
-                    to_delete
-                };
-                self.delete_sync(to_delete);
-            },
-            Err(error) => error!("Could not insert cache data: {error}"),
-        }
+        let this = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let (place, generation) = {
+                let mut state = this.state.lock();
+                let place = state.index.next_place;
+                state.index.next_place += 1;
+                (place, state.generation)
+            };
+            // This also replaces what was there with the same key.
+            match this.write_bytes(&key, place, &data) {
+                Ok(()) => {
+                    let to_delete = {
+                        let mut state = this.state.lock();
+                        if state.generation == generation {
+                            state.taken.remove(&key);
+                            state.index.insert(key, place, data.len());
+                        }
+                        let mut to_delete = vec![];
+                        while this.max_size < state.index.size &&
+                            let Some(entry) = state.index.remove_oldest()
+                        {
+                            to_delete.push(entry);
+                        }
+                        to_delete
+                    };
+                    this.delete_sync(to_delete);
+                },
+                Err(error) => error!("Could not insert cache data: {error}"),
+            }
+        })
+        .await;
     }
 
     /// Deletes the entries that are in memory, when the browser closes, and saves the rest.

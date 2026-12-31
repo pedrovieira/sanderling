@@ -766,6 +766,7 @@ impl Rights {
             WebStorageThreadMsg::Key(_, _, _, origin, _) |
             WebStorageThreadMsg::Keys(_, _, _, origin) |
             WebStorageThreadMsg::GetItem(_, _, _, origin, _) |
+            WebStorageThreadMsg::GetAll(_, _, _, origin, _) |
             WebStorageThreadMsg::SetItem(_, _, _, origin, _, _) |
             WebStorageThreadMsg::RemoveItem(_, _, _, origin, _) |
             WebStorageThreadMsg::Clear(_, _, _, origin) => self.can_have(origin),

@@ -1,6 +1,11 @@
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hash::{BuildHasher, BuildHasherDefault};
+use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::{Handle, HandleSlot, Weak};
 use j8lockfree::{AtomicRefCell, OnceBox};
@@ -13,10 +18,9 @@ use crate::{Erased, GcCell, GcSlot, IsoCell, Mutation, Property, ScopeLocal, Slo
 
 const LINEAR: usize = 8;
 
-// Sanderling: build the hash index on the 2nd lookup instead of after 4 O(N) linear scans.
-const INDEX_AFTER: u32 = 1;
-
-const MAX_FAST: usize = 256;
+// Sanderling: lowered from 256 to 64 so medium objects stay fast while large dictionary-like
+// objects switch to `Dict` sooner without accumulating deep transition chains.
+const MAX_FAST: usize = 64;
 
 /// The most properties of a wide object (`Object::widen`) that a removed or redefined one leaves fast.
 const MAX_WIDE: usize = 8192;
@@ -162,6 +166,207 @@ impl Index {
     fn find<'k>(&self, name: &str, key: impl Fn(usize) -> &'k str) -> Option<usize> {
         self.0.find(Self::hash(name), |&at| key(at as usize) == name).map(|&at| at as usize)
     }
+
+    /// Sanderling: finds `name` among indices strictly less than `limit`, so earlier shapes
+    /// sharing a [`SharedKeys`] table never observe keys appended by descendant shapes.
+    fn find_before<'k>(&self, name: &str, limit: usize, key: impl Fn(usize) -> &'k str) -> Option<usize> {
+        self.0
+            .find(Self::hash(name), |&at| (at as usize) < limit && key(at as usize) == name)
+            .map(|&at| at as usize)
+    }
+}
+
+/// Sanderling: one immutable key entry inside a [`SharedKeys`] power-of-2 slab.
+#[derive(Clone, Copy)]
+struct KeyEntry {
+    ptr: *const u8,
+    len: u32,
+    attrs: Attrs,
+}
+
+/// Sanderling: mutable writer tail of [`SharedKeys`], guarded by `AtomicRefCell` only during
+/// appends and hash lookups; slab reads (`key`/`attrs`) are completely lock-free.
+struct SharedKeysWrite {
+    len: usize,
+    index: Index,
+    /// Immutable UTF-8 byte slabs (raw pointers + capacities, freed only in [`SharedKeys::drop`]).
+    text_chunks: Vec<(*mut u8, usize)>,
+    cur_chunk: *mut u8,
+    cur_used: usize,
+    cur_cap: usize,
+}
+
+/// Sanderling: append-only power-of-2 slab key table + incremental hash [`Index`] shared across
+/// linear chains of shapes with `len > LINEAR`. Slabs and UTF-8 byte chunks are never moved or
+/// reallocated while alive, keeping `&str` borrows tied to `&Shape` sound.
+struct SharedKeys {
+    slabs: [AtomicPtr<KeyEntry>; Self::NUM_SLABS],
+    write: AtomicRefCell<SharedKeysWrite>,
+}
+
+// SAFETY: `SharedKeys` exclusively owns all allocated entry slabs and UTF-8 text chunks; writers
+// are serialized by `AtomicRefCell` and readers only access indices `< shape.len()` whose entry
+// and UTF-8 bytes were initialized prior to publishing the `Shape`.
+unsafe impl Send for SharedKeys {}
+unsafe impl Sync for SharedKeys {}
+
+impl SharedKeys {
+    const SLAB_BASE_BITS: u32 = 4;
+    const SLAB_BASE: usize = 1 << Self::SLAB_BASE_BITS;
+    /// 24 power-of-2 slabs starting at 16 cover up to `16 * (2^24 - 1)` = 268,435,440 keys.
+    const NUM_SLABS: usize = 24;
+
+    #[inline]
+    const fn slab_pos(i: usize) -> (usize, usize) {
+        let shifted = i + Self::SLAB_BASE;
+        let bit = usize::BITS - 1 - shifted.leading_zeros();
+        let slab_idx = (bit - Self::SLAB_BASE_BITS) as usize;
+        let offset = shifted - (1usize << bit);
+        (slab_idx, offset)
+    }
+
+    #[inline]
+    const fn slab_cap(slab_idx: usize) -> usize {
+        Self::SLAB_BASE << slab_idx
+    }
+
+    fn from_iter<'k>(keys: impl Iterator<Item = (&'k str, Attrs)>, count: usize, total_bytes: usize) -> Self {
+        let mut shared = Self {
+            slabs: core::array::from_fn(|_| AtomicPtr::new(core::ptr::null_mut())),
+            write: AtomicRefCell::new(SharedKeysWrite {
+                len: 0,
+                index: Index(hashbrown::HashTable::with_capacity(count)),
+                text_chunks: Vec::new(),
+                cur_chunk: core::ptr::null_mut(),
+                cur_used: 0,
+                cur_cap: 0,
+            }),
+        };
+        if total_bytes > 0 {
+            let cap = total_bytes.checked_next_power_of_two().unwrap_or(total_bytes).max(256);
+            let boxed = alloc::vec![0u8; cap].into_boxed_slice();
+            let raw = Box::into_raw(boxed).cast::<u8>();
+            let w = shared.write.get_mut();
+            w.text_chunks.push((raw, cap));
+            w.cur_chunk = raw;
+            w.cur_cap = cap;
+        }
+        {
+            let mut w = shared.write.borrow_mut();
+            for (key, attrs) in keys {
+                shared.push_locked(&mut w, key, attrs);
+            }
+        }
+        shared
+    }
+
+    /// Appends `(key, attrs)` in O(1) amortized time if `self` is at the linear tip (`w.len == expected_len`).
+    /// Returns `false` if another branch already extended past `expected_len` (caller must fork).
+    fn try_append(&self, expected_len: usize, key: &str, attrs: Attrs) -> bool {
+        let mut w = self.write.borrow_mut();
+        if w.len != expected_len {
+            return false;
+        }
+        self.push_locked(&mut w, key, attrs);
+        true
+    }
+
+    fn push_locked(&self, w: &mut SharedKeysWrite, key: &str, attrs: Attrs) {
+        let i = w.len;
+        let ptr: *const u8 = if key.is_empty() {
+            NonNull::dangling().as_ptr()
+        } else {
+            if w.cur_chunk.is_null() || w.cur_used + key.len() > w.cur_cap {
+                let cap = w.cur_cap.saturating_mul(2).max(256).max(key.len());
+                let boxed = alloc::vec![0u8; cap].into_boxed_slice();
+                let raw = Box::into_raw(boxed).cast::<u8>();
+                w.text_chunks.push((raw, cap));
+                w.cur_chunk = raw;
+                w.cur_used = 0;
+                w.cur_cap = cap;
+            }
+            // SAFETY: `w.cur_used + key.len() <= w.cur_cap`, and bytes at `>= w.cur_used` have
+            // never been exposed to any reader.
+            let dst = unsafe { w.cur_chunk.add(w.cur_used) };
+            unsafe { core::ptr::copy_nonoverlapping(key.as_ptr(), dst, key.len()) };
+            w.cur_used += key.len();
+            dst.cast_const()
+        };
+        let entry = KeyEntry {
+            ptr,
+            len: u32::try_from(key.len()).expect("a key is shorter than 4 GiB"),
+            attrs,
+        };
+        let (slab_idx, offset) = Self::slab_pos(i);
+        debug_assert!(slab_idx < Self::NUM_SLABS);
+        let existing_slab = self.slabs[slab_idx].load(Ordering::Relaxed);
+        if existing_slab.is_null() {
+            let cap = Self::slab_cap(slab_idx);
+            let boxed = alloc::vec![MaybeUninit::<KeyEntry>::uninit(); cap].into_boxed_slice();
+            let slab_ptr = Box::into_raw(boxed).cast::<KeyEntry>();
+            // SAFETY: `offset < cap` and this newly allocated slab is not visible yet.
+            unsafe { slab_ptr.add(offset).write(entry) };
+            self.slabs[slab_idx].store(slab_ptr, Ordering::Release);
+        } else {
+            // SAFETY: `offset < Self::slab_cap(slab_idx)` and slot `i` has never been published
+            // yet (`i == w.len`), so no reader can observe `existing_slab.add(offset)` yet.
+            unsafe { existing_slab.add(offset).write(entry) };
+        }
+        w.index.push(i, |idx| self.key(idx));
+        w.len = i + 1;
+    }
+
+    #[inline]
+    fn entry(&self, i: usize) -> KeyEntry {
+        let (slab_idx, offset) = Self::slab_pos(i);
+        let slab = self.slabs[slab_idx].load(Ordering::Acquire);
+        debug_assert!(!slab.is_null(), "SharedKeys entry out of bounds");
+        // SAFETY: `i < shape.len() <= w.len`, so the slab and entry at `offset` were initialized
+        // before the `Shape` was published and are immutable thereafter.
+        unsafe { *slab.add(offset) }
+    }
+
+    #[inline]
+    fn key(&self, i: usize) -> &str {
+        let entry = self.entry(i);
+        // SAFETY: `entry.ptr..entry.ptr + entry.len` points to immutable UTF-8 bytes owned by
+        // `self` (or `NonNull::dangling()` when `entry.len == 0`), valid for at least `&self`.
+        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(entry.ptr, entry.len as usize)) }
+    }
+
+    #[inline]
+    fn attrs(&self, i: usize) -> Attrs {
+        self.entry(i).attrs
+    }
+
+    #[inline]
+    fn find(&self, name: &str, limit: usize) -> Option<usize> {
+        let w = self.write.borrow();
+        w.index.find_before(name, limit, |i| self.key(i))
+    }
+}
+
+impl Drop for SharedKeys {
+    fn drop(&mut self) {
+        for (k, slot) in self.slabs.iter_mut().enumerate() {
+            let ptr = *slot.get_mut();
+            if !ptr.is_null() {
+                let cap = Self::slab_cap(k);
+                // SAFETY: allocated as `Box<[MaybeUninit<KeyEntry>]>` of length `cap`; `&mut self`
+                // guarantees no live readers exist.
+                unsafe {
+                    drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr.cast::<MaybeUninit<KeyEntry>>(), cap)));
+                }
+            }
+        }
+        for (ptr, cap) in self.write.get_mut().text_chunks.drain(..) {
+            // SAFETY: allocated as `Box<[u8]>` of length `cap`; `&mut self` guarantees no `&str`
+            // borrows into any chunk exist.
+            unsafe {
+                drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, cap)));
+            }
+        }
+    }
 }
 
 /// Sanderling: inline 0/1-child representation for shape transitions before promoting to a
@@ -194,7 +399,8 @@ impl<'scope> Transitions<'scope> {
 
 pub struct ShapeSide<'scope> {
     transitions: AtomicRefCell<Transitions<'scope>>,
-    index: OnceBox<Index>,
+    /// Sanderling: shared slab key table + incremental hash `Index` for shapes with `len > LINEAR`.
+    keys: Option<Arc<SharedKeys>>,
     /// The prototype that the shape is the root for. Whoever has an object of a shape that comes from it has that too: nobody else is to keep it.
     proto: OnceBox<Weak<'scope, crate::ObjectBrand>>,
 }
@@ -260,7 +466,7 @@ impl ShapeMarks {
 
     /// Marks property `slot` of `shape`, if its name has a number and it is what that is to say.
     pub(crate) fn note(shape: &Shape<'_>, slot: usize) {
-        if slot >= shape.len() || shape.marks()[slot].get() != 0 || shape.len() > INLINE + Store::WIDE || !shape.is_of_plain() || !Self::always_data(shape, slot) {
+        if slot >= shape.len() || shape.len() > INLINE + Store::WIDE || shape.marks()[slot].get() != 0 || !shape.is_of_plain() || !Self::always_data(shape, slot) {
             return;
         }
         if let Some((mark, _)) = MARKS.with_borrow(|all| all.get(shape.key(slot)).copied()) {
@@ -314,21 +520,32 @@ impl<'scope> Shape<'scope> {
     }
 
     /// How many bytes at the start of the tail the marks of `len` keys take, so that the ends come at a boundary of theirs.
+    // Sanderling: clamp mark storage at `INLINE + Store::WIDE` (Cranelift never reads marks beyond
+    // that bound and `ShapeMarks::note` never marks wider shapes).
     const fn marked(len: usize) -> usize {
-        let len = if len < ShapeMarks::ALWAYS { ShapeMarks::ALWAYS } else { len };
+        let max = INLINE + Store::WIDE;
+        let len = if len < ShapeMarks::ALWAYS {
+            ShapeMarks::ALWAYS
+        } else if len > max {
+            max
+        } else {
+            len
+        };
         (ShapeMarks::SIZE * len).next_multiple_of(KEY_END)
     }
 
     /// See [`ShapeMarks`].
     fn marks(&self) -> &[IsoCell<u16>] {
+        let count = (self.len as usize).min(INLINE + Store::WIDE);
         #[expect(clippy::cast_ptr_alignment, reason = "the tail starts at an 8-byte boundary")]
         unsafe {
-            core::slice::from_raw_parts(self.tail().cast(), self.len as usize)
+            core::slice::from_raw_parts(self.tail().cast(), count)
         }
     }
 
-    /// What of the tail comes after the marks: `len` ends, `len` attributes and `bytes` of text.
+    /// What of the tail comes after the marks for inline shapes (`len <= LINEAR`): `len` ends, `len` attributes and `bytes` of text.
     fn table(&self) -> *const u8 {
+        debug_assert!((self.len as usize) <= LINEAR);
         self.tail().wrapping_add(Self::marked(self.len as usize))
     }
 
@@ -347,46 +564,118 @@ impl<'scope> Shape<'scope> {
         unsafe { core::slice::from_raw_parts(self.table().add((KEY_END + 1) * self.len as usize), self.bytes as usize) }
     }
 
+    #[inline]
+    fn shared_keys_arc(&self) -> &Arc<SharedKeys> {
+        self.side()
+            .expect("shape with len > LINEAR always has side")
+            .keys
+            .as_ref()
+            .expect("shape with len > LINEAR always has SharedKeys")
+    }
+
+    #[inline]
+    fn shared_keys(&self) -> &SharedKeys {
+        self.shared_keys_arc()
+    }
+
     /// What [`Shape::root`] is for objects without a prototype. No shape is there.
     pub(crate) const NOBODY: usize = 1;
+
+    /// Sanderling: builds a plain-property `Shape` for `proto` in one shot (`O(N)`) when `n` is
+    /// in `(LINEAR..=MAX_FAST]` and every key is a distinct, non-index, non-`"__proto__"` string.
+    /// Returns `None` on any edge case so the caller falls back to sequential `define()`.
+    pub fn try_build_plain<'k>(
+        mc: &Mutation<'scope>,
+        proto: crate::JsObject<'scope>,
+        keys: impl ExactSizeIterator<Item = &'k str> + Clone,
+    ) -> Option<ShapeRef<'scope>> {
+        let n = keys.len();
+        if n <= LINEAR || n > MAX_FAST {
+            return None;
+        }
+        let mut seen: hashbrown::HashTable<&'k str> = hashbrown::HashTable::with_capacity(n);
+        for key in keys.clone() {
+            if key == "__proto__" || crate::index_of_str(key).is_some() {
+                return None;
+            }
+            let hash = Index::hash(key);
+            if seen.find(hash, |&prev| prev == key).is_some() {
+                return None;
+            }
+            seen.insert_unique(hash, key, |&prev| Index::hash(prev));
+        }
+        let root = proto.get().root_shape(mc).id();
+        Some(Self::build(mc, root, keys.map(|k| (k, Attrs::PLAIN))))
+    }
 
     fn build<'k>(mc: &Mutation<'scope>, root: usize, keys: impl Iterator<Item = (&'k str, Attrs)> + Clone) -> ShapeRef<'scope> {
         let n = |x: usize| u32::try_from(x).expect("a shape is smaller than 4 GiB");
         let (len, bytes) = keys.clone().fold((0, 0), |(l, b), (k, _)| (l + 1, b + k.len()));
         let traits = keys.clone().fold(0, |all, (key, attrs)| all | Self::traits_of(key, attrs));
         let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len), bytes: n(bytes), searches: IsoCell::new(0), traits, root };
-        let fill = |t: &mut [core::mem::MaybeUninit<u8>]| {
-            let (ends, rest) = t.split_at_mut(KEY_END * len);
-            let (attrs, text) = rest.split_at_mut(len);
-            let mut end = 0;
-            for (i, (k, a)) in keys.enumerate() {
-                text[end..end + k.len()].iter_mut().zip(k.as_bytes()).for_each(|(d, &b)| _ = d.write(b));
-                end += k.len();
-                ends[KEY_END * i..KEY_END * (i + 1)].iter_mut().zip(n(end).to_ne_bytes()).for_each(|(d, b)| _ = d.write(b));
-                attrs[i].write(a.0);
-            }
-        };
-        Self::alloc(mc, s, fill)
+        if len <= LINEAR {
+            let fill = |t: &mut [MaybeUninit<u8>]| {
+                let (ends, rest) = t.split_at_mut(KEY_END * len);
+                let (attrs, text) = rest.split_at_mut(len);
+                let mut end = 0;
+                for (i, (k, a)) in keys.enumerate() {
+                    text[end..end + k.len()].iter_mut().zip(k.as_bytes()).for_each(|(d, &b)| _ = d.write(b));
+                    end += k.len();
+                    ends[KEY_END * i..KEY_END * (i + 1)].iter_mut().zip(n(end).to_ne_bytes()).for_each(|(d, b)| _ = d.write(b));
+                    attrs[i].write(a.0);
+                }
+            };
+            Self::alloc_inline(mc, s, &[], fill)
+        } else {
+            let shared = Arc::new(SharedKeys::from_iter(keys, len, bytes));
+            Self::alloc_shared(mc, s, &[], shared)
+        }
     }
 
-    /// The shape with one more key: what a program that builds objects makes the most of, so the keys before it are copied as a whole.
+    /// The shape with one more key: compact inline copy for `<= LINEAR`, O(1)-amortized append into
+    /// [`SharedKeys`] at the linear tip (or fork on branch) for `> LINEAR`.
     fn extend(&self, mc: &Mutation<'scope>, key: &str, attrs: Attrs) -> ShapeRef<'scope> {
         let n = |x: usize| u32::try_from(x).expect("a shape is smaller than 4 GiB");
         let (len, bytes) = (self.len(), self.bytes as usize);
-        let end = n(bytes + key.len());
+        let new_len = len + 1;
+        let new_bytes = bytes + key.len();
+        let end = n(new_bytes);
         // With one more, the store may be in more than one piece.
         let marks: &[IsoCell<u16>] = if len < INLINE + Store::WIDE { self.marks() } else { &[] };
         let traits = self.traits | Self::traits_of(key, attrs);
-        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(len + 1), bytes: end, searches: IsoCell::new(0), traits, root: self.root() };
-        // SAFETY: see `table`.
-        let ends = unsafe { core::slice::from_raw_parts(self.table(), KEY_END * len) };
-        Self::alloc_marked(mc, s, marks, |t| {
-            let mut at = 0;
-            for part in [ends, &end.to_ne_bytes(), self.attr_bytes(), &[attrs.0], self.text(), key.as_bytes()] {
-                t[at..at + part.len()].write_copy_of_slice(part);
-                at += part.len();
-            }
-        })
+        let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: n(new_len), bytes: end, searches: IsoCell::new(0), traits, root: self.root() };
+        if new_len <= LINEAR {
+            // SAFETY: `self.len() < LINEAR`, so keys live in inline `table()`.
+            let ends = unsafe { core::slice::from_raw_parts(self.table(), KEY_END * len) };
+            Self::alloc_inline(mc, s, marks, |t| {
+                let mut at = 0;
+                for part in [ends, &end.to_ne_bytes(), self.attr_bytes(), &[attrs.0], self.text(), key.as_bytes()] {
+                    t[at..at + part.len()].write_copy_of_slice(part);
+                    at += part.len();
+                }
+            })
+        } else if len <= LINEAR {
+            // Sanderling: crossing `LINEAR -> LINEAR + 1` promotes inline keys into `SharedKeys`.
+            let shared = Arc::new(SharedKeys::from_iter(
+                self.keys().chain(core::iter::once((key, attrs))),
+                new_len,
+                new_bytes,
+            ));
+            Self::alloc_shared(mc, s, marks, shared)
+        } else {
+            // Sanderling: O(1)-amortized append into `SharedKeys` at linear tip; fork on interior branch.
+            let existing = self.shared_keys_arc();
+            let shared = if existing.try_append(len, key, attrs) {
+                Arc::clone(existing)
+            } else {
+                Arc::new(SharedKeys::from_iter(
+                    self.keys().chain(core::iter::once((key, attrs))),
+                    new_len,
+                    new_bytes,
+                ))
+            };
+            Self::alloc_shared(mc, s, marks, shared)
+        }
     }
 
     /// A shape of its own with the same keys, of which the one at `i` has `attrs`. A program may change those of each global, one after another.
@@ -399,32 +688,35 @@ impl<'scope> Shape<'scope> {
         let len = self.len();
         let traits = self.traits | if other.is_some_and(|(_, attrs)| !attrs.configurable()) { Self::FIXED } else { 0 };
         let s = Self { this: IsoCell::new(0), side: GcSlot::default(), len: self.len, bytes: self.bytes, searches: IsoCell::new(self.searches.get()), traits, root: 0 };
-        // SAFETY: see `table`.
-        let tail = unsafe { core::slice::from_raw_parts(self.table(), (KEY_END + 1) * len + self.bytes as usize) };
-        let new = Self::alloc(mc, s, |t| {
-            t.write_copy_of_slice(tail);
-            if let Some((i, attrs)) = other {
-                t[KEY_END * len + i].write(attrs.0);
-            }
-        });
-        if let Some(index) = self.side().and_then(|s| s.index.get()) {
-            new.get().side_or_new(mc).index.get_or_init(|| index.clone());
+        if len <= LINEAR {
+            // SAFETY: `len <= LINEAR`, so keys live in inline `table()`.
+            let tail = unsafe { core::slice::from_raw_parts(self.table(), (KEY_END + 1) * len + self.bytes as usize) };
+            Self::alloc_inline(mc, s, &[], |t| {
+                t.write_copy_of_slice(tail);
+                if let Some((i, attrs)) = other {
+                    t[KEY_END * len + i].write(attrs.0);
+                }
+            })
+        } else {
+            let shared = match other {
+                None => Arc::clone(self.shared_keys_arc()),
+                Some((change_i, new_attrs)) => {
+                    let keys = (0..len).map(|i| (self.key(i), if i == change_i { new_attrs } else { self.attrs(i) }));
+                    Arc::new(SharedKeys::from_iter(keys, len, self.bytes as usize))
+                }
+            };
+            Self::alloc_shared(mc, s, &[], shared)
         }
-        new
     }
 
-    /// Allocates `s` with the key table `fill` writes.
-    fn alloc(mc: &Mutation<'scope>, s: Self, fill: impl FnOnce(&mut [core::mem::MaybeUninit<u8>])) -> ShapeRef<'scope> {
-        Self::alloc_marked(mc, s, &[], fill)
-    }
-
-    /// As [`Self::alloc`]; the first keys have `marks`.
-    fn alloc_marked(mc: &Mutation<'scope>, s: Self, marks: &[IsoCell<u16>], fill: impl FnOnce(&mut [core::mem::MaybeUninit<u8>])) -> ShapeRef<'scope> {
+    /// Allocates an inline shape (`len <= LINEAR`) with `marks` and the inline key table `fill` writes.
+    fn alloc_inline(mc: &Mutation<'scope>, s: Self, marks: &[IsoCell<u16>], fill: impl FnOnce(&mut [MaybeUninit<u8>])) -> ShapeRef<'scope> {
         let len = s.len();
+        debug_assert!(len <= LINEAR);
         let tail = Self::marked(len) + (KEY_END + 1) * len + s.bytes as usize;
-        let fill = |t: &mut [core::mem::MaybeUninit<u8>]| {
+        let fill = |t: &mut [MaybeUninit<u8>]| {
             let (all, rest) = t.split_at_mut(Self::marked(len));
-            all.fill(core::mem::MaybeUninit::new(0));
+            all.fill(MaybeUninit::new(0));
             for (to, mark) in all.chunks_exact_mut(ShapeMarks::SIZE).zip(marks) {
                 to.write_copy_of_slice(&mark.get().to_ne_bytes());
             }
@@ -435,9 +727,31 @@ impl<'scope> Shape<'scope> {
         #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
         let h = mc.gc_scope().alloc_handle_tail(s, tail, fill);
         h.this.set(h.id());
-        if len > LINEAR {
-            h.get().side_or_new(mc);
-        }
+        h
+    }
+
+    /// Sanderling: allocates a marks-only shape (`len > LINEAR`) backed by `shared` in its [`ShapeSide`].
+    fn alloc_shared(mc: &Mutation<'scope>, s: Self, marks: &[IsoCell<u16>], shared: Arc<SharedKeys>) -> ShapeRef<'scope> {
+        let len = s.len();
+        debug_assert!(len > LINEAR);
+        let tail = Self::marked(len);
+        let fill = |t: &mut [MaybeUninit<u8>]| {
+            t.fill(MaybeUninit::new(0));
+            for (to, mark) in t.chunks_exact_mut(ShapeMarks::SIZE).zip(marks) {
+                to.write_copy_of_slice(&mark.get().to_ne_bytes());
+            }
+        };
+        #[cfg(all(target_os = "linux", feature = "crossheap"))]
+        let h = mc.gc_scope().alloc_shared_handle_tail(s, tail, fill);
+        #[cfg(not(all(target_os = "linux", feature = "crossheap")))]
+        let h = mc.gc_scope().alloc_handle_tail(s, tail, fill);
+        h.this.set(h.id());
+        let side = mc.alloc(ShapeSide {
+            transitions: AtomicRefCell::new(Transitions::Empty),
+            keys: Some(shared),
+            proto: OnceBox::default(),
+        });
+        h.get().side.set(mc.gc_scope(), Some(side));
         h
     }
 
@@ -483,24 +797,15 @@ impl<'scope> Shape<'scope> {
         if let Some(s) = self.side() {
             return s;
         }
-        let s = mc.alloc(ShapeSide { transitions: AtomicRefCell::new(Transitions::Empty), index: OnceBox::default(), proto: OnceBox::default() });
+        let s = mc.alloc(ShapeSide { transitions: AtomicRefCell::new(Transitions::Empty), keys: None, proto: OnceBox::default() });
         self.side.set(mc.gc_scope(), Some(s));
         ScopeLocal::get(s)
     }
 
     pub fn find(&self, key: &str) -> Option<usize> {
-        if let Some(m) = self.side().and_then(|s| s.index.get()) {
-            return m.find(key, |i| self.key(i));
-        }
-        if self.len() > LINEAR
-            && let Some(side) = self.side()
-            && {
-                let n = self.searches.get();
-                self.searches.set(n.saturating_add(1));
-                n >= INDEX_AFTER
-            }
-        {
-            return side.index.get_or_init(|| Index::of(0..self.len(), |i| self.key(i))).find(key, |i| self.key(i));
+        let len = self.len();
+        if len > LINEAR {
+            return self.shared_keys().find(key, len);
         }
         // Sanderling: hoist `ends`/`text` once and pre-check key length (plus first/last byte)
         // before comparing string contents so mismatched lengths never touch `text` or `attr_bytes`.
@@ -525,13 +830,23 @@ impl<'scope> Shape<'scope> {
     }
 
     pub fn key(&self, i: usize) -> &str {
-        let ends = self.ends();
-        let start = if i == 0 { 0 } else { ends[i - 1] as usize };
-        unsafe { core::str::from_utf8_unchecked(&self.text()[start..ends[i] as usize]) }
+        debug_assert!(i < self.len());
+        if self.len() <= LINEAR {
+            let ends = self.ends();
+            let start = if i == 0 { 0 } else { ends[i - 1] as usize };
+            unsafe { core::str::from_utf8_unchecked(&self.text()[start..ends[i] as usize]) }
+        } else {
+            self.shared_keys().key(i)
+        }
     }
 
     pub fn attrs(&self, i: usize) -> Attrs {
-        Attrs(self.attr_bytes()[i])
+        debug_assert!(i < self.len());
+        if self.len() <= LINEAR {
+            Attrs(self.attr_bytes()[i])
+        } else {
+            self.shared_keys().attrs(i)
+        }
     }
 
     /// The shape without keys that this comes from, see [`Root`].
@@ -593,8 +908,8 @@ impl<'scope> Shape<'scope> {
     /// objects that are made in the same way have this shape too: else the first of them would go with the last object that is being made, and all that
     /// come after it would be others.
     pub fn before(&self) -> impl Iterator<Item = ShapeKey> {
-        /// Those with more take too much memory, as each has all names.
-        const MOST: usize = 32;
+        /// Sanderling: raised from 32 to 64 now that `SharedKeys` eliminates per-shape key copies.
+        const MOST: usize = 64;
         let root = (self.root > Self::NOBODY && self.len() <= MOST).then(|| {
             // SAFETY: this shape keeps that one.
             unsafe { ShapeKey::from_id(self.root) }
@@ -1258,10 +1573,10 @@ impl<'scope> Props<'scope> {
     pub(crate) fn assigned_shape(&self, mc: &Mutation<'scope>) -> Option<ShapeRef<'scope>> {
         let shape = self.shape()?;
         let all = shape.get().get();
-        if all.len() > MAX_FAST || all.attr_bytes().iter().any(|&a| !Attrs(a).enumerable()) || (0..all.len()).any(|i| self.read_data(i).is_none()) {
+        if all.len() > MAX_FAST || (0..all.len()).any(|i| !all.attrs(i).enumerable()) || (0..all.len()).any(|i| self.read_data(i).is_none()) {
             return None;
         }
-        if all.attr_bytes().iter().all(|&a| a == Attrs::PLAIN.0) {
+        if (0..all.len()).all(|i| all.attrs(i) == Attrs::PLAIN) {
             return Some(shape);
         }
         // Whoever gets it has as many values as there are properties here: with more names, machine code would read past them.
@@ -1289,7 +1604,7 @@ impl<'scope> Props<'scope> {
     pub(crate) fn is_closed(&self, frozen: bool) -> bool {
         let closed = |attrs: Attrs| attrs.hidden() || !attrs.configurable() && !(frozen && attrs.writable());
         if let Some(shape) = self.shape_ref() {
-            return shape.attr_bytes().iter().all(|&a| closed(Attrs(a)));
+            return (0..shape.len()).all(|i| closed(shape.attrs(i)));
         }
         self.dict_cell_unshaped().is_none_or(|d| d.borrow().keys.iter().flatten().all(|(_, attrs)| closed(*attrs)))
     }
@@ -1297,7 +1612,7 @@ impl<'scope> Props<'scope> {
     /// Whether any property is enumerable.
     pub fn any_enumerable(&self) -> bool {
         if let Some(shape) = self.shape_ref() {
-            return shape.attr_bytes().iter().any(|&a| Attrs(a).enumerable());
+            return (0..shape.len()).any(|i| shape.attrs(i).enumerable());
         }
         self.dict_cell_unshaped().is_some_and(|d| d.borrow().keys.iter().flatten().any(|(_, a)| a.enumerable()))
     }

@@ -1583,7 +1583,16 @@ impl Source {
                 return None;
             }
             let text = Executor::name_at(loaded, usize::from(name));
-            let (slots, whole) = prepared.ics.get(at)?.common();
+            let (mut slots, mut whole) = prepared.ics.get(at)?.common();
+            // Sanderling: `Shape::marked` clamps mark storage at `INLINE + Store::WIDE`
+            // (`Layout::INLINE_PROPS + Layout::PROPERTY_CELLS`) and `ShapeMarks::note` never marks
+            // beyond that bound, so exclude any wider slot before emitting Cranelift mark checks.
+            let max_mark_slot = j8framework::Layout::INLINE_PROPS + j8framework::Layout::PROPERTY_CELLS;
+            let before_len = slots.len();
+            slots.retain(|&slot| slot < max_mark_slot);
+            if slots.len() != before_len {
+                whole = false;
+            }
             let number = exe.lookups.name(text).0;
             if slots.is_empty() || number == 0 || number >= j8framework::Shared::NAMES || text == "length" {
                 return None;
@@ -1969,7 +1978,7 @@ impl Executor<'_> {
     pub(crate) fn turned(&self, loaded: &Loaded, prepared: &ExecutionData) {
         if prepared.heat.is_made() {
             // The loop did not run before the function was compiled.
-            self.strayed(loaded, prepared);
+            self.strayed(loaded, prepared, true);
         } else {
             self.warm(loaded, prepared);
         }
@@ -1978,7 +1987,7 @@ impl Executor<'_> {
     /// The function has machine code, but the interpreter had to go on. When that was often, for instructions that ran only since it was compiled,
     /// it is compiled again.
     #[cold]
-    fn strayed(&self, loaded: &Loaded, prepared: &ExecutionData) {
+    fn strayed(&self, loaded: &Loaded, prepared: &ExecutionData, from_uncompiled: bool) {
         let heat = &prepared.heat;
         if matches!(*heat.stage.borrow(), Stage::Asked(_)) {
             return self.take_up(loaded, prepared);
@@ -1993,8 +2002,18 @@ impl Executor<'_> {
             return;
         }
         heat.strays.set(0);
-        if wrong || prepared.unrun().count() != heat.unrun.get() {
-            self.ask(loaded, prepared);
+        // Sanderling: when a shelf-loaded Tier-2 Ion function strays ONLY because of newly-run
+        // uncompiled bytecode (`!wrong && from_uncompiled`) on its first re-opt in this process
+        // (`heat.all.borrow().len() == 1`), allow 1 portable re-persist (`shelf = Some(...)`,
+        // `opted = true`, `trusts = false`, 1-level portable inlining) so Pass 2 permanently
+        // records the newly-covered branch into `code/sites/*.bin` and Pass 3 stops recompiling.
+        let shelf_repersist = !wrong
+            && from_uncompiled
+            && heat.opted_from_shelf.get()
+            && heat.opted_kept.get()
+            && heat.all.borrow().len() == 1;
+        if wrong || prepared.unrun().count() != heat.unrun.get() || shelf_repersist {
+            self.ask(loaded, prepared, shelf_repersist);
             self.take_up(loaded, prepared);
         }
     }
@@ -2017,7 +2036,7 @@ impl Executor<'_> {
         const SEEN: u32 = 32;
         /// Sanderling: require sustained hotness before upgrading already Tier-2 Ion shelf code
         /// into a page-specialized `trusts = true` version, preventing warm-boot JIT burn.
-        const SEEN_OPTED: u32 = 512;
+        const SEEN_OPTED: u32 = 2048;
         for f in st.frames.iter().rev().take(DEEP) {
             // SAFETY: a frame's code lives as long as the frame.
             let loaded: &Loaded = unsafe { f.loaded.get() };
@@ -2036,7 +2055,7 @@ impl Executor<'_> {
                 self.callees(&mut callees, &mut Vec::new(), (None, 0), (&loaded.bytecode().insns, prepared), Some(&mut crate::Relied::default()));
                 // Else there is nothing that the first left out, unless that was for any page.
                 if !callees.is_empty() || self.shelf_of(loaded).is_some() {
-                    self.ask(loaded, prepared);
+                    self.ask(loaded, prepared, false);
                 }
             }
         }
@@ -2122,8 +2141,8 @@ impl Executor<'_> {
     }
 
     /// So many times hot, a function is compiled whatever patience there is left for others: one long loop would take all of it, in the interpreter.
-    // Sanderling: lowered from 8 to 4 so hot cold-load functions leave the interpreter sooner.
-    const ENOUGH: u8 = 4;
+    // Sanderling: lowered from 8 -> 4 -> 2 so medium-hot cold-load helpers leave the interpreter sooner.
+    const ENOUGH: u8 = 2;
 
     /// Takes a function that is hot a step further. Functions whose machine code lasts are compiled after half the calls and without
     /// patience: it is for the next time as well.
@@ -2157,7 +2176,9 @@ impl Executor<'_> {
                 if self.wasm_tier.is_some() && self.debug.is_none() {
                     prepared.watch();
                 }
-                let early = if self.lasts(loaded) { self.machine_threshold.0 / 2 } else { 0 };
+                // Sanderling: warm up all shelf-backed scripts at half threshold (50 calls on
+                // Pass 1, matching extension `lasts()`) so medium-hot Closure helpers persist.
+                let early = if self.shelf_of(loaded).is_some() { self.machine_threshold.0 / 2 } else { 0 };
                 heat.count.set(1 + self.last_look() + early);
                 return heat.seen.set(heat.count.get());
             }
@@ -2176,7 +2197,7 @@ impl Executor<'_> {
                 prepared.record_calls(loaded.bytecode());
                 return heat.count.set(self.machine_threshold.0 - self.last_look());
             }
-            self.ask(loaded, prepared);
+            self.ask(loaded, prepared, false);
         }
         self.take_up(loaded, prepared);
     }
@@ -2197,7 +2218,7 @@ impl Executor<'_> {
     }
 
     /// Has the function compiled.
-    fn ask(&self, loaded: &Loaded, prepared: &ExecutionData) {
+    fn ask(&self, loaded: &Loaded, prepared: &ExecutionData, allow_repersist: bool) {
         let heat = &prepared.heat;
         heat.used.set(true);
         heat.looks.set(0);
@@ -2205,11 +2226,11 @@ impl Executor<'_> {
         let sites = heat.all.borrow().iter().flat_map(|m| m.get()).flatten().map(|m| m.sites.len()).sum();
         /// A function that was compiled so often is one for which little stays as it was.
         const VERSIONS: usize = 32;
-        // Sanderling: keep both Tier-1 (`!heat.is_made()`) and the first Tier-2 Ion upgrade
-        // (`!heat.opted_kept.get()`) portable on the shelf (`trusts = false`, 1-level inlining,
-        // `IsaKind::ScriptOpt`) so warm launches reuse Ion code without recompiling. Any later
-        // upgrade sets `shelf = None` for deep page-specific (`trusts = true`) specialization.
-        let persist_opted = heat.is_made() && !heat.opted_kept.get();
+        // Sanderling: keep Tier-1 (`!heat.is_made()`), the first Tier-2 Ion upgrade
+        // (`!heat.opted_kept.get()`), and at most 1 shelf stray branch re-persist
+        // (`allow_repersist`) portable on the shelf (`trusts = false`, 1-level inlining `more = 0`,
+        // `IsaKind::ScriptOpt`) so warm launches reuse complete Ion code without recompiling.
+        let persist_opted = heat.is_made() && (!heat.opted_kept.get() || allow_repersist);
         let shelf = self.shelf_of(loaded).filter(|shelf| shelf.lasts() || !heat.is_made() || persist_opted);
         if persist_opted && shelf.is_some() {
             heat.opted_kept.set(true);
@@ -3503,7 +3524,7 @@ impl Executor<'_> {
                     }
                     prepared.heat.apart.set(true);
                     prepared.heat.misses.set(prepared.heat.misses.get() + 1);
-                    exe.strayed(outer, prepared);
+                    exe.strayed(outer, prepared, false);
                 }
                 ctx.follows(st);
                 ctx.left = Some(Ok(Flow::Turn));
@@ -3519,7 +3540,7 @@ impl Executor<'_> {
             unsafe {
                 let ctx = &mut *ctx;
                 let (loaded, prepared) = ctx.running();
-                (&*ctx.exe.cast::<Executor<'_>>()).strayed(loaded, prepared);
+                (&*ctx.exe.cast::<Executor<'_>>()).strayed(loaded, prepared, true);
                 let f = ctx.state().f_mut();
                 (f.insn, f.pc) = (pc as usize, pc as usize);
                 ctx.left = Some(Ok(Flow::Turn));
@@ -3536,7 +3557,7 @@ impl Executor<'_> {
                 let ctx = &mut *ctx;
                 let (loaded, prepared) = ctx.running();
                 prepared.heat.misses(pc);
-                (&*ctx.exe.cast::<Executor<'_>>()).strayed(loaded, prepared);
+                (&*ctx.exe.cast::<Executor<'_>>()).strayed(loaded, prepared, false);
             }
             MachineCtx::NEXT
         }
@@ -3550,7 +3571,7 @@ impl Executor<'_> {
                 let ctx = &mut *ctx;
                 let (loaded, prepared) = ctx.running();
                 prepared.heat.misses(pc);
-                (&*ctx.exe.cast::<Executor<'_>>()).strayed(loaded, prepared);
+                (&*ctx.exe.cast::<Executor<'_>>()).strayed(loaded, prepared, false);
                 // The instruction said where to go on.
                 let f = ctx.state().f_mut();
                 f.insn = f.pc;

@@ -4303,10 +4303,12 @@ impl Window {
         // or unattached DOM nodes. Attached DOM nodes can't be GCd yet,
         // as the document might be reactivated later.
         //
-        // Changed for Sanderling: for a page in a tab this is mostly done later.
+        // Changed for Sanderling: for a page in a tab this is mostly done later. Also skip
+        // `JS_MaybeGC` on hidden subframe teardowns while the script thread is loading or
+        // settling so iframe churn does not trigger mid-load GC/AST wipes.
         if self.is_top_level() {
             with_script_thread(|script_thread| script_thread.tidy_up_left_page(cx));
-        } else {
+        } else if !with_script_thread(|script_thread| script_thread.is_loading_or_settling()) {
             self.maybe_gc(cx);
         }
     }

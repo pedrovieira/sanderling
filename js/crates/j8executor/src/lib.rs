@@ -2182,8 +2182,14 @@ impl Executor<'_> {
                 return ob;
             }
             None => {
-                for ((key, v), text) in b.properties.iter().zip(texts) {
-                    ob.define(a.mc, key, Property::data(value((v, text))));
+                // Sanderling: build the final `Shape` in one shot (`O(N)`) for medium/large
+                // boilerplates (`9..=MAX_FAST`) with distinct non-index non-`__proto__` keys.
+                if let Some(shape) = j8framework::Shape::try_build_plain(a.mc, a.context.object_proto, b.properties.iter().map(|(key, _)| &**key)) {
+                    ob.fill(a.mc, shape, b.properties.iter().map(|(_, v)| v).zip(texts).map(|v| Slot::Data(value(v))));
+                } else {
+                    for ((key, v), text) in b.properties.iter().zip(texts) {
+                        ob.define(a.mc, key, Property::data(value((v, text))));
+                    }
                 }
             }
         }
@@ -3038,10 +3044,12 @@ impl Executor<'_> {
         let codes = a.mc.stash::<FrameCodesBrand>(a.mc.alloc(FrameCodes(codes)));
         let used = self.hold_roots(a, &values);
         let answers = a.stop.take_reclaim();
-        let full = a.stop.take_full_collect() | (what == Collecting::All) | a.heap_limit_pending() | answers.is_some();
-        if what == Collecting::Shrink || full {
-            // Sanderling: drop all retained parsed ASTs on full GC, `shrink()`, or memory pressure
-            // so resting memory after page load settles is completely unchanged.
+        let heap_limit = a.heap_limit_pending();
+        let full = a.stop.take_full_collect() | (what == Collecting::All) | heap_limit | answers.is_some();
+        let release_trees = matches!(what, Collecting::Shrink) || heap_limit || answers.is_some();
+        if release_trees {
+            // Sanderling: only drop retained Tree 0 ASTs on `Shrink`, heap-limit pressure, or
+            // explicit reclaim so routine non-pressure GCs during page load preserve Tree 0.
             self.release_retained_trees(false);
         }
         let collected = if what == Collecting::Shrink {
@@ -3083,7 +3091,7 @@ impl Executor<'_> {
         a.recheck_heap_limit();
         if collected {
             a.settle_heap_room(answers.is_some());
-            if what == Collecting::Shrink || full {
+            if release_trees {
                 // Sanderling: prune any pending scripts whose `main` was collected before running.
                 self.release_retained_trees(true);
             }

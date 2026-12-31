@@ -47,9 +47,9 @@ impl Default for Cranelift {
     fn default() -> Self {
         // A page whose scripts run for a moment only is done before the compiler helps, and while it works the scripts are slower. With 30, pages that make
         // thousands of elements in one go took a tenth longer.
-        // Sanderling: lower initial compile threshold (200 -> 100) and patience (150 -> 40) so
-        // warm-up Closure helpers called 100-199 times also JIT on Pass 1 and persist into Pass 2.
-        Self { threshold: 100, patience: 40, waits: false, behind: false }
+        // Sanderling: lower initial compile threshold (200 -> 100) and patience (150 -> 40 -> 16) so
+        // warm-up Closure helpers also JIT on Pass 1 and persist into Pass 2.
+        Self { threshold: 100, patience: 16, waits: false, behind: false }
     }
 }
 
@@ -120,8 +120,12 @@ impl Tier for Cranelift {
 
     fn script(&self, job: MachineJob) -> bool {
         // Compiling takes memory for each instruction. What is longer is mostly the outermost code of a whole library.
-        const LONGEST: usize = 8000;
-        if job.source.code.insns.len() > LONGEST {
+        // Sanderling: allow up to 16_000 instructions for linear-time Tier-1 Fastalloc (`!job.again`),
+        // while keeping 8_000 for backtracking Tier-2 Ion (`job.again`).
+        const LONGEST_FAST: usize = 16_000;
+        const LONGEST_OPT: usize = 8000;
+        let longest = if job.again { LONGEST_OPT } else { LONGEST_FAST };
+        if job.source.code.insns.len() > longest {
             return false;
         }
         // Sanderling: Use single-pass fastalloc for Tier-1 JS (`!job.again`) to cut JIT compile CPU,

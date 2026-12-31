@@ -24,7 +24,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use servo_base::generic_channel::{GenericSender, GenericSharedMemory};
@@ -91,6 +91,7 @@ enum DiskOp {
         needs_snapshot: bool,
     },
     Delete(PathBuf),
+    CleanStaleTmp(PathBuf),
     ClearSites {
         folder: PathBuf,
         done: crossbeam_channel::Sender<()>,
@@ -118,18 +119,37 @@ fn writer() -> Option<&'static crossbeam_channel::Sender<DiskOp>> {
                                 seq,
                                 needs_snapshot,
                             } => {
+                                // Sanderling: coalesce obsolete queued writes — if a newer blob
+                                // (or clear/distrust) already superseded `seq`, skip snapshotting,
+                                // checksumming, and disk I/O immediately.
+                                {
+                                    let store = STORE.lock();
+                                    if store.generation != generation
+                                        || store.sites.get(&site).is_none_or(|e| e.write_seq != seq)
+                                    {
+                                        continue;
+                                    }
+                                }
                                 // Sanderling: snapshot large shared-memory payloads into
                                 // browser-owned memory off `router-proxy` so the sender cannot
                                 // mutate bytes mid-checksum or mid-write, then write header +
                                 // payload directly without a 32 MiB combined `Vec<u8>`.
                                 let owned = if needs_snapshot {
                                     let copy = GenericSharedMemory::from_bytes(&code);
-                                    let mut store = STORE.lock();
-                                    if store.generation == generation
-                                        && let Some(entry) = store.sites.get_mut(&site)
-                                        && entry.last == seq
-                                    {
-                                        entry.code = copy.clone();
+                                    let superseded = {
+                                        let mut store = STORE.lock();
+                                        if store.generation == generation
+                                            && let Some(entry) = store.sites.get_mut(&site)
+                                            && entry.write_seq == seq
+                                        {
+                                            entry.code = copy.clone();
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    };
+                                    if superseded {
+                                        continue;
                                     }
                                     copy
                                 } else {
@@ -145,6 +165,9 @@ fn writer() -> Option<&'static crossbeam_channel::Sender<DiskOp>> {
                             },
                             DiskOp::Delete(path) => {
                                 let _ = fs::remove_file(path);
+                            },
+                            DiskOp::CleanStaleTmp(folder) => {
+                                clean_stale_tmp_files(&folder);
                             },
                             DiskOp::ClearSites { folder, done } => {
                                 let _ = fs::remove_dir_all(folder.join(SITES_SUBDIR));
@@ -241,6 +264,9 @@ struct Store {
 struct Stored {
     code: GenericSharedMemory,
     last: u64,
+    /// Sanderling: sequence number of the last write to this entry (not bumped by `get()`),
+    /// used by `CodeStoreWriter` to coalesce superseded writes without racing against reads.
+    write_seq: u64,
 }
 
 impl Store {
@@ -257,6 +283,7 @@ impl Store {
         let stored = Stored {
             code: code.clone(),
             last: seq,
+            write_seq: seq,
         };
         self.sites.insert(site, stored);
         while self.size() > MOST_IN_MEMORY {
@@ -593,6 +620,50 @@ fn write_atomic_parts(path: &Path, header: &[u8], payload: &[u8]) -> std::io::Re
     Ok(())
 }
 
+/// Sanderling: age threshold before removing orphaned `*.tmp.*` files whose PID suffix cannot be parsed.
+const STALE_TMP_AGE: Duration = Duration::from_secs(60);
+
+/// Sanderling: returns whether `file_name` is a leftover atomic-write temp file (`*.tmp.*`)
+/// from a different PID (or older than `STALE_TMP_AGE` if its PID suffix is unparseable).
+fn is_stale_tmp_file(file_name: &str, meta: &fs::Metadata) -> bool {
+    let Some((_, suffix)) = file_name.rsplit_once(".tmp.") else {
+        return false;
+    };
+    let pid_str = suffix.split('.').next().unwrap_or("");
+    match pid_str.parse::<u32>() {
+        Ok(pid) => pid != std::process::id(),
+        Err(_) => meta
+            .modified()
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_TMP_AGE),
+    }
+}
+
+/// Sanderling: removes orphaned `*.tmp.*` files under `sites/` and `ext/`.
+fn clean_stale_tmp_files(folder: &Path) {
+    for subdir in [SITES_SUBDIR, EXT_SUBDIR] {
+        let Ok(dir) = fs::read_dir(folder.join(subdir)) else {
+            continue;
+        };
+        for entry in dir.flatten() {
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !file_name.contains(".tmp.") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() && is_stale_tmp_file(file_name, &meta) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 fn evict_disk_lru(folder: &Path, max_bytes: u64, keep: &Path) {
     let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total: u64 = 0;
@@ -602,13 +673,22 @@ fn evict_disk_lru(folder: &Path, max_bytes: u64, keep: &Path) {
         };
         for entry in dir.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+            let file_name = path.file_name().and_then(|n| n.to_str());
+            let is_tmp = file_name.is_some_and(|name| name.contains(".tmp."));
+            let is_bin = path.extension().and_then(|e| e.to_str()) == Some("bin");
+            if !is_tmp && !is_bin {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if !meta.is_file() {
+                continue;
+            }
+            if is_tmp {
+                if file_name.is_some_and(|name| is_stale_tmp_file(name, &meta)) {
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             }
             let len = meta.len();
@@ -635,12 +715,17 @@ fn evict_disk_lru(folder: &Path, max_bytes: u64, keep: &Path) {
 }
 
 /// Sanderling: enables persistent on-disk caching under `<folder>/{sites,ext}/` unless stored
-/// machine code has been turned off.
+/// machine code has been turned off, and schedules startup cleanup of orphaned `*.tmp.*` files.
 pub fn set_code_store_folder(folder: PathBuf) {
     if !IS_ON.load(Ordering::Relaxed) {
         return;
     }
-    STORE.lock().folder = Some(folder);
+    STORE.lock().folder = Some(folder.clone());
+    if let Some(tx) = writer() {
+        let _ = tx.try_send(DiskOp::CleanStaleTmp(folder));
+    } else {
+        clean_stale_tmp_files(&folder);
+    }
 }
 
 /// Sanderling: waits until all queued asynchronous disk writes and deletes have finished.

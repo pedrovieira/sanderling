@@ -171,6 +171,12 @@ impl AdBlocker {
 
     /// What to do with a request. Called on the network's threads.
     pub fn check(&self, request: &Request) -> Answer {
+        self.check_with_facts(request, None)
+    }
+
+    /// Sanderling: reuses pre-built [`Facts`] when extension rules already computed them for this
+    /// request, avoiding a duplicate URL clone/lowercase/token-hash pass.
+    pub(crate) fn check_with_facts(&self, request: &Request, facts: Option<&Facts>) -> Answer {
         let url = request.current_url();
         if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
             return Answer::Pass;
@@ -194,7 +200,10 @@ impl AdBlocker {
         let Some(filters) = self.filters() else {
             return Answer::Pass;
         };
-        let answer = filters.check(&Facts::new(request, url.as_url(), 0));
+        let answer = match facts {
+            Some(facts) => filters.check(facts),
+            None => filters.check(&Facts::new(request, url.as_url(), 0)),
+        };
         if answer != Answer::Pass {
             self.count(webview, url.as_url());
         }

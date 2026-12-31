@@ -364,8 +364,7 @@ impl StyleBlock {
             .stylesheetcontents_cache_key
             .safe_borrow_mut(no_gc)
             .take()?;
-        if cache_key.is_uniquely_owned() {
-            StylesheetContentsCache::remove(cache_key);
+        if StylesheetContentsCache::take_unique_ownership(&cache_key) {
             return None;
         }
 
@@ -408,10 +407,15 @@ impl StyleBlock {
     fn remove_stylesheet(&self, no_gc: &NoGC, element: &Element) {
         self.clean_stylesheet_ownership(no_gc);
         if let Some(s) = self.stylesheet.safe_borrow_mut(no_gc).take() {
+            let had_rules = {
+                let guard = s.shared_lock.read();
+                !s.contents(&guard).rules(&guard).is_empty()
+            };
             let owner = element.stylesheet_list_owner();
             owner.remove_stylesheet(StylesheetSource::Element(Dom::from_ref(element)), &s);
             // Sanderling: a document notices this by itself, and a shadow root does not.
-            if matches!(owner, StyleSheetListOwner::ShadowRoot(_)) {
+            // Removing an empty `<style>` (0 rules) cannot affect shadow-tree styles.
+            if had_rules && matches!(owner, StyleSheetListOwner::ShadowRoot(_)) {
                 owner.invalidate_stylesheets(no_gc);
             }
             let _ = self

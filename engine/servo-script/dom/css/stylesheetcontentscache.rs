@@ -2,22 +2,61 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::hash::Hasher;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc as StdArc, OnceLock};
 
+use cssparser::SourceLocation;
+use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHasher};
 use servo_arc::Arc as ServoArc;
 use style::context::QuirksMode;
-use style::shared_lock::SharedRwLock;
-use style::stylesheets::{AllowImportRules, CssRule, Origin, StylesheetContents, UrlExtraData};
+use style::error_reporting::ParseErrorReporter;
+use style::media_queries::MediaList;
+use style::shared_lock::{Locked, SharedRwLock};
+use style::stylesheets::import_rule::{ImportLayer, ImportSupportsCondition};
+use style::stylesheets::{
+    AllowImportRules, CssRule, ImportRule, Origin, StylesheetContents,
+    StylesheetLoader as StyleStylesheetLoader, UrlExtraData,
+};
+use style::values::CssUrl;
 
 use crate::css::stylesheet_loader::ElementStylesheetLoader;
 use crate::dom::element::Element;
 use crate::dom::node::NodeTraits;
+use crate::dom::window::{CSSErrorReporter, Window};
 
-const UNIQUE_OWNED: usize = 2;
+/// Sanderling: soft cap triggering eviction of unreferenced cache entries (`strong_count == 1`).
+const MAX_SHARED_CACHE_ENTRIES: usize = 512;
+/// Sanderling: hard cap preventing unbounded cache growth if >1024 distinct sheets are live at once.
+const MAX_HARD_CACHE_ENTRIES: usize = 1024;
+
+static NEXT_LOCK_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Sanderling: identifies the current `ScriptThread`'s `SharedRwLock` so entries are shared
+    /// freely across `<style>`, external `<link>` (even when parsed on `STYLE_THREAD_POOL`), and
+    /// `CSSStyleSheet::replaceSync()` within the same `ScriptThread`, while never mixing
+    /// `StylesheetContents` wrapped with incompatible `SharedRwLock` instances across threads.
+    static CURRENT_LOCK_ID: u64 = NEXT_LOCK_ID.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Sanderling: returns the window's CSS error reporter only when DevTools is attached or
+/// info-level logging is enabled, avoiding per-rule selector cloning, error formatting, and
+/// discarded `ReportCSSError` messages while enabling Stylo's parallel chunked CSS parser.
+pub(crate) fn active_css_error_reporter(window: &Window) -> Option<&CSSErrorReporter> {
+    #[cfg(feature = "devtools")]
+    let devtools_active = window.as_global_scope().devtools_chan().is_some();
+    #[cfg(not(feature = "devtools"))]
+    let devtools_active = false;
+
+    if devtools_active || log::log_enabled!(log::Level::Info) {
+        Some(window.css_error_reporter())
+    } else {
+        None
+    }
+}
 
 /// Sanderling: computes two orthogonal 64-bit hashes plus exact byte length for `text` without
 /// allocating `String`s or interning into the global `Atom` table. The primary lane uses
@@ -50,74 +89,263 @@ fn hash_str_pair(text: &str) -> (u64, u64, usize) {
     (primary.finish(), secondary, bytes.len())
 }
 
-/// Sanderling: allocation-free lookup identity for [`StylesheetContentsCache`], replacing
-/// `DefaultHasher` (SipHash), decimal `String` formatting, `Atom` table interning, and temporary
-/// `Rc` allocations on every `<style>` cache probe.
+/// Sanderling: returns `true` if `css` could contain a top-level `@import` rule in its preamble.
+/// Prevents `CSSStyleSheet::replaceSync()` (`AllowImportRules::No`) from caching a sheet with
+/// stripped `@import` rules under the same key as `<style>` / `<link>` (`AllowImportRules::Yes`).
+fn preamble_may_contain_import(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        i = 3;
+    }
+
+    loop {
+        loop {
+            while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+                i += 1;
+            }
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut closed = false;
+                while i + 1 < len {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+                continue;
+            }
+            if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
+                i += 4;
+                continue;
+            }
+            if i + 3 <= len && &bytes[i..i + 3] == b"-->" {
+                i += 3;
+                continue;
+            }
+            break;
+        }
+
+        if i >= len || bytes[i] != b'@' {
+            return false;
+        }
+        i += 1;
+        if i >= len {
+            return false;
+        }
+        if bytes[i] == b'\\' {
+            return true;
+        }
+
+        let kw_start = i;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+        {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'\\' {
+            return true;
+        }
+
+        let kw = &bytes[kw_start..i];
+        if kw.eq_ignore_ascii_case(b"import") {
+            return true;
+        }
+        if !kw.eq_ignore_ascii_case(b"charset") && !kw.eq_ignore_ascii_case(b"layer") {
+            return false;
+        }
+
+        while i < len {
+            match bytes[i] {
+                b';' => {
+                    i += 1;
+                    break;
+                },
+                b'{' => return false,
+                b'"' | b'\'' => {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        } else if bytes[i] == b'\\' {
+                            i = (i + 2).min(len);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                },
+                b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                    i += 2;
+                    while i + 1 < len {
+                        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                },
+                _ => i += 1,
+            }
+        }
+    }
+}
+
+/// Sanderling: allocation-free lookup identity for [`StylesheetContentsCache`], shared across
+/// inline `<style>`, external `<link>`, and `CSSStyleSheet::replaceSync()`.
 #[derive(Clone, Copy, Eq, Hash, MallocSizeOf, PartialEq)]
 struct StylesheetContentsCacheId {
+    lock_id: u64,
     text_hash_primary: u64,
     text_hash_secondary: u64,
     text_len: usize,
     url_hash_primary: u64,
     url_hash_secondary: u64,
     url_len: usize,
+    origin: u8,
     #[ignore_malloc_size_of = "defined in style crate"]
     quirks_mode: QuirksMode,
 }
 
 impl StylesheetContentsCacheId {
-    fn new(stylesheet_text: &str, base_url: &str, quirks_mode: QuirksMode) -> Self {
+    fn new(
+        lock_id: u64,
+        stylesheet_text: &str,
+        base_url: &str,
+        origin: Origin,
+        quirks_mode: QuirksMode,
+    ) -> Self {
         let (text_hash_primary, text_hash_secondary, text_len) = hash_str_pair(stylesheet_text);
         let (url_hash_primary, url_hash_secondary, url_len) = hash_str_pair(base_url);
         Self {
+            lock_id,
             text_hash_primary,
             text_hash_secondary,
             text_len,
             url_hash_primary,
             url_hash_secondary,
             url_len,
+            origin: origin as u8,
             quirks_mode,
         }
     }
 }
 
-/// Tracks how many [`style::stylesheets::Stylesheet`]s of style elements are sharing the same
-/// [`StylesheetContents`] via [`Rc::strong_count`], while keeping cache lookups allocation-free.
+/// Tracks how many stylesheets share the same [`StylesheetContents`] via [`StdArc::strong_count`],
+/// while remaining `Send + Sync` for external `<link>` parsing on `STYLE_THREAD_POOL`.
 #[derive(Clone, Eq, Hash, MallocSizeOf, PartialEq)]
 pub(crate) struct StylesheetContentsCacheKey {
     #[conditional_malloc_size_of]
-    id: Rc<StylesheetContentsCacheId>,
+    id: StdArc<StylesheetContentsCacheId>,
 }
 
 impl StylesheetContentsCacheKey {
     fn new(id: StylesheetContentsCacheId) -> Self {
-        Self { id: Rc::new(id) }
-    }
-
-    pub(crate) fn is_uniquely_owned(&self) -> bool {
-        // The cache itself already holds one reference.
-        Rc::strong_count(&self.id) <= UNIQUE_OWNED
+        Self {
+            id: StdArc::new(id),
+        }
     }
 }
 
-thread_local! {
-    static STYLESHEETCONTENTS_CACHE: RefCell<
-        FxHashMap<
-            StylesheetContentsCacheId,
-            (StylesheetContentsCacheKey, ServoArc<StylesheetContents>),
-        >,
-    > = RefCell::default();
+type SharedCacheMap = FxHashMap<
+    StylesheetContentsCacheId,
+    (StylesheetContentsCacheKey, ServoArc<StylesheetContents>),
+>;
+
+fn shared_cache() -> &'static RwLock<SharedCacheMap> {
+    static SHARED_CACHE: OnceLock<RwLock<SharedCacheMap>> = OnceLock::new();
+    SHARED_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
+}
+
+fn evict_unused_if_full(cache: &mut SharedCacheMap) {
+    if cache.len() >= MAX_SHARED_CACHE_ENTRIES {
+        // Sanderling: only evict entries with zero live owners (`strong_count == 1`), so live
+        // sheets retain exact sharing counts for copy-on-write safety.
+        cache.retain(|_, (key, _)| StdArc::strong_count(&key.id) > 1);
+    }
+}
+
+/// Sanderling: wrapper over a `StyleStylesheetLoader` that records whether any `@import` rule
+/// was encountered during parsing, allowing off-main-thread `<link>` parses on `STYLE_THREAD_POOL`
+/// to skip caching `@import` sheets without acquiring `shared_lock.read()`.
+struct ImportTrackingLoader<'a> {
+    inner: &'a dyn StyleStylesheetLoader,
+    saw_import: AtomicBool,
+}
+
+impl StyleStylesheetLoader for ImportTrackingLoader<'_> {
+    fn request_stylesheet(
+        &self,
+        url: CssUrl,
+        location: SourceLocation,
+        lock: &SharedRwLock,
+        media: ServoArc<Locked<MediaList>>,
+        supports: Option<ImportSupportsCondition>,
+        layer: ImportLayer,
+    ) -> ServoArc<Locked<ImportRule>> {
+        self.saw_import.store(true, Ordering::Relaxed);
+        self.inner
+            .request_stylesheet(url, location, lock, media, supports, layer)
+    }
 }
 
 pub(crate) struct StylesheetContentsCache;
 
 impl StylesheetContentsCache {
+    /// Sanderling: returns the cache lock namespace ID for the calling `ScriptThread`.
+    #[inline]
+    pub(crate) fn current_lock_id() -> u64 {
+        CURRENT_LOCK_ID.with(|id| *id)
+    }
+
     fn contents_can_be_cached(contents: &StylesheetContents, shared_lock: &SharedRwLock) -> bool {
         let guard = shared_lock.read();
         let rules = contents.rules(&guard);
         // The copy-on-write can not be performed when the modification happens on the
         // imported stylesheet, because it containing cssom has no owner dom node.
         !(rules.is_empty() || rules.iter().any(|rule| matches!(rule, CssRule::Import(_))))
+    }
+
+    fn lookup(
+        cache_id: &StylesheetContentsCacheId,
+    ) -> Option<(StylesheetContentsCacheKey, ServoArc<StylesheetContents>)> {
+        let cache = shared_cache().read();
+        cache
+            .get(cache_id)
+            .map(|(owner_key, contents)| (owner_key.clone(), contents.clone()))
+    }
+
+    fn insert_or_get_existing(
+        cache_id: StylesheetContentsCacheId,
+        contents: ServoArc<StylesheetContents>,
+    ) -> (
+        Option<StylesheetContentsCacheKey>,
+        ServoArc<StylesheetContents>,
+    ) {
+        let mut cache = shared_cache().write();
+        match cache.entry(cache_id) {
+            Entry::Occupied(occupied_entry) => {
+                // Another thread parsed and inserted the identical sheet concurrently; share
+                // its `Arc<StylesheetContents>` for consistent pointer identity.
+                let (owner_key, existing_contents) = occupied_entry.get();
+                (Some(owner_key.clone()), existing_contents.clone())
+            },
+            Entry::Vacant(_) => {
+                evict_unused_if_full(&mut cache);
+                if cache.len() >= MAX_HARD_CACHE_ENTRIES {
+                    return (None, contents);
+                }
+                let cache_key = StylesheetContentsCacheKey::new(cache_id);
+                cache.insert(cache_id, (cache_key.clone(), contents.clone()));
+                (Some(cache_key), contents)
+            },
+        }
     }
 
     pub(crate) fn get_or_insert_with(
@@ -130,46 +358,194 @@ impl StylesheetContentsCache {
         Option<StylesheetContentsCacheKey>,
         ServoArc<StylesheetContents>,
     ) {
-        let cache_id =
-            StylesheetContentsCacheId::new(stylesheet_text, url_data.as_str(), quirks_mode);
-        STYLESHEETCONTENTS_CACHE.with_borrow_mut(|stylesheetcontents_cache| {
-            match stylesheetcontents_cache.entry(cache_id) {
-                Entry::Occupied(occupied_entry) => {
-                    // Use a copy of the cache key from `Entry` to track the owner count of
-                    // `StylesheetContents` without allocating a new `Rc`.
-                    let (owner_key, contents) = occupied_entry.get();
-                    (Some(owner_key.clone()), contents.clone())
-                },
-                Entry::Vacant(vacant_entry) => {
-                    let contents = {
-                        let _span = profile_traits::trace_span!("ParseStylesheet").entered();
-                        StylesheetContents::from_str(
-                            stylesheet_text,
-                            url_data,
-                            Origin::Author,
-                            shared_lock,
-                            Some(&ElementStylesheetLoader::new(element)),
-                            Some(element.owner_window().css_error_reporter()),
-                            quirks_mode,
-                            AllowImportRules::Yes,
-                            /* sanitized_output = */ None,
-                        )
-                    };
-                    if Self::contents_can_be_cached(&contents, shared_lock) {
-                        let cache_key = StylesheetContentsCacheKey::new(cache_id);
-                        vacant_entry.insert((cache_key.clone(), contents.clone()));
-                        (Some(cache_key), contents)
-                    } else {
-                        (None, contents)
-                    }
-                },
-            }
-        })
+        if stylesheet_text.is_empty() {
+            let contents = StylesheetContents::from_str(
+                "",
+                url_data,
+                Origin::Author,
+                shared_lock,
+                None,
+                None,
+                quirks_mode,
+                AllowImportRules::No,
+                /* sanitized_output = */ None,
+            );
+            return (None, contents);
+        }
+
+        let cache_id = StylesheetContentsCacheId::new(
+            Self::current_lock_id(),
+            stylesheet_text,
+            url_data.as_str(),
+            Origin::Author,
+            quirks_mode,
+        );
+        if let Some((owner_key, contents)) = Self::lookup(&cache_id) {
+            return (Some(owner_key), contents);
+        }
+
+        let window = element.owner_window();
+        let error_reporter =
+            active_css_error_reporter(&window).map(|reporter| reporter as &dyn ParseErrorReporter);
+        let contents = {
+            let _span = profile_traits::trace_span!("ParseStylesheet").entered();
+            StylesheetContents::from_str(
+                stylesheet_text,
+                url_data,
+                Origin::Author,
+                shared_lock,
+                Some(&ElementStylesheetLoader::new(element)),
+                error_reporter,
+                quirks_mode,
+                AllowImportRules::Yes,
+                /* sanitized_output = */ None,
+            )
+        };
+        if Self::contents_can_be_cached(&contents, shared_lock) {
+            Self::insert_or_get_existing(cache_id, contents)
+        } else {
+            (None, contents)
+        }
     }
 
-    pub(crate) fn remove(cache_key: StylesheetContentsCacheKey) {
-        STYLESHEETCONTENTS_CACHE.with_borrow_mut(|stylesheetcontents_cache| {
-            stylesheetcontents_cache.remove(&*cache_key.id);
-        });
+    /// Sanderling: thread-safe cache lookup/populate for external `<link>` stylesheets parsed on
+    /// either `ScriptThread` or `STYLE_THREAD_POOL`. Never calls `shared_lock.read()` so it is
+    /// safe to execute concurrently with `ScriptThread` CSSOM writes.
+    pub(crate) fn get_or_insert_external(
+        lock_id: u64,
+        stylesheet_text: &str,
+        shared_lock: &SharedRwLock,
+        url_data: UrlExtraData,
+        quirks_mode: QuirksMode,
+        loader: &dyn StyleStylesheetLoader,
+        error_reporter: Option<&dyn ParseErrorReporter>,
+    ) -> (
+        Option<StylesheetContentsCacheKey>,
+        ServoArc<StylesheetContents>,
+    ) {
+        if stylesheet_text.trim().is_empty() {
+            let contents = StylesheetContents::from_str(
+                stylesheet_text,
+                url_data,
+                Origin::Author,
+                shared_lock,
+                None,
+                error_reporter,
+                quirks_mode,
+                AllowImportRules::Yes,
+                /* sanitized_output = */ None,
+            );
+            return (None, contents);
+        }
+
+        let cache_id = StylesheetContentsCacheId::new(
+            lock_id,
+            stylesheet_text,
+            url_data.as_str(),
+            Origin::Author,
+            quirks_mode,
+        );
+        if let Some((owner_key, contents)) = Self::lookup(&cache_id) {
+            return (Some(owner_key), contents);
+        }
+
+        let tracking_loader = ImportTrackingLoader {
+            inner: loader,
+            saw_import: AtomicBool::new(false),
+        };
+        let contents = StylesheetContents::from_str(
+            stylesheet_text,
+            url_data,
+            Origin::Author,
+            shared_lock,
+            Some(&tracking_loader),
+            error_reporter,
+            quirks_mode,
+            AllowImportRules::Yes,
+            /* sanitized_output = */ None,
+        );
+        if !tracking_loader.saw_import.load(Ordering::Relaxed) {
+            Self::insert_or_get_existing(cache_id, contents)
+        } else {
+            (None, contents)
+        }
+    }
+
+    /// Sanderling: cache lookup/populate for constructed stylesheets (`CSSStyleSheet::replaceSync`
+    /// and `replace`), sharing `Arc<StylesheetContents>` with inline `<style>` and external
+    /// `<link>` whenever no preamble `@import` could be stripped by `AllowImportRules::No`.
+    pub(crate) fn get_or_insert_for_replace_sync(
+        stylesheet_text: &str,
+        shared_lock: &SharedRwLock,
+        url_data: UrlExtraData,
+        quirks_mode: QuirksMode,
+        error_reporter: Option<&dyn ParseErrorReporter>,
+    ) -> (
+        Option<StylesheetContentsCacheKey>,
+        ServoArc<StylesheetContents>,
+    ) {
+        if stylesheet_text.is_empty() {
+            let contents = StylesheetContents::from_str(
+                "",
+                url_data,
+                Origin::Author,
+                shared_lock,
+                None,
+                None,
+                quirks_mode,
+                AllowImportRules::No,
+                /* sanitized_output = */ None,
+            );
+            return (None, contents);
+        }
+
+        let may_have_import = preamble_may_contain_import(stylesheet_text);
+        let cache_id = StylesheetContentsCacheId::new(
+            Self::current_lock_id(),
+            stylesheet_text,
+            url_data.as_str(),
+            Origin::Author,
+            quirks_mode,
+        );
+        if !may_have_import && let Some((owner_key, contents)) = Self::lookup(&cache_id) {
+            return (Some(owner_key), contents);
+        }
+
+        let contents = StylesheetContents::from_str(
+            stylesheet_text,
+            url_data,
+            Origin::Author,
+            shared_lock,
+            None,
+            error_reporter,
+            quirks_mode,
+            AllowImportRules::No,
+            /* sanitized_output = */ None,
+        );
+        if !may_have_import && Self::contents_can_be_cached(&contents, shared_lock) {
+            Self::insert_or_get_existing(cache_id, contents)
+        } else {
+            (None, contents)
+        }
+    }
+
+    /// Sanderling: atomically checks whether `cache_key` has no other live owners under the
+    /// cache write lock. If uniquely owned, removes it from the cache so no concurrent reader
+    /// can observe subsequent in-place mutations and returns `true`; otherwise returns `false`
+    /// so the caller performs copy-on-write deep cloning.
+    pub(crate) fn take_unique_ownership(cache_key: &StylesheetContentsCacheKey) -> bool {
+        let mut cache = shared_cache().write();
+        let in_cache = cache
+            .get(&cache_key.id)
+            .is_some_and(|(stored_key, _)| StdArc::ptr_eq(&stored_key.id, &cache_key.id));
+        let unique_threshold = if in_cache { 2 } else { 1 };
+        if StdArc::strong_count(&cache_key.id) <= unique_threshold {
+            if in_cache {
+                cache.remove(&cache_key.id);
+            }
+            true
+        } else {
+            false
+        }
     }
 }

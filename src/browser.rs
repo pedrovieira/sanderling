@@ -531,6 +531,33 @@ impl Browser {
         };
         let is_first_start = data.is_some() && saved_settings.is_none();
         let settings = saved_settings.unwrap_or_default();
+        // Sanderling: queue early preconnect before window/GL creation when no extension proxy
+        // file exists. On the first window this queues into `preconnect::PENDING` and drains as
+        // soon as `ResourceManager` creates the public client (warming both the origin and its
+        // companion CDNs); on subsequent windows it starts connecting immediately.
+        let preconnect_url = (!is_private)
+            .then(|| {
+                start
+                    .url
+                    .as_ref()
+                    .or_else(|| settings.start_pages.first())
+                    .or_else(|| {
+                        start
+                            .saved
+                            .as_ref()
+                            .and_then(|saved| saved.tabs.get(saved.active).map(|tab| &tab.url))
+                    })
+            })
+            .flatten();
+        let has_extension_proxy = is_first
+            && files
+                .as_ref()
+                .is_some_and(|files| files.join("extensions").join(PROXY_FILE).exists());
+        if !has_extension_proxy
+            && let Some(url) = preconnect_url
+        {
+            preconnect(url);
+        }
         // Before the window, so that the answer is there when it is needed.
         let system_theme = (is_first).then(|| {
             let follows = settings.appearance.is_none() && !options.is_hidden();
@@ -654,20 +681,6 @@ impl Browser {
             }
             None => (None, false),
         };
-        let preconnect_url = (!is_private)
-            .then(|| {
-                start
-                    .url
-                    .as_ref()
-                    .or_else(|| settings.start_pages.first())
-                    .or_else(|| {
-                        start
-                            .saved
-                            .as_ref()
-                            .and_then(|saved| saved.tabs.get(saved.active).map(|tab| &tab.url))
-                    })
-            })
-            .flatten();
         let shared = match shared {
             Some(shared) => shared,
             None => {
@@ -3451,15 +3464,17 @@ fn start_engine(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700));
     }
-    let history = files.as_ref().map(|files| {
-        let waker = waker.clone();
-        let path = files.join("history.redb");
-        Rc::new(RefCell::new(History::open(path, move || waker.wake())))
-    });
     if let Some(profile) = &profile {
-        for earlier in EARLIER_DISK_CACHES {
-            sanderling_store::earlier::delete(&profile.join(earlier));
-        }
+        // Sanderling: delete legacy disk caches on a background thread so filesystem operations
+        // do not delay `ServoBuilder::build()` or `tabs.open()`.
+        let profile = profile.clone();
+        let _ = std::thread::Builder::new()
+            .name("Cleanup caches".into())
+            .spawn(move || {
+                for earlier in EARLIER_DISK_CACHES {
+                    sanderling_store::earlier::delete(&profile.join(earlier));
+                }
+            });
     }
     let disk_cache = profile.as_ref().map(|profile| profile.join(DISK_CACHE));
     let disk_cache = disk_cache.as_ref().and_then(|path| path.to_str());
@@ -3566,6 +3581,14 @@ fn start_engine(
         }
         updates = Updates::start(is_on, downloader, waker.clone_box());
     }
+    // Sanderling: spawn the background `"History"` thread after `ServoBuilder::build()` and
+    // `preconnect()` so opening `history.redb` does not contend on disk I/O with `DiskCache` and
+    // `saved_cookies` during early startup.
+    let history = files.as_ref().map(|files| {
+        let waker = waker.clone();
+        let path = files.join("history.redb");
+        Rc::new(RefCell::new(History::open(path, move || waker.wake())))
+    });
     Ok(Rc::new(Shared {
         servo,
         extensions,

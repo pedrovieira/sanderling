@@ -463,13 +463,16 @@ fn set_cookie_for_url(
     }
 }
 
+/// Sanderling: returns `true` if any `Set-Cookie` header was processed.
 fn set_cookies_from_headers(
     url: &ServoUrl,
     headers: &HeaderMap,
     cookie_jar: &RwLock<CookieStorage>,
     context: &CookieContext,
-) {
+) -> bool {
+    let mut had_set_cookie = false;
     for cookie in headers.get_all(header::SET_COOKIE) {
+        had_set_cookie = true;
         let cookie_bytes = cookie.as_bytes();
         if !ServoCookie::is_valid_name_or_value(cookie_bytes) {
             continue;
@@ -477,6 +480,25 @@ fn set_cookies_from_headers(
         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
             set_cookie_for_url(cookie_jar, url, cookie_str, context);
         }
+    }
+    had_set_cookie
+}
+
+/// Sanderling: whether `response` or its internal response processed a `Set-Cookie` header.
+fn response_has_set_cookie(response: &Response) -> bool {
+    response.has_set_cookie ||
+        response
+            .internal_response
+            .as_deref()
+            .is_some_and(|internal| internal.has_set_cookie)
+}
+
+/// Sanderling: sets `has_set_cookie` on both `response` and its internal response (if filtered),
+/// regardless of `return_internal`, so [`Response::metadata`] always reports it.
+fn mark_has_set_cookie(response: &mut Response) {
+    response.has_set_cookie = true;
+    if let Some(internal) = response.internal_response.as_deref_mut() {
+        internal.has_set_cookie = true;
     }
 }
 
@@ -518,15 +540,18 @@ fn parse_clear_site_data(headers: &HeaderMap) -> ClearSiteData {
 ///
 /// Only honored over a potentially trustworthy (secure) connection, so one site cannot clear
 /// another's cookies over plain HTTP.
-fn clear_site_data(url: &ServoUrl, headers: &HeaderMap, cookie_jar: &RwLock<CookieStorage>) {
+/// Sanderling: returns `true` if cookies were cleared so callers can invalidate cookie caches.
+fn clear_site_data(url: &ServoUrl, headers: &HeaderMap, cookie_jar: &RwLock<CookieStorage>) -> bool {
     if !url.is_potentially_trustworthy() {
-        return;
+        return false;
     }
     if parse_clear_site_data(headers).cookies {
         // clear_storage keys on the registrable domain, which matches the cookie store's own
         // scope, so this clears the origin's cookies across its subdomains and no further.
         cookie_jar.write().clear_storage(Some(url));
+        return true;
     }
+    false
 }
 
 fn build_tls_security_info(handshake: &TlsHandshakeInfo, hsts_enabled: bool) -> TlsSecurityInfo {
@@ -1602,9 +1627,15 @@ pub async fn http_redirect_fetch(
     // Step 20: Let recursive be true.
     // Step 21: If request’s redirect mode is "manual", then...
     let recursive_flag = request.redirect_mode != RedirectMode::Manual;
+    let had_set_cookie = response_has_set_cookie(&response);
 
     // Step 22: Return the result of running main fetch given fetchParams and recursive.
-    let fetch_response = main_fetch(fetch_params, recursive_flag, target, done_chan, context).await;
+    let mut fetch_response =
+        main_fetch(fetch_params, recursive_flag, target, done_chan, context).await;
+    if had_set_cookie {
+        // Sanderling: propagate `Set-Cookie` processed on any redirect hop to the final response.
+        mark_has_set_cookie(&mut fetch_response);
+    }
 
     // TODO: timing allow check
     fetch_params
@@ -1727,6 +1758,7 @@ async fn http_network_or_cache_fetch(
         *done_chan = None;
 
         // Step 15.5 Set response to the result of running HTTP-network-or-cache fetch given fetchParams.
+        let prev_has_set_cookie = response_has_set_cookie(&response);
         response = http_network_or_cache_fetch_once(
             fetch_params,
             authentication_fetch_flag,
@@ -1735,6 +1767,9 @@ async fn http_network_or_cache_fetch(
             context,
         )
         .await;
+        if prev_has_set_cookie {
+            mark_has_set_cookie(&mut response);
+        }
     }
 
     response
@@ -2066,6 +2101,9 @@ async fn http_network_or_cache_fetch_once(
                 match &mut response {
                     Some(response) => {
                         response.cache_state = CacheState::Validated;
+                        if response_has_set_cookie(&forward_response) {
+                            mark_has_set_cookie(response);
+                        }
                     },
                     // The validated entry was no longer in the cache when we expected it to be.
                     None => {
@@ -2207,6 +2245,7 @@ async fn http_network_or_cache_fetch_once(
         *done_chan = None;
 
         // Step 14.4 Set response to the result of running HTTP-network-or-cache fetch given fetchParams and true.
+        let prev_has_set_cookie = response_has_set_cookie(&response);
         response = http_network_or_cache_fetch(
             fetch_params,
             true, /* authentication flag */
@@ -2215,6 +2254,9 @@ async fn http_network_or_cache_fetch_once(
             context,
         )
         .await;
+        if prev_has_set_cookie {
+            mark_has_set_cookie(&mut response);
+        }
     }
 
     // Step 15. If response’s status is 407, then:
@@ -3051,20 +3093,24 @@ async fn http_network_fetch(
 
     // TODO this step isn't possible yet
     // Step 15
-    if credentials_flag {
+    if credentials_flag &&
         set_cookies_from_headers(
             &url,
             &response.headers,
             &context.state.cookie_jar,
             &CookieContext::for_request(request),
-        );
+        )
+    {
+        response.has_set_cookie = true;
     }
     context
         .state
         .hsts_list
         .write()
         .update_hsts_list_from_response(&url, &response.headers);
-    clear_site_data(&url, &response.headers, &context.state.cookie_jar);
+    if clear_site_data(&url, &response.headers, &context.state.cookie_jar) {
+        response.has_set_cookie = true;
+    }
     if url.is_potentially_trustworthy() {
         let directives = parse_clear_site_data(&response.headers);
         if directives.cache {

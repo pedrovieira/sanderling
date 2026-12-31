@@ -15,8 +15,9 @@ use net_traits::cookie_context::FramePlace;
 use servo_base::id::WebViewId;
 use servo_url::ServoUrl;
 
-/// Sanderling: upper bound on cookie cache freshness across tasks (network/navigation/constellation
-/// messages and local `document.cookie` / `CookieStore` writes invalidate immediately).
+/// Sanderling: upper bound on cookie cache freshness across tasks (HTTP `Set-Cookie` responses,
+/// navigation/constellation messages, and local `document.cookie` / `CookieStore` writes
+/// invalidate immediately).
 const LONGEST: Duration = Duration::from_millis(250);
 
 struct Known {
