@@ -94,4 +94,50 @@ LINUX_RUNS = [
     ("linux-arrays25", 52921605757, "J", 4),
     ("linux-geometry25", 52923700458, "J", 4),
     ("linux-runtime25", 52926600438, "J", 4),
+    ("linux-confirm25", 52927465917, "J", 4),
 ]
+
+
+TRIALS = {
+    "linux-arrays25": (
+        ("Slice", "861bdd81162f98c6b5ee0689b8f336f727e7fcc484b6efc0df341bd7dbadccc5"),
+        ("Slice and splice", "7edfd63eef280736361d1b638a4d3f3b90790118d1a845fb4421c55dca252a2b"),
+    ),
+    "linux-geometry25": (
+        ("Origins", "82c34f016ca086844498b3e53fb2fd9aa657a18b20a5893fce33ee20abd5f173"),
+        ("Direct traversal", "e720c8412f6ebe9915b89c68dcaa8dcdca80706b40e3f6ec49b7aabb2448e455"),
+    ),
+    "linux-runtime25": (
+        ("Direct pages", "6c68c68cc6581675905b68aff9b46c01c8c240d0f05cbf960518224bec372312"),
+        ("Object.is", "9475ab9bf2d6cc12b70d5965b344e20dcc3038289dc30f688942e2839e3308fa"),
+    ),
+    "linux-confirm25": (
+        ("Inlining", "bf6163628a58b7224c827adacc54a3b521080e7b7f38fd86ade361ace2472326"),
+        ("Direct traversal", "e720c8412f6ebe9915b89c68dcaa8dcdca80706b40e3f6ec49b7aabb2448e455"),
+    ),
+}
+
+
+def layout_confirmation(read_rows):
+    """Each Linux host provides a log ratio for the tested layout candidate."""
+    rows = []
+    for stem, run, _, width in LINUX_RUNS:
+        if stem not in ("linux-geometry25", "linux-confirm25"):
+            continue
+        scores = {}
+        for row in read_rows(stem, run):
+            n = int(row["round"]) - 1
+            scores.setdefault(n, {})[row["key"]] = float(row["score"])
+        for start in (0, width):
+            rows.append([scores[i] for i in range(start, start+width)])
+    if len(rows) != 4:
+        raise ValueError("Expected four layout VMs")
+    for key, name in (("R", "Preview 25"), ("J", "Depth and size")):
+        logs = [[math.log(pair["F"] / pair[key]) for pair in host] for host in rows]
+        samples = list(map(statistics.mean, logs))
+        mean = statistics.mean(samples)
+        radius = 3.182446 * statistics.stdev(samples) / 2
+        interval = f"{math.expm1(mean-radius):+.2%} to {math.expm1(mean+radius):+.2%}"
+        wins = sum(x > 0 for host in logs for x in host)
+        hosts = sum(x > 0 for x in samples)
+        yield f"| Direct traversal vs {name} | {math.expm1(mean):+.2%} | {interval} | {hosts}/4 | {wins}/16 |"

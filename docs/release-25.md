@@ -1,23 +1,46 @@
 # Sanderling Preview 25 on Speedometer 3.1
 
-The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/1eb38e59ca34a7b86825eaf6f80773492eac2180) gained **2.43% on Windows** and **2.20% on Linux** against the [published browser](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.25). It won 15 of the initial 16 paired rounds and all eight in a [third comparison](linux-host25.md). In these two jobs the fastest median was 8.671 on Windows. A score of 30 would require another 3.46× increase on that VM.
+The [combined J8 and layout build](https://github.com/sanderlingbrowser/sanderling/tree/bcb27c15adc7790ab41f73fdeae8f90d94e0e165) beat Preview 25 in **16 of 16 rounds on four Linux VMs**. The mean paired score gain across VMs was **2.32%**. The best measured median across all studies remains **8.671** for the J8 scheduling build on Windows, well short of 30.
+
+## Layout confirmation
+
+The [initial trial](linux-geometry25.md) and [confirmation](linux-confirm25.md) used the same matching executables. Each VM contributed four round ratios, averaged on the log scale. Intervals use the variation among the four VM means. The first trial selected the patch, so the independent confirmation is the better guide to repeatability.
+
+| Comparison | Change | Approx. 95% interval | Faster VMs | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Direct traversal vs Preview 25 | +2.32% | +0.88% to +3.78% | 4/4 | 16/16 |
+| Direct traversal vs Depth and size | +0.74% | -0.12% to +1.61% | 4/4 | 9/16 |
+
+The confirmation on two new VMs gained 1.57% against Preview 25 and 1.97% against the PR inlining work on the same release base. The smaller gain over scheduling alone was 0.32%, with three wins in eight rounds. Neither experiment isolates a reliable gain from the layout change alone. The comparison against the PR uses the [inlining patch on Preview 25](https://github.com/sanderlingbrowser/sanderling/tree/4ccb13ad40c4c2ed16f8ba26089b798c4a0cbdf0). The published PR uses an earlier browser base.
+
+| Direct traversal elapsed time | Pricing load | Cold call | Warmed calls | Report load | Aggregation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [First trial vs Preview 25](linux-geometry25.md) | −1.08% | +2.49% | −12.11% | −1.59% | +2.65% |
+| [Confirmation vs Preview 25](linux-confirm25.md) | −2.49% | +1.26% | −20.23% | +1.26% | +0.80% |
+| [Confirmation vs inlining](linux-confirm25.md) | +1.15% | −0.84% | −1.57% | +2.47% | +0.76% |
+
+Lower times favor direct traversal. The warmed pricing gains against the release repeated. Both report metrics and the cold call remain uncertain. The branch keeps the scheduling code and the layout change is available separately in [the tested revision](https://github.com/sanderlingbrowser/sanderling/tree/bcb27c15adc7790ab41f73fdeae8f90d94e0e165). PR 9 remains unchanged.
+
+## Scheduling on Windows and Linux
+
+The [depth and size build](https://github.com/sanderlingbrowser/sanderling/tree/1eb38e59ca34a7b86825eaf6f80773492eac2180) gained **2.43% on Windows** and **2.20% on Linux** against the [published browser](https://github.com/sanderlingbrowser/sanderling/releases/tag/v0.1.0-preview.25). It won 15 of the initial 16 paired rounds and all eight in a [third comparison](linux-host25.md). A score of 30 would require another 3.46× increase from the Windows median.
 
 The first Linux VM took 3.51% longer to load the report page with that build. Timing the aggregation inside the page gave a much smaller difference of −0.66%. A [second Linux VM](linux-repeat25.md) did not reproduce the slowdown. Its report load time fell by 0.88% with a 95% interval from −3.01% to +1.31%. I kept the scheduling changes on the benchmark branch while the discrepancy remains unresolved.
 
 ## Additional Linux comparisons
 
-Every scoring VM ran the published browser and the same depth and size executable. Each trial used two VMs for four rounds each and a third VM for page timings. Each VM contributed a mean paired log ratio. The intervals below use variation among VMs, giving them equal weight even when the round counts differ. Wins count individual rounds. Positive scores and negative times favor the scheduling build.
+Every Linux scoring VM ran the published browser and the same Linux depth and size executable. Each of the four additional trials used two VMs for four rounds each and a third VM for page timings. Each VM contributed a mean paired log ratio. The intervals below use variation among VMs, giving them equal weight even when the round counts differ. Wins count individual rounds. Positive scores and negative times favor the scheduling build.
 
 | Depth and size vs release | VMs | Change | Approx. 95% interval | Wins |
 | --- | ---: | ---: | ---: | ---: |
-| Speedometer 3.1 | 8 | +1.49% | +0.58% to +2.42% | 31/40 |
-| Pricing load | 6 | -3.34% | -4.42% to -2.24% | 305/420 |
-| Cold pricing call | 6 | +0.67% | -1.01% to +2.38% | 207/420 |
-| Warmed calls | 6 | -14.07% | -16.87% to -11.18% | 377/420 |
-| Report load | 6 | +0.17% | -1.71% to +2.09% | 130/252 |
-| Aggregation | 6 | +1.04% | -0.85% to +2.97% | 130/252 |
+| Speedometer 3.1 | 10 | +1.45% | +0.73% to +2.17% | 37/48 |
+| Pricing load | 7 | -3.36% | -4.24% to -2.48% | 352/480 |
+| Cold pricing call | 7 | +0.28% | -1.38% to +1.96% | 242/480 |
+| Warmed calls | 7 | -14.52% | -17.01% to -11.96% | 432/480 |
+| Report load | 7 | +0.45% | -1.21% to +2.14% | 145/288 |
+| Aggregation | 7 | +0.97% | -0.57% to +2.53% | 149/288 |
 
-These score changes compare each additional trial with the scheduling build on the same VM.
+The next table compares each variant with the scheduling build on its own VM. The confirmation repeats the layout experiment and includes the PR inlining control.
 
 | Experiment | Score vs control | Approx. 95% interval | Wins |
 | --- | ---: | ---: | ---: |
@@ -27,8 +50,10 @@ These score changes compare each additional trial with the scheduling build on t
 | [Direct traversal](linux-geometry25.md) | +1.16% | -0.28% to +2.63% | 6/8 |
 | [Direct pages](linux-runtime25.md) | +0.04% | -1.16% to +1.25% | 3/8 |
 | [Object.is](linux-runtime25.md) | +0.83% | -0.90% to +2.60% | 4/8 |
+| [Inlining (confirmation)](linux-confirm25.md) | -1.62% | -2.77% to -0.46% | 1/8 |
+| [Direct traversal (confirmation)](linux-confirm25.md) | +0.32% | -1.78% to +2.46% | 3/8 |
 
-The [host-call study](linux-host25.md) and these trials share release inputs with the original comparisons. Across Windows and Linux, all 192 sessions supplied 111,360 timed actions. The separate page checks cover 3,072 navigations. The tables below describe the original comparisons unless indicated otherwise.
+The [host-call study](linux-host25.md) and these trials share release inputs with the original comparisons. Across Windows and Linux, all 224 sessions supplied 129,920 timed actions. The separate page checks cover 3,456 navigations. The tables below describe the original comparisons unless indicated otherwise.
 
 ## Initial scored sessions
 

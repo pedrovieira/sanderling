@@ -244,21 +244,14 @@ def check(stem, run, keys, rounds):
     hashes = WINDOWS if windows else LINUX
     labels = LABELS
     page_counts = (("pricing", 40), ("reports", 24))
-    split = stem in ("linux-arrays25", "linux-geometry25", "linux-runtime25")
+    split = stem in ("linux-arrays25", "linux-geometry25", "linux-runtime25", "linux-confirm25")
     if split:
-        hashes = {
-            "R": RELEASE25["linux-tier25"]["R"],
-            "J": RELEASE25["linux-tier25"]["S"],
-            "P": "861bdd81162f98c6b5ee0689b8f336f727e7fcc484b6efc0df341bd7dbadccc5",
-            "F": "7edfd63eef280736361d1b638a4d3f3b90790118d1a845fb4421c55dca252a2b",
-        }
-        labels = {"R": "Preview 25", "J": "Depth and size", "P": "Slice", "F": "Slice and splice"}
-        if stem == "linux-geometry25":
-            hashes.update(P="82c34f016ca086844498b3e53fb2fd9aa657a18b20a5893fce33ee20abd5f173", F="e720c8412f6ebe9915b89c68dcaa8dcdca80706b40e3f6ec49b7aabb2448e455")
-            labels.update(P="Origins", F="Direct traversal")
-        if stem == "linux-runtime25":
-            hashes.update(P="6c68c68cc6581675905b68aff9b46c01c8c240d0f05cbf960518224bec372312", F="9475ab9bf2d6cc12b70d5965b344e20dcc3038289dc30f688942e2839e3308fa")
-            labels.update(P="Direct pages", F="Object.is")
+        from review_rotations import TRIALS
+        hashes = {"R": RELEASE25["linux-tier25"]["R"], "J": RELEASE25["linux-tier25"]["S"]}
+        labels = {"R": "Preview 25", "J": "Depth and size"}
+        for key, (name, sha) in zip("PF", TRIALS[stem], strict=True):
+            hashes[key] = sha
+            labels[key] = name
         page_counts = (("pricing", 60), ("reports", 36))
         names = {k: k for k in keys}
     elif stem == "linux-host25":
@@ -403,7 +396,12 @@ if __name__ == "__main__":
         check("linux-arrays25", 52921605757, "RJPF", 8)
         check("linux-geometry25", 52923700458, "RJPF", 8)
         check("linux-runtime25", 52926600438, "RJPF", 8)
+        check("linux-confirm25", 52927465917, "RJPF", 8)
         from review_rotations import LINUX_RUNS, combined_linux
         for row in combined_linux(read_rows, LINUX_RUNS):
             require(summary.count(row) == 1, f"Check Linux timing against {row}")
+            print(row)
+        from review_rotations import layout_confirmation
+        for row in layout_confirmation(read_rows):
+            require(summary.count(row) == 1, f"Check layout comparison against {row}")
             print(row)
