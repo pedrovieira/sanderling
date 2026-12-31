@@ -1,0 +1,33 @@
+name: Compare stripped Q and W Linux images
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths:
+      - .github/workflows/speedometer-elf43.yml
+      - tools/compare_elf43.py
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Compare the pinned build artifacts without launching the browsers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LC_ALL: C
+        run: python3 -B tools/compare_elf43.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-elf43-Q-W
+          path: elf43/
+          if-no-files-found: error
+          retention-days: 7
