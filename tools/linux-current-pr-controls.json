@@ -1,0 +1,11 @@
+{
+  "description": "Verified Preview 25 and current PR controls",
+  "builds": {
+    "W": {
+      "run": 52978640310,
+      "artifact": "linux-linux-blended-package25",
+      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+    }
+  }
+}

@@ -36,7 +36,7 @@ def save(path, obj):
     path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf8")
 
 
-def prepare(spec, apps):
+def stage_binaries(spec, apps):
     release = Path("release")
     release.mkdir()
     url = f"https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/{RELEASE}"
@@ -78,6 +78,13 @@ def prepare(spec, apps):
     check(len(set(hashes.values())) == len(hashes), "Duplicate executable in cohort")
     save(Path("engines") / "hashes.json", hashes)
     save(OUT / "builds.json", dict(spec=spec, hashes=hashes, release_sha256=RELEASE_SHA))
+
+
+def prepare(spec, apps):
+    stage_binaries(spec, apps)
+    if spec.get("servo_parity"):
+        from bench_servo_parity import compare
+        compare(apps)
     bench_shapes.CASES.extend([("j8-keys-length.js", "keys length ok"), ("j8-numeric-names.js", "numeric names ok")])
     bench_shapes.CASES.extend(spec.get("cases", []))
     bench_shapes.SNAPSHOTS.extend(spec.get("snapshots", []))
@@ -132,5 +139,9 @@ if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     if args.block == "prepare":
         prepare(spec, apps)
+    elif args.block == "servo-parity":
+        from bench_servo_parity import compare
+        stage_binaries(spec, apps)
+        compare(apps, strict=False)
     else:
         measure(spec, apps, args.block)

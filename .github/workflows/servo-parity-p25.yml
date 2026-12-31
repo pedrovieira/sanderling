@@ -1,0 +1,65 @@
+name: Compare CSS parsing and fractional canvas paint on locked packages
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/servo-parity-p25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  parity:
+    if: github.repository == 'sanderlingbrowser/sanderling' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: controls
+            run: 52978640310
+            spec: linux-current-pr-controls
+          - label: servo
+            run: 52985415727
+            spec: linux-servo-pr20
+          - label: composition
+            run: 52985621085
+            spec: linux-servo-j8-p25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: ${{ matrix.run }}
+      SPEC: ${{ matrix.spec }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            pages
+            metrics
+          persist-credentials: false
+      - name: Wait for the selected package
+        run: |
+          set -euo pipefail
+          for ((i=0; i<120; i++)); do
+            read -r state result < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" --jq '[.status,(.conclusion // "pending")] | @tsv')
+            if [[ "$state" == completed ]]; then
+              test "$result" = success
+              break
+            fi
+            sleep 40
+          done
+          test "$state" = completed
+      - name: Compare focus, document modes, CSS values and stable RGB frames
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_release_variants.py "harness/tools/$SPEC.json" servo-parity
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: servo-parity-${{ matrix.label }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 14
