@@ -77,6 +77,22 @@ About 20 to 75 MB for each site, and at first a fifth of the loading time. Where
 
 As a rule: count the questions for which something waits. How long each one takes hardly matters if there are few.
 
+## Pages that ask to be alone
+
+Web apps that want to use several cores on the same data, such as photo editors and programs compiled from C++, need shared memory (`SharedArrayBuffer`). The large browsers took it away in 2018. With shared memory, one thread can count while another one works, and that is a clock precise enough to find out what lies elsewhere in the same process. The way back, which all of them agreed on, is that a page gets it only when *nothing foreign is in its process*.
+
+A page asks for that with two headers. `Cross-Origin-Opener-Policy` cuts the tie to the windows that opened it or that it opens. `Cross-Origin-Embedder-Policy` allows only content that has agreed to be embedded. Since preview.25 we keep both, and pages that set them get `crossOriginIsolated`, shared memory and WebAssembly threads. Other pages don't.
+
+Two things made it interesting:
+
+**The answer comes too late.** Only when the server's answer arrives does anybody know that this page wants to be alone. By then a process has been chosen, and it may hold other pages of the site. Asking the server again for a new process would be simple and wrong, as it might have been a form. So the network code keeps the answer, the browser starts another process, and the answer [is handed over there](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net-traits/opener_policy.rs). The server is asked once.
+
+**Who decides.** [What each page's server has said](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net-traits/page_policies.rs) is noted and compared in the browser's process. A page isn't asked whether it is isolated. It is told.
+
+In the engine's code for the web's interfaces, a function that takes a buffer refuses shared memory unless it was written for it. If it was, it copies the bytes first, because another thread may change them between two looks.
+
+Missing are the `Report-Only` forms, `<iframe credentialless>`, and sending shared memory through a `MessagePort`. If pages have no processes of their own, no page is isolated.
+
 ## Compiled code and its memory
 
 The JavaScript compiler needs memory that is first written and then run. Windows can forbid this for a process, and we can't switch that on without giving up the compiler. Chrome has the same conflict. It could be solved by compiling in another process, at some cost for each function.

@@ -13,6 +13,9 @@ Things that we built or tried, measured, and threw away. Each took between an ho
 | An ordinary collection at that point | 3 % slower |
 | Compiling sooner | 15 % faster in a test shell, 10 % more script time over 40 pages in the browser. [More](JavaScript-Compiler.md#when-to-compile) |
 | Machine code kept on disk | 19 % less processor time by the fourth start on local test sites. No page was ready sooner, and real sites gained nothing sure. [More](JavaScript-Compiler.md#code-that-outlives-its-process) |
+| Remembering which long scripts a page asks for late, and compiling them ahead on the next visit | The main script of a large video site started 0.24 s sooner. At the end 17 pairs showed 2 % at most for the page |
+| Collecting garbage later while a page builds itself | Five runs promised half a second. Eight pairs showed nothing |
+| Other cores for the threads that compile | Nothing |
 | Making compiled code twice as fast | Not tried, computed: it would win 6 % of Speedometer. Compiled code is only 11 % of the time there |
 
 The lists of [the compiler](JavaScript-Compiler.md#what-we-tried-and-dropped) and of [performance](JavaScript-Performance.md#things-we-tried-that-gave-nothing) have more.

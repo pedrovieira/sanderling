@@ -52,6 +52,21 @@ A page may open one window for each click or key, within five seconds. The click
 
 The hard case is sign-in windows. They look just like pop-ups and often open a second late, when a server has answered. That is where the five seconds come from.
 
+## Links for other apps
+
+`mailto:`, meeting links, and sign-ins that return to a program on your computer all use addresses that aren't for a browser. Since preview.25 the browser hands them to the app that the system has registered.
+
+This is a door from any web page to any program on the computer, so most of the code is about when it stays shut:
+
+- **Some kinds never pass** ([outside.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-url/outside.rs)): what a browser handles itself, and what other browsers refuse as well, such as files, folders of other computers and script engines.
+- **The user is asked each time.** The question names the site that asks, and the app if the system knows it. An "always allow" is left out on purpose for now.
+- **The answer counts only after half a second of calm.** A page could otherwise make you click quickly in one place, and put the question there at the right moment.
+- **A tab may ask once by itself**, and then once for each click or key, so that a page can't pester you. Frames of other sites always need a click.
+- **The address never becomes part of a command line.** On each system it goes to the function meant for it, with every letter escaped that could end a quoted text ([other_apps.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/other_apps.rs)).
+- **An agent never opens apps.**
+
+The page stays where it is. In the network code, a redirect to such an address is answered with "no content", which a browser treats as "stay on the old page".
+
 ## Printing and PDF
 
 Servo can't print. Writing a real print path, where layout breaks pages and the painter writes PDF commands, is a large project. What we have is a shortcut, and an instructive one:

@@ -25,3 +25,4 @@ What each public preview brought, and what it taught. The [release notes](https:
 | 22 | 30 Dec, 07:16 | [Tabs move between windows](Browser-Shell.md#tabs), pinned tabs | Use a real mouse in tests |
 | 23 | 30 Dec, 17:27 | Saving and copying pictures and films | [Half a file isn't a file](Networking-Cookies-and-Storage.md#files-that-were-cut-off) |
 | 24 | 30 Dec, 23:19 | Security, robot check boxes, small screens | First code from outside: [dcapape](https://github.com/dcapape) wrote the part for small screens, and in 22 the remembered window size |
+| 25 | 31 Dec, 04:28 | [Gmail](JavaScript-Performance.md#what-a-mail-client-taught-us) settles sooner, [links to other apps](Browser-Shell.md#links-for-other-apps), [shared memory](Processes-and-Sandbox.md#pages-that-ask-to-be-alone) for pages that ask for it, security | Large apps are slow for reasons that no benchmark has |

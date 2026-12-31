@@ -58,6 +58,17 @@ In real pages that is less dramatic than it sounds. Over our 40 recorded pages, 
 
 The cause of the second one is instructive. An `async` function in our engine used to be a promise, a generator and a state object, with three trips through the queue of microtasks. Taking away one object gave nothing. Shortening the *path*, so that machine code starts, suspends and finishes such a function directly and jobs of one page run together, gave 30 %. What remains is copying the state out of the frame at each wait and back into it.
 
+## What a mail client taught us
+
+Large web apps are where people feel our speed the most. On one PC, Gmail took about 55 seconds after opening until it was quiet. With preview.25 it is about 32, a mail opens in 0.27 seconds and not in 0.39, and a list that wasn't open before comes in 1.3 and not in 2.3. These are clock times from two runs each. It is still slower than in Chrome.
+
+Both changes behind this are about scale, and neither would show in a benchmark:
+
+- [Objects with thousands of names](JavaScript-Front-End.md#objects-with-thousands-of-names) have remembered places now.
+- [Calls move to newer code together](JavaScript-Compiler.md#moving-calls-to-newer-code), and not one function at a time.
+
+What remains is flat: no single function of the app or of the engine stands out any more. The obvious knobs did nothing in four runs each: compiling earlier (twice as much compiling, and if anything slower), collecting garbage half as often (only more memory), and other cores for the threads that compile.
+
 ## What a 3D game taught us
 
 Our hardest test is a 3D city that you ride through, with three.js, 800,000 live objects and thousands of matrix computations a frame. When our engine first ran it, on one PC, it reached 28 frames a second, where the same browser with SpiderMonkey reached 96. It has improved a great deal since, and is still clearly slower than with SpiderMonkey.

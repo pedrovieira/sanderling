@@ -46,6 +46,8 @@ The second row was the lesson. An extension calls `chrome.something.onChanged.ad
 
 A `.crx` is signed. We check the signature, so the id of an extension is the true one, and also limit the size of what is unpacked. A signature from the store says that it came from there, not that it is harmless. Before installing, a window says in words what the extension may do.
 
+**No code from elsewhere.** Pages of extensions in the newer format (manifest version 3) run only scripts from the extension's own files, and no code from strings, whatever the extension asks for. Unlike Chrome, we still install one that asks for more. It just doesn't get it.
+
 **Companion programs** (native messaging) let an extension talk to a program on your computer, as password managers do. That program runs outside of any sandbox. So the user is asked the first time, by the browser, for this pair of extension and program.
 
 ## Moving in from another browser
