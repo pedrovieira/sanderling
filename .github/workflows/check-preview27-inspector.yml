@@ -1,0 +1,97 @@
+name: Check Preview 27 debugger, recording and stylesheet behavior on both source trees
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/check-preview27-inspector.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Y
+            revision: 0ec50c8dbf697ed7217f7ac93bbfc2d237360130
+            profile: often
+            run: 53015555436
+            artifact: linux-upstream-main27
+          - label: M
+            revision: 8453966391d52a7aafa4d0ebf46041f6ee1e96cd
+            profile: linux
+            run: 53016022445
+            artifact: linux-pr9-main27
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Build upstream recording and debugging checks with the matching profile
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = '${{ matrix.revision }}'
+          mkdir -p target/profile results
+          echo '4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715  Cargo.lock' | sha256sum -c -
+          rustc -vV | tee results/rust.txt | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          rustc --edition 2024 -O -o target/profile/wrapper packaging/profile/wrapper.rs
+          xz -dc 'packaging/profile/${{ matrix.profile }}.profdata.xz' > target/profile/often.profdata
+          export RUSTC_WRAPPER="$PWD/target/profile/wrapper" PROFILE_USE="$PWD/target/profile/often.profdata"
+          cargo test --profile preview --locked --test debugger --test recording --test stylesheets --no-run --message-format=json > "$RUNNER_TEMP/runners.jsonl"
+      - name: Wait for and verify the corresponding browser package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo '{"builds":{"X":{"run":${{ matrix.run }},"artifact":"${{ matrix.artifact }}"}}}' > "$RUNNER_TEMP/input.json"
+          python3 harness/tools/wait_release_build.py "$RUNNER_TEMP/input.json" artifact
+          gh run download ${{ matrix.run }} -R "$GITHUB_REPOSITORY" -n '${{ matrix.artifact }}' -D package
+          (cd package && sha256sum -c builds.sha256)
+          sha256sum -c package/inputs.sha256
+          grep -qx '${{ matrix.revision }}' package/revision.txt
+          cp package/{builds.sha256,revision.txt} results/
+          install -m755 package/sanderling target/preview/sanderling
+          cp -a lists target/preview/
+          mkdir -p target/preview/extensions
+          cp packaging/extensions.txt target/preview/extensions/README.txt
+      - name: Run real debugger and CPU-recording sessions and stylesheet checks
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          rows = [json.loads(s) for s in (Path(os.environ['RUNNER_TEMP'])/'runners.jsonl').read_text().splitlines()]
+          exes = {r['target']['name']:r['executable'] for r in rows if r.get('executable') and r['target']['kind']==['test']}
+          assert set(exes) == {'debugger','recording','stylesheets'}, exes
+          errors = []
+          for name, exe in sorted(exes.items()):
+              run = subprocess.run([exe, '--test-threads=1'], capture_output=True, timeout=900)
+              result = run.stdout + run.stderr
+              Path('results', name + '.log').write_bytes(result)
+              if run.returncode or not re.search(rb'test result: ok\. [1-9][0-9]* passed; 0 failed;', result):
+                  errors.append(name)
+                  print(result[-6500:].decode(errors='replace'))
+          if errors:
+              raise SystemExit('Failed checks ' + ', '.join(errors))
+          PY
+          cmp package/sanderling target/preview/sanderling
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inspector27-${{ matrix.label }}
+          path: results/
+          retention-days: 14
