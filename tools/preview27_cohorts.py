@@ -8,20 +8,23 @@ REVISIONS = {
     "B": "408d052aad60d2ec8a91c783dad8cebb9dd78bc9",
     "F": "7cd6f7f30d186ba2ce2f9b0d5b4fff36229a8a7f",
     "K": "25df171fc9c3be3d6584560b3f9431cf8f40365b",
+    "H": "c25b272b27225e622302891c704461ec8df175fd",
 }
 
-PREVIEW27_LABELS = frozenset("YMJBFK")
+PREVIEW27_LABELS = frozenset("YMJBFKH")
 
 
 def exact_references(labels):
     if labels == "RWVY":
         return {"W": "R", "V": "R"}
-    if labels in ("RWYM", "RWYMJ", "RWYMB", "RWYMF", "RWYMK"):
+    if labels in ("RWYM", "RWYMJ", "RWYMB", "RWYMF", "RWYMK", "RWYMH"):
         return {key: ("R" if key == "W" else "Y") for key in labels if key not in "RY"}
     raise ValueError(f"Unrecognized browser study order {labels}")
 
 
 def cases_digest(labels):
+    if "H" in labels:
+        return "ef5686654107f487b53cb5cae95efcb68e72997a2673423e3bcf6d2019a86438"
     if "K" in labels:
         return "4c3b8e6e513a7910c2361a1451ae7404e1567753a72236afc73614eec5ffb1fd"
     if "J" in labels:
