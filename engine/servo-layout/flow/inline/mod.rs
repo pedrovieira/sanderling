@@ -3200,7 +3200,7 @@ impl FloatBox {
                 layout.positioning_context,
                 layout.placement_state.containing_block,
             )
-            .map_fragment(Arc::new);
+            .map_fragment(|fragment| fragment.into_arc());
         let new_len = layout.positioning_context.len();
 
         self.contents
