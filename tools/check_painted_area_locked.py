@@ -28,11 +28,11 @@ for filename in sorted(temp.glob("servo-layout-*.args")):
             continue
         lib = (Path(cwd) / path).resolve()
         print(key, lib, flush=True)
-        # Pipelined Cargo invocations can consume .rmeta before codegen ends.
-        # The linked archive has exactly the same crate name and cargo hash.
+        # A split-metadata build requires both --extern entries for a final link.
+        # See rust-lang/rust tests/run-make/embed-metadata/rmake.rs.
         assert lib.suffix in (".rmeta", ".rlib")
-        lib = lib.with_suffix(".rlib")
-        assert lib.is_file() and lib == libraries.setdefault(key, lib), (key, lib)
+        pair = (lib.with_suffix(".rlib"), lib.with_suffix(".rmeta"))
+        assert all(p.is_file() for p in pair) and pair == libraries.setdefault(key, pair), (key, pair)
         search.add("dependency="+str(lib.parent))
 assert set(libraries)==needed, (needed - libraries.keys(), sorted(temp.glob("servo-layout-*.args")))
 for line in (temp/"test-builds.jsonl").read_bytes().splitlines():
@@ -47,8 +47,9 @@ cmd = ["rustc", "--test", "--edition=2024", "-Copt-level=2", "-Clto=thin", "-Cco
        "-Cembed-bitcode=yes", "-o", str(exe), str(harness)]
 for path in sorted(search):
     cmd.extend(["-L",path])
-for name, lib in sorted(libraries.items()):
-    cmd.extend(["--extern", f"{name}={lib}"])
+for name, pair in sorted(libraries.items()):
+    for lib in pair:
+        cmd.extend(["--extern", f"{name}={lib}"])
 subprocess.run(cmd,check=True)
 subprocess.run([exe, "--exact", "scrolled_away::tests::only_measure_areas_that_can_be_left_out",
                 "--nocapture"],check=True)
