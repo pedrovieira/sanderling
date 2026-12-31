@@ -635,13 +635,12 @@ fn open(b: &mut FunctionBuilder<'_>, params: &[Value], window: Value, other: Blo
     let bytes = b.ins().ishl_imm_u(registers, 3);
     let top = b.ins().iadd(window, bytes);
     let next = has_room(b, ctx, top, other);
-    let two = b.ins().load(I64X2, trusted, entry, offset(CallLayout::CALLEE_CODE));
-    b.ins().store(trusted, two, next, offset(CallLayout::LOADED));
-    let none = b.ins().iconst(I64, i64::try_from(CallLayout::NO_HEADER).expect("half of all there are"));
+    // As for a Direct call, r0 keeps the actual closure until the frame is settled.
+    // Save the operands here, since forwarding or a spread can change the window.
     let [pc, win, given, ret] = [pc, win, argc, ret].map(|n| b.ins().uextend(I64, n));
     let note = b.ins().ishl_imm_u(pc, CallLayout::NOTE_OVER_SHIFT);
     let note = b.ins().bor_imm_s(note, CallLayout::NOTE_OVER);
-    for (it, at) in [(none, CallLayout::SIDE), (given, CallLayout::ARGC), (registers, CallLayout::COUNT), (ret, CallLayout::RET), (win, CallLayout::BASE), (note, CallLayout::NOTE)] {
+    for (it, at) in [(given, CallLayout::ARGC), (ret, CallLayout::RET), (win, CallLayout::BASE), (note, CallLayout::NOTE)] {
         b.ins().store(trusted, it, next, offset(at));
     }
     b.ins().store(trusted, next, ctx, offset(MachineCtx::FRAME));

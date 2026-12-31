@@ -386,7 +386,9 @@ impl MachineCtx {
             }
             while f != self.frame {
                 let last = f.add((*f).pc);
-                let (note, up) = ((*last).note, (*last).pc);
+                let note = (*last).note;
+                // The downward walk wrote a distance in each predecessor, never in the top frame.
+                let up = if last == self.frame { 0 } else { (*last).pc };
                 match note & Frame::KINDS {
                     Frame::MERGED => {
                         let sites = (*f).loaded.get().prepared().heat.sites.get();
@@ -401,12 +403,10 @@ impl MachineCtx {
                         }
                     }
                     Frame::OVER => {
-                        let pc = (note >> Frame::OVER_SHIFT) as usize;
-                        (*f).insn = pc;
-                        (*f).pc = pc + 1;
-                        (*last).base += (*f).base;
-                        ((*last).pc, (*last).insn, (*last).note) = (Frame::ENTERED[0], Frame::ENTERED[1], Frame::PLAIN);
-                        f = last;
+                        // The launcher stored the three zero-extended u32 operands. Read them
+                        // before above writes this frame. Only normal, headerless calls use OVER.
+                        let opens = Opens { win: (*last).base as u32, argc: (*last).argc as u32, ret: (*last).ret as u32, construct: false, registers: None };
+                        f = above(regs, f, (note >> Frame::OVER_SHIFT) as u32, opens);
                     }
                     _ => {
                         let call = &*core::ptr::with_exposed_provenance::<Direct>(note as usize);

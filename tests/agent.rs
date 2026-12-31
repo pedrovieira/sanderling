@@ -311,6 +311,16 @@ fn native_calls_follow_receiver_and_realm_changes() {
 }
 
 #[test]
+fn compiled_calls_recover_frames_on_reentry_and_unwind() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let script = include_str!("j8-lazy-frames.js");
+    let answer = agent.call("evaluate", json!({ "script": script })).unwrap();
+    has(&answer, &["lazy frames ok"]);
+}
+
+#[test]
 fn hot_callers_follow_target_changes_and_unwind() {
     let site = serve(None);
     let mut agent = Agent::start();

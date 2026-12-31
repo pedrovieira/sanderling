@@ -784,8 +784,9 @@ impl Frame {
     const SLOW: u64 = 0;
     /// All is there, and so it is of the frames below.
     const PLAIN: u64 = 1;
-    /// In the lowest bits: a frame that machine code opened, but `base` is only where it starts in the registers of the frame below, whose call is above
-    /// [`Self::OVER_SHIFT`], and neither `pc` nor `insn` is there. Those below may not be complete.
+    /// An ordinary machine call. Only the relative `base`, `argc`, `ret` and this note are written.
+    /// Above [`Self::OVER_SHIFT`] is the caller's instruction. As for a direct call, the window
+    /// holds the closure, and the frames below may still need settling.
     const OVER: u64 = 2;
     const OVER_SHIFT: u32 = 3;
     /// With this in the lowest bits, it is the last of the frames of merged functions, of which nothing is written: above them is how many there are, and
