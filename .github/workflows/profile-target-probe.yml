@@ -1,0 +1,42 @@
+name: Check native profile target resolution in the pinned Cargo toolchain
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/profile-target-probe.yml]
+permissions:
+  contents: read
+jobs:
+  config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 34b34e98bfc0bf3f9208cd85343ea7b7283b2439
+          sparse-checkout: |
+            packaging/profile
+            .cargo
+          persist-credentials: false
+      - name: Exercise a real implicit native target, an ancestor cross target and CLI precedence
+        run: |
+          set -euo pipefail
+          rustc -vV | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          python3 -B packaging/profile/test_build.py
+          scratch=$(mktemp -d)
+          mkdir -p "$scratch/home" "$scratch/project/.cargo" "$scratch/project/child"
+          cp rust-toolchain.toml "$scratch/project/"
+          cd "$scratch/project/child"
+          export CARGO_HOME="$scratch/home"
+          probe() { cargo -Z unstable-options --config build.jobs=1 "$@" config get build --format=json; }
+          echo 'Native default'
+          probe
+          echo 'Inherited file target'
+          echo 'build.target = "aarch64-unknown-linux-gnu"' > ../.cargo/config.toml
+          probe
+          echo 'Target from environment'
+          CARGO_BUILD_TARGET=x86_64-unknown-linux-musl probe
+          echo 'Command line override'
+          probe --config 'build.target="x86_64-unknown-linux-gnu"'
+          echo 'Target list'
+          echo 'build.target = ["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu"]' > ../.cargo/config.toml
+          probe
