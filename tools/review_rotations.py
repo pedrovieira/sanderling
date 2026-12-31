@@ -77,7 +77,7 @@ def combined_linux(read_rows, runs):
             add(name, rounds, key)
     for metric, blocks in groups.items():
         n = len(blocks)
-        critical = {3: 4.302653, 4: 3.182446, 5: 2.776445, 6: 2.570582, 7: 2.446912, 8: 2.364624}[n]
+        critical = {3: 4.302653, 4: 3.182446, 5: 2.776445, 6: 2.570582, 7: 2.446912, 8: 2.364624, 9: 2.306004, 10: 2.262157}[n]
         logs = [statistics.mean(block) for block in blocks]
         mean = statistics.mean(logs)
         margin = statistics.stdev(logs) * critical / math.sqrt(n)
@@ -93,4 +93,5 @@ LINUX_RUNS = [
     ("linux-host25", 52913706467, "J", 8),
     ("linux-arrays25", 52921605757, "J", 4),
     ("linux-geometry25", 52923700458, "J", 4),
+    ("linux-runtime25", 52926600438, "J", 4),
 ]

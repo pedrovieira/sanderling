@@ -10,14 +10,14 @@ Every scoring VM ran the published browser and the same depth and size executabl
 
 | Depth and size vs release | VMs | Change | Approx. 95% interval | Wins |
 | --- | ---: | ---: | ---: | ---: |
-| Speedometer 3.1 | 6 | +1.70% | +0.76% to +2.64% | 26/32 |
-| Pricing load | 5 | -3.37% | -4.79% to -1.92% | 260/360 |
-| Cold pricing call | 5 | +0.63% | -1.59% to +2.89% | 181/360 |
-| Warmed calls | 5 | -14.19% | -17.85% to -10.38% | 322/360 |
-| Report load | 5 | +0.28% | -2.18% to +2.79% | 111/216 |
-| Aggregation | 5 | +0.75% | -1.54% to +3.09% | 114/216 |
+| Speedometer 3.1 | 8 | +1.49% | +0.58% to +2.42% | 31/40 |
+| Pricing load | 6 | -3.34% | -4.42% to -2.24% | 305/420 |
+| Cold pricing call | 6 | +0.67% | -1.01% to +2.38% | 207/420 |
+| Warmed calls | 6 | -14.07% | -16.87% to -11.18% | 377/420 |
+| Report load | 6 | +0.17% | -1.71% to +2.09% | 130/252 |
+| Aggregation | 6 | +1.04% | -0.85% to +2.97% | 130/252 |
 
-The additional trials all start with the scheduling build. Their score changes below use that build as the control.
+These score changes compare each additional trial with the scheduling build on the same VM.
 
 | Experiment | Score vs control | Approx. 95% interval | Wins |
 | --- | ---: | ---: | ---: |
@@ -25,8 +25,10 @@ The additional trials all start with the scheduling build. Their score changes b
 | [Slice and splice](linux-arrays25.md) | +0.45% | -2.01% to +2.97% | 5/8 |
 | [Origins](linux-geometry25.md) | +0.57% | -2.89% to +4.16% | 3/8 |
 | [Direct traversal](linux-geometry25.md) | +1.16% | -0.28% to +2.63% | 6/8 |
+| [Direct pages](linux-runtime25.md) | +0.04% | -1.16% to +1.25% | 3/8 |
+| [Object.is](linux-runtime25.md) | +0.83% | -0.90% to +2.60% | 4/8 |
 
-The [host-call study](linux-host25.md) and these trials share release inputs with the original comparisons. Across Windows and Linux, all 160 sessions supplied 92,800 timed actions. The separate page checks cover 2,688 navigations. The tables below describe the original comparisons unless indicated otherwise.
+The [host-call study](linux-host25.md) and these trials share release inputs with the original comparisons. Across Windows and Linux, all 192 sessions supplied 111,360 timed actions. The separate page checks cover 3,072 navigations. The tables below describe the original comparisons unless indicated otherwise.
 
 ## Initial scored sessions
 
