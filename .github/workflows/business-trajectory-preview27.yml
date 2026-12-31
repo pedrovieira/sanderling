@@ -1,0 +1,65 @@
+name: Measure first-through-thirty-second calls and the original fresh-page controls
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/business-trajectory-preview27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0, 1, 2, 3]
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 53019849482
+          name: linux-pr9-preview27-reference-verified
+          github-token: ${{ github.token }}
+      - name: Load previously verified engines
+        run: |
+          set -euo pipefail
+          tar -xf engines.tar
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Time sequential calls in normal fresh browsers with original page controls
+        run: xvfb-run -a -s '-screen 0 1440x1000x24 -noreset' python3 tools/business_trajectory27.py --host ${{ matrix.host }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: preview27-call-trajectory-${{ matrix.host }}
+          path: trajectory/
+          retention-days: 14
+          if-no-files-found: error
+  review:
+    needs: record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: preview27-call-trajectory-*
+          path: receipts
+      - name: Verify all answers and estimate the cold and warmed differences across hosts
+        run: |
+          set -euo pipefail
+          python3 tools/business_trajectory27.py --review receipts/*/ | tee summary.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview27-call-trajectory-summary
+          path: summary.json
+          retention-days: 14
