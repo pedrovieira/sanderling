@@ -10,7 +10,7 @@ use bitflags::bitflags;
 use devtools_traits::{TimelineMarker, TimelineMarkerType};
 use dom_struct::dom_struct;
 use embedder_traits::InputEventResult;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use keyboard_types::{Key, NamedKey};
 use script_bindings::cell::DomRefCell;
@@ -36,7 +36,7 @@ use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom, UnrootedDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
@@ -1036,14 +1036,35 @@ impl EventMethods<crate::DomTypeHolder> for Event {
         self.target.get()
     }
 
+    /// Sanderling: zero-root companion for `Event.target` JS bindings.
+    #[inline]
+    fn GetTargetUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, EventTarget>> {
+        self.target.get_unrooted(no_gc)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-event-srcelement>
     fn GetSrcElement(&self) -> Option<DomRoot<EventTarget>> {
         self.target.get()
     }
 
+    /// Sanderling: zero-root companion for `Event.srcElement` JS bindings.
+    #[inline]
+    fn GetSrcElementUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, EventTarget>> {
+        self.target.get_unrooted(no_gc)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-event-currenttarget>
     fn GetCurrentTarget(&self) -> Option<DomRoot<EventTarget>> {
         self.current_target.get()
+    }
+
+    /// Sanderling: zero-root companion for `Event.currentTarget` JS bindings.
+    #[inline]
+    fn GetCurrentTargetUnrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, EventTarget>> {
+        self.current_target.get_unrooted(no_gc)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-composedpath>

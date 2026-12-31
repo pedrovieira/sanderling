@@ -140,6 +140,35 @@ use crate::event_loop::document_loader::DocumentLoader;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::layout_dom::{ServoDangerousStyleElement, ServoDangerousStyleNode};
 
+/// Sanderling: bundles `Node::rare_data`, `children_count`, and `flags` (zero size increase)
+/// so `JSTraceable::trace` skips borrowing `rare_data` when `NodeFlags::HAS_RARE_DATA` is unset.
+#[derive(MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct NodeRareDataAndFlags {
+    /// Rare node data.
+    rare_data: DomRefCell<Option<Box<NodeRareData>>>,
+
+    /// The live count of children of this node.
+    children_count: Cell<u32>,
+
+    /// A bitfield of flags for node items.
+    flags: Cell<NodeFlags>,
+}
+
+// SAFETY: `NodeFlags::HAS_RARE_DATA` is set whenever `rare_data` is `Some(_)`, and neither
+// `children_count` nor `flags` contains GC pointers.
+#[expect(unsafe_code)]
+unsafe impl crate::dom::bindings::trace::JSTraceable for NodeRareDataAndFlags {
+    #[inline]
+    unsafe fn trace(&self, trc: *mut js::jsapi::JSTracer) {
+        if !self.flags.get().contains(NodeFlags::HAS_RARE_DATA) {
+            debug_assert!(self.rare_data.borrow().is_none());
+            return;
+        }
+        unsafe { js::gc::Traceable::trace(&self.rare_data, trc) };
+    }
+}
+
 /// An HTML node.
 #[dom_struct]
 pub struct Node {
@@ -164,14 +193,8 @@ pub struct Node {
     /// The document that this node belongs to.
     owner_doc: MutNullableDom<Document>,
 
-    /// Rare node data.
-    rare_data: DomRefCell<Option<Box<NodeRareData>>>,
-
-    /// The live count of children of this node.
-    children_count: Cell<u32>,
-
-    /// A bitfield of flags for node items.
-    flags: Cell<NodeFlags>,
+    /// Rare node data, child count, and node flags.
+    meta: NodeRareDataAndFlags,
 
     /// The maximum version of any inclusive descendant of this node.
     inclusive_descendants_version: Cell<u64>,
@@ -216,7 +239,9 @@ bitflags! {
         /// animating image. This flag is never cleared once it is set.
         const HAS_EVER_ANIMATED = 1 << 3;
 
-        // There is one free bit here.
+        /// Sanderling: whether `Node::meta.rare_data` has been populated (`Some(_)`). Once set,
+        /// never cleared; lets GC tracing and hot DOM queries skip `DomRefCell::borrow()`.
+        const HAS_RARE_DATA = 1 << 4;
 
         /// Whether the style declarations mapped from attributes (presentational hints)
         /// have been resolved already and are up-to-date.
@@ -309,11 +334,11 @@ impl Node {
     }
 
     pub(super) fn get_rare_data(&self) -> &DomRefCell<Option<Box<NodeRareData>>> {
-        &self.rare_data
+        &self.meta.rare_data
     }
 
     pub(super) fn flags(&self) -> &Cell<NodeFlags> {
-        &self.flags
+        &self.meta.flags
     }
 
     pub(crate) fn layout_data(&self) -> &DomRefCell<Option<Box<GenericLayoutData>>> {
@@ -341,7 +366,7 @@ impl Node {
         self.last_child.set(Some(new_child));
         new_child.parent_node.set(Some(self));
         note_moved_child(new_child);
-        self.children_count.set(self.children_count.get() + 1);
+        self.meta.children_count.set(self.meta.children_count.get() + 1);
         self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
 
         if new_child.is::<Element>() {
@@ -370,7 +395,7 @@ impl Node {
         self.last_child.set(Some(new_child));
         new_child.parent_node.set(Some(self));
         note_moved_child(new_child);
-        self.children_count.set(self.children_count.get() + 1);
+        self.meta.children_count.set(self.meta.children_count.get() + 1);
         self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
         if let Some(parent_elem) = self.downcast::<Element>() &&
             let Some(child_elem) = new_child.downcast::<Element>()
@@ -444,7 +469,7 @@ impl Node {
 
             new_child.parent_node.set(Some(self));
             note_moved_child(new_child);
-            self.children_count.set(self.children_count.get() + 1);
+            self.meta.children_count.set(self.meta.children_count.get() + 1);
             self.owner_doc_unrooted(no_gc).bump_dom_tree_version();
             if let Some(parent) = self.downcast::<Element>() &&
                 let Some(child) = new_child.downcast::<Element>()
@@ -460,7 +485,7 @@ impl Node {
             .union(NodeFlags::IS_IN_SHADOW_TREE)
             .union(NodeFlags::IS_CONNECTED)
             .union(NodeFlags::IS_IN_UA_WIDGET);
-        let inherited_flags = self.flags.get() & INHERITED_FLAGS;
+        let inherited_flags = self.meta.flags.get() & INHERITED_FLAGS;
         let parent_is_in_a_document_tree =
             inherited_flags.contains(NodeFlags::IS_IN_A_DOCUMENT_TREE);
         let parent_in_shadow_tree = inherited_flags.contains(NodeFlags::IS_IN_SHADOW_TREE);
@@ -476,10 +501,10 @@ impl Node {
             }
             debug_assert!(!parent_in_shadow_tree || node.containing_shadow_root().is_some());
 
-            let mut flags = node.flags.get();
+            let mut flags = node.meta.flags.get();
             flags.remove(INHERITED_FLAGS);
             flags.insert(inherited_flags);
-            node.flags.set(flags);
+            node.meta.flags.set(flags);
 
             // Out-of-document elements never have the descendants flag set.
             debug_assert!(!node.get_flag(NodeFlags::HAS_DIRTY_DESCENDANTS));
@@ -734,7 +759,7 @@ impl Node {
         child.next_sibling.set(None);
         child.parent_node.set(None);
         note_moved_child(child);
-        self.children_count.set(self.children_count.get() - 1);
+        self.meta.children_count.set(self.meta.children_count.get() - 1);
         self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
 
         Self::complete_remove_subtree(cx, child, &context);
@@ -771,7 +796,7 @@ impl Node {
             child.next_sibling.set(None);
             child.parent_node.set(None);
             note_moved_child(&child);
-            self.children_count.set(self.children_count.get() - 1);
+            self.meta.children_count.set(self.meta.children_count.get() - 1);
 
             Self::complete_remove_subtree(cx, &child, &context);
         }
@@ -800,7 +825,7 @@ impl Node {
         child.next_sibling.set(None);
         child.parent_node.set(None);
         note_moved_child(child);
-        self.children_count.set(self.children_count.get() - 1);
+        self.meta.children_count.set(self.meta.children_count.get() - 1);
         self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
         Self::complete_move_subtree(cx, child)
     }
@@ -959,9 +984,10 @@ impl Node {
 
 impl Node {
     fn ensure_rare_data(&self) -> RefMut<'_, Box<NodeRareData>> {
-        let mut rare_data = self.rare_data.borrow_mut();
+        let mut rare_data = self.meta.rare_data.borrow_mut();
         if rare_data.is_none() {
             *rare_data = Some(Default::default());
+            self.set_flag(NodeFlags::HAS_RARE_DATA, true);
         }
         RefMut::map(rare_data, |rare_data| rare_data.as_mut().unwrap())
     }
@@ -986,7 +1012,10 @@ impl Node {
     }
 
     pub(crate) fn registered_mutation_observers(&self) -> Option<Ref<'_, Vec<RegisteredObserver>>> {
-        let rare_data = self.rare_data.borrow();
+        if !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return None;
+        }
+        let rare_data = self.meta.rare_data.borrow();
         if rare_data.is_none() {
             return None;
         }
@@ -1003,7 +1032,10 @@ impl Node {
 
     /// Removes the mutation observer for a given node.
     pub(crate) fn remove_mutation_observer(&self, observer: &MutationObserver) {
-        let mut rare_data = self.rare_data.borrow_mut();
+        if !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return;
+        }
+        let mut rare_data = self.meta.rare_data.borrow_mut();
         let Some(rare_data) = rare_data.as_mut() else {
             return;
         };
@@ -1019,16 +1051,17 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#in-a-document-tree>
     pub(crate) fn is_in_a_document_tree(&self) -> bool {
-        self.flags.get().contains(NodeFlags::IS_IN_A_DOCUMENT_TREE)
+        self.meta.flags.get().contains(NodeFlags::IS_IN_A_DOCUMENT_TREE)
     }
 
     /// Return true iff node's root is a shadow-root.
     pub(crate) fn is_in_a_shadow_tree(&self) -> bool {
-        self.flags.get().contains(NodeFlags::IS_IN_SHADOW_TREE)
+        self.meta.flags.get().contains(NodeFlags::IS_IN_SHADOW_TREE)
     }
 
     pub(crate) fn has_weird_parser_insertion_mode(&self) -> bool {
-        self.flags
+        self.meta
+            .flags
             .get()
             .contains(NodeFlags::HAS_WEIRD_PARSER_INSERTION_MODE)
     }
@@ -1039,7 +1072,7 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#connected>
     pub(crate) fn is_connected(&self) -> bool {
-        self.flags.get().contains(NodeFlags::IS_CONNECTED)
+        self.meta.flags.get().contains(NodeFlags::IS_CONNECTED)
     }
 
     /// Returns true if this [`Node`] is in the flat tree and false otherwise.
@@ -1066,7 +1099,7 @@ impl Node {
     }
 
     pub(crate) fn is_in_ua_widget(&self) -> bool {
-        self.flags.get().contains(NodeFlags::IS_IN_UA_WIDGET)
+        self.meta.flags.get().contains(NodeFlags::IS_IN_UA_WIDGET)
     }
 
     /// Returns the type ID of this node.
@@ -1097,12 +1130,14 @@ impl Node {
     }
 
     /// Returns true if this node has a parent.
+    #[inline]
     pub(crate) fn has_parent(&self) -> bool {
-        self.parent_node.get().is_some()
+        // Sanderling: avoid pushing/popping a temporary `DomRoot` just to check non-null.
+        self.parent_node != None
     }
 
     pub(crate) fn children_count(&self) -> u32 {
-        self.children_count.get()
+        self.meta.children_count.get()
     }
 
     #[inline]
@@ -1111,11 +1146,11 @@ impl Node {
     }
 
     pub(crate) fn get_flag(&self, flag: NodeFlags) -> bool {
-        self.flags.get().contains(flag)
+        self.meta.flags.get().contains(flag)
     }
 
     pub(crate) fn set_flag(&self, flag: NodeFlags, value: bool) {
-        let mut flags = self.flags.get();
+        let mut flags = self.meta.flags.get();
 
         if value {
             flags.insert(flag);
@@ -1123,7 +1158,7 @@ impl Node {
             flags.remove(flag);
         }
 
-        self.flags.set(flags);
+        self.meta.flags.set(flags);
     }
 
     pub(crate) fn rev_version(&self, no_gc: &NoGC) {
@@ -2427,7 +2462,11 @@ impl Node {
     }
 
     pub(crate) fn containing_shadow_root(&self) -> Option<DomRoot<ShadowRoot>> {
-        self.rare_data
+        if !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return None;
+        }
+        self.meta
+            .rare_data
             .borrow()
             .as_ref()?
             .containing_shadow_root
@@ -2439,7 +2478,11 @@ impl Node {
         &self,
         no_gc: &'a NoGC,
     ) -> Option<UnrootedDom<'a, ShadowRoot>> {
-        self.rare_data
+        if !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return None;
+        }
+        self.meta
+            .rare_data
             .borrow()
             .as_ref()?
             .containing_shadow_root
@@ -2448,6 +2491,9 @@ impl Node {
     }
 
     pub(crate) fn set_containing_shadow_root(&self, shadow_root: Option<&ShadowRoot>) {
+        if shadow_root.is_none() && !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return;
+        }
         self.ensure_rare_data().containing_shadow_root = shadow_root.map(Dom::from_ref);
     }
 
@@ -2481,6 +2527,18 @@ impl Node {
         SimpleNodeIterator::new(self.GetLastChild(), |n| n.GetPreviousSibling())
     }
 
+    /// Sanderling: unrooted reverse-children iterator avoiding per-child `DomRoot` push/pop.
+    pub(crate) fn rev_children_unrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> impl Iterator<Item = UnrootedDom<'a, Node>> + use<'a> {
+        UnrootedSimpleNodeIterator::new(
+            self.get_last_child_unrooted(no_gc),
+            |n, no_gc| n.get_previous_sibling_unrooted(no_gc),
+            no_gc,
+        )
+    }
+
     /// Returns the children that are Elements
     pub(crate) fn child_elements(&self) -> impl Iterator<Item = DomRoot<Element>> + use<> {
         self.children()
@@ -2506,7 +2564,10 @@ impl Node {
     /// Returns the node's `unique_id` if it has been computed before and `None` otherwise.
     #[cfg(feature = "devtools")]
     pub(crate) fn unique_id_if_already_present(&self) -> Option<String> {
-        Ref::filter_map(self.rare_data.borrow(), |rare_data| {
+        if !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return None;
+        }
+        Ref::filter_map(self.meta.rare_data.borrow(), |rare_data| {
             rare_data
                 .as_ref()
                 .and_then(|rare_data| rare_data.unique_id.as_ref())
@@ -2779,7 +2840,11 @@ impl Node {
     }
 
     pub(crate) fn assigned_slot(&self) -> Option<DomRoot<HTMLSlotElement>> {
+        if !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return None;
+        }
         let assigned_slot = self
+            .meta
             .rare_data
             .borrow()
             .as_ref()?
@@ -2794,17 +2859,27 @@ impl Node {
         &self,
         no_gc: &'a NoGC,
     ) -> Option<UnrootedDom<'a, HTMLSlotElement>> {
-        let rare_data = self.rare_data.borrow();
+        if !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return None;
+        }
+        let rare_data = self.meta.rare_data.borrow();
         let assigned_slot = rare_data.as_ref()?.slottable_data.assigned_slot.as_ref()?;
         Some(UnrootedDom::from_ref(assigned_slot, no_gc))
     }
 
     pub(crate) fn set_assigned_slot(&self, assigned_slot: Option<&HTMLSlotElement>) {
+        if assigned_slot.is_none() && !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return;
+        }
         self.ensure_rare_data().slottable_data.assigned_slot = assigned_slot.map(Dom::from_ref);
     }
 
     pub(crate) fn manual_slot_assignment(&self) -> Option<DomRoot<HTMLSlotElement>> {
+        if !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return None;
+        }
         let manually_assigned_slot = self
+            .meta
             .rare_data
             .borrow()
             .as_ref()?
@@ -2819,6 +2894,9 @@ impl Node {
         &self,
         manually_assigned_slot: Option<&HTMLSlotElement>,
     ) {
+        if manually_assigned_slot.is_none() && !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return;
+        }
         self.ensure_rare_data()
             .slottable_data
             .manual_slot_assignment = manually_assigned_slot.map(Dom::from_ref);
@@ -2873,7 +2951,11 @@ impl Node {
     }
 
     pub(crate) fn implemented_pseudo_element(&self) -> Option<PseudoElement> {
-        self.rare_data
+        if !self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            return None;
+        }
+        self.meta
+            .rare_data
             .borrow()
             .as_ref()
             .and_then(|rare_data| rare_data.implemented_pseudo_element)
@@ -3210,9 +3292,11 @@ impl Node {
             next_sibling: Default::default(),
             prev_sibling: Default::default(),
             owner_doc: MutNullableDom::new(doc),
-            rare_data: Default::default(),
-            children_count: Cell::new(0u32),
-            flags: Cell::new(flags),
+            meta: NodeRareDataAndFlags {
+                rare_data: Default::default(),
+                children_count: Cell::new(0u32),
+                flags: Cell::new(flags),
+            },
             inclusive_descendants_version: Cell::new(0),
             layout_data: Default::default(),
         }
@@ -3616,7 +3700,7 @@ impl Node {
             if can_fast_detach {
                 node.first_child.set(None);
                 node.last_child.set(None);
-                node.children_count.set(0);
+                node.meta.children_count.set(0);
                 from_doc.bump_dom_tree_version();
                 for kid in new_nodes {
                     kid.prev_sibling.set(None);
@@ -4644,7 +4728,7 @@ impl Node {
             {
                 FastTextContent::Done
             } else if !value.is_empty() &&
-                self.children_count.get() == 1 &&
+                self.meta.children_count.get() == 1 &&
                 no_observers_or_history &&
                 doc.live_ranges().is_empty() &&
                 doc.selection().is_none_or(|s| s.RangeCount() == 0) &&
@@ -5089,6 +5173,15 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         }
     }
 
+    /// Sanderling: zero-root companion for `Node.ownerDocument` JS bindings.
+    #[inline]
+    fn GetOwnerDocumentUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Document>> {
+        match self.type_id() {
+            NodeTypeId::Document(_) => None,
+            _ => Some(self.owner_doc_unrooted(no_gc)),
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-node-getrootnode>
     fn GetRootNode(&self, options: &GetRootNodeOptions) -> DomRoot<Node> {
         if !options.composed &&
@@ -5111,14 +5204,30 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         self.parent_node().get()
     }
 
+    /// Sanderling: zero-root companion for `Node.parentNode` JS bindings.
+    #[inline]
+    fn GetParentNodeUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Node>> {
+        self.parent_node.get_unrooted(no_gc)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-node-parentelement>
     fn GetParentElement(&self) -> Option<DomRoot<Element>> {
         self.GetParentNode().and_then(DomRoot::downcast)
     }
 
+    /// Sanderling: zero-root companion for `Node.parentElement` JS bindings.
+    #[inline]
+    fn GetParentElementUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Element>> {
+        self.parent_node
+            .get_unrooted(no_gc)
+            .and_then(UnrootedDom::downcast)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-node-haschildnodes>
+    #[inline]
     fn HasChildNodes(&self) -> bool {
-        self.first_child().get().is_some()
+        // Sanderling: O(1) count check without pushing/popping a temporary `DomRoot`.
+        self.meta.children_count.get() != 0
     }
 
     /// <https://dom.spec.whatwg.org/#dom-node-childnodes>
@@ -5139,9 +5248,21 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         self.first_child().get()
     }
 
+    /// Sanderling: zero-root companion for `Node.firstChild` JS bindings.
+    #[inline]
+    fn GetFirstChildUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Node>> {
+        self.first_child.get_unrooted(no_gc)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-node-lastchild>
     fn GetLastChild(&self) -> Option<DomRoot<Node>> {
         self.last_child().get()
+    }
+
+    /// Sanderling: zero-root companion for `Node.lastChild` JS bindings.
+    #[inline]
+    fn GetLastChildUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Node>> {
+        self.last_child.get_unrooted(no_gc)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-node-previoussibling>
@@ -5149,9 +5270,21 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         self.prev_sibling().get()
     }
 
+    /// Sanderling: zero-root companion for `Node.previousSibling` JS bindings.
+    #[inline]
+    fn GetPreviousSiblingUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Node>> {
+        self.prev_sibling.get_unrooted(no_gc)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-node-nextsibling>
     fn GetNextSibling(&self) -> Option<DomRoot<Node>> {
         self.next_sibling().get()
+    }
+
+    /// Sanderling: zero-root companion for `Node.nextSibling` JS bindings.
+    #[inline]
+    fn GetNextSiblingUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Node>> {
+        self.next_sibling.get_unrooted(no_gc)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-node-nodevalue>
@@ -5816,12 +5949,14 @@ impl VirtualMethods for Node {
         }
 
         let no_gc = cx.no_gc();
-        if let Some(data) = self.rare_data.borrow().as_ref() {
-            if let Some(list) = data.child_list.get_unrooted(no_gc) {
-                list.as_children_list().children_changed(no_gc, mutation);
-            }
-            if let Some(children) = data.children_collection.get_unrooted(no_gc) {
-                children.children_changed(no_gc, mutation);
+        if self.get_flag(NodeFlags::HAS_RARE_DATA) {
+            if let Some(data) = self.meta.rare_data.borrow().as_ref() {
+                if let Some(list) = data.child_list.get_unrooted(no_gc) {
+                    list.as_children_list().children_changed(no_gc, mutation);
+                }
+                if let Some(children) = data.children_collection.get_unrooted(no_gc) {
+                    children.children_changed(no_gc, mutation);
+                }
             }
         }
 

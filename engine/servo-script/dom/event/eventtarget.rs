@@ -461,13 +461,41 @@ pub(crate) const HAS_BUBBLING_LISTENER: u8 = 1 << 1;
 /// The set of event listeners registered on an [`EventTarget`], keyed by event type.
 type EventListenerMap = HashMapTracedValues<Atom, EventListeners, FxBuildHasher>;
 
+/// Sanderling: bundles `handlers` with its cached `listener_phase_mask` so `JSTraceable::trace`
+/// skips borrowing the `DomRefCell` on the 99%+ of DOM nodes with zero registered listeners.
+#[derive(MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct EventTargetHandlers {
+    handlers: DomRefCell<Option<Box<EventListenerMap>>>,
+    /// Sanderling: bitmask of `HAS_CAPTURING_LISTENER` / `HAS_BUBBLING_LISTENER` for O(1)
+    /// phase checks during event dispatch and O(1) zero-borrow GC trace skipping.
+    listener_phase_mask: Cell<u8>,
+}
+
+// SAFETY: Every `EventListenerEntry` stored in `handlers` has either `Capturing` or `Bubbling`
+// phase and sets its corresponding bit in `listener_phase_mask`; `EventListenerMap` keys (`Atom`)
+// contain no GC pointers.
+#[expect(unsafe_code)]
+unsafe impl crate::dom::bindings::trace::JSTraceable for EventTargetHandlers {
+    #[inline]
+    unsafe fn trace(&self, trc: *mut js::jsapi::JSTracer) {
+        if self.listener_phase_mask.get() == 0 {
+            debug_assert!(
+                self.handlers
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|handlers| handlers.values().all(|entries| entries.is_empty()))
+            );
+            return;
+        }
+        unsafe { js::gc::Traceable::trace(&self.handlers, trc) };
+    }
+}
+
 #[dom_struct]
 pub struct EventTarget {
     reflector_: Reflector,
-    handlers: DomRefCell<Option<Box<EventListenerMap>>>,
-    /// Sanderling: bitmask of `HAS_CAPTURING_LISTENER` / `HAS_BUBBLING_LISTENER` for O(1)
-    /// phase checks during event dispatch.
-    listener_phase_mask: Cell<u8>,
+    listeners: EventTargetHandlers,
 }
 
 /// Sanderling: the type of the events that the handler `on{name}` is for. As published, those for
@@ -486,14 +514,16 @@ impl EventTarget {
     pub(crate) fn new_inherited() -> EventTarget {
         EventTarget {
             reflector_: Reflector::new(),
-            handlers: DomRefCell::new(None),
-            listener_phase_mask: Cell::new(0),
+            listeners: EventTargetHandlers {
+                handlers: DomRefCell::new(None),
+                listener_phase_mask: Cell::new(0),
+            },
         }
     }
 
     #[inline]
     pub(crate) fn listener_phase_mask(&self) -> u8 {
-        self.listener_phase_mask.get()
+        self.listeners.listener_phase_mask.get()
     }
 
     fn recompute_listener_phase_mask(&self, handlers: &EventListenerMap) {
@@ -507,18 +537,18 @@ impl EventTarget {
                         ListenerPhase::Bubbling => HAS_BUBBLING_LISTENER,
                     };
                     if mask == (HAS_CAPTURING_LISTENER | HAS_BUBBLING_LISTENER) {
-                        self.listener_phase_mask.set(mask);
+                        self.listeners.listener_phase_mask.set(mask);
                         return;
                     }
                 }
             }
         }
-        self.listener_phase_mask.set(mask);
+        self.listeners.listener_phase_mask.set(mask);
     }
 
     /// Mutably borrow the listener map, allocating it if this target has none yet.
     fn ensure_handlers(&self) -> RefMut<'_, Box<EventListenerMap>> {
-        RefMut::map(self.handlers.borrow_mut(), |handlers| {
+        RefMut::map(self.listeners.handlers.borrow_mut(), |handlers| {
             handlers.get_or_insert_with(Box::default)
         })
     }
@@ -558,10 +588,11 @@ impl EventTarget {
     /// Determine if there are any listeners for a given event type.
     /// See <https://github.com/whatwg/dom/issues/453>.
     pub(crate) fn has_listeners_for(&self, type_: &Atom) -> bool {
-        if self.listener_phase_mask.get() == 0 {
+        if self.listeners.listener_phase_mask.get() == 0 {
             return false;
         }
         match self
+            .listeners
             .handlers
             .borrow()
             .as_ref()
@@ -583,10 +614,11 @@ impl EventTarget {
             ListenerPhase::Capturing => HAS_CAPTURING_LISTENER,
             ListenerPhase::Bubbling => HAS_BUBBLING_LISTENER,
         };
-        if (self.listener_phase_mask.get() & bit) == 0 {
+        if (self.listeners.listener_phase_mask.get() & bit) == 0 {
             return None;
         }
-        self.handlers
+        self.listeners
+            .handlers
             .borrow()
             .as_ref()
             .and_then(|handlers| handlers.get(type_))
@@ -600,7 +632,11 @@ impl EventTarget {
     }
 
     pub(crate) fn get_listeners_for(&self, type_: &Atom) -> EventListeners {
-        self.handlers
+        if self.listeners.listener_phase_mask.get() == 0 {
+            return EventListeners(SmallVec::new());
+        }
+        self.listeners
+            .handlers
             .borrow()
             .as_ref()
             .and_then(|handlers| handlers.get(type_))
@@ -608,10 +644,10 @@ impl EventTarget {
     }
 
     pub(crate) fn remove_all_listeners(&self, cx: &JSContext) {
-        self.listener_phase_mask.set(0);
         // Take the whole map out first, so the listener-removed notifications
         // below run without holding a borrow on `handlers`.
-        rooted!(&in(cx) let handlers = self.handlers.safe_borrow_mut(cx.no_gc()).take());
+        rooted!(&in(cx) let handlers = self.listeners.handlers.safe_borrow_mut(cx.no_gc()).take());
+        self.listeners.listener_phase_mask.set(0);
         let Some(ref handlers) = *handlers else {
             return;
         };
@@ -685,6 +721,11 @@ impl EventTarget {
 
     /// <https://html.spec.whatwg.org/multipage/#event-handler-attributes:event-handlers-11>
     fn set_inline_event_listener(&self, ty: Atom, listener: &mut Option<InlineEventListener>) {
+        // Sanderling: clearing an inline handler when no listeners exist is a no-op; avoid
+        // lazily allocating `Box<EventListenerMap>`.
+        if listener.is_none() && self.listeners.listener_phase_mask.get() == 0 {
+            return;
+        }
         let mut handlers = self.ensure_handlers();
         let entries = match handlers.entry(ty.clone()) {
             Occupied(entry) => entry.into_mut(),
@@ -720,8 +761,9 @@ impl EventTarget {
                         passive,
                         removed: false,
                     })));
-                    self.listener_phase_mask
-                        .set(self.listener_phase_mask.get() | HAS_BUBBLING_LISTENER);
+                    self.listeners
+                        .listener_phase_mask
+                        .set(self.listeners.listener_phase_mask.get() | HAS_BUBBLING_LISTENER);
                     self.note_blocking_wheel(&ty, passive);
                     self.notify_listener_added(&ty)
                 }
@@ -733,7 +775,7 @@ impl EventTarget {
     }
 
     pub(crate) fn remove_listener(&self, ty: &Atom, entry: &Rc<RefCell<EventListenerEntry>>) {
-        let mut handlers = self.handlers.borrow_mut();
+        let mut handlers = self.listeners.handlers.borrow_mut();
 
         if let Some(handlers) = handlers.as_mut() {
             let mut removed = false;
@@ -767,7 +809,10 @@ impl EventTarget {
         cx: &mut JSContext,
         ty: &Atom,
     ) -> Option<CommonEventHandler> {
-        let handlers = self.handlers.borrow();
+        if self.listeners.listener_phase_mask.get() == 0 {
+            return None;
+        }
+        let handlers = self.listeners.handlers.borrow();
         handlers
             .as_ref()?
             .get(ty)
@@ -996,7 +1041,8 @@ impl EventTarget {
     }
 
     pub(crate) fn has_handlers(&self) -> bool {
-        self.handlers
+        self.listeners
+            .handlers
             .borrow()
             .as_ref()
             .is_some_and(|handlers| !handlers.is_empty())
@@ -1134,8 +1180,9 @@ impl EventTarget {
                 ListenerPhase::Capturing => HAS_CAPTURING_LISTENER,
                 ListenerPhase::Bubbling => HAS_BUBBLING_LISTENER,
             };
-            self.listener_phase_mask
-                .set(self.listener_phase_mask.get() | bit);
+            self.listeners
+                .listener_phase_mask
+                .set(self.listeners.listener_phase_mask.get() | bit);
             self.note_blocking_wheel(&ty, passive);
             self.notify_listener_added(&ty);
         }
@@ -1152,8 +1199,11 @@ impl EventTarget {
         let Some(listener) = listener else {
             return;
         };
+        if self.listeners.listener_phase_mask.get() == 0 {
+            return;
+        }
         let ty_atom = Atom::from(ty);
-        let mut handlers = self.handlers.borrow_mut();
+        let mut handlers = self.listeners.handlers.borrow_mut();
         if let Some(handlers) = handlers.as_mut() {
             let mut removed = false;
             if let Some(entries) = handlers.get_mut(&ty_atom) {
@@ -1295,7 +1345,7 @@ impl EventTarget {
     pub(crate) fn summarize_event_listeners_for_devtools(
         &self,
     ) -> Vec<devtools_traits::EventListenerInfo> {
-        let handlers = self.handlers.borrow();
+        let handlers = self.listeners.handlers.borrow();
         let Some(handlers) = handlers.as_ref() else {
             return Vec::new();
         };

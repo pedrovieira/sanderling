@@ -5676,6 +5676,16 @@ impl Document {
         self.GetDocumentElement().and_then(DomRoot::downcast)
     }
 
+    /// Sanderling: unrooted companion of `get_html_element` avoiding temporary `DomRoot`.
+    #[inline]
+    fn get_html_element_unrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, HTMLHtmlElement>> {
+        self.get_document_element_unrooted(no_gc)
+            .and_then(UnrootedDom::downcast)
+    }
+
     /// Return a reference to the per-ScriptThread shared locks used for stylesheets.
     pub(crate) fn shared_style_locks(&self) -> &SharedRwLocks {
         &self.shared_style_locks
@@ -7223,9 +7233,23 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         self.upcast::<Node>().children().find_map(DomRoot::downcast)
     }
 
+    /// Sanderling: zero-root companion for `Document.doctype` JS bindings.
+    #[inline]
+    fn GetDoctypeUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, DocumentType>> {
+        self.upcast::<Node>()
+            .children_unrooted(no_gc)
+            .find_map(UnrootedDom::downcast)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-document-documentelement>
     fn GetDocumentElement(&self) -> Option<DomRoot<Element>> {
         self.upcast::<Node>().child_elements().next()
+    }
+
+    /// Sanderling: zero-root companion for `Document.documentElement` JS bindings.
+    #[inline]
+    fn GetDocumentElementUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Element>> {
+        self.get_document_element_unrooted(no_gc)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-document-getelementsbytagname>
@@ -7865,9 +7889,28 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             .and_then(|root| root.upcast::<Node>().children().find_map(DomRoot::downcast))
     }
 
+    /// Sanderling: zero-root companion for `Document.head` JS bindings.
+    #[inline]
+    fn GetHeadUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLHeadElement>> {
+        self.get_html_element_unrooted(no_gc).and_then(|root| {
+            root.upcast::<Node>()
+                .children_unrooted(no_gc)
+                .find_map(UnrootedDom::downcast)
+        })
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-document-currentscript>
     fn GetCurrentScript(&self) -> Option<DomRoot<HTMLScriptElement>> {
         self.current_script.get()
+    }
+
+    /// Sanderling: zero-root companion for `Document.currentScript` JS bindings.
+    #[inline]
+    fn GetCurrentScriptUnrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, HTMLScriptElement>> {
+        self.current_script.get_unrooted(no_gc)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-body>
@@ -7888,6 +7931,26 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                     )
                 })
                 .map(|node| DomRoot::downcast(node).unwrap())
+        })
+    }
+
+    /// Sanderling: zero-root companion for `Document.body` JS bindings.
+    #[inline]
+    fn GetBodyUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, HTMLElement>> {
+        self.get_html_element_unrooted(no_gc).and_then(|root| {
+            root.upcast::<Node>()
+                .children_unrooted(no_gc)
+                .find(|child| {
+                    matches!(
+                        child.type_id(),
+                        NodeTypeId::Element(ElementTypeId::HTMLElement(
+                            HTMLElementTypeId::HTMLBodyElement,
+                        )) | NodeTypeId::Element(ElementTypeId::HTMLElement(
+                            HTMLElementTypeId::HTMLFrameSetElement,
+                        ))
+                    )
+                })
+                .map(|node| UnrootedDom::downcast(node).unwrap())
         })
     }
 
@@ -8052,11 +8115,31 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         self.upcast::<Node>().child_elements().next()
     }
 
+    /// Sanderling: zero-root companion for `Document.firstElementChild` JS bindings.
+    #[inline]
+    fn GetFirstElementChildUnrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, Element>> {
+        self.upcast::<Node>().child_elements_unrooted(no_gc).next()
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-parentnode-lastelementchild>
     fn GetLastElementChild(&self) -> Option<DomRoot<Element>> {
         self.upcast::<Node>()
             .rev_children()
             .find_map(DomRoot::downcast)
+    }
+
+    /// Sanderling: zero-root companion for `Document.lastElementChild` JS bindings.
+    #[inline]
+    fn GetLastElementChildUnrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, Element>> {
+        self.upcast::<Node>()
+            .rev_children_unrooted(no_gc)
+            .find_map(UnrootedDom::downcast)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-childelementcount>
@@ -8111,6 +8194,16 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn GetDefaultView(&self) -> Option<DomRoot<Window>> {
         if self.has_browsing_context {
             Some(DomRoot::from_ref(&*self.window))
+        } else {
+            None
+        }
+    }
+
+    /// Sanderling: zero-root companion for `Document.defaultView` JS bindings.
+    #[inline]
+    fn GetDefaultViewUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Window>> {
+        if self.has_browsing_context {
+            Some(self.window.as_unrooted(no_gc))
         } else {
             None
         }

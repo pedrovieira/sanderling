@@ -4739,11 +4739,33 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             .find_map(DomRoot::downcast)
     }
 
+    /// Sanderling: zero-root companion for `Element.previousElementSibling` JS bindings.
+    #[inline]
+    fn GetPreviousElementSiblingUnrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, Element>> {
+        self.upcast::<Node>()
+            .preceding_siblings_unrooted(no_gc)
+            .find_map(UnrootedDom::downcast)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-nondocumenttypechildnode-nextelementsibling>
     fn GetNextElementSibling(&self) -> Option<DomRoot<Element>> {
         self.upcast::<Node>()
             .following_siblings()
             .find_map(DomRoot::downcast)
+    }
+
+    /// Sanderling: zero-root companion for `Element.nextElementSibling` JS bindings.
+    #[inline]
+    fn GetNextElementSiblingUnrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, Element>> {
+        self.upcast::<Node>()
+            .following_siblings_unrooted(no_gc)
+            .find_map(UnrootedDom::downcast)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
@@ -4756,11 +4778,31 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         self.upcast::<Node>().child_elements().next()
     }
 
+    /// Sanderling: zero-root companion for `Element.firstElementChild` JS bindings.
+    #[inline]
+    fn GetFirstElementChildUnrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, Element>> {
+        self.upcast::<Node>().child_elements_unrooted(no_gc).next()
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-parentnode-lastelementchild>
     fn GetLastElementChild(&self) -> Option<DomRoot<Element>> {
         self.upcast::<Node>()
             .rev_children()
             .find_map(DomRoot::downcast::<Element>)
+    }
+
+    /// Sanderling: zero-root companion for `Element.lastElementChild` JS bindings.
+    #[inline]
+    fn GetLastElementChildUnrooted<'a>(
+        &self,
+        no_gc: &'a NoGC,
+    ) -> Option<UnrootedDom<'a, Element>> {
+        self.upcast::<Node>()
+            .rev_children_unrooted(no_gc)
+            .find_map(UnrootedDom::downcast)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-childelementcount>
@@ -5312,6 +5354,16 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         }
 
         // Step 3. Return shadow.
+        Some(shadow)
+    }
+
+    /// Sanderling: zero-root companion for `Element.shadowRoot` JS bindings.
+    #[inline]
+    fn GetShadowRootUnrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, ShadowRoot>> {
+        let shadow = self.shadow_root_unrooted(no_gc)?;
+        if shadow.Mode() == ShadowRootMode::Closed {
+            return None;
+        }
         Some(shadow)
     }
 

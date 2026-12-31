@@ -1922,6 +1922,50 @@ def methodLength(method: IDLMethod) -> int:
     )
 
 
+# Sanderling: cache of per-interface `unrootedReturn` attribute lists loaded from `Bindings.conf`.
+_unrooted_return_attrs: dict[str, set[str]] | None = None
+
+
+def isUnrootedReturnGetter(descriptor: Descriptor, attr: IDLAttribute) -> bool:
+    """Sanderling: whether a non-static infallible DOM-interface getter exposes a companion
+    `Get*Unrooted(&self, no_gc: &NoGC) -> [Option<]UnrootedDom<'_, ...>[>]` trait method so
+    the generated JS binding skips temporary `DomRoot` stack rooting."""
+    global _unrooted_return_attrs
+    if _unrooted_return_attrs is None:
+        glbl: dict[str, Any] = {}
+        conf_path = os.path.join(os.path.dirname(__file__), "Bindings.conf")
+        with open(conf_path, "r", encoding="utf-8") as f:
+            exec(compile(f.read(), conf_path, "exec"), glbl)
+        mapping: dict[str, set[str]] = {}
+        for iface_name, entry in glbl["DOMInterfaces"].items():
+            entries = entry if isinstance(entry, list) else [entry]
+            attrs: set[str] = set()
+            for desc in entries:
+                attrs.update(desc.get("unrootedReturn", []))
+            if attrs:
+                mapping[iface_name] = attrs
+        _unrooted_return_attrs = mapping
+    if attr.isStatic():
+        return False
+    return attr.identifier.name in _unrooted_return_attrs.get(descriptor.name, ())
+
+
+def unrooted_return_type(descriptorProvider: DescriptorProvider, rettype: IDLType) -> str:
+    """Sanderling: Rust return type for a companion `Get*Unrooted` trait method."""
+    assert rettype.isGeckoInterface(), f"unrootedReturn requires a DOM interface type, got {rettype}"
+    ret_desc = descriptorProvider.getDescriptor(
+        # pyrefly: ignore  # missing-attribute
+        rettype.unroll().inner.identifier.name
+    )
+    assert ret_desc.returnType.startswith("DomRoot<"), (
+        f"unrootedReturn requires a DomRoot-backed DOM interface, got {ret_desc.returnType}"
+    )
+    result = f"crate::dom::UnrootedDom<'a, {ret_desc.concreteType}>"
+    if rettype.nullable():
+        result = f"Option<{result}>"
+    return result
+
+
 def useDirectNativeGetter(descriptor: Descriptor, attr: IDLAttribute) -> bool:
     """Sanderling: whether a non-static getter can be registered directly as a JSNative,
     bypassing `generic_getter`, `RUST_FUNCTION_VALUE_TO_JITINFO`, `rooted!(obj)`, and `CallJitGetterOp`."""
@@ -5486,6 +5530,47 @@ true
                 f"let this = &*(this as *const {self.descriptor.concreteType});\n"
             )
 
+        if isUnrootedReturnGetter(self.descriptor, self.attr):
+            assert self.attr.type.isGeckoInterface()
+            assert "infallible" in self.descriptor.getExtendedAttributes(self.attr, methodType=MethodType.Getter)
+            assert not self.attr.type.isObservableArray()
+            assert not self.attr.type.isPromise()
+            assert not returnTypeNeedsOutparam(self.attr.type)
+            unrooted_name = f"{nativeName}Unrooted"
+            if self.attr.type.nullable():
+                body = (
+                    "let mut rval = MutableHandleValue::from_raw(args.rval());\n"
+                    f"let is_object = match this.{unrooted_name}(cx.no_gc()) {{\n"
+                    "    Some(result) => {\n"
+                    "        let obj = crate::reflector::DomObject::reflector(&**result).get_jsobject().get();\n"
+                    "        assert!(!obj.is_null());\n"
+                    "        rval.set(ObjectValue(obj));\n"
+                    "        true\n"
+                    "    },\n"
+                    "    None => {\n"
+                    "        rval.set(NullValue());\n"
+                    "        false\n"
+                    "    },\n"
+                    "};\n"
+                    "if is_object {\n"
+                    "    unsafe { js::rust::maybe_wrap_object_value(cx, rval) };\n"
+                    "}\n"
+                    "return true;"
+                )
+            else:
+                body = (
+                    "let mut rval = MutableHandleValue::from_raw(args.rval());\n"
+                    "{\n"
+                    f"    let result = this.{unrooted_name}(cx.no_gc());\n"
+                    "    let obj = crate::reflector::DomObject::reflector(&**result).get_jsobject().get();\n"
+                    "    assert!(!obj.is_null());\n"
+                    "    rval.set(ObjectValue(obj));\n"
+                    "}\n"
+                    "unsafe { js::rust::maybe_wrap_object_value(cx, rval) };\n"
+                    "return true;"
+                )
+            return CGWrapper(CGGeneric(body), pre=pre)
+
         return CGWrapper(
             CGGetterCall([], self.attr.type, nativeName, self.descriptor, self.attr),
             pre=pre,
@@ -8045,6 +8130,17 @@ class CGInterfaceTrait(CGThing):
                         return_type(descriptor, m.type, infallible),
                         m.isStatic(),
                     )
+
+                    if isUnrootedReturnGetter(descriptor, m):
+                        assert infallible, (
+                            f"unrootedReturn getter {descriptor.name}.{m.identifier.name} must be infallible"
+                        )
+                        yield (
+                            f"{name}Unrooted<'a>",
+                            [("no_gc", "&'a NoGC")],
+                            unrooted_return_type(descriptorProvider, m.type),
+                            False,
+                        )
 
                     if not m.readonly:
                         name = CGSpecializedSetter.makeNativeName(descriptor, m)

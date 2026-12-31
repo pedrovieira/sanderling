@@ -30,6 +30,16 @@ pub struct Root<T: StableTraceObject> {
     root_list: *const RootCollection,
 }
 
+/// Sanderling: hoisted out of generic `Root<T>::new` so it does not monomorphize per DOM type.
+#[inline]
+unsafe fn add_to_root_list(object: *const dyn JSTraceable) -> *const RootCollection {
+    assert_in_script();
+    STACK_ROOTS.with(|root_list| {
+        unsafe { root_list.root(object) };
+        root_list as *const _
+    })
+}
+
 impl<T> Root<T>
 where
     T: StableTraceObject + 'static,
@@ -41,14 +51,6 @@ where
     /// It must not outlive its associated `RootCollection`.
     #[inline]
     pub unsafe fn new(value: T) -> Self {
-        unsafe fn add_to_root_list(object: *const dyn JSTraceable) -> *const RootCollection {
-            assert_in_script();
-            STACK_ROOTS.with(|root_list| {
-                unsafe { root_list.root(object) };
-                root_list as *const _
-            })
-        }
-
         let root_list = unsafe { add_to_root_list(value.stable_trace_object()) };
         Root { value, root_list }
     }
@@ -74,6 +76,7 @@ unsafe impl<T> StableTraceObject for Dom<T>
 where
     T: DomObject,
 {
+    #[inline]
     fn stable_trace_object(&self) -> *const dyn JSTraceable {
         self.reflector()
     }
@@ -427,7 +430,26 @@ impl RootCollection {
     #[inline]
     unsafe fn root(&self, object: *const dyn JSTraceable) {
         assert_in_script();
-        unsafe { (*self.roots.get()).push(object) };
+        let roots = unsafe { &mut *self.roots.get() };
+        // Sanderling: inline the non-growing fast path and outline `Vec` growth so pushing a
+        // stack root stays minimal and icache-friendly.
+        let len = roots.len();
+        if len < roots.capacity() {
+            // SAFETY: `len < roots.capacity()`, so `as_mut_ptr().add(len)` is valid for writes
+            // and `len + 1 <= roots.capacity()`.
+            unsafe {
+                roots.as_mut_ptr().add(len).write(object);
+                roots.set_len(len + 1);
+            }
+            return;
+        }
+        Self::root_slow(roots, object);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn root_slow(roots: &mut Vec<*const dyn JSTraceable>, object: *const dyn JSTraceable) {
+        roots.push(object);
     }
 
     /// Sanderling: replaces an existing tracked trace object in-place (LIFO fast path).
