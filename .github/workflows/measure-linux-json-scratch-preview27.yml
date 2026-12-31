@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Measure JSON parser scratch reuse against its parent and stock Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-json-scratch-preview27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-json-scratch-preview27
