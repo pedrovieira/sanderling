@@ -441,10 +441,9 @@ impl GenericLayoutDataTrait for DOMLayoutData {
             return false;
         }
         if let Some(LayoutBox::Text(text_run)) = &*inner.self_box.borrow() {
-            *text_run.borrow().run_data.selection.borrow_mut() = new_range;
-            text_run
-                .borrow()
-                .run_data
+            let run = text_run.borrow();
+            run.run_data.set_selection(new_range);
+            run.run_data
                 .paints_caret
                 .store(new_paints_caret, Ordering::Relaxed);
             true

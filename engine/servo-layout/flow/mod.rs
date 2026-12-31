@@ -451,7 +451,7 @@ impl OutsideMarker {
                 PhysicalBoxSides::zero(),
                 layout.specific_layout_info,
             )
-            .into(),
+            .into_arc(),
         );
         WithLogicalRect::new(fragment, content_rect)
     }
@@ -1276,7 +1276,7 @@ impl BlockLevelBox {
                         )
                     },
                 )
-                .map_fragment(|fragment| Fragment::Box(Arc::new(fragment))),
+                .map_fragment(|fragment| Fragment::Box(fragment.into_arc())),
             BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(box_) => {
                 // The static position of zero here is incorrect, however we do not know
                 // the correct positioning until later, in place_block_level_fragment, and
@@ -1307,7 +1307,7 @@ impl BlockLevelBox {
             },
             BlockLevelBox::OutOfFlowFloatBox(float_box) => float_box
                 .layout(layout_context, positioning_context, containing_block)
-                .map_fragment(|fragment| Fragment::Float(Arc::new(fragment))),
+                .map_fragment(|fragment| Fragment::Float(fragment.into_arc())),
             BlockLevelBox::OutsideMarker(outside_marker) => {
                 outside_marker.layout(layout_context, containing_block, positioning_context)
             },

@@ -396,6 +396,9 @@ pub(crate) struct SharedTextRunData {
     /// selection.
     // TODO: make this more compact with a pair of `AtomicUsize`?
     pub selection: AtomicRefCell<Option<RangeAny<Utf32CodeUnits>>>,
+    /// Sanderling: lock-free fast-path flag indicating whether `selection` is `Some(_)`,
+    /// avoiding an `AtomicRefCell::borrow()` on every unselected `TextFragment` during paint.
+    pub has_selection: AtomicBool,
     /// Whether a caret should be painted when the selection is an empty range (start == end)
     pub paints_caret: AtomicBool,
     /// Whether a caret placeholder should be added for empty text runs or for empty
@@ -407,6 +410,24 @@ pub(crate) struct SharedTextRunData {
 }
 
 impl SharedTextRunData {
+    /// Sanderling: lock-free fast path for `selection` — avoids `AtomicRefCell::borrow()`
+    /// on every unselected `TextFragment` during display list construction.
+    #[inline]
+    pub(crate) fn selection(&self) -> Option<RangeAny<Utf32CodeUnits>> {
+        if !self.has_selection.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        *self.selection.borrow()
+    }
+
+    #[inline]
+    pub(crate) fn set_selection(&self, new_range: Option<RangeAny<Utf32CodeUnits>>) {
+        let is_some = new_range.is_some();
+        *self.selection.borrow_mut() = new_range;
+        self.has_selection
+            .store(is_some, std::sync::atomic::Ordering::Release);
+    }
+
     /// Map a range in the originating `TextRun`'s DOM node text into the range in the
     /// `TextRun`'s layout transformed (by white space collapse and `text-transform`)
     /// text.

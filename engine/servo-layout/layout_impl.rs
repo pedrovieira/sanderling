@@ -97,8 +97,8 @@ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{ImageResolver, LayoutContext, StyleImage};
 use crate::display_list::{
-    DisplayListBuilder, HitTest, Masks, PaintTimingHandler, StackingContextTree, ToWebRender,
-    TopLayerContents,
+    DisplayListBuilder, DisplayListScratch, HitTest, Masks, PaintTimingHandler,
+    StackingContextTree, ToWebRender, TopLayerContents,
 };
 use crate::disposal::{collect_unused_rules, dispose};
 use crate::dom::NodeExt;
@@ -228,11 +228,10 @@ pub struct LayoutThread {
     /// Sanderling: What has moved, but was not passed on to the painter yet.
     new_moves: RefCell<Vec<Move>>,
 
-    /// Whether or not cumulative containing blocks offsets have been set into the
-    /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
-    /// construction, but if a layout query needs these value beforehand, they are
-    /// eagerly calculated.
-    need_containing_block_calculation: Cell<bool>,
+    /// Sanderling: monotonically increasing generation counter (starting at `1`, `0` is
+    /// reserved as uncomputed) incremented whenever layout runs (`ReflowPhasesRun::RanLayout`).
+    /// Memoizes O(depth) lazy cumulative parent origin calculations on fragments.
+    layout_generation: Cell<u64>,
 
     /// Whether or not the existing stacking context tree is dirty and needs to be
     /// rebuilt. This happens after a relayout or overflow update. The reason that we
@@ -294,6 +293,8 @@ pub struct LayoutThread {
     masks: RefCell<Masks>,
     /// Sanderling: see [`DisplayListBuilder::build`].
     display_list_builder: RefCell<Option<webrender_api::DisplayListBuilder>>,
+    /// Sanderling: reusable scratch buffers persisted across display list builds.
+    display_list_scratch: RefCell<DisplayListScratch>,
 
     /// Debug options, copied from configuration to this `LayoutThread` in order
     /// to avoid having to constantly access the thread-safe global options.
@@ -1102,7 +1103,7 @@ impl LayoutThread {
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
             device_has_changed: false,
-            need_containing_block_calculation: Cell::new(false),
+            layout_generation: Cell::new(1),
             need_new_display_list: Cell::new(false),
             caret_place: Default::default(),
             fading_names: Default::default(),
@@ -1127,6 +1128,7 @@ impl LayoutThread {
             stacking_context_tree: Default::default(),
             masks: RefCell::new(Masks::new(config.paint_api.clone())),
             display_list_builder: Default::default(),
+            display_list_scratch: Default::default(),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
@@ -1650,7 +1652,6 @@ impl LayoutThread {
 
         if *self.top_layer.borrow() != reflow_request.new_top_layer {
             self.need_new_stacking_context_tree.set(true);
-            self.need_containing_block_calculation.set(true);
             self.need_new_display_list.set(true);
             self.needs_whole_display_list.set(true);
             self.top_layer
@@ -1835,10 +1836,16 @@ impl LayoutThread {
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);
-            self.need_containing_block_calculation.set(true);
         }
         if damage.contains(LayoutDamage::Repaint) {
             self.need_new_display_list.set(true);
+            if !damage.contains(LayoutDamage::RebuildStackingContextTree) &&
+                let Some(stacking_context_tree) = self.stacking_context_tree.borrow_mut().as_mut()
+            {
+                // Sanderling: repaint-only `repair_style` can toggle `mix-blend-mode` on an
+                // existing stacking context without rebuilding the `StackingContextTree`.
+                stacking_context_tree.may_have_repaired_styles = true;
+            }
             let only_moves = layout_context.fades.only_moves() &&
                 damage_from_environment.is_empty() &&
                 LayoutDamage::RecalculateOverflow.contains(damage);
@@ -1886,6 +1893,7 @@ impl LayoutThread {
                 .iter()
                 .all(|layout_root| layout_root.try_layout(&layout_context))
             {
+                self.bump_layout_generation();
                 return (
                     ReflowPhasesRun::RanLayout,
                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),
@@ -1921,6 +1929,7 @@ impl LayoutThread {
         });
 
         self.replace_fragment_tree(fragment_tree);
+        self.bump_layout_generation();
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
             println!(
@@ -2111,12 +2120,15 @@ impl LayoutThread {
         };
 
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
-        let old_scroll_offsets = stacking_context_tree
-            .as_ref()
-            .map(|tree| tree.paint_info.scroll_tree.scroll_offsets());
-
-        // This will be done during `StackingContextTree::new` below
-        self.need_containing_block_calculation.set(false);
+        let (old_scroll_offsets, prev_scroll_nodes_cap, prev_clips_cap) =
+            match stacking_context_tree.as_ref() {
+                Some(tree) => (
+                    Some(tree.paint_info.scroll_tree.scroll_offsets()),
+                    tree.paint_info.scroll_tree.nodes.len(),
+                    tree.clip_store.0.len(),
+                ),
+                None => (None, 0, 0),
+            };
 
         // Build the StackingContextTree. This turns the `FragmentTree` into a
         // tree of fragments in CSS painting order and also creates all
@@ -2127,6 +2139,9 @@ impl LayoutThread {
             self.id.into(),
             TopLayerContents::new(&self.top_layer.borrow()),
             !self.have_ever_generated_display_list.get(),
+            self.layout_generation.get(),
+            prev_scroll_nodes_cap,
+            prev_clips_cap,
             &self.debug,
         );
 
@@ -2254,6 +2269,8 @@ impl LayoutThread {
             reflow_request.highlighted_dom_node,
             &self.debug,
             paint_timing_handler,
+            reflow_request.paint_timing_eligible,
+            reflow_request.halt_lcp,
             reflow_statistics,
             reflow_request.frame_focused,
             self.caret_place.get(),
@@ -2263,6 +2280,7 @@ impl LayoutThread {
             &mut fading,
             &mut self.masks.borrow_mut(),
             &mut self.display_list_builder.borrow_mut(),
+            &mut self.display_list_scratch.borrow_mut(),
         );
         image_resolver.forget_old_images(build_started);
         let opacities = fading
@@ -2433,18 +2451,15 @@ impl LayoutThread {
         })
     }
 
-    pub(crate) fn ensure_containing_block_calculation(&self) {
-        if !self.need_containing_block_calculation.get() {
-            return;
-        }
-        let fragment_tree = self.fragment_tree.borrow();
-        fragment_tree.as_ref().expect("missing fragment tree").find(
-            |fragment, _level, content_rect| {
-                fragment.set_cumulative_content_rect(content_rect);
-                None::<()>
-            },
-        );
-        self.need_containing_block_calculation.set(false)
+    #[inline]
+    pub(crate) fn layout_generation(&self) -> u64 {
+        self.layout_generation.get()
+    }
+
+    #[inline]
+    fn bump_layout_generation(&self) {
+        self.layout_generation
+            .set(self.layout_generation.get().wrapping_add(1).max(1));
     }
 }
 
