@@ -9,5 +9,6 @@ permissions:
 jobs:
   compare:
     uses: ./.github/workflows/compare-release-variants.yml
+    # Use the exact within-release gate and the runner JDK for diagnostic pixel maps.
     with:
       study: linux-guarded-reads-preview27

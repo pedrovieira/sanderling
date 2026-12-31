@@ -6,7 +6,6 @@ from http.server import HTTPServer
 import io
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import threading
 import zlib
@@ -89,20 +88,20 @@ def digest(data):
 def rgb(key, data):
     if key.endswith(".zlib"):
         w, h, raw = 1280, 900, zlib.decompress(data)
-    elif shutil.which("ffmpeg"):
-        # Decode only for the explanatory report. Equality always uses the
-        # original encoded frame including every byte of the JPEG.
-        ppm = subprocess.check_output(["ffmpeg","-v","error","-threads","1","-i","pipe:0",
-            "-threads","1","-frames:v","1","-vcodec","ppm","-pix_fmt","rgb24","-f","image2pipe","pipe:1"],
+    else:
+        # These decoded pixels describe differences after exact JPEG comparison.
+        # Linux workers provide a JDK as part of the image.
+        helper = Path(__file__).with_name("DecodeBenchmarkFrame.java").resolve()
+        classes = OUT / "diagnostic-decoder"
+        if not (classes / "DecodeBenchmarkFrame.class").is_file():
+            classes.mkdir(exist_ok=True)
+            subprocess.run(["javac", "-d", str(classes), str(helper)], check=True, timeout=45)
+        ppm = subprocess.check_output(
+            ["java", "-Djava.awt.headless=true", "-cp", str(classes), "DecodeBenchmarkFrame"],
             input=data, timeout=30)
         magic, size, maximum, raw = ppm.split(b"\n", 3)
-        check(magic==b"P6" and maximum==b"255", "Unexpected RGB decoder output")
+        check(magic == b"P6" and maximum == b"255", "Unexpected RGB decoder output")
         w, h = map(int, size.split())
-    else:
-        from PIL import Image
-        with Image.open(io.BytesIO(data)) as im:
-            w, h = im.size
-            raw = im.convert("RGB").tobytes()
     check(w > 0 and h > 0 and len(raw)==3*w*h, "Truncated image")
     return w, h, raw
 
