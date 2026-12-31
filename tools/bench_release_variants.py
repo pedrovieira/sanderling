@@ -89,9 +89,9 @@ def prepare(spec, apps):
     bench_shapes.CASES.extend(spec.get("cases", []))
     bench_shapes.SNAPSHOTS.extend(spec.get("snapshots", []))
     save(OUT / "cases.json", bench_shapes.CASES)
+    bench_targeted.compare(apps, rgb=True)
     bench_shapes.verify_apps(apps)
     bench_images.compare(apps)
-    bench_targeted.compare(apps, rgb=True)
 
 
 def measure(spec, apps, block):
