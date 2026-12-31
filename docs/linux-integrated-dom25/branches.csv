@@ -1,0 +1,290 @@
+root,immediate_child,hits,weighted_action_pct
+<script::dom::element::element::Element>::parse_fragment,<script::dom::servoparser::ServoParser>::append_simple_html,1168,1.6751052545619705
+<script::dom::element::element::Element>::parse_fragment,script::dom::servoparser::simple_html::read,176,0.25049461362462366
+<script::dom::element::element::Element>::parse_fragment,<script::dom::servoparser::ServoParser>::parse_html_fragment,4,0.03162018566145781
+<script::dom::element::element::Element>::parse_fragment,<script_bindings::domstring::DOMStringType>::ensure_rust_string,31,0.03152732924111058
+<script::dom::element::element::Element>::parse_fragment,script::dom::servoparser::simple_html::kind_of,2,0.005769777085852133
+<script::dom::element::element::Element>::parse_fragment,[self],2,0.005745194692897077
+<script::dom::element::element::Element>::parse_fragment,<script::dom::document::documentfragment::DocumentFragment>::new_with_proto,2,0.004907104081413885
+<script::dom::element::element::Element>::parse_fragment,<script::dom::element::element::Element>::note_for_hiding,1,0.0029389378710397126
+<script::dom::element::element::Element>::parse_fragment,<script::dom::element::attributes::storage::AttributeStorage>::push,1,0.002921764155904874
+<script::dom::element::element::Element>::parse_fragment,<script::dom::html::form_controls::htmlbuttonelement::HTMLButtonElement as script::dom::node::virtualmethods::VirtualMethods>::parse_plain_attribute,2,0.002087278867736675
+<script::dom::element::element::Element>::parse_fragment,script::dom::node::virtualmethods::vtable_for,2,0.0020537280889597357
+<script::dom::element::element::Element>::parse_fragment,<script_bindings::root::RootCollection>::unroot_non_lifo,2,0.001969207938617361
+<script::dom::element::element::Element>::parse_fragment,<script::dom::element::element::Element>::reset,2,0.0018040201451289552
+<script::dom::element::element::Element>::parse_fragment,<script::dom::html::htmlelement::HTMLElement as script::dom::node::virtualmethods::VirtualMethods>::attribute_mutated,1,0.0010845313753985667
+<script::dom::element::element::Element>::parse_fragment,<sanderling_memory::Allocator as core::alloc::global::GlobalAlloc>::alloc,1,0.0010465098999539403
+<script::dom::element::element::Element>::parse_fragment,<str>::find::<char>,1,0.0010422126107347575
+<script::dom::element::element::Element>::parse_fragment,<script::dom::html::form_controls::htmlinputelement::HTMLInputElement as script::dom::node::virtualmethods::VirtualMethods>::attribute_mutated,1,0.0010204945301657295
+<script::dom::element::element::Element>::parse_fragment,<script::dom::characterdata::text::Text>::new_with_proto,1,0.0010204945301657295
+<script::dom::element::element::Element>::style,<script::dom::window::window::Window>::reflow,299,1.2134824897515946
+<script::dom::element::element::Element>::style,<script::dom::document::document::Document>::can_skip_style_reflow_for_element,1,0.0025380786802029986
+<script::dom::node::node::Node>::add_child,<script::dom::html::htmlelement::HTMLElement as script::dom::node::virtualmethods::VirtualMethods>::bind_to_tree,79,0.19500685206687024
+<script::dom::node::node::Node>::add_child,<script::dom::html::form_controls::htmlinputelement::HTMLInputElement as script::dom::node::virtualmethods::VirtualMethods>::bind_to_tree,84,0.18654742343856404
+<script::dom::node::node::Node>::add_child,<script::dom::node::iterators::TreeIterator as core::iter::traits::iterator::Iterator>::next,67,0.1361869509105529
+<script::dom::node::node::Node>::add_child,[self],21,0.08460005078897216
+<script::dom::node::node::Node>::add_child,<script::dom::node::node::Node>::add_child::{closure#2},22,0.0629294597884398
+<script::dom::node::node::Node>::add_child,<layout::layout_impl::LayoutThread as layout_api::Layout>::accessibility_active,6,0.025738877052036715
+<script::dom::node::node::Node>::add_child,<script::dom::node::node::Node>::add_pending_accessibility_damage,6,0.022953088970223284
+<script::dom::node::node::Node>::add_child,<script::dom::css::styleblock::StyleBlock>::update,3,0.009487959256965522
+<script::dom::node::node::Node>::add_child,<script::dom::html::embedded_content::htmlimageelement::HTMLImageElement as script::dom::node::virtualmethods::VirtualMethods>::bind_to_tree,4,0.009374848207698079
+<script::dom::node::node::Node>::add_child,<script::dom::node::iterators::TreeIteratorInner>::next,2,0.009236186917007939
+<script::dom::node::node::Node>::add_child,"<core::cell::lazy::LazyCell<script::dom::node::context::BindContext, <script::dom::node::node::Node>::add_child::{closure#1}>>::really_init",2,0.005596274770560015
+<script::dom::node::node::Node>::add_child,<script::dom::html::form_controls::htmloptionelement::HTMLOptionElement as script::dom::node::virtualmethods::VirtualMethods>::bind_to_tree,2,0.005121894158055237
+<script::dom::node::node::Node>::add_child,<script_bindings::root::RootCollection>::unroot_non_lifo,2,0.005117923647548002
+<script::dom::node::node::Node>::add_child,<script::dom::node::node::Node>::owner_doc,1,0.0038075045689916777
+<script::dom::node::node::Node>::complete_remove_subtree,<script::dom::node::node::Node>::complete_remove_subtree::{closure#0},442,1.1447273968801714
+<script::dom::node::node::Node>::complete_remove_subtree,<script::dom::node::iterators::TreeIterator as core::iter::traits::iterator::Iterator>::next,47,0.08783325885531411
+<script::dom::node::node::Node>::complete_remove_subtree,[self],24,0.08199643359113838
+<script::dom::node::node::Node>::complete_remove_subtree,<script::dom::node::iterators::TreeIteratorInner>::next,22,0.04520943186243408
+<script::dom::node::node::Node>::complete_remove_subtree,<script::dom::element::element::Element>::shadow_root,13,0.037149238991999775
+<script::dom::node::node::Node>::complete_remove_subtree,<script_bindings::root::RootCollection>::unroot_non_lifo,15,0.01848686716677734
+<script::dom::node::node::Node>::complete_remove_subtree,<script::dom::node::node::Node>::containing_shadow_root,1,0.010034146096728525
+<script::dom::node::node::Node>::complete_remove_subtree,<script::dom::document::document::Document>::clean_up_style_and_layout_data_for_node,1,0.004860518129678282
+<script::dom::node::node::Node>::complete_remove_subtree,<script::dom::html::form_controls::htmllabelelement::HTMLLabelElement as script::dom::node::virtualmethods::VirtualMethods>::unbind_from_tree,1,0.0029389378710397126
+<script::dom::node::node::Node>::complete_remove_subtree,<layout_api::AnimatingImages>::remove,1,0.002421783880654816
+<script::dom::node::node::Node>::complete_remove_subtree,<script::dom::html::form_controls::htmlinputelement::HTMLInputElement as script::dom::node::virtualmethods::VirtualMethods>::unbind_from_tree,1,0.0009092589561738505
+<script::dom::node::node::Node>::insert_nodes,<script::dom::node::node::Node>::add_child,300,0.7584702021393613
+<script::dom::node::node::Node>::insert_nodes,[self],84,0.25740477200359857
+<script::dom::node::node::Node>::insert_nodes,<script::dom::node::node::Node>::adopt,72,0.24236386942793164
+<script::dom::node::node::Node>::insert_nodes,<script::dom::globalscope::globalscope::GlobalScope>::from_object,16,0.05472887399698825
+<script::dom::node::node::Node>::insert_nodes,<script::dom::html::htmlelement::HTMLElement as script::dom::node::virtualmethods::VirtualMethods>::children_changed,11,0.03549428938178541
+<script::dom::node::node::Node>::insert_nodes,<script::dom::node::customelementregistry::CustomElementReactionStack>::enqueue_callback_reaction,2,0.016537466581591206
+<script::dom::node::node::Node>::insert_nodes,script::dom::node::customelementregistry::try_upgrade_element,5,0.0147794189431502
+<script::dom::node::node::Node>::insert_nodes,<script::dom::node::node::Node>::owner_doc,4,0.011619592644229149
+<script::dom::node::node::Node>::insert_nodes,<mozjs::realm::AutoRealm>::new,4,0.009736078665447337
+<script::dom::node::node::Node>::insert_nodes,<script::dom::node::node::Node>::maybe_dirty_visible_selection_for_newly_inserted_nodes,3,0.0082895391564694
+<script::dom::node::node::Node>::insert_nodes,<script::dom::element::element::Element>::shadow_root,2,0.006959466993604524
+<script::dom::node::node::Node>::insert_nodes,<script::dom::node::node::Node>::dirty,2,0.005619954680472914
+<script::dom::node::node::Node>::insert_nodes,<script::dom::node::node::Node>::add_child::{closure#2},3,0.004305716340443013
+<script::dom::node::node::Node>::insert_nodes,<script::dom::element::element::Element>::has_attribute,3,0.004258684101695008
+<script::dom::node::node::Node>::insert_nodes,<script::dom::document::documentfragment::DocumentFragment as script::dom::node::virtualmethods::VirtualMethods>::children_changed,1,0.0031320565021298753
+<script::dom::node::node::Node>::insert_nodes,<script_bindings::root::RootCollection>::unroot_non_lifo,3,0.0027999322823396284
+<script::dom::node::node::Node>::insert_nodes,<sanderling_memory::Allocator as core::alloc::global::GlobalAlloc>::alloc,1,0.00267867513125469
+<script::dom::node::node::Node>::insert_nodes,<script::dom::html::document_structure::htmlbodyelement::HTMLBodyElement as script::dom::node::virtualmethods::VirtualMethods>::children_changed,1,0.0025794547049112163
+<script::dom::node::node::Node>::insert_nodes,mozjs::sys::generated::root::JS::GetNonCCWObjectGlobal,1,0.0021635720467329785
+<script::dom::node::node::Node>::insert_nodes,<script::dom::svg::svggelement::SVGGElement as script::dom::node::virtualmethods::VirtualMethods>::children_changed,1,0.0020351738033213915
+<script::dom::node::node::Node>::insert_nodes,<script::dom::html::form_controls::htmlinputelement::HTMLInputElement as script::dom::node::virtualmethods::VirtualMethods>::bind_to_tree,1,0.0010845313753985667
+<script::dom::node::node::Node>::insert_nodes,<script::dom::node::iterators::TreeIterator as core::iter::traits::iterator::Iterator>::next,1,0.0009092589561738505
+<script::dom::node::node::Node>::replace_all,<script::dom::node::node::Node>::complete_remove_subtree,369,0.6268462029352129
+<script::dom::node::node::Node>::replace_all,<script::dom::node::node::Node>::insert,241,0.4363604907830881
+<script::dom::node::node::Node>::replace_all,<script_bindings::root::RootCollection>::unroot_non_lifo,8,0.016046397313125866
+<script::dom::node::node::Node>::replace_all,<script::dom::html::htmlelement::HTMLElement as script::dom::node::virtualmethods::VirtualMethods>::children_changed,4,0.01138226318552885
+<script::dom::node::node::Node>::replace_all,[self],6,0.007898902391412
+<script::dom::node::node::Node>::replace_all,<script::dom::node::node::Node>::owner_doc,2,0.006440816812016229
+<script::dom::node::node::Node>::replace_all,<layout::layout_impl::LayoutThread as layout_api::Layout>::accessibility_active,4,0.003909046050693252
+<script::dom::node::node::Node>::replace_all,<script::dom::node::node::Node>::containing_shadow_root,2,0.002062707140900487
+<script::dom::node::node::Node>::replace_all,<script::dom::node::node::Node>::dirty,1,0.0010845313753985667
+<script::dom::node::node::Node>::replace_all,<script::dom::node::iterators::TreeIterator as core::iter::traits::iterator::Iterator>::next,1,0.0010422126107347575
+<script::dom::node::node::Node>::replace_all,<script::dom::document::document::Document>::note_dirty_element,1,0.0010422126107347575
+<script::dom::node::node::Node>::replace_all,<script::dom::element::element::Element>::shadow_root,1,0.0009092589561738505
+<script::dom::servoparser::ServoParser>::append_simple_html,script::dom::element::create::create_native_html_element,229,0.39078437182102704
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::characterdata::text::Text>::new_with_proto,222,0.3307214985364985
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::form_controls::htmlinputelement::HTMLInputElement as script::dom::node::virtualmethods::VirtualMethods>::attribute_mutated,202,0.29827997045106114
+<script::dom::servoparser::ServoParser>::append_simple_html,[self],127,0.22258074448317852
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::node::node::Node>::append_detached_parser_child,119,0.19726381241762167
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::form_controls::htmlinputelement::HTMLInputElement as script::dom::node::virtualmethods::VirtualMethods>::parse_plain_attribute,76,0.1329252531704894
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::element::attributes::storage::AttributeStorage>::reserve_exact,59,0.11099873806245672
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::grouping_content::htmllielement::HTMLLIElement as script::dom::node::virtualmethods::VirtualMethods>::parse_plain_attribute,39,0.0683450042678978
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::form_controls::htmlbuttonelement::HTMLButtonElement as script::dom::node::virtualmethods::VirtualMethods>::parse_plain_attribute,26,0.053580988184373915
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::htmlelement::HTMLElement as script::dom::node::virtualmethods::VirtualMethods>::parse_plain_attribute,25,0.04820274846059174
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::element::element::Element>::reset,39,0.039310194916132836
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::htmlelement::HTMLElement as script::dom::node::virtualmethods::VirtualMethods>::attribute_mutated,21,0.03663935967822596
+<script::dom::servoparser::ServoParser>::append_simple_html,script::dom::node::virtualmethods::vtable_for,18,0.03211241816027695
+<script::dom::servoparser::ServoParser>::append_simple_html,script::dom::servoparser::simple_attr_local_name,17,0.03058678450479001
+<script::dom::servoparser::ServoParser>::append_simple_html,<sanderling_memory::Allocator as core::alloc::global::GlobalAlloc>::alloc,12,0.01614448553719269
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::textual::htmlanchorelement::HTMLAnchorElement as script::dom::node::virtualmethods::VirtualMethods>::attribute_mutated,14,0.013377061872383342
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::form_controls::htmlbuttonelement::HTMLButtonElement as script::dom::node::virtualmethods::VirtualMethods>::attribute_mutated,6,0.009944315234492754
+<script::dom::servoparser::ServoParser>::append_simple_html,core::ptr::drop_glue::<script::dom::element::attributes::storage::AttrName>,7,0.009571316862602866
+<script::dom::servoparser::ServoParser>::append_simple_html,script_bindings::wrap::wrap_object,4,0.009433351155127088
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::element::attributes::storage::AttributeStorage>::push,4,0.009322314681120207
+<script::dom::servoparser::ServoParser>::append_simple_html,<sanderling_memory::heap::Heap>::allocate_slowly,2,0.0074962743628185086
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::element::element::Element>::note_for_hiding,4,0.006528842286953389
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::element::element::Element as script::dom::node::virtualmethods::VirtualMethods>::parse_plain_attribute,3,0.005345864782071492
+<script::dom::servoparser::ServoParser>::append_simple_html,<alloc::string::String as core::convert::From<script_bindings::domstring::DOMString>>::from,2,0.004979563675430656
+<script::dom::servoparser::ServoParser>::append_simple_html,<sanderling_memory::Allocator as core::alloc::global::GlobalAlloc>::dealloc,2,0.004394323814915967
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::form_controls::htmlinputelement::HTMLInputElement>::update_indeterminate_state,1,0.0037770169209847024
+<script::dom::servoparser::ServoParser>::append_simple_html,"core::ptr::drop_glue::<smallvec::SmallVec<[(&str, alloc::borrow::Cow<str>); 8]>>",1,0.0037152734433050488
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::document_metadata::htmllinkelement::HTMLLinkElement as script::dom::node::virtualmethods::VirtualMethods>::parse_plain_attribute,3,0.0031073342146752617
+<script::dom::servoparser::ServoParser>::append_simple_html,<script_bindings::root::RootCollection>::unroot_non_lifo,3,0.0029748090772226295
+<script::dom::servoparser::ServoParser>::append_simple_html,<style::servo::attr::AttrValue as core::ops::deref::Deref>::deref,1,0.0029389378710397126
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::element::attributes::storage::AttributeStorage>::get_value_ref,1,0.0029389378710397126
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::element::element::Element>::get_string_attribute,2,0.0020473745661128834
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::element::element::Element as script::dom::node::virtualmethods::VirtualMethods>::adopting_steps,2,0.0019051710933845238
+<script::dom::servoparser::ServoParser>::append_simple_html,<alloc::string::String as core::convert::From<script_bindings::domstring::TracedDOMString>>::from,1,0.001158966900004631
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::element::element::Element>::has_attribute,1,0.0010845313753985667
+<script::dom::servoparser::ServoParser>::append_simple_html,<style::servo::attr::AttrValue>::from_serialized_tokenlist,1,0.0010465098999539403
+<script::dom::servoparser::ServoParser>::append_simple_html,sanderling_memory::spare::keep,1,0.0010204945301657295
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::form_controls::htmlinputelement::HTMLInputElement>::update_default_state_indirectly,1,0.0010023083091109655
+<script::dom::servoparser::ServoParser>::append_simple_html,"<servo_arc::Arc<servo_arc::HeaderSlice<script::dom::element::attributes::storage::AttributeStorageHeader, core::mem::maybe_uninit::MaybeUninit<script::dom::element::attributes::storage::AttributeEntry>>>>::from_header_and_iter_alloc::<<servo_arc::Arc<servo_arc::HeaderSlice<script::dom::element::attributes::storage::AttributeStorageHeader, core::mem::maybe_uninit::MaybeUninit<script::dom::element::attributes::storage::AttributeEntry>>>>::from_header_and_iter_with_size<core::iter::adapters::take::Take<core::iter::sources::repeat_with::RepeatWith<<core::mem::maybe_uninit::MaybeUninit<script::dom::element::attributes::storage::AttributeEntry>>::uninit>>>::{closure#0}, core::iter::adapters::take::Take<core::iter::sources::repeat_with::RepeatWith<<core::mem::maybe_uninit::MaybeUninit<script::dom::element::attributes::storage::AttributeEntry>>::uninit>>>",1,0.0008947611889551047
+<script::dom::servoparser::ServoParser>::append_simple_html,<servo_base::rope::Rope>::contents,1,0.0008947611889551047
+<script::dom::servoparser::ServoParser>::append_simple_html,<string_cache::atom::Atom<stylo_atoms::AtomStaticSet>>::eq_ignore_ascii_case,1,0.0008947611889551047
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::form_controls::htmlinputelement::HTMLInputElement as script::dom::form::validation::Validatable>::validate,1,0.0008846765632187942
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::embedded_content::htmlvideoelement::HTMLVideoElement as script::dom::node::virtualmethods::VirtualMethods>::bind_to_tree,1,0.0008846765632187942
+<script::dom::servoparser::ServoParser>::append_simple_html,<script::dom::html::form_controls::text_input::TextInput<script::dom::html::form_controls::text_input::EmbedderClipboardProvider>>::set_content,1,0.0008846765632187942
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_clientWidth::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,112,0.3351524131513454
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::get_offsetWidth::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,69,0.19850140839782737
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::CustomEventBinding::CustomEvent_Binding::get_detail::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,12,0.12427119190397301
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_scrollTop::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,18,0.11818614914839388
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::get_top::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,25,0.10097818988637457
+mozjs::engine::function::call_native_getter,[self],25,0.08593542723782249
+mozjs::engine::function::call_native_getter,"script_bindings::utils::generic_getter::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder, script_bindings::utils::call_policies::TargetClassMaybeCrossOrigin, false>",16,0.05618683075531739
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_tagName::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,15,0.04610371773295795
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nodeName::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,21,0.043030704203663325
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::get_style::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,11,0.037371249567860046
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_className::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,7,0.03301592206292597
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_parentNode::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,9,0.03215098954429169
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::EventBinding::Event_Binding::get_type::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,10,0.0318538262975378
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nodeValue::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,12,0.029313971347928524
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nodeType::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,27,0.027131975518481673
+mozjs::engine::function::call_native_getter,mozjs::panic::wrap_panic,6,0.02689670339171737
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::get_offsetHeight::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,8,0.02564288003932333
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElement_Binding::get_type::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,10,0.024427761049022792
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::EventBinding::Event_Binding::get_timeStamp::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,10,0.023287702398380513
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_ownerDocument::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,7,0.021157889026744592
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::EventBinding::Event_Binding::get_target::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,5,0.020489444952846936
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLCollectionBinding::HTMLCollection_Binding::get_length::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,5,0.02021092924702428
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElement_Binding::get_value::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,6,0.019894209954343416
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLIFrameElementBinding::HTMLIFrameElement_Binding::get_contentDocument::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,8,0.017844635197772876
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_childNodes::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,5,0.017647886356243626
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_shadowRoot::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.0167944313990621
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::get_body::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.016079991055460863
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_nextSibling::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,4,0.01607845689143607
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::get_activeElement::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,7,0.015649371614733034
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_namespaceURI::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,4,0.011607005326439816
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_firstChild::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.010227070975659766
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::UIEventBinding::UIEvent_Binding::get_view::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.009350793499198507
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::get_margin_top::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.009079974796625076
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::get_position::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.008244360254863397
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_isConnected::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.00805934074790541
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_scrollWidth::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.007720838480543303
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::EventBinding::Event_Binding::get_eventPhase::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.007719631480356845
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::get_display::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,6,0.006356433628683728
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::KeyboardEventBinding::KeyboardEvent_Binding::get_metaKey::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.006282215201573467
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::EventBinding::Event_Binding::get_defaultPrevented::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.005575574590476983
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::EventBinding::Event_Binding::get_cancelable::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.005134509863633848
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_scrollHeight::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.004926123152709359
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeListBinding::NodeList_Binding::get_length::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.004883994904762188
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::get_width::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.004253682933696835
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElement_Binding::get_selectionStart::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.003951911602828425
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::get_right::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0038205967754260254
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::get_dataset::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0037458907701527415
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::MouseEventBinding::MouseEvent_Binding::get_pageY::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.00330099359609161
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::KeyboardEventBinding::KeyboardEvent_Binding::get_shiftKey::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.003235092403124901
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::MouseEventBinding::MouseEvent_Binding::get_shiftKey::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.003087191281797853
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_clientLeft::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.003070974060199086
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::get_border_top_width::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002901082100377042
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::MouseEventBinding::MouseEvent_Binding::get_altKey::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002880524830049516
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLIFrameElementBinding::HTMLIFrameElement_Binding::get_contentWindow::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002801599708634486
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::DOMRectBinding::DOMRect_Binding::get_height::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002715333441946246
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::EventBinding::Event_Binding::get_bubbles::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0026488742318287483
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::DOMRectBinding::DOMRect_Binding::get_width::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0024871984280953126
+mozjs::engine::function::call_native_getter,"script_bindings::utils::generic_getter::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder, script_bindings::utils::call_policies::Normal, false>",1,0.002410923863252731
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElement_Binding::get_defaultValue::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002388580232169324
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::WindowBinding::Window_Binding::get_document::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002332422913653934
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::get_parentElement::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002331118000839222
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::get_onfocus::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.0019115672652848161
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::get_contentEditable::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0018502127738306705
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::KeyboardEventBinding::KeyboardEvent_Binding::get_key::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0017555616024718238
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::MouseEventBinding::MouseEvent_Binding::get_relatedTarget::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.001303037370999677
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::get_defaultView::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0010450662570019177
+mozjs::engine::function::call_native_getter,script_bindings::conversions::unwrap_wrapper_dom_class_and_private,1,0.0010422126107347575
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::get_documentElement::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0010422126107347575
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::MouseEventBinding::MouseEvent_Binding::get_metaKey::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0010358002568776946
+mozjs::engine::function::call_native_getter,<mozjs::engine::class::AnyShell>::make_object,1,0.0010204945301657295
+mozjs::engine::function::call_native_getter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::get_attributes::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0010204945301657295
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::click::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,4213,12.759153720984244
+mozjs::engine::function::call_native_method,"script_bindings::utils::generic_method::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder, script_bindings::utils::call_policies::TargetClassMaybeCrossOrigin, false>",2396,6.616764194809215
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::getBoundingClientRect::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,742,1.863414264595722
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::scrollTo::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,334,0.732763033379243
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DOMParserBinding::DOMParser_Binding::parseFromString::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,191,0.6464905761242602
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::setAttribute::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,255,0.6012979400179851
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::insertBefore::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,91,0.3974314000007536
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::removeChild::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,97,0.34947718371243425
+mozjs::engine::function::call_native_method,mozjs::engine::function::call_native_method_many,98,0.337155508177196
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::appendChild::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,93,0.3094392170417246
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::fill::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,81,0.2395151650977956
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::createElement::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,64,0.2209356723137337
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::arc::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,36,0.11100056034835246
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::querySelectorAll::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,30,0.10719220977343172
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::importNode::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,18,0.09987987769115904
+mozjs::engine::function::call_native_method,[self],29,0.08822991860566365
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::getPropertyValue::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,19,0.08229298371636772
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::querySelector::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,35,0.07923195463505885
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::remove::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,9,0.07227981677872387
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::elementFromPoint::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,28,0.0660075313419849
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::createTextNode::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,19,0.06356418999578621
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::createElementNS::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,25,0.05918196229870949
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::stroke::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,18,0.051501970105289716
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::replaceChildren::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,14,0.04989936270291994
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::beginPath::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,17,0.04989480789925249
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DOMTokenListBinding::DOMTokenList_Binding::add::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,8,0.047496527922973535
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentFragmentBinding::DocumentFragment_Binding::querySelector::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,6,0.0323547605823363
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::getElementsByTagName::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,12,0.032348074477089
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::PerformanceBinding::Performance_Binding::now::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,10,0.03016191431539389
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::matches::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,13,0.030097624985155582
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::createComment::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,5,0.025348449689518812
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::querySelectorAll::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,5,0.025332395811984328
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::PerformanceBinding::Performance_Binding::mark::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,4,0.023996984717223013
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::fillText::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,8,0.02305601727471381
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::closePath::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,7,0.02017495254051865
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CharacterDataBinding::CharacterData_Binding::remove::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.017016968133712118
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::lineTo::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,5,0.01447832726971739
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::focus::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,6,0.01366913148040496
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::getAttribute::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,5,0.013030158672241538
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ConsoleBinding::Console_Binding::assert::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.009630148279229745
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentFragmentBinding::DocumentFragment_Binding::querySelectorAll::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.00946793220980786
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::measureText::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.008505214356483081
+mozjs::engine::function::call_native_method,mozjs::panic::wrap_panic,3,0.008152253767595779
+mozjs::engine::function::call_native_method,<mozjs::engine::class::AnyShell>::make_object,3,0.00794443802265937
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::restore::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.006545601139268161
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DOMTokenListBinding::DOMTokenList_Binding::remove::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.00611114359668271
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentBinding::Document_Binding::getElementById::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,6,0.00591553482897548
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::RangeBinding::Range_Binding::setEnd::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.004089657287747416
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::scale::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0034628540757671213
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::clip::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0033453867255456415
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::querySelector::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0032002144137225196
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::clearRect::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0030607339618022116
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::DocumentFragmentBinding::DocumentFragment_Binding::getElementById::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0030195150673350477
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::attachShadow::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002904621238526668
+mozjs::engine::function::call_native_method,"script_bindings::utils::generic_method::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder, script_bindings::utils::call_policies::Normal, true>",1,0.002332422913653934
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::HistoryBinding::History_Binding::pushState::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0019084026717557253
+mozjs::engine::function::call_native_method,script_bindings::codegen::GenericBindings::RangeBinding::Range_Binding::getClientRects::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0014817054378426402
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_innerHTML::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1997,2.9830832058666763
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElement_Binding::set_value::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,62,0.27270942689867905
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_scrollTop::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,70,0.16264575033210227
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElement_Binding::set_checked::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,37,0.15810252997711094
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::set_textContent::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,50,0.15223763510306706
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::set_display::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,21,0.13317180679990742
+mozjs::engine::function::call_native_setter,"script_bindings::utils::generic_setter::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder, script_bindings::utils::call_policies::Normal>",11,0.10435610580630907
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_className::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,18,0.06944318544618033
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::set_strokeStyle::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,19,0.05732340903725614
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::set_fillStyle::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,13,0.03724484208144114
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElement_Binding::set_defaultValue::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,12,0.0367057690020519
+mozjs::engine::function::call_native_setter,[self],10,0.03563507502149814
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::NodeBinding::Node_Binding::set_nodeValue::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,14,0.032792462594703094
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLInputElementBinding::HTMLInputElement_Binding::set_type::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,4,0.02883385319344013
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::ElementBinding::Element_Binding::set_id::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,4,0.026309503113956623
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLImageElementBinding::HTMLImageElement_Binding::set_src::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,10,0.02460195747537516
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::set_font::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,8,0.024108987813874914
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::TreeWalkerBinding::TreeWalker_Binding::set_currentNode::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.01633624408712025
+mozjs::engine::function::call_native_setter,"script_bindings::utils::generic_setter::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder, script_bindings::utils::call_policies::LenientThis>",3,0.009610887177031704
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::set_lineWidth::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.009065261853153633
+mozjs::engine::function::call_native_setter,mozjs::panic::wrap_panic,2,0.00875661556653812
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::set_marginTop::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0082850289975142
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLImageElementBinding::HTMLImageElement_Binding::set_width::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.007361605046161776
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::set_color::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.00726590445499346
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::set_left::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.00638403012637029
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::set_onchange::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.006364901792880689
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::set_onclick::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,3,0.006005225031430458
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLImageElementBinding::HTMLImageElement_Binding::set_alt::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.0050679845331845375
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElement_Binding::set_title::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.004926123152709359
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::set_cssText::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.004860518129678282
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLCanvasElementBinding::HTMLCanvasElement_Binding::set_width::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0034628540757671213
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::set_width::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0034104187981721774
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2D_Binding::set_lineJoin::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0034104187981721774
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLSelectElementBinding::HTMLSelectElement_Binding::set_value::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.003226857050661413
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::HTMLImageElementBinding::HTMLImageElement_Binding::set_height::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002839788152439434
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::set_boxSizing::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.002579853980702781
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::DOMPointBinding::DOMPoint_Binding::set_y::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,2,0.002417905884862177
+mozjs::engine::function::call_native_setter,script_bindings::codegen::GenericBindings::CSSStyleDeclarationBinding::CSSStyleDeclaration_Binding::set_clipPath::<script::dom::bindings::codegen::DomTypeHolder::DomTypeHolder>,1,0.0016569508881230405
