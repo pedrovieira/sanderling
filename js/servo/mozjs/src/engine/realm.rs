@@ -254,13 +254,36 @@ impl Cx {
 
     pub fn enter(&self, realm: Rc<RealmData>) {
         self.switch(&realm);
-        self.realms.borrow_mut().push(realm);
+        let raw = realm.as_raw();
+        let mut realms = self.realms.borrow_mut();
+        realms.push(realm);
+        let new_depth = self.realms.entered_depth.get() + 1;
+        self.realms.entered_depth.set(new_depth);
+        self.realms.current_entered.set(raw);
+        debug_assert_eq!(realms.len(), new_depth as usize + 1);
     }
 
     pub fn leave(&self) {
-        let mut realms = self.realms.borrow_mut();
-        realms.pop();
-        self.switch(realms.last().expect("the first realm is never left"));
+        // Sanderling: drop the popped `Rc<RealmData>` outside the `RefCell` borrow guard.
+        let popped = {
+            let mut realms = self.realms.borrow_mut();
+            let popped = realms.pop();
+            let new_depth = self
+                .realms
+                .entered_depth
+                .get()
+                .checked_sub(1)
+                .expect("the first realm is never left");
+            self.realms.entered_depth.set(new_depth);
+            let top = realms.last().expect("the first realm is never left");
+            self.realms
+                .current_entered
+                .set(if new_depth == 0 { ptr::null_mut() } else { top.as_raw() });
+            debug_assert_eq!(realms.len(), new_depth as usize + 1);
+            self.switch(top);
+            popped
+        };
+        drop(popped);
     }
 
     /// The compartment of the current realm.
@@ -272,14 +295,15 @@ impl Cx {
     /// Whether the embedder made the current realm.
     #[inline]
     pub fn is_entered(&self) -> bool {
-        self.realms.borrow().len() >= 2
+        // Sanderling: O(1) `Cell<u32>` load avoids `RefCell::borrow()` on every WebIDL call.
+        self.realms.entered_depth.get() > 0
     }
 
     /// The current realm, if the embedder made it.
     #[inline]
     pub(crate) fn entered(&self) -> *mut root::JS::Realm {
-        let realms = self.realms.borrow();
-        if realms.len() < 2 { ptr::null_mut() } else { realms[realms.len() - 1].as_raw() }
+        // Sanderling: cached top entered realm pointer avoids `RefCell::borrow()`.
+        self.realms.current_entered.get()
     }
 }
 
