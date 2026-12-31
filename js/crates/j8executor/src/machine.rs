@@ -549,7 +549,7 @@ pub struct Helpers {
     instance: Answer,
     /// `x == y` likewise.
     loosely: Answer,
-    /// What each of [`j8framework::Asks`] gives for its operands, or [`ValueBits::UNINIT`] if the call has to be made.
+    /// What each of [`j8framework::Asks`] gives for a map or set and a key; [`ValueBits::UNINIT`] if the call has to be made.
     answers: [Answer; j8framework::Asks::ALL.len()],
     /// Looks for what [`ic::Reaches`] is about again, given the address of the table; what it gives means nothing.
     reach: Find,
@@ -648,7 +648,7 @@ impl Helpers {
     }
 }
 
-static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, find_in: Executor::machine_find_in, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, add, order, entry, yields: Executor::machine_yields, waits: Executor::machine_waits, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, names, owns, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, has, instance, loosely, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>, answer::<10>, answer::<11>, answer::<12>, answer::<13>, answer::<14>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
+static HELPERS: Helpers = Helpers { same_text, call: Executor::machine_call, construct: Executor::machine_construct, getter: Executor::machine_getter, find: Executor::machine_find, find_in: Executor::machine_find_in, import, leave: Executor::machine_return, global, global_of, site: Executor::machine_site, apart: Executor::machine_apart, stray: Executor::machine_stray, missed: Executor::machine_missed, misses: Executor::machine_misses, length: Executor::machine_length, spread: Executor::machine_spread, quick: Executor::machine_quick, next: Executor::machine_next, join, add, order, entry, yields: Executor::machine_yields, waits: Executor::machine_waits, keyed: Executor::machine_keyed::<true>, keyed_other: Executor::machine_keyed::<false>, argument: Executor::machine_argument, names, owns, set_keyed: Executor::machine_set_keyed, room: Executor::machine_room, has, instance, loosely, answers: [answer::<0>, answer::<1>, answer::<2>, answer::<3>, answer::<4>, answer::<5>, answer::<6>, answer::<7>, answer::<8>, answer::<9>, answer::<10>, answer::<11>, answer::<12>, answer::<13>], reach, direct, ahead, ahead_of, view, works: [work::<0>, work::<1>, work::<2>, work::<3>, work::<4>, work::<5>, work::<6>, work::<7>, work::<8>, work::<9>, work::<10>, work::<11>, work::<12>, work::<13>, work::<14>, work::<15>] };
 
 native! {
     /// See [`Helpers::answers`]: the one with number `WHICH`. It runs no script, collects nothing and changes nothing that a script can see.
@@ -3145,8 +3145,7 @@ impl Executor<'_> {
             let [callee, this, args @ ..] = window else { return ValueBits::UNINIT };
             let Some(o) = callee.as_object() else { return ValueBits::UNINIT };
             let Some(native) = o.native() else { return ValueBits::UNINIT };
-            // This path only has a receiver and one key. Leave Object.is to its quick function with the full argument list.
-            if !matches!(native.asks, j8framework::Asks::Nothing | j8framework::Asks::SameValue)
+            if native.asks != j8framework::Asks::Nothing
                 && let [key, ..] = args
                 && let Some(answer) = native.asks.answer(*this, *key)
             {

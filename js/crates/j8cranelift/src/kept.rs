@@ -562,8 +562,7 @@ fn mark(bytes: &[u8]) -> Option<Digest> {
         let written = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
         let isa = crate::isa(true)?;
         let processor: Vec<String> = isa.isa_flags().iter().map(ToString::to_string).collect();
-        // Adding an answer shifts the helpers that follow it. Disk caches must reject the old offsets too.
-        let text = std::format!("{} {} {} {} {:?} {}", env!("CARGO_PKG_VERSION"), file.len(), written.as_nanos(), isa.triple(), processor, core::mem::size_of::<Helpers>());
+        let text = std::format!("{} {} {} {} {:?}", env!("CARGO_PKG_VERSION"), file.len(), written.as_nanos(), isa.triple(), processor);
         Some(Sha256::digest(text).into())
     });
     Some(Sha256::new().chain_update((*program)?).chain_update(bytes).finalize().into())

@@ -5998,16 +5998,9 @@ impl<'a> Script<'a> {
         }
     }
 
-    /// Which builtin the call `w` has always been of, if it has a specialized path.
+    /// Which method of a map or set the call `w` was always of, if that only looks something up.
     fn only_asks(&self, w: Insn) -> Option<Asks> {
-        self.source.asks(self.pc).filter(|&asks| {
-            // Reusable code can check the native tag for Object.is without retaining any page data.
-            w.a() >= asks.least()
-                && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES)
-                && !self.is_cold()
-                && (self.source.trusts(self.pc) || asks == Asks::SameValue && !self.source.guesses())
-                && !self.merged.contains_key(&(self.which, self.pc))
-        })
+        self.source.asks(self.pc).filter(|&asks| w.a() >= asks.least() && (asks != Asks::Push || w.a() == 1 && Layout::PLAIN_WRITES) && !self.is_cold() && self.source.trusts(self.pc) && !self.merged.contains_key(&(self.which, self.pc)))
     }
 
     /// Does what the call `w` is for if `callee` is that method and the answer is there. Else control goes on at `other`. Nothing changes by it.
@@ -6036,26 +6029,6 @@ impl<'a> Script<'a> {
         let at = win + usize::from(asks.least());
         let (this, key) = (self.word(at), self.word(at + 1));
         match asks {
-            Asks::SameValue => {
-                // Identical words always agree, including NaN. Signed zeros have different words.
-                let same = self.b.ins().icmp(IntCC::Equal, this, key);
-                let (known, different, compare) = (self.block(), self.block(), self.cold());
-                self.b.ins().brif(same, known, &[], different, &[]);
-                self.b.switch_to_block(different);
-                // An ordered number has only one encoding for SameValue. Strings, BigInts and
-                // distinct NaN payloads go to the existing value comparison below.
-                let left = self.b.ins().bitcast(F64, MemFlagsData::new(), this);
-                let number = self.ordered(left);
-                let simple = self.simple(this);
-                let distinct = self.b.ins().bor(number, simple);
-                self.b.ins().brif(distinct, known, &[], compare, &[]);
-                self.b.switch_to_block(known);
-                let wide = self.b.ins().uextend(I64, same);
-                let word = self.b.ins().iadd_imm_s(wide, ValueBits::FALSE.cast_signed());
-                self.store(word, self.window, ret * 8);
-                self.goto(self.pc + 1)?;
-                self.b.switch_to_block(compare);
-            }
             Asks::HasOwn | Asks::HasOwnOf | Asks::HasOwnCalled => {
                 if self.named {
                     let usual = self.cold();

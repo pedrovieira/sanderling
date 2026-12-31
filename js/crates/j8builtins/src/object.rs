@@ -727,7 +727,6 @@ impl Installer<'_, '_> {
         self.quick(ctor, "create", Objects::quick_create);
         self.quick(ctor, "hasOwn", |a, _, args| a.quickly_has_own(args.at(0), args.at(1)).map(Value::from));
         self.quick(ctor, "is", |a, this, args| Objects::is(a, this, args).ok());
-        self.asking(ctor, "is", j8framework::Asks::SameValue);
         self.quick(ctor, "isExtensible", Objects::quickly_open);
         self.quick(ctor, "isFrozen", Objects::quickly_closed::<true>);
         self.quick(ctor, "isSealed", Objects::quickly_closed::<false>);

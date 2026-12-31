@@ -123,7 +123,7 @@ impl Twin {
     pub const ARGUMENTS: usize = 4;
 }
 
-/// Builtins that machine code recognizes by the native function it is about to call.
+/// What a method of a map or set only looks up, for machine code to ask for with nothing but the map and the key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Asks {
@@ -142,7 +142,7 @@ pub enum Asks {
     IsArray,
     /// It is `Array.prototype.push`, which machine code does by itself for the most part, and this gives no answers for.
     Push,
-    /// It is `Object.prototype.hasOwnProperty`.
+    /// It is `Object.prototype.hasOwnProperty`. Nor for this, nor for those after it.
     HasOwn,
     /// It is `Object.hasOwn`.
     HasOwnOf,
@@ -150,12 +150,10 @@ pub enum Asks {
     HasOwnCalled,
     /// It is `Reflect.get`.
     Get,
-    /// `Object.is` compares its first two arguments, ignoring the receiver.
-    SameValue,
 }
 
 impl Asks {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 14] = [
         Self::Nothing,
         Self::WeakGet,
         Self::WeakMapHas,
@@ -170,21 +168,17 @@ impl Asks {
         Self::HasOwnOf,
         Self::HasOwnCalled,
         Self::Get,
-        Self::SameValue,
     ];
 
     /// How many arguments machine code needs.
     pub fn least(self) -> u16 {
-        if matches!(self, Self::HasOwnOf | Self::HasOwnCalled | Self::Get | Self::SameValue) { 2 } else { 1 }
+        if matches!(self, Self::HasOwnOf | Self::HasOwnCalled | Self::Get) { 2 } else { 1 }
     }
 
-    /// For `Object.is` the operands are the two arguments. Other queries take the receiver and a key.
+    /// The answer, unless `this` is something else or has to change first.
     #[inline]
     pub fn answer<'scope>(self, this: Value<'scope>, key: Value<'scope>) -> Option<Value<'scope>> {
         use crate::ObjectKind;
-        if self == Self::SameValue {
-            return Some(this.same_value(key).into());
-        }
         if self == Self::IsArray {
             return match key.as_object() {
                 None => Some(false.into()),
@@ -205,7 +199,7 @@ impl Asks {
             return None;
         }
         match self {
-            Self::Nothing | Self::IsArray | Self::Push | Self::HasOwn | Self::HasOwnOf | Self::HasOwnCalled | Self::Get | Self::SameValue => None,
+            Self::Nothing | Self::IsArray | Self::Push | Self::HasOwn | Self::HasOwnOf | Self::HasOwnCalled | Self::Get => None,
             Self::WeakGet => c.weak_entries()?.peek(key).map(Option::unwrap_or_default),
             Self::WeakMapHas | Self::WeakSetHas => c.weak_entries()?.peek(key).map(|found| found.is_some().into()),
             _ if c.weak => None,
