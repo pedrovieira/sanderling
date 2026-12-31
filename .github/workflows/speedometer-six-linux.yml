@@ -1,0 +1,175 @@
+name: Speedometer 3.1 - separate native call and targeted layout effects on Preview 25
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-six-linux.yml, tools/bench_six.py]
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  builds:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 115
+    steps:
+      - name: Require successful builds and Rust tests on both isolated revisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          while true; do
+            pending=0
+            for id in 52932818938 52932676360; do
+              state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq '.conclusion // .status')
+              echo "$id $state"
+              case "$state" in
+                success) ;;
+                queued|in_progress|waiting|requested|pending) pending=1 ;;
+                *) exit 1 ;;
+              esac
+            done
+            if [[ "$pending" == 0 ]]; then break; fi
+            sleep 45
+          done
+
+  measure:
+    needs: builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        block: ["0", "1", "2", pages, behavior]
+    env:
+      SPEEDOMETER_BLOCK: ${{ matrix.block }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            packaging/profile
+            metrics
+            pages
+            tests
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.block != 'pages' && matrix.block != 'behavior'
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52901647382
+          name: linux-inline25
+          path: packages/I
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52901647382
+          name: linux-size25
+          path: packages/J
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52920664573
+          name: linux-traversal25
+          path: packages/F
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52932818938
+          name: linux-nativecall25
+          path: packages/N
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52932676360
+          name: linux-border25
+          path: packages/T
+      - name: Pin browser versions and use identical release resources
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p results engines/{R,I,J,F,N,T} release25
+          test "$(cat packages/I/revision.txt)" = 4ccb13ad40c4c2ed16f8ba26089b798c4a0cbdf0
+          echo 'bf6163628a58b7224c827adacc54a3b521080e7b7f38fd86ade361ace2472326  packages/I/sanderling' | sha256sum -c -
+          test "$(cat packages/J/revision.txt)" = 1eb38e59ca34a7b86825eaf6f80773492eac2180
+          echo '127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b  packages/J/sanderling' | sha256sum -c -
+          test "$(cat packages/F/revision.txt)" = bcb27c15adc7790ab41f73fdeae8f90d94e0e165
+          echo 'e720c8412f6ebe9915b89c68dcaa8dcdca80706b40e3f6ec49b7aabb2448e455  packages/F/sanderling' | sha256sum -c -
+          test "$(cat packages/N/revision.txt)" = a175fb8d6fc2db3ff2912088e9a5ae2f4dbaf7a3
+          test "$(cat packages/T/revision.txt)" = 56a8d92d208dbbcf9ed1c0841ce2bd0ffeb63e57
+          (cd harness && sha256sum -c ../packages/J/inputs.sha256)
+          for slot in I J F N T; do
+            dir=packages/$slot
+            (cd "$dir" && head -1 builds.sha256 | sha256sum -c -)
+            cmp "$dir/inputs.sha256" packages/J/inputs.sha256
+            cmp "$dir/rust.txt" packages/J/rust.txt
+            install -m 755 "$dir/sanderling" "engines/$slot/sanderling"
+            cp "$dir/builds.sha256" "results/$slot.sha256"
+            cp "$dir/revision.txt" "results/$slot-revision.txt"
+          done
+          cp packages/J/inputs.sha256 packages/J/rust.txt results/
+          echo 6889cf77503a0725d4bed18a0093929ae17cbb46 > results/R-revision.txt
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 2 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | tee results/releases.txt | sha256sum -c -
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          assets=$(dirname "${apps[0]}")
+          install -m 755 "${apps[0]}" engines/R/sanderling
+          echo '2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79  engines/R/sanderling' | tee results/R.sha256 | sha256sum -c -
+          for slot in R I J F N T; do
+            cp -a "$assets/lists" "engines/$slot/"
+            if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "engines/$slot/"; fi
+          done
+          sha256sum engines/*/sanderling > results/executables.txt
+          lscpu > results/cpu.txt
+          printf '%s\n' "$ImageVersion" > results/image.txt
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
+      - name: Check JavaScript and DOM results on all six executables
+        if: matrix.block == 'behavior'
+        run: |
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u - <<'PY'
+          import sys
+          sys.path.insert(0, "harness/tools")
+          from pathlib import Path
+          from bench_shapes import verify_apps
+          from bench_images import compare
+          apps = {k: Path("engines") / k / "sanderling" for k in "RIJFNT"}
+          verify_apps(apps)
+          compare(apps)
+          PY
+      - name: Check targeted rectangles and lossless X11 pixels
+        if: matrix.block == 'behavior' && (success() || failure())
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_targeted.py --rgb J F N T
+      - name: Run every Speedometer suite for ten iterations
+        if: matrix.block != 'pages' && matrix.block != 'behavior'
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_six.py
+      - name: Time fresh pricing and report navigations and check answers
+        if: matrix.block == 'pages'
+        run: |
+          for slot in R I J F N T; do ln "engines/$slot/sanderling" "engines/$slot/$slot"; done
+          for page in pricing reports; do
+            rounds=60
+            if [[ "$page" == reports ]]; then rounds=36; fi
+            xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_engine.py \
+              engines/{R/R,I/I,J/J,F/F,N/N,T/T} --rounds "$rounds" --page "$page" --output "results/$page.jsonl"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-six-preview25-${{ matrix.block }}
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
