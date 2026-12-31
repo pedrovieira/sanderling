@@ -1,5 +1,26 @@
 """Pinned source and compatibility groups shared by capture and offline replay."""
+PREVIEW27_INPUTS = {
+    "lock": "4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715",
+    "resources": {
+        "lists/easylist.txt": "5e7ce5b85bbead7c716f55c8ee1f56df58ad1c09c936efbd9ebc399dfa216552",
+        "lists/easyprivacy.txt": "32dcf24e22c96b641ce7a18702334dd826151389bdc9f473cadc6e123985db58",
+        "lists/README.txt": "49212ab986a2b4add8e0d14086d079a2dced69ca5b49f25efd24fc312fb9c6bb",
+        "extensions/README.txt": "0a41613dbe48be6743218abd7189464657b809bcdf85568eaa8bc79a8393cfc2",
+    },
+}
+
+PUBLISHED27 = {
+    "tag": "v0.1.0-preview.27",
+    "revision": "60d2606b1d9f82caa37f3301f97b9e381631c309",
+    "asset": "sanderling-0.1.0-preview.27-linux-x64.tar.xz",
+    "asset_id": 979937676,
+    "archive_sha256": "f848af188b83b623ba66137fbc5e109a4f416e19c715bda5b4b19c9f55a293c5",
+    "sha256": "06110d72f568674b10eead230aaa4b8e2bbd86a08eb3ceed2af0a52246205a3f",
+    "checksums_sha256": "6a383d04e7d6c086aac8a2c5d993a62e88742394079aa5c7149597d0f6fac666"
+}
+
 REVISIONS = {
+    "C": PUBLISHED27["revision"],
     "Q": "ccbc3310fec76f4492c25bbbd65f2717c1bc7b1f",
     "E": "9b0a91640b2799a2930e94f52d353e6ca477ba76",
     "A": "dd8edb8c20e4f30c2d035167d7db294645b5600c",
@@ -19,7 +40,7 @@ PREVIEW27_LABELS = frozenset("YMJBFKH")
 
 
 def release_name(label):
-    if label in ("Z", "A", "E", "Q"):
+    if label in ("C", "Z", "A", "E", "Q"):
         return "final Preview 27"
     return "initial Preview 27" if label in PREVIEW27_LABELS else "Preview 25"
 
@@ -28,7 +49,9 @@ def stocks(labels):
     names={"25":"R"}
     if "Y" in labels:
         names["27" if "Z" not in labels else "27-initial"]="Y"
-    if "Z" in labels:
+    if "C" in labels:
+        names["27-shipped"] = "C"
+    elif "Z" in labels:
         names["27-final"]="Z"
     return names
 
@@ -41,6 +64,8 @@ def stock_pairs(labels):
 def exact_references(labels):
     if labels == "RWYMZ":
         return {"W":"R", "M":"Y"}
+    if labels in ("RWCZAE", "RWCAQ"):
+        return {key: ("R" if key == "W" else "C") for key in labels if key not in "RC"}
     if labels == "RWZAQ":
         return {"W":"R", "A":"Z", "Q":"Z"}
     if labels == "RWZAE":

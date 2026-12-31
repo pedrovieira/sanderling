@@ -38,5 +38,9 @@ if __name__ == "__main__":
     deadline = time.monotonic() + 75 * 60
     builds = json.loads(args.study.read_text())["builds"]
     for name, data in builds.items():
-        if name != "W":
+        if name == "C":
+            from preview27_cohorts import PUBLISHED27
+            if data != PUBLISHED27:
+                raise ValueError("Wrong published asset")
+        elif name != "W":
             wait(data, args.mode, deadline)

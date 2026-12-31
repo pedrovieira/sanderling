@@ -9,6 +9,8 @@ import socket
 import subprocess
 import sys
 
+from preview27_cohorts import PREVIEW27_INPUTS, PUBLISHED27
+
 import bench_engine
 import bench_images
 import bench_shapes
@@ -28,15 +30,6 @@ PR_CONTROLS = {
 
 
 PREVIEW25_LOCK = "3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e"
-PREVIEW27_INPUTS = {
-    "lock": "4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715",
-    "resources": {
-        "lists/easylist.txt": "5e7ce5b85bbead7c716f55c8ee1f56df58ad1c09c936efbd9ebc399dfa216552",
-        "lists/easyprivacy.txt": "32dcf24e22c96b641ce7a18702334dd826151389bdc9f473cadc6e123985db58",
-        "lists/README.txt": "49212ab986a2b4add8e0d14086d079a2dced69ca5b49f25efd24fc312fb9c6bb",
-        "extensions/README.txt": "0a41613dbe48be6743218abd7189464657b809bcdf85568eaa8bc79a8393cfc2",
-    },
-}
 RELEASE_INPUTS = {
     "ccbc3310fec76f4492c25bbbd65f2717c1bc7b1f": PREVIEW27_INPUTS,
     "9b0a91640b2799a2930e94f52d353e6ca477ba76": PREVIEW27_INPUTS,
@@ -61,6 +54,30 @@ def save(path, obj):
     path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf8")
 
 
+def published_release27(source):
+    check(source == PUBLISHED27, "Wrong published package")
+    directory = Path("release27")
+    directory.mkdir()
+    url = "https://github.com/sanderlingbrowser/sanderling/releases/download/" + source["tag"] + "/"
+    archive = directory / source["asset"]
+    checksums = OUT / "C-SHA256SUMS.txt"
+    for destination, name, expected in (
+        (archive, source["asset"], source["archive_sha256"]),
+        (checksums, "SHA256SUMS.txt", source["checksums_sha256"]),
+    ):
+        subprocess.run(["curl", "-fsSL", "--retry", "3", url + name, "-o", destination], check=True)
+        check(digest(destination) == expected, "Published asset digest: " + name)
+    entry = [source["archive_sha256"], source["asset"]]
+    check(entry in [line.split() for line in checksums.read_text().splitlines()], "Release checksum entry")
+    subprocess.run(["tar", "-xJf", archive, "-C", directory], check=True)
+    binary, = [p for p in directory.rglob("sanderling") if p.is_file()]
+    check(digest(binary) == source["sha256"], "Published executable checksum")
+    resources = {name: digest(binary.parent / name) for name in PREVIEW27_INPUTS["resources"]}
+    check(resources == PREVIEW27_INPUTS["resources"], "Published runtime resources")
+    save(OUT / "C-release.json", dict(source=source, resources=resources))
+    return binary
+
+
 def stage_binaries(spec, apps):
     release = Path("release")
     release.mkdir()
@@ -75,7 +92,12 @@ def stage_binaries(spec, apps):
         exe.parent.mkdir(parents=True)
         release_inputs = {}
         binary = stock
-        if label != "R":
+        resource_root = stock.parent
+        if label == "C":
+            binary = published_release27(spec["builds"]["C"])
+            resource_root = binary.parent
+            release_inputs = PREVIEW27_INPUTS
+        elif label != "R":
             data = spec["builds"][label]
             src = Path("inputs") / label
             subprocess.run(["gh", "run", "download", str(data["run"]), "-R",
@@ -99,8 +121,8 @@ def stage_binaries(spec, apps):
         shutil.copyfile(binary, exe)
         exe.chmod(0o755)
         for item in ("lists", "extensions"):
-            if (stock.parent / item).is_dir():
-                shutil.copytree(stock.parent / item, exe.parent / item)
+            if (resource_root / item).is_dir():
+                shutil.copytree(resource_root / item, exe.parent / item)
         for relative, expected in release_inputs.get("resources", {}).items():
             check(digest(exe.parent / relative) == expected, f"Resource mismatch for {label}: {relative}")
         hashes[label] = digest(exe)

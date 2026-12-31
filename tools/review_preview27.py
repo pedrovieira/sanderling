@@ -5,13 +5,22 @@ import sys
 import zlib
 
 from review_combined_calls import check, parse, read_zip
-from preview27_cohorts import REVISIONS, cases_digest, exact_references, stock_pairs, stocks
+from preview27_cohorts import PREVIEW27_INPUTS, PUBLISHED27, REVISIONS, cases_digest, exact_references, stock_pairs, stocks
 
 
 def verify(checked):
     builds = parse(checked["builds.json"])
     hashes = builds["hashes"]
     labels = "".join(hashes)
+    if "C" in labels:
+        receipt = parse(checked["C-release.json"])
+        manifest = checked["C-SHA256SUMS.txt"]
+        check(receipt["source"] == builds["spec"]["builds"]["C"] == PUBLISHED27 and
+              hashes["C"] == PUBLISHED27["sha256"] and
+              sha256(manifest).hexdigest() == PUBLISHED27["checksums_sha256"] and
+              [PUBLISHED27["archive_sha256"], PUBLISHED27["asset"]] in
+              [line.split() for line in manifest.decode().splitlines()], "Published package identity")
+        check(receipt["resources"] == PREVIEW27_INPUTS["resources"], "Published runtime resource hashes")
     pairs = exact_references(labels)
     check(builds["spec"]["preview27_parity"] is True and
           all(builds["spec"]["builds"][k]["revision"] == REVISIONS[k] for k in labels[1:]), "Wrong release cohorts")
@@ -76,7 +85,7 @@ def verify(checked):
     result=dict(exact_pairs=pairs, files_per_build=len(names))
     if "Y" in labels:
         result["descriptive_Y_vs_R"]=report["pairs"]["R-Y"]["changed"]
-    if "Z" in labels:
+    if "Z" in labels or "C" in labels:
         result["cross_version"]={base+"-"+trial:report["pairs"][base+"-"+trial]["changed"]
                                  for trial,base in stock_pairs(labels)}
     return result
