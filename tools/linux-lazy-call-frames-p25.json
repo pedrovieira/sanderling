@@ -1,0 +1,23 @@
+{
+  "description": "Measure deferred J8 call frame stores",
+  "cycles": 1,
+  "cases": [
+    [
+      "j8-lazy-frames.js",
+      "lazy frames ok"
+    ]
+  ],
+  "builds": {
+    "W": {
+      "run": 52978640310,
+      "artifact": "linux-linux-blended-package25",
+      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+    },
+    "L": {
+      "run": 52986175739,
+      "artifact": "linux-lazy-call-frames-p25",
+      "revision": "aa952615e2834bee2e013c0eb56ab4f30c018da8"
+    }
+  }
+}
