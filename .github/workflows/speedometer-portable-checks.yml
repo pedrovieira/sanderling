@@ -1,0 +1,98 @@
+name: Speedometer 3.1 - check call records in reused code across navigation and reentry
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-portable-checks.yml, tests/j8-portable-calls.js, tools/portable_gate37.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  control:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - name: Require successful source builds and compiler tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          while true; do
+            pending=0
+            for id in 52939123228 52941043179; do
+              state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq '.conclusion // .status')
+              case "$state" in
+                success) ;;
+                queued|in_progress|waiting|requested|pending) pending=1 ;;
+                *) echo "$id $state"; exit 1 ;;
+              esac
+            done
+            if [[ "$pending" == 0 ]]; then break; fi
+            sleep 45
+          done
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52939123228
+          name: linux-combinedcalls25
+          path: packages/C
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52941043179
+          name: linux-portablecalls25
+          path: packages/P
+      - name: Verify executables and record image versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p results engines/{R,C,P} release25
+          test "$(cat packages/C/revision.txt)" = 79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d
+          test "$(cat packages/P/revision.txt)" = 66b876e86339bd0698edd9c191e66dc3234b14f6
+          cmp packages/C/rust.txt packages/P/rust.txt
+          cmp packages/C/inputs.sha256 packages/P/inputs.sha256
+          for k in C P; do
+            (cd "packages/$k" && head -1 builds.sha256 | sha256sum -c -)
+            install -m 755 "packages/$k/sanderling" "engines/$k/sanderling"
+            cp "packages/$k/builds.sha256" "results/$k.sha256"
+            cp "packages/$k/revision.txt" "results/$k-revision.txt"
+          done
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 2 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | sha256sum -c -
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          assets=$(dirname "${apps[0]}")
+          install -m 755 "${apps[0]}" engines/R/sanderling
+          echo '2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79  engines/R/sanderling' | sha256sum -c -
+          for slot in R C P; do
+            cp -a "$assets/lists" "engines/$slot/"
+            if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "engines/$slot/"; fi
+          done
+          sha256sum engines/*/sanderling > results/executables.txt
+      - name: Set up the hosted graphical desktop
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
+      - name: Check JS, DOM, cold and reloaded code, realms, exceptions and return values
+        run: |
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/portable_gate37.py \
+            R=engines/R/sanderling C=engines/C/sanderling P=engines/P/sanderling --shapes
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-portable-calls-checks25
+          path: results/
+          retention-days: 7
