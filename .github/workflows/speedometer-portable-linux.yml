@@ -2,7 +2,7 @@ name: Speedometer 3.1 - shared call records against the parent, release and PR c
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-portable-linux.yml, tools/bench_portable_calls.py]
+    paths: [.github/workflows/speedometer-portable-linux.yml, tools/bench_portable_calls.py, tools/review_combined_calls.py]
 permissions:
   contents: read
   actions: read

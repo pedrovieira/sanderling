@@ -47,8 +47,8 @@ ACTION_LIST = "b5e56fdac8e979dda3ec8b0516b7fcbcc53cb16ebae79cac80b796ed545477c8"
 T95 = {5: 2.77644511, 6: 2.57058184, 20: 2.09302405, 30: 2.04522964}
 GATES = {
     52941043179: "speedometer-linux-build.yml",
-    52941476341: "speedometer-portable-checks.yml",
-    52941932427: "speedometer-portable-probe.yml",
+    52945404172: "speedometer-portable-checks.yml",
+    52945404284: "speedometer-portable-probe.yml",
     52942960291: "speedometer-kept-compat.yml",
 }
 
