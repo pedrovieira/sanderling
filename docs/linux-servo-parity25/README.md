@@ -1,4 +1,4 @@
-# Three compatibility checks for the Servo performance branch
+# Compatibility checks for the Servo performance branch
 
 The published Preview 25 browser and [PR #9 at 5ad3064](https://github.com/sanderlingbrowser/sanderling/commit/5ad306456edb9e5407ea2d3be5456102018d737c) agreed on both document modes, every pixel of the fractional canvas and all three mixed-image states. [PR #20 at 652bc31](https://github.com/sanderlingbrowser/sanderling/commit/652bc317edb39212366f77f78dc70539a3dd4e21) differed on all three checks. The same differences appeared when its Servo changes were combined with PR #9’s JavaScript engine and Linux profile.
 
@@ -17,3 +17,9 @@ The [fractional paint and DOM capture](https://github.com/sanderlingbrowser/sand
 - [SVG uploads](https://github.com/sanderlingbrowser/sanderling/commit/920a9e566487ced8b9f5475640e824b8bbdfdc02) preserve the update sequence while sending at most 63 pixel uploads in one IPC message. The Unix transport can need a descriptor for fragmentation. Deletions travel in their original order. [Original browser checks](https://github.com/sanderlingbrowser/sanderling/actions/runs/52986031232) · [Combined browser checks](https://github.com/sanderlingbrowser/sanderling/actions/runs/52986031220)
 
 The combined experiment includes all three corrections at [3e0cca8](https://github.com/sanderlingbrowser/sanderling/commit/3e0cca81d0b10fc64ab45a5eb7a82d5377e8585c). Its dependency lock is identical to Preview 25’s. The [benchmark run](https://github.com/sanderlingbrowser/sanderling/actions/runs/52992312966) verifies geometry, hit tests and complete frames before collecting scores.
+
+## Dialog text
+
+The three-fix build then passed the mixed-image page but changed 292 pixels on the word “layer” in an open dialog. The original word used subpixel antialiasing. After the layout change merged adjacent text items, it used single-channel coverage. Layout coordinates and the other two complete frames matched. [Lossless frame analysis](dialog-text.md)
+
+[Restoring the text item boundaries](https://github.com/sanderlingbrowser/sanderling/commit/bc814c5513e34ce88f1eb15756bf1b88374352f0) restored pixel parity in the combined build. The candidate passed the full JavaScript, geometry, hit-testing and frame checks. [Conformance run](https://github.com/sanderlingbrowser/sanderling/actions/runs/53000167711) · [Four corrections on the original Servo branch](https://github.com/sanderlingbrowser/sanderling/compare/652bc317edb39212366f77f78dc70539a3dd4e21...aee47761bcb45a25969b41827e1bca2f07a56dc9)
