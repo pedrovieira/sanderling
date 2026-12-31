@@ -25,13 +25,13 @@ For comparison, Brave gets 26 in Speedometer. We don't plan to reach that with 1
 ## First: what stands between this and a daily browser
 
 ### 1. Complete the isolation
-Drawing, video decoding and the network happen in the browser's process, as the README says. Each should get a process of its own with as few rights as a page has. [Background](Processes-and-Sandbox.md)
+Decoding, WebGL and reading what servers send have processes of their own since preview.27. Drawing the finished page is what remains. [Background](Processes-and-Sandbox.md#helpers-that-know-one-thing)
 
 ### 2. Security that others have looked at
 A review from outside. Continuous fuzzing of everything that reads foreign data. A clear process for reports, and quick updates on all systems. Without this, nobody should do their banking here, however good the rest is.
 
 ### 3. Web compatibility
-Service workers, columns, snapping, transitions, SVG's own animations, and a long list of small things. [What is missing](Web-Compatibility.md#what-is-missing)
+Service workers, view transitions, a PDF viewer, and a long list of small things. [What is missing](Web-Compatibility.md#what-is-missing)
 
 ### 4. Sites that break
 Not features, but single sites, one after the other, from the rounds over 100 sites and from reports.
@@ -40,15 +40,14 @@ Not features, but single sites, one after the other, from the rounds over 100 si
 Tabs and films close to what established browsers need. [Where it goes](Memory-Across-the-Browser.md#what-is-left)
 
 ### 6. Stored secrets
-Cookies encrypted on every system, and a place for passwords.
+What is on disk is [encrypted](Networking-Cookies-and-Storage.md#encrypted-on-disk) since preview.27. A place for passwords is missing.
 
 ## Then: what a full browser needs
 
-- **Extensions**: updates, sign-in, history, recording, and another round over the 200 most popular. [More](Extensions.md#what-is-left)
-- **Developer tools**: network, elements, a debugger later. WebDriver, so that sites can be tested automatically.
+- **Extensions**: recording, request bodies, and a round of tests with accounts. [More](Extensions.md#what-is-left)
+- **Developer tools**: debugging workers, and the missing parts of Chrome's protocol.
 - **Media**: decoding on the graphics card on Linux, subtitles, camera and microphone, video calls.
-- **Updates on macOS and Linux** as on Windows.
-- **Accessibility**: screen readers for pages and for the browser itself. This should have been earlier, and it is a condition for RC1.
+- **Accessibility**: [it is there](Browser-Shell.md#screen-readers-and-the-keyboard) since preview.27. Now people who depend on it have to try it.
 
 ## The list for RC1
 
@@ -66,7 +65,7 @@ Besides the above:
 
 ## After 1.0
 
-Profiles, sync, translation, WebGPU, hardware video on Linux, Flatpak, Intel Macs, ARM on Windows and Linux, phones, a JavaScript debugger, and perhaps protected video, if there is a way that we can stand behind.
+Profiles, sync, translation, WebGPU, hardware video on Linux, Flatpak, Intel Macs, ARM on Windows and Linux, phones, and perhaps protected video, if there is a way that we can stand behind.
 
 ## What isn't planned
 

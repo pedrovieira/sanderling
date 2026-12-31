@@ -14,6 +14,16 @@ Now, once an element's opacity has changed, it gets a name in the display list, 
 
 Chromium and Firefox do the same in a more general way, with a compositor that runs animations by itself. Ours still wakes the page's thread for each step. That is fine as long as the thread is free.
 
+## What isn't near isn't painted
+
+Because the painter scrolls alone, a display list has to hold more than what can be seen. Servo put in everything. That is fine for an article, and terrible for a chat: with a long conversation beside the text field, each letter that you typed described the whole conversation once more.
+
+Since preview.27, an element in the page with more than 8,000 pixels to scroll only gets what is less than 4,000 pixels away from the part that is shown. A new list follows before that runs out, when 2,000 are left ([scrolled_away.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/display_list/scrolled_away.rs)). Chromium does the same, with the same distance. Typing below a long conversation is several times faster with it. The page itself is still described in full.
+
+## Scroll bars
+
+For a long time there were none, which nobody expects of a browser. Now the page has them and everything in it that scrolls. They lie *on top* of the page and take no room, so layout needn't know about them. Layout only puts them at the right place in the order of things, with names instead of positions and colours, and [the painter](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-paint-api/scroll_bars.rs) fills these in. Scrolling or pointing at a bar therefore needs neither layout nor a new list. The price is that a page which reserves room for a wide bar of its own looks slightly different here.
+
 ## At most two frames on the way
 
 After scrolling with the wheel on one test page, memory climbed from 0.6 to 2.1 GB within seconds and then slowly fell. The script on that page also scrolled in steps, and for every step WebRender was asked for a frame. It made all of them, late, and the finished ones piled up. Meanwhile the browser waited in a hit test, because the mouse was over the page.

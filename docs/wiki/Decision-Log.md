@@ -73,7 +73,7 @@ A decision is only written down once something depends on it. "Chosen" means tha
 **Instead of** Rust without exceptions. **Because** proofs beat purity here, and it takes half the time or less. **Cost:** we have to explain it. [Encryption](One-Hundred-Percent-Rust.md#encryption)
 
 ### 21. Agents get an empty profile and no port
-**Instead of** the DevTools protocol. **Cost:** no Playwright. [AI agents](AI-Agents.md)
+**Instead of** the DevTools protocol. **Later:** for tests there is a port, if you ask for one, with an empty profile too. [AI agents](AI-Agents.md#and-then-we-built-both-after-all)
 
 ### 22. Third-party cookies stay allowed, trackers are blocked
 **Instead of** blocking them all. **Because** sign-ins on many sites still need them. **Cost:** privacy, wherever a tracker isn't on the lists. **Again** when partitioned cookies are common. [Cookies](Networking-Cookies-and-Storage.md#cookies)
@@ -93,7 +93,7 @@ A decision is only written down once something depends on it. "Chosen" means tha
 **Because** it is a closed program that would need its owner's approval. **Cost:** no Netflix in our own window. [Media](Media.md#no-protected-video)
 
 ### 27. Our own interface, drawn on change
-**Instead of** HTML or a toolkit. **Cost:** accessibility is still to be built. [The browser's own parts](Browser-Shell.md#no-toolkit-no-html)
+**Instead of** HTML or a toolkit. **Cost:** accessibility had to be built by hand, and came late. [The browser's own parts](Browser-Shell.md#no-toolkit-no-html)
 
 ### 28. redb for all storage
 **Instead of** SQLite, RocksDB, or our own files. **Cost:** no SQL to look into a database, larger files, and one process per file. [Storage](Networking-Cookies-and-Storage.md#one-database)
@@ -104,12 +104,25 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 30. Ask before every link that opens another app
 **Instead of** remembering a yes for each site. **Because** any page can lead to such a link, and what is in it goes to a program that may trust it too much. **Cost:** one more click for each meeting. **Again if** people start to click it away without reading, which would make it worthless. [Links for other apps](Browser-Shell.md#links-for-other-apps)
 
+### 31. Cut the network between reading and deciding
+**Instead of** one process for the whole network. **Because** the reader then has no network, and what decides only sees what was read already. **Cost:** a message for each connection and each certificate. [Helpers](Processes-and-Sandbox.md#helpers-that-know-one-thing)
+
+### 32. No key, no encryption
+**Instead of** a key in a file beside the data. **Because** that would only look like protection. **Cost:** nothing is encrypted on a Linux desktop without a keyring, and we have to say so. [Encrypted on disk](Networking-Cookies-and-Storage.md#encrypted-on-disk)
+
+### 33. Read a new format one version before writing it
+**Instead of** converting at once. **Because** an update that fails must be able to go back. **Cost:** every such change takes two releases. [Encrypted on disk](Networking-Cookies-and-Storage.md#encrypted-on-disk)
+
+### 34. Our own developer tools, with Chrome's protocol inside
+**Instead of** Firefox's tools by way of Servo's server, or Chrome's own. **Because** the panel fits the browser, and the code behind it serves Playwright too. **Cost:** six tools to maintain, each less complete than the originals. [Developer tools](Browser-Shell.md#developer-tools)
+
+### 35. Extensions update from the Chrome Web Store
+**Instead of** leaving that to the user. **Because** an extension with a hole is worse than Google knowing its name. **Cost:** exactly that. There is a switch. [Extensions](Extensions.md#files-and-where-they-come-from)
+
 ## Open
 
 Not decided yet, with the arguments so far:
 
 - **A first compiler tier.** [Arguments](JavaScript-Compiler.md#the-open-question-a-first-tier)
-- **Developer tools**: our own, Firefox's by way of Servo's server, or Chrome's by way of its protocol. The last one has the most users and contradicts number 21, unless it is off by default.
-- **Installing extensions from the Chrome Web Store** with the store's own button.
 - **Service workers**: Servo's beginnings, or together with [the background pages of extensions](Extensions.md#the-background-page).
 - **Moving to a new Servo**, and when.

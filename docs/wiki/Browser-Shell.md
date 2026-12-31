@@ -8,7 +8,7 @@ Most new browsers draw their interface as a web page in their own engine. That i
 
 We draw the strip at the top, the lists and the menus ourselves, with [vello's CPU renderer](https://github.com/linebender/vello) and harfrust for text, both in Rust. [canvas.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/canvas.rs) paints a part *only when it changes*, and from then on it is a finished picture on the graphics card. While you read, the interface costs nothing. The page draws directly into the window below, without a copy in between.
 
-What we gave up is everything a toolkit does for free: screen readers, spell checking in our text fields, input methods in all their variety. The first of these is the most serious, and it is on the list below.
+What we gave up is everything a toolkit does for free: screen readers, spell checking in our text fields, input methods in all their variety. The first of these was the most serious. It took until preview.27 to [build it ourselves](#screen-readers-and-the-keyboard).
 
 The settings page is an exception. It is a page, with an address of its own that only the browser itself can open, because forms with forty switches are what HTML is good at.
 
@@ -81,11 +81,34 @@ It looks right since it is the same painter. The price is 0.7 MB per sheet, no r
 
 Never test this with a printer connected. A hidden test of ours once printed a blank page on a real one. `--pdf FILE URL` doesn't look for printers.
 
+## Screen readers and the keyboard
+
+A browser that draws its own buttons has nothing that a screen reader could read. It sees one large picture. This should have been there from the start, and wasn't.
+
+The main decision was to treat *the keyboard and screen readers as one thing*. Whoever draws a part of the interface also says what is where ([parts.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/parts.rs)), and Tab, the arrow keys and Enter go through this list. The tree for screen readers is made from the same list ([interface_tree.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/browser/interface_tree.rs)). So nothing can be used in one way only, and whoever adds a button gets both or neither.
+
+For pages, layout describes each element with its role, its name and its state. Names alone fill [a file](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/accessibility/names.rs), since a label can be anywhere in the document. [AccessKit](https://github.com/AccessKit/accesskit) speaks to the three systems. Two things to know if you work on it:
+
+- **It costs nothing until somebody asks.** Pages are only told to describe themselves once an assistive program is there.
+- **A page's process may send nonsense.** The library ends the program if a tree isn't sound, so the browser [puts everything together anew](https://github.com/sanderlingbrowser/sanderling/blob/main/src/browser/accessible/tree.rs), with its own numbers.
+
+It has been tested with automatic checks, and not yet by people who use a screen reader every day. That is the feedback we need most. `:a11y` in the F12 console shows what a screen reader gets.
+
 ## Developer tools
 
-F12 opens a console with commands for elements, network requests, storage and so on. It can show what covers a click or makes a page too wide. It is drawn by the browser and not a page. There is an optional chat with a language model that runs on your own computer, and only on that.
+Until preview.27, F12 was a console with some commands. Now it also has Elements, Network, Storage, a Debugger and Performance. There is an optional chat with a language model that runs on your own computer, and only on that.
 
-It isn't a full set of developer tools. There is no debugger, no profiler, no network waterfall. Servo has a server for Firefox's tools, which we build without so far. It may be a shorter way than writing our own.
+There were three ways to get there: Servo's server for Firefox's tools, Chrome's tools over its protocol, or our own. We did the last one, and yet not alone. The panel is ours, drawn by the browser. But what stands [behind it](https://github.com/sanderlingbrowser/sanderling/blob/main/src/inspect/mod.rs) uses the names and shapes of Chrome's protocol, so the same code answers [Playwright and Puppeteer](AI-Agents.md#and-then-we-built-both-after-all).
+
+**The page can't see it.** The part that looks at a document runs in an [isolated world](Hosting-the-Engine-in-Servo.md#isolated-worlds), as an extension's script does. The page can neither notice nor falsify it. The console's older commands are different, as they run among the page's own scripts, and a dishonest page can make them wrong.
+
+**The debugger needs a new process.** A script that stands still blocks its thread, and with it every page of the process. An engine that can stop anywhere is also slower. So "Reload and debug" loads the page into [processes of its own](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-embedder-traits/debugging.rs), whose engine was made with a debugger. All others know nothing of it and run as fast as before. While a script stands still, its thread does nothing but answer questions, and never runs the page's code for an answer: getters are shown and not called.
+
+**The profiler doesn't disturb.** An engine that counts each call runs different code than usual, and you measure something that doesn't exist. Ours [takes samples](https://github.com/sanderlingbrowser/sanderling/blob/main/js/servo/mozjs/src/engine/sampling.rs). About every millisecond, another thread asks for an interrupt, the same way as a page is told to stop, and the page's thread notes at its next safe point which functions run. The machine code stays as it is.
+
+**When it's closed, it's free.** Each place that could record something looks at one flag.
+
+Workers can't be debugged yet, and Cache storage isn't there.
 
 ## Counting users without knowing them
 
@@ -99,7 +122,7 @@ If a page's process dies, the tab says so and offers to load it again. If the br
 
 ## What is left
 
-- **Screen readers.** AccessKit is the obvious way. Both the interface and Servo's pages need it.
+- **Screen readers in practice.** The caret in rich text boxes, text from stylesheets and the parts of date fields aren't told yet.
 - **A page for history**, profiles, tab groups, search in open tabs.
 - **Translations** of the interface. It is English only.
 - **Passwords**: saving and filling in.

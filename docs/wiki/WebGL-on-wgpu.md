@@ -92,6 +92,7 @@ WebGL 1 and 2 are available everywhere that Vulkan or Metal are. Contexts are al
 - **Lost devices.** If the graphics driver restarts, contexts should be told and restored. We don't handle that well.
 - **Most extensions.** `EXT_color_buffer_float`, `OES_texture_float_linear`, `KHR_parallel_shader_compile` and `WEBGL_debug_renderer_info` are there.
 - **WebGPU.** wgpu would do most of the work. It is planned for after 1.0. One 3D site that we use as a test chooses its highest quality only if WebGPU is available.
-- **Drawing outside the browser's main process**, so that a fault in a graphics driver can't reach further. See [what is left in the sandbox](Processes-and-Sandbox.md#what-is-left).
+
+Since preview.27, all of this runs in [a locked-in process of its own](Processes-and-Sandbox.md#helpers-that-know-one-thing), so a fault in a graphics driver that a page provokes doesn't happen in the browser's.
 
 For looking at a page: `SANDERLING_WEBGL_STATS=<file>` writes one line of JSON per second with frames, pipelines, uploads and graphics memory.

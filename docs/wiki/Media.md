@@ -52,7 +52,7 @@ One is left: when a page replaces the piece that is *playing* with one of better
 
 ## The page doesn't decode
 
-Film files come from strangers, and decoders are where many of the worst holes in browsers were. The page's process takes the *files* apart, in Rust, where a mistake stays inside the [sandbox](Processes-and-Sandbox.md). What goes on to a decoder are single samples with checked sizes. The decoders themselves run in the browser's process for now. Changing that is on the [roadmap](Roadmap.md).
+Film files come from strangers, and decoders are where many of the worst holes in browsers were. The page's process takes the *files* apart, in Rust, where a mistake stays inside the [sandbox](Processes-and-Sandbox.md). What goes on to a decoder are single samples with checked sizes. The decoders themselves run in [a locked-in process of their own](Processes-and-Sandbox.md#helpers-that-know-one-thing), one for each page process, since preview.27. Before that they were in the browser's.
 
 [hostile.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/hostile.rs) damages the test films in all kinds of ways, over and over. Each has to end in an error or in ugly pictures, and never in a crash.
 
@@ -70,10 +70,9 @@ Servo's implementation, with fixes. One panic there ended all sound of a page if
 
 ## What is left
 
-1. **Decoders outside the browser's process.**
-2. **Decoding on the graphics card on Linux** (VA-API). Now it's the processor's work, which is noticeable at 4K.
-3. **Subtitles** (`<track>`).
-4. **Fewer copies.** Decoded pictures travel through main memory on some systems. They could stay on the card.
-5. **Changing quality** in the middle of a piece without a stop.
-6. **Recording** from camera and microphone, `MediaRecorder`, WebCodecs, picture in picture.
-7. **Video calls** (WebRTC), a project of its own.
+1. **Decoding on the graphics card on Linux** (VA-API). Now it's the processor's work, which is noticeable at 4K.
+2. **Subtitles** (`<track>`).
+3. **Fewer copies.** Decoded pictures travel through main memory on some systems. They could stay on the card.
+4. **Changing quality** in the middle of a piece without a stop.
+5. **Recording** from camera and microphone, `MediaRecorder`, WebCodecs, picture in picture.
+6. **Video calls** (WebRTC), a project of its own.
