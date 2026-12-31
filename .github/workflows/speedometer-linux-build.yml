@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build ordinary native call dispatch on Preview 25 Linux
+name: Speedometer 3.1 - build native dispatch with direct layout traversal on Preview 25 Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: nativecall25
-            revision: a175fb8d6fc2db3ff2912088e9a5ae2f4dbaf7a3
+          - label: combinedcalls25
+            revision: 79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
