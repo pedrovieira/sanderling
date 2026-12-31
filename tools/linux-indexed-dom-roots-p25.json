@@ -1,0 +1,23 @@
+{
+  "description": "Measure checked indexed DOM roots with the PR 9 renderer",
+  "cycles": 1,
+  "cases": [
+    [
+      "dom-roots.js",
+      "dom roots ok"
+    ]
+  ],
+  "builds": {
+    "W": {
+      "run": 52978640310,
+      "artifact": "linux-linux-blended-package25",
+      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+    },
+    "I": {
+      "run": 53000617939,
+      "artifact": "linux-indexed-dom-roots-p25",
+      "revision": "fb9c9f28fe34fcb22a65e50b7213437ffb441cc9"
+    }
+  }
+}
