@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Compare refreshed native profiling with its exact Preview 27 parent
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-refreshed-profile-preview27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-refreshed-profile-preview27

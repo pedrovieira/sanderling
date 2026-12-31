@@ -5,15 +5,16 @@ REVISIONS = {
     "Y": "0ec50c8dbf697ed7217f7ac93bbfc2d237360130",
     "M": "8453966391d52a7aafa4d0ebf46041f6ee1e96cd",
     "J": "93504c0422a164781e94bbc0ab24260437c03978",
+    "B": "408d052aad60d2ec8a91c783dad8cebb9dd78bc9",
 }
 
-PREVIEW27_LABELS = frozenset("YMJ")
+PREVIEW27_LABELS = frozenset("YMJB")
 
 
 def exact_references(labels):
     if labels == "RWVY":
         return {"W": "R", "V": "R"}
-    if labels in ("RWYM", "RWYMJ"):
+    if labels in ("RWYM", "RWYMJ", "RWYMB"):
         return {key: ("R" if key == "W" else "Y") for key in labels if key not in "RY"}
     raise ValueError(f"Unrecognized browser study order {labels}")
 

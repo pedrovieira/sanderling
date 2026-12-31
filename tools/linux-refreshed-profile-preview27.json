@@ -1,0 +1,57 @@
+{
+  "description": "Compare refreshed native profiling with its exact Preview 27 parent",
+  "cycles": 1,
+  "servo_parity": true,
+  "cases": [
+    [
+      "dom-live-ledger.js",
+      "live ledger ok"
+    ],
+    [
+      "dom-parser-style.js",
+      "CSS1Compat / BackCompat 7px unset 5px / CSS1Compat 7px unset 5px"
+    ]
+  ],
+  "builds": {
+    "W": {
+      "run": 52978640310,
+      "artifact": "linux-linux-blended-package25",
+      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+    },
+    "Y": {
+      "run": 53015555436,
+      "artifact": "linux-upstream-main27",
+      "revision": "0ec50c8dbf697ed7217f7ac93bbfc2d237360130",
+      "sha256": "89445ba024e19e334d598265b0f10dfae26e6a68c0885f7120d101c12c0517dd"
+    },
+    "M": {
+      "run": 53016022445,
+      "artifact": "linux-pr9-main27",
+      "revision": "8453966391d52a7aafa4d0ebf46041f6ee1e96cd",
+      "sha256": "1e5f66a2672a4d20c78640e2f82dce31c45e7439089ba93a4fcd71f0980c482d"
+    },
+    "B": {
+      "run": 53020134580,
+      "artifact": "linux-refreshed-profile-p27",
+      "revision": "408d052aad60d2ec8a91c783dad8cebb9dd78bc9"
+    }
+  },
+  "snapshots": [
+    [
+      "stacking-mutations.js",
+      "stacking mutations ok",
+      18
+    ]
+  ],
+  "extra_references": {
+    "M": [
+      "Y"
+    ],
+    "B": [
+      "M",
+      "Y"
+    ]
+  },
+  "preview27_parity": true
+}
