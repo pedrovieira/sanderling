@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - evaluate deferred painted bounds with the locked layout unit and browser tests
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-lazy-paint-locked-preview27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-lazy-paint-locked-preview27
