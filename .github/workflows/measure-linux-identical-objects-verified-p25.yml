@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - evaluate the two independently verified same-object binaries
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-identical-objects-verified-p25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-identical-objects-verified-p25
