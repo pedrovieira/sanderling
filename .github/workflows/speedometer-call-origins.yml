@@ -1,0 +1,74 @@
+name: Speedometer 3.1 - count reusable JavaScript call sites on Linux
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-call-origins.yml, tools/trace_open35.py]
+permissions:
+  contents: read
+jobs:
+  count:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1eb38e59ca34a7b86825eaf6f80773492eac2180
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: benchmark
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          persist-credentials: false
+      - name: Build with aggregate diagnostic counters for generic function calls
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p results engines/D release25
+          cd source
+          git rev-parse HEAD > ../results/revision.txt
+          rustc -vV > ../results/rust.txt
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz > ../results/inputs.sha256
+          python3 ../harness/tools/trace_open35.py instrument
+          git diff --check
+          git diff -- js > ../results/probe.patch
+          test -s ../results/probe.patch
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          sha256sum -c ../results/inputs.sha256
+          git diff -- js | cmp - ../results/probe.patch
+          git diff --exit-code -- Cargo.toml Cargo.lock src engine
+          install -m 755 target/preview/sanderling ../engines/D/
+      - name: Install the published resources and hosted graphics libraries
+        run: |
+          set -euo pipefail
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 2 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | tee results/releases.txt | sha256sum -c -
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          assets=$(dirname "${apps[0]}")
+          cp -a "$assets/lists" engines/D/
+          if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" engines/D/; fi
+          sha256sum engines/D/sanderling > results/executables.txt
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Count generic calls over one full unscored run
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/trace_open35.py workload
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-open35-coverage
+          path: results/
+          retention-days: 7
