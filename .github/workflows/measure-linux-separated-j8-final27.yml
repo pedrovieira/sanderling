@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Isolate J8 code and native compiler profile on final Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-separated-j8-final27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-separated-j8-final27

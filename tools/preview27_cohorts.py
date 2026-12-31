@@ -1,5 +1,6 @@
 """Pinned source and compatibility groups shared by capture and offline replay."""
 REVISIONS = {
+    "E": "9b0a91640b2799a2930e94f52d353e6ca477ba76",
     "A": "dd8edb8c20e4f30c2d035167d7db294645b5600c",
     "Z": "106361c387ee038aa06339f42010da6879d7ff9a",
     "W": "5ad306456edb9e5407ea2d3be5456102018d737c",
@@ -17,7 +18,7 @@ PREVIEW27_LABELS = frozenset("YMJBFKH")
 
 
 def release_name(label):
-    if label in ("Z", "A"):
+    if label in ("Z", "A", "E"):
         return "final Preview 27"
     return "initial Preview 27" if label in PREVIEW27_LABELS else "Preview 25"
 
@@ -39,6 +40,8 @@ def stock_pairs(labels):
 def exact_references(labels):
     if labels == "RWYMZ":
         return {"W":"R", "M":"Y"}
+    if labels == "RWZAE":
+        return {"W":"R", "A":"Z", "E":"Z"}
     if labels == "RWZA":
         return {"W":"R", "A":"Z"}
     if labels == "RWVY":
