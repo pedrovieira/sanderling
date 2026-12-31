@@ -5,7 +5,7 @@ import sys
 import zlib
 
 from review_combined_calls import check, parse, read_zip
-from preview27_cohorts import REVISIONS, cases_digest, exact_references
+from preview27_cohorts import REVISIONS, cases_digest, exact_references, stock_pairs, stocks
 
 
 def verify(checked):
@@ -15,9 +15,11 @@ def verify(checked):
     pairs = exact_references(labels)
     check(builds["spec"]["preview27_parity"] is True and
           all(builds["spec"]["builds"][k]["revision"] == REVISIONS[k] for k in labels[1:]), "Wrong release cohorts")
+    release = stocks(labels)
+    stock_labels = list(release.values())
     refs = parse(checked["references27.json"])
-    check(refs["release"]=={"25":"R","27":"Y"} and refs["exact_pairs"]==pairs and
-          refs["executables"]=={k:hashes[k] for k in "RY"} and len(set(hashes.values()))==len(labels),
+    check(refs["release"]==release and refs["exact_pairs"]==pairs and
+          refs["executables"]=={k:hashes[k] for k in stock_labels} and len(set(hashes.values()))==len(labels),
           "Reference identity")
     check(sha256(checked["cases.json"]).hexdigest()==cases_digest(labels)
           and sha256(checked["targeted/fixture.html"]).hexdigest()=="d6e6b541463ac6a110a79b311ad137b58e4e24df91ee8f90012cba91a72135f3"
@@ -47,15 +49,15 @@ def verify(checked):
             if name.endswith(".rgb.zlib"):
                 check(len(zlib.decompress(data))==1280*900*3, "Incomplete frame")
     report = parse(checked["parity27.json"])
-    check(report["reference_files"]==refs["frozen"]=={k:digests[k] for k in "RY"}
+    check(report["reference_files"]==refs["frozen"]=={k:digests[k] for k in stock_labels}
           and not report["failures"], "Unfrozen reference or failed gate")
-    for trial, base in [("Y","R"), *pairs.items()]:
+    for trial, base in [*stock_pairs(labels), *pairs.items()]:
         pair = base+"-"+trial
         row = report["pairs"][pair]
         changed = [k for k in names if records[base][k]!=records[trial][k]]
         check(row==parse(checked[f"comparison-{pair}.json"]) and row["reference"]==base and row["trial"]==trial
-              and row["hashes"]==digests[trial] and row["required"]==(trial!="Y")
-              and row["changed"]==changed and (trial=="Y" or not changed), "Wrong pair "+pair)
+              and row["hashes"]==digests[trial] and row["required"]==(trial in pairs)
+              and row["changed"]==changed and (trial not in pairs or not changed), "Wrong pair "+pair)
         for name in names:
             info = row["comparisons"][name]
             check(info["exact"]==(name not in changed), "Wrong comparison "+name)
@@ -71,7 +73,13 @@ def verify(checked):
                 check(all(0<=y<900 and 0<=x0<=x1<1280 for y,x0,x1 in spans), "Outside frame")
                 changed_pixels = {i for i in range(1280*900) if a[3*i:3*i+3]!=b[3*i:3*i+3]}
                 check(changed_pixels=={y*1280+x for y,x0,x1 in spans for x in range(x0,x1+1)}, "RGB map")
-    return dict(exact_pairs=pairs, files_per_build=len(names), descriptive_Y_vs_R=report["pairs"]["R-Y"]["changed"])
+    result=dict(exact_pairs=pairs, files_per_build=len(names))
+    if "Y" in labels:
+        result["descriptive_Y_vs_R"]=report["pairs"]["R-Y"]["changed"]
+    if "Z" in labels:
+        result["cross_version"]={base+"-"+trial:report["pairs"][base+"-"+trial]["changed"]
+                                 for trial,base in stock_pairs(labels)}
+    return result
 
 
 if __name__ == "__main__":

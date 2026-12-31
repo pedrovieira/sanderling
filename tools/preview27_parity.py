@@ -16,7 +16,7 @@ import bench_shapes
 import bench_targeted
 from bench_jit import Page
 from review_combined_calls import check
-from preview27_cohorts import REVISIONS, exact_references
+from preview27_cohorts import REVISIONS, exact_references, stock_pairs, stocks
 
 
 OUT = Path("results")
@@ -157,27 +157,29 @@ def prepare(spec, apps):
     hashes = json.loads((OUT / "builds.json").read_text())["hashes"]
     check(list(hashes)==list(apps) and len(set(hashes.values()))==len(apps), "Duplicate builds")
     save("targeted/builds.json", hashes)
-    for k in "RY":
+    release = stocks(labels)
+    stock_labels = list(release.values())
+    for k in stock_labels:
         check(sha256(apps[k].read_bytes()).hexdigest()==hashes[k], "Reference changed")
         capture(k, apps[k])
-    refs = {k:files(k) for k in "RY"}
+    refs = {k:files(k) for k in stock_labels}
     stock = {k:digest(data) for k,data in refs.items()}
-    save("references27.json", dict(release={"25":"R","27":"Y"}, exact_pairs=pairs,
-                                   executables={k:hashes[k] for k in "RY"}, frozen=stock))
+    save("references27.json", dict(release=release, exact_pairs=pairs,
+                                   executables={k:hashes[k] for k in stock_labels}, frozen=stock))
     results = {}
-    for trial, base in [("Y","R"), *pairs.items()]:
-        if trial != "Y":
+    for trial, base in [*stock_pairs(labels), *pairs.items()]:
+        if trial in pairs:
             check(sha256(apps[trial].read_bytes()).hexdigest()==hashes[trial], "Candidate changed")
             capture(trial, apps[trial])
         current = files(trial)
         pair = base+"-"+trial
         report = {k:differences(k,v,current[k],pair) for k,v in refs[base].items()}
         changed = [k for k,d in report.items() if not d["exact"]]
-        results[pair] = dict(reference=base, trial=trial, required=trial!="Y",
+        results[pair] = dict(reference=base, trial=trial, required=trial in pairs,
                              hashes=digest(current), changed=changed, comparisons=report)
         save("comparison-"+pair+".json",results[pair])
         print(pair, "different files", changed, flush=True)
-    check(all(files(k)==refs[k] for k in "RY"), "Frozen reference changed")
+    check(all(files(k)==refs[k] for k in stock_labels), "Frozen reference changed")
     css = {}
     for k in labels:
         base = pairs.get(k,k)

@@ -23,7 +23,7 @@ def review(folder, name, workflow):
     hashes, spec = builds["hashes"], builds["spec"]
     parity = None
     if spec.get("preview27_parity"):
-        from preview27_cohorts import PREVIEW27_LABELS
+        from preview27_cohorts import release_name
         from review_preview27 import verify
         parity = verify(checked)
     labels = list(hashes)
@@ -109,8 +109,8 @@ def review(folder, name, workflow):
         result["parity"] = parity
         for effect in effects:
             a, b = effect["candidate"], effect["reference"]
-            effect["comparison"] = ("descriptive cross-version" if (a in PREVIEW27_LABELS) != (b in PREVIEW27_LABELS)
-                                    else "within Preview 27" if a in PREVIEW27_LABELS else "within Preview 25")
+            left,right=release_name(a),release_name(b)
+            effect["comparison"]=("descriptive cross-version" if left!=right else "within "+left)
     return result
 
 

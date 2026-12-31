@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Compare final upstream Preview 27 with the published release, current PR, and initial main
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-upstream-final-preview27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-upstream-final-preview27
