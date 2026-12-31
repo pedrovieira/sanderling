@@ -99,6 +99,42 @@ impl Drop for Pages {
     }
 }
 
+/// Addresses for bytes that come later: [`Self::commit`] gives the first of them memory, which is 0. They never move.
+pub struct Reserved {
+    start: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: it owns the addresses, and gives no access to what is there but by `start`.
+unsafe impl Send for Reserved {}
+// SAFETY: as above. The system takes `commit` from several threads at once.
+unsafe impl Sync for Reserved {}
+
+impl Reserved {
+    /// None if `len` is 0 or there is no room.
+    pub fn new(len: usize) -> Option<Self> {
+        let start = (len > 0).then(|| system::reserve(len))??;
+        Some(Self { start, len })
+    }
+
+    pub fn start(&self) -> NonNull<u8> {
+        self.start
+    }
+
+    /// Makes sure that the first `len` bytes have memory. What has some already stays as it is.
+    pub fn commit(&self, len: usize) -> bool {
+        // SAFETY: from `reserve`, and not past its end.
+        len == 0 || (len <= self.len && unsafe { system::fill(self.start, len) })
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        // SAFETY: from `reserve`, and nobody has them any more.
+        unsafe { system::give(self.start, self.len) };
+    }
+}
+
 #[cfg(all(unix, not(miri)))]
 mod system {
     use core::ptr::{NonNull, null_mut};
@@ -106,6 +142,14 @@ mod system {
     pub fn take(len: usize) -> Option<NonNull<u8>> {
         // SAFETY: new memory.
         let start = unsafe { libc::mmap(null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+        (start != libc::MAP_FAILED).then(|| NonNull::new(start.cast()).expect("not at address 0"))
+    }
+
+    /// Pages are taken only when written. They do not count before that, where the system lets us say so.
+    pub fn reserve(len: usize) -> Option<NonNull<u8>> {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
+        // SAFETY: new memory.
+        let start = unsafe { libc::mmap(null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) };
         (start != libc::MAP_FAILED).then(|| NonNull::new(start.cast()).expect("not at address 0"))
     }
 
@@ -147,6 +191,11 @@ mod system {
         NonNull::new(unsafe { VirtualAlloc(null_mut(), len, RESERVE | COMMIT, READ_WRITE) }.cast())
     }
 
+    pub fn reserve(len: usize) -> Option<NonNull<u8>> {
+        // SAFETY: only addresses.
+        NonNull::new(unsafe { VirtualAlloc(null_mut(), len, RESERVE, READ_WRITE) }.cast())
+    }
+
     pub unsafe fn empty(start: NonNull<u8>, len: usize) {
         // SAFETY: the caller's.
         unsafe { VirtualFree(start.as_ptr().cast(), len, DECOMMIT) };
@@ -176,6 +225,10 @@ mod system {
     pub fn take(len: usize) -> Option<NonNull<u8>> {
         // SAFETY: `len` is not 0.
         NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout(len)) })
+    }
+
+    pub fn reserve(len: usize) -> Option<NonNull<u8>> {
+        take(len)
     }
 
     pub unsafe fn empty(_: NonNull<u8>, _: usize) {}

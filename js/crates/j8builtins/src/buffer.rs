@@ -272,7 +272,13 @@ impl Buffers {
             && let ObjectKind::ArrayBuffer(b) = &mut n.borrow_mut(a.mc).kind
             && let Some(dst) = b.bytes_mut()
         {
-            dst[..end - first].copy_from_slice(&src[first..end]);
+            if shared {
+                // Two buffers can be of the same memory, and the parts overlap.
+                let src = src[first..end].to_vec();
+                dst[..src.len()].copy_from_slice(&src);
+            } else {
+                dst[..end - first].copy_from_slice(&src[first..end]);
+            }
         }
         Ok(n.into())
     }
@@ -659,7 +665,7 @@ impl Buffers {
         if !a.can_block() {
             return Err(a.throw(ErrorKind::Type, "This agent is not allowed to block"));
         }
-        let result = memory.wait(at, kind.size(), expected, delay, a.stop)?;
+        let result = memory.wait_and_serve(at, kind.size(), expected, delay, a.stop, &mut || a.invoke.serve_interrupts(a))?;
         Ok(a.string(result.text()).into())
     }
 

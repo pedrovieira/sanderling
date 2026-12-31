@@ -190,13 +190,16 @@ pub(crate) fn execute_insert_paragraph_command(
         // Step 11.7. Wrap node list, with sibling criteria returning false
         // and new parent instructions returning the result of calling createElement(tag) on the context object.
         // Set container to the result.
-        container = wrap_node_list(
+        // Not every list of nodes can be wrapped.
+        let Some(wrapped) = wrap_node_list(
             cx,
             node_list,
             |_cx, _| false,
             |cx| Some(DomRoot::upcast(document.create_element(cx, tag.str()))),
-        )
-        .expect("Must always be able to wrap");
+        ) else {
+            return false;
+        };
+        container = wrapped;
     }
     // Step 12. If container's local name is "address", "listing", or "pre":
     if node_matches_local_name!(

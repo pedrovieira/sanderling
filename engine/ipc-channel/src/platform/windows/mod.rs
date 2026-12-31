@@ -200,6 +200,16 @@ struct Message<'data> {
 }
 
 impl<'data> Message<'data> {
+    /// Sanderling: whether these bytes announce more than [`OsIpcSender::send`] ever puts into a
+    /// message.
+    fn is_too_large(bytes: &[u8]) -> bool {
+        // SAFETY: the bytes are there, and any bytes are a header.
+        bytes.len() >= mem::size_of::<MessageHeader>()
+            && unsafe { bytes.as_ptr().cast::<MessageHeader>().read_unaligned() }
+                .total_message_bytes_needed()
+                > PIPE_BUFFER_SIZE
+    }
+
     fn from_bytes(bytes: &'data [u8]) -> Option<Message<'data>> {
         if bytes.len() < mem::size_of::<MessageHeader>() {
             return None;
@@ -598,6 +608,9 @@ impl MessageReader {
                 }
                 seen += message.size();
             }
+            if Message::is_too_large(&self.read_buf[seen..]) {
+                seen = self.read_buf.len();
+            }
             self.read_buf.drain(..seen);
             if !matches!(read_available(&self.handle, &mut self.read_buf), Ok(1..)) {
                 return;
@@ -917,6 +930,12 @@ impl MessageReader {
             return Ok(None);
         }
 
+        if Message::is_too_large(&self.read_buf) {
+            // Where the next message begins is unknown. Most likely with what comes next, because
+            // each is written in one piece.
+            self.read_buf.clear();
+            return Err(WinIpcError::BadMessage);
+        }
         let Some(message) = Message::from_bytes(&self.read_buf) else {
             return Ok(None);
         };

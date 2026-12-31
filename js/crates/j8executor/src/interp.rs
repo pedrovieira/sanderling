@@ -1272,7 +1272,17 @@ impl Executor<'_> {
         {
             return Ok(v);
         }
-        self.get_named_slowly(a, prepared, pc, obj, Self::name_at(loaded, k))
+        let name = Self::name_at(loaded, k);
+        if let Some(o) = obj.as_object()
+            && o.get().props().is_dict()
+            && let Some(found) = self.lookups.in_dict(o, prepared.property_name(self, pc, name), || name)
+        {
+            return match found {
+                lookups::Found::Value(v) => Ok(v),
+                lookups::Found::Getter(g) => self.get_by(a, None, g, o),
+            };
+        }
+        self.get_named_slowly(a, prepared, pc, obj, name)
     }
 
     #[inline(never)]
@@ -1323,11 +1333,21 @@ impl Executor<'_> {
                         Some(lookups::Found::Value(v)) => v,
                         Some(lookups::Found::Getter(g)) => self.get_by(a, None, g, ob)?,
                         None => {
-                            let v = a.get_named(obj, name)?;
+                            // Most instructions come here once or twice, so what the cache then knows is not looked for again.
+                            let first = if ic::Ic::is_all_there(ob, name) { None } else { Some(a.get_named(obj, name)?) };
                             self.lookups.note_slow(a.mc, ob);
                             ic.fill_get(a.mc, ob, name);
                             self.lookups.keep(a, ic, prepared.property_name(self, pc, name));
-                            v
+                            match (first, ic.accessor(ob)) {
+                                (Some(v), _) => v,
+                                (None, Some(Accessor { get: Some(g), .. })) => self.get_by(a, Some(ic), g, ob)?,
+                                (None, Some(_)) => Value::Undefined,
+                                (None, None) => match ic.get(ob) {
+                                    Some(v) => v,
+                                    None if ic.absent(ob) => Value::Undefined,
+                                    None => a.get_named(obj, name)?,
+                                },
+                            }
                         }
                     },
                 }

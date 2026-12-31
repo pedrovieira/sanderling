@@ -37,7 +37,7 @@ impl<'scope> FromJs<'scope> for Shared {
 
 impl<'scope> IntoJs<'scope> for Shared {
     fn into_js(self, a: &mut Scope<'scope, '_>) -> Result<Value<'scope>, Error> {
-        ArrayBuffer(Backing::Shared(self.0)).into_js(a)
+        ArrayBuffer(Backing::from(self.0)).into_js(a)
     }
 }
 

@@ -176,8 +176,9 @@ pub(crate) fn execute_insert_text_command(
         let text = text.upcast::<Node>();
 
         // Step 14.3. Call insertNode(text) on the active range.
+        // Not every node can have children.
         if active_range.InsertNode(cx, text).is_err() {
-            unreachable!("Must always be able to insert");
+            return false;
         }
 
         // Step 14.4. Call collapse(text, 0) on the context object's selection.

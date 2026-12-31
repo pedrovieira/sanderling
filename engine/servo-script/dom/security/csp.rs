@@ -73,6 +73,13 @@ pub(crate) trait CspReporting {
         load_data: &mut LoadData,
         element: Option<&Element>,
     ) -> bool;
+    fn should_form_submission_request_be_blocked(
+        &self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        load_data: &mut LoadData,
+        element: Option<&Element>,
+    ) -> bool;
     fn should_navigation_response_to_navigation_request_be_blocked(
         &self,
         cx: &mut JSContext,
@@ -160,49 +167,34 @@ impl CspReporting for Option<CspList> {
         load_data: &mut LoadData,
         element: Option<&Element>,
     ) -> bool {
-        let Some(csp_list) = self else {
-            return false;
-        };
-        let mut request = Request {
-            url: load_data.url.clone().into_url(),
-            // TODO: Figure out how to propagate redirect data from LoadData into here
-            current_url: load_data.url.clone().into_url(),
-            origin: match &load_data.load_origin {
-                LoadOrigin::Script(origin) => origin.immutable().clone().into_url_origin(),
-                _ => Origin::new_opaque(),
-            },
-            // TODO: populate this field correctly
-            redirect_count: 0,
-            destination: Destination::None,
-            initiator: Initiator::None,
-            nonce: String::new(),
-            integrity_metadata: String::new(),
-            parser_metadata: ParserMetadata::None,
-        };
-        // TODO: set correct navigation check type for form submission if applicable
-        let (result, violations) = csp_list.should_navigation_request_be_blocked(
-            &mut request,
+        run_navigation_request_check(
+            self,
+            cx,
+            global,
+            load_data,
+            element,
             NavigationCheckType::Other,
-            |script_source| {
-                // Step 4. Let convertedScriptSource be the result of executing
-                // Process value with a default policy algorithm, with the following arguments:
-                TrustedScript::get_trusted_type_compliant_string(
-                    cx,
-                    global,
-                    TrustedScriptOrString::String(script_source.into()),
-                    "Location href",
-                )
-                .ok()
-                .map(|s| s.into())
-            },
-        );
+        )
+    }
 
-        // In case trusted types processing has changed the Javascript contents
-        load_data.url = request.url.into();
-
-        global.report_csp_violations(cx, violations, element, None);
-
-        result == CheckResult::Blocked
+    /// <https://www.w3.org/TR/CSP/#should-block-navigation-request>, for a form submission.
+    /// Enforces the `form-action` directive, which the crate only checks when the navigation
+    /// check type is `FormSubmission`.
+    fn should_form_submission_request_be_blocked(
+        &self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        load_data: &mut LoadData,
+        element: Option<&Element>,
+    ) -> bool {
+        run_navigation_request_check(
+            self,
+            cx,
+            global,
+            load_data,
+            element,
+            NavigationCheckType::FormSubmission,
+        )
     }
 
     /// <https://w3c.github.io/webappsec-csp/#should-block-navigation-response>
@@ -413,6 +405,57 @@ impl CspReporting for Option<CspList> {
             },
         }
     }
+}
+
+/// Run the CSP "should navigation request be blocked" check against a load. `check_type`
+/// decides which directive applies: `FormSubmission` enforces `form-action`, `Other` does not.
+fn run_navigation_request_check(
+    csp_list: &Option<CspList>,
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    load_data: &mut LoadData,
+    element: Option<&Element>,
+    check_type: NavigationCheckType,
+) -> bool {
+    let Some(csp_list) = csp_list else {
+        return false;
+    };
+    let mut request = Request {
+        url: load_data.url.clone().into_url(),
+        // TODO: Figure out how to propagate redirect data from LoadData into here
+        current_url: load_data.url.clone().into_url(),
+        origin: match &load_data.load_origin {
+            LoadOrigin::Script(origin) => origin.immutable().clone().into_url_origin(),
+            _ => Origin::new_opaque(),
+        },
+        // TODO: populate this field correctly
+        redirect_count: 0,
+        destination: Destination::None,
+        initiator: Initiator::None,
+        nonce: String::new(),
+        integrity_metadata: String::new(),
+        parser_metadata: ParserMetadata::None,
+    };
+    let (result, violations) =
+        csp_list.should_navigation_request_be_blocked(&mut request, check_type, |script_source| {
+            // Step 4. Let convertedScriptSource be the result of executing
+            // Process value with a default policy algorithm, with the following arguments:
+            TrustedScript::get_trusted_type_compliant_string(
+                cx,
+                global,
+                TrustedScriptOrString::String(script_source.into()),
+                "Location href",
+            )
+            .ok()
+            .map(|s| s.into())
+        });
+
+    // In case trusted types processing has changed the Javascript contents
+    load_data.url = request.url.into();
+
+    global.report_csp_violations(cx, violations, element, None);
+
+    result == CheckResult::Blocked
 }
 
 pub(crate) struct SourcePosition {

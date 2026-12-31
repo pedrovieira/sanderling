@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>nothing ran</title>
+<div id="light"><x-a id="one"><span><x-a id="two"></x-a></span></x-a><p><b><x-a id="three"></x-a></b></p></div>
+<button is="x-button" id="button"></button><button id="other"></button>
+<div id="host"></div>
+<svg id="svg"></svg>
+<script>
+  // Elements are upgraded in the order of the document when their name is defined, wherever they are.
+  const order = [];
+  const results = [];
+  const made = (base) => class extends base { constructor() { super(); order.push(this.id); } };
+  const look = (name) => { results.push(name + ":" + order.splice(0).join("+")); };
+
+  customElements.define("x-nothing", made(HTMLElement));
+  look("none");
+  customElements.define("x-a", made(HTMLElement));
+  look("light");
+  customElements.define("x-button", made(HTMLButtonElement), { extends: "button" });
+  look("is");
+
+  // In a shadow tree, and in one inside that
+  const add = (to, name, id) => { const e = document.createElement(name); e.id = id; to.append(e); return e; };
+  const outer = host.attachShadow({ mode: "open" });
+  const middle = add(add(outer, "div", "d"), "div", "e");
+  add(light, "x-b", "after");
+  add(outer, "x-b", "outer");
+  add(add(middle.attachShadow({ mode: "closed" }), "p", "p"), "x-b", "inner");
+  customElements.define("x-b", made(HTMLElement));
+  look("shadow");
+  add(add(middle.shadowRoot || outer, "i", "i"), "x-c", "only");
+  customElements.define("x-c", made(HTMLElement));
+  look("only shadow");
+
+  // Not those outside of the document, nor of another namespace
+  const outside = document.createElement("div");
+  add(outside, "x-d", "outside");
+  svg.append(document.createElementNS("http://www.w3.org/2000/svg", "x-d"));
+  const moved = add(outside, "x-d", "moved");
+  light.append(moved);
+  customElements.define("x-d", made(HTMLElement));
+  look("moved");
+  light.append(outside);
+  look("later");
+
+  // Ids that several elements have, in the order of the document however they came
+  const list = document.createElement("div");
+  light.append(list);
+  for (const name of ["i", "b", "u"]) { const e = document.createElement(name); e.id = "same"; list.prepend(e); }
+  const all = (selectors) => [...document.querySelectorAll(selectors)].map((e) => e.localName).join("+");
+  results.push(all("#same"), all("[id=same]"), all("[id='same']"), all("\\u, #sam\\65"), all("div > #same"), all("div :is(i, b, u)"));
+  list.firstChild.remove();
+  results.push(document.querySelector("#same").localName, all("u, i"), document.getElementById("same").localName);
+  list.prepend(document.createElement("s"));
+  list.firstChild.id = "same";
+  results.push(document.querySelector("s").localName, document.querySelector("[id=same]").localName);
+  document.title = results.join(" ");
+</script>

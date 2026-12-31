@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Ref;
 use std::ops::Deref;
 use std::str::FromStr;
 
@@ -132,6 +133,10 @@ impl ClipboardItem {
         proto: Option<HandleObject>,
     ) -> DomRoot<ClipboardItem> {
         reflect_dom_object_with_proto(cx, Box::new(ClipboardItem::new_inherited()), window, proto)
+    }
+
+    pub(super) fn representations(&self) -> Ref<'_, Vec<Representation>> {
+        self.representations.borrow()
     }
 }
 
@@ -318,9 +323,8 @@ impl ClipboardItemMethods<crate::DomTypeHolder> for ClipboardItem {
 
     /// <https://w3c.github.io/clipboard-apis/#dom-clipboarditem-supports>
     fn Supports(_: &Window, type_: DOMString) -> bool {
-        // TODO Step 1 If type is in mandatory data types or optional data types, then return true.
+        // Step 1 If type is in mandatory data types or optional data types, then return true.
         // Step 2 If not, then return false.
-        // NOTE: We only supports text/plain
-        type_ == "text/plain"
+        matches!(&*type_.str(), "text/plain" | "text/html" | "image/png")
     }
 }

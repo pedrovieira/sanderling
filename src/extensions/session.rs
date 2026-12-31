@@ -351,6 +351,11 @@ impl Session {
         Some(events)
     }
 
+    /// Has [`Session::take_request_events`] give them again.
+    pub fn check_request_events(&mut self) {
+        self.request_events_changed = true;
+    }
+
     pub fn has_listeners(&self, name: &str) -> bool {
         self.background_events.contains(name)
             || self
@@ -396,6 +401,10 @@ impl Session {
         open: Open,
     ) -> Vec<Target> {
         let mut targets = Vec::new();
+        // They may have begun to listen before a permission was taken back.
+        if !self.extension.may_call(name) {
+            return targets;
+        }
         if matches!(audience, Audience::Pages) {
             let wanted = self.background_events.contains(name);
             if matches!(self.background, Background::Starting { .. })

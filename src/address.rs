@@ -37,6 +37,9 @@ fn as_address(typed: &str) -> Option<Url> {
         let is_address = match url.scheme() {
             "http" | "https" | "file" | "chrome-extension" | "sanderling" => typed.contains("://"),
             "about" | "data" => true,
+            // For another app. A search would send what is in it to the search engine.
+            "mailto" => url.path().contains('@'),
+            _ if servo::leads_outside(&url) => typed.contains("://"),
             // Such as `localhost:8000`, whose scheme is `localhost`.
             _ => false,
         };
@@ -237,6 +240,9 @@ mod tests {
         assert_eq!(parsed("printer:631"), "https://printer:631/");
         assert_eq!(parsed("192.168.0.1"), "https://192.168.0.1/");
         assert_eq!(parsed("about:blank"), "about:blank");
+        assert_eq!(parsed("some-app://sign-in?code=1"), "some-app://sign-in?code=1");
+        assert_eq!(parsed("mailto:me@example.com"), "mailto:me@example.com");
+        assert_eq!(from_outside("some-app://sign-in?code=1"), None);
         assert_eq!(parse("  "), None);
     }
 

@@ -54,6 +54,10 @@ name = "pub_domains"
 path = "tests/pub_domains.rs"
 
 [[test]]
+name = "policies"
+path = "tests/policies.rs"
+
+[[test]]
 name = "whitespace"
 path = "tests/whitespace.rs"
 
@@ -186,6 +190,7 @@ version = "0.3"
 
 [dependencies.tokio]
 version = "1"
+features = ["sync"]
 
 [dependencies.url]
 version = "2.5"

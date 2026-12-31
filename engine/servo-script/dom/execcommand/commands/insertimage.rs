@@ -71,8 +71,9 @@ pub(crate) fn execute_insert_image_command(
 
     // Step 8. Run insertNode(img) on range.
     let img_node = DomRoot::upcast(img);
+    // Not every node can have children.
     if range.InsertNode(cx, &img_node).is_err() {
-        unreachable!("The image should always be insertable.");
+        return false;
     }
 
     // Step 9. Let selection be the result of calling getSelection() on the context object.

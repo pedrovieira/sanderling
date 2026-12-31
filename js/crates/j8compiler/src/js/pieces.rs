@@ -7,6 +7,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use oxc_allocator::Allocator;
@@ -18,9 +19,14 @@ use super::{STACK_BASE, STACK_PER_LEVEL, arena_for};
 use crate::crew;
 use crate::nesting::Stretch;
 
+/// Of [`Pieces::starts`].
+const WORDS: usize = 64;
+
 pub(crate) struct Pieces<'t> {
     text: &'t str,
     kind: SourceType,
+    /// A bit for each start of a piece, to tell most places without one from them: the parser asks at every statement.
+    starts: [AtomicU64; WORDS],
     list: Mutex<List>,
     /// A piece was added or parsed, or a thread is done.
     changed: Condvar,
@@ -58,6 +64,10 @@ unsafe impl Send for List {}
 // SAFETY: the statements are in arenas that end up in `trees`, which `Pieces` says to keep for as long as the tree. They are parsed from the same text.
 unsafe impl oxc_parser::Pieces for Pieces<'_> {
     fn take(&self, start: u32, context: u16) -> Option<Piece<'static>> {
+        let (word, bit) = Self::bit(start);
+        if self.starts[word].load(Ordering::Relaxed) & bit == 0 {
+            return None;
+        }
         let mut list = self.list();
         let at = *list.starts.get(&start)?;
         while matches!(list.pieces[at].1, State::Parsing) {
@@ -81,7 +91,12 @@ impl<'t> Pieces<'t> {
     const LEVELS: usize = 1000;
 
     pub(super) fn new(text: &'t str, module: bool) -> Self {
-        Self { text, kind: if module { SourceType::mjs() } else { SourceType::script() }, list: Mutex::default(), changed: Condvar::new() }
+        Self { text, kind: if module { SourceType::mjs() } else { SourceType::script() }, starts: [const { AtomicU64::new(0) }; WORDS], list: Mutex::default(), changed: Condvar::new() }
+    }
+
+    fn bit(start: u32) -> (usize, u64) {
+        let mixed = start.wrapping_mul(0x9E37_79B9) >> 20;
+        (mixed as usize / 64 % WORDS, 1 << (mixed % 64))
     }
 
     pub(super) fn options() -> ParseOptions {
@@ -116,6 +131,8 @@ impl<'t> Pieces<'t> {
         if piece.levels > Self::LEVELS || u32::try_from(piece.end).is_err() {
             return;
         }
+        let (word, bit) = Self::bit(start);
+        self.starts[word].fetch_or(bit, Ordering::Relaxed);
         let mut list = self.list();
         let at = list.pieces.len();
         list.pieces.push((piece, State::Waiting));

@@ -58,7 +58,7 @@ The tabs are up in the frame of the window, which Sanderling draws by itself. Th
 
 Printing shows the sheets first, as they will come out. It uses the styles that a page has for `print`, and leaves backgrounds out unless "Backgrounds" is ticked. `src/printing.rs` describes how it works. The printer, the paper and that choice are remembered (`printer`, `paper` and `print_backgrounds` in `settings.json`). Linux needs CUPS (`lp`) for printers, but not for PDFs. `sanderling --pdf page.pdf https://example.com` saves a page as a PDF without opening a window.
 
-A right click on a picture, a video or a link saves it, and one on the page saves the whole page, as does Ctrl+S. A page becomes one HTML file with its pictures, styles and fonts in it, as it looks at that moment. It has no scripts, asks nobody for anything when you open it, and its videos are left out (`src/saving`).
+A right click on a picture, a video or a link saves it, and one on the page saves the whole page, as does Ctrl+S. What is saved is the file as the site has it. This also finds pictures and videos that lie under a link, a shade or a player's buttons, and pictures in the background. "Copy image" copies the picture itself, "Copy video link" the address of the video. Videos that a script puts together from pieces, as on YouTube, are no files and cannot be saved. On sites that block the right click, hold Shift. A page becomes one HTML file with its pictures, styles and fonts in it, as it looks at that moment. It has no scripts, asks nobody for anything when you open it, and its videos are left out (`src/saving`).
 
 Files can be dragged from other programs onto a page that takes them, such as an upload box. A page learns their names and contents only once you let go. Where a page does not want them, they open in new tabs. This does not work on Linux with Wayland yet (`src/browser/dropping.rs`).
 
@@ -66,7 +66,7 @@ Files can be dragged from other programs onto a page that takes them, such as an
 
 Ctrl+, or "Settings" in the menu button opens the settings, a page at `sanderling://settings`. What it changes is in `settings.json`, in the data folder. `src/settings_page/` has the page and `src/browser/settings_page.rs` what it does. Web pages and extensions can neither open nor ask it.
 
-A new start opens a window as large as the one that was used last, and maximized if that one was (`window_size` and `is_maximized` in `settings.json`). On a smaller screen it is no larger than the screen.
+A new start opens a window as large as the one that was used last, and maximized if that one was (`window_size` and `is_maximized` in `settings.json`). On a smaller screen it is no larger than the screen. The very first window is 1280 x 800, or maximized if the screen is no larger than that.
 
 "Privacy and security" there lists the sites that keep something on this computer. It deletes the cookies, storage, databases and caches of one site or of all, also from the disk. That signs you out. Extensions keep their data. A page that is still open can store something again.
 
@@ -132,7 +132,7 @@ An agent on the same computer can use Sanderling right away: it has an [MCP](htt
 claude mcp add sanderling -- "C:\path\to\sanderling.exe" --mcp
 ```
 
-The agent then has eleven tools: `open`, `read`, `click`, `fill`, `press`, `scroll`, `go`, `tabs`, `wait`, `screenshot` and `evaluate`. Pages come as text, with a number for each link, button and field, and at most 10,000 characters at a time. After a click the agent gets only what is new on the page. There is no window, unless you add `--show`: then you can watch, help by signing in, and stop the agent by closing the window.
+The agent then has twelve tools: `open`, `read`, `click`, `fill`, `steps`, `press`, `scroll`, `go`, `tabs`, `wait`, `screenshot` and `evaluate`. Pages come as text, with a number for each link, button and field, and at most 10,000 characters at a time. After a click the agent gets only what is new on the page, as soon as the page is done, and menus that it knows already are left out. With `steps` it does several things in one call, and it can name a button by its words instead of its number: open a shop, search, and click the first result. There is no window, unless you add `--show`: then you can watch, help by signing in, and stop the agent by closing the window.
 
 `sanderling --read URL` prints the text of one page, for scripts.
 
@@ -148,7 +148,7 @@ Pages run in the sandbox, as in the browser. Uploads, downloads and permissions 
 
 ## Proxies
 
-Sanderling goes to the internet through the proxy that is set for the whole computer: in "Proxy" in the settings of Windows, in the network settings of a Mac, and in those of GNOME, KDE and other desktops on Linux. A change counts for the next page, on macOS and Linux once the window has the focus again. It knows proxies for HTTP, HTTPS and SOCKS (4 and 5), the list of exceptions, scripts that choose the proxy ("PAC", from an address), and finding such a script automatically. Pages do not wait while it looks for one. This computer itself is always reached without a proxy. On Linux, variables such as `https_proxy` come first; elsewhere they count if the system has no proxy. `"system_proxy": false` in `settings.json` leaves the system's proxy out.
+Sanderling goes to the internet through the proxy that is set for the whole computer: in "Proxy" in the settings of Windows, in the network settings of a Mac, and in those of GNOME, KDE and other desktops on Linux. A change counts for the next page, on macOS and Linux once the window has the focus again. It knows proxies for HTTP, HTTPS and SOCKS (4 and 5), the list of exceptions, scripts that choose the proxy ("PAC", from an address), and finding such a script automatically. Pages do not wait while it looks for one. This computer itself is always reached without a proxy. On Linux, the variables `http_proxy`, `https_proxy` and `all_proxy` come first, in small or capital letters; elsewhere they count if the system has no proxy. `all_proxy` is for what has no proxy of its own, and `no_proxy` lists the exceptions. `"system_proxy": false` in `settings.json` leaves the system's proxy out.
 
 Extensions can choose the proxy too, such as SwitchyOmega or ZeroOmega, and theirs comes first. If there are several, the one that was added last decides. Private windows use the same proxy, although no extensions run there.
 
@@ -225,7 +225,7 @@ These parts work:
 - `chrome.contextMenus`: entries in the right-click menu of a page. Those for an extension's button show when you click it with the right mouse button.
 - `chrome.notifications`: cards in the lower right corner of the window, with up to two buttons.
 - `chrome.bookmarks`, and `chrome.cookies` for the sites that the extension may use.
-- `chrome.permissions`: an extension can ask you for more than it has at first. The question is a card in the corner of the window. With `activeTab` it may use the page that is open when you click its button, and no other.
+- `chrome.permissions`: an extension can ask you for more than it has at first. The question is a card in the corner of the window. When it gives a permission back, its functions, events, rules and scripts for that permission stop at once. With `activeTab` it may use the page that is open when you click its button, and no other.
 - `chrome.userScripts`. Unlike Chrome, this works for every extension that asks for it.
 - A page of its own for new tabs, icons that a script draws for its button, and `chrome.tabs.captureVisibleTab`.
 - `chrome.webNavigation` and `chrome.offscreen`.
@@ -234,6 +234,8 @@ These parts work:
 - `chrome.idle`. On Windows it knows about the whole system, and whether the screen is locked. Elsewhere it only knows about Sanderling's own window.
 - `chrome.runtime.connectNative` and `sendNativeMessage`, for extensions with a companion program on your computer. See below.
 - Databases (`indexedDB`), and `navigator.locks` between an extension's own pages.
+- Pages of extensions with manifest version 3 run only scripts from the extension's own files, and no code from strings, whatever `content_security_policy` says. Unlike Chrome, Sanderling still installs an extension that asks for more. Sandboxed pages have a policy of their own.
+- `navigator.clipboard`: without the permission `clipboardRead`, you are asked before an extension's page reads what you copied. Writing without a click or a key needs `clipboardWrite`.
 
 The original uBlock Origin, which Chrome no longer runs, works without changes, as far as it was tried on Linux: it blocks requests, hides ads, and its popup, settings, filter lists, element picker and "Block element…" in the right-click menu open.
 

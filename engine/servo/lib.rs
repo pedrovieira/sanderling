@@ -107,13 +107,16 @@ pub use servo_geometry::{
 #[doc(hidden)]
 pub use servo_tracing;
 pub use servo_url::ServoUrl;
+pub use servo_url::outside::{OutsideLink, leads_outside};
 pub use style::Zero;
 pub use style_traits::CSSPixel;
 pub use webrender_api::units::{
     DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, DeviceVector2D,
 };
 
-pub use crate::clipboard_delegate::{ClipboardDelegate, ClipboardFilesRequest, StringRequest};
+pub use crate::clipboard_delegate::{
+    ClipboardDelegate, ClipboardFilesRequest, ClipboardWriteRequest, StringRequest,
+};
 #[cfg(feature = "gamepad")]
 pub use crate::gamepad_delegate::{
     GamepadDelegate, GamepadHapticEffectRequest, GamepadHapticEffectRequestType,

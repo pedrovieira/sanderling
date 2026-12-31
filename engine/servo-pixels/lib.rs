@@ -27,6 +27,7 @@ use webrender_api::{
 };
 
 use crate::decoding::ServoImageDecoder;
+pub use crate::decoding::decode_png;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub enum FilterQuality {

@@ -136,6 +136,9 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     /// Sanderling: whether nobody can see the pictures. Playback goes on, but the player may leave
     /// them out until this changes.
     fn set_out_of_sight(&self, _out_of_sight: bool) {}
+    /// Sanderling: whether the video is in a tab that is hidden. The player may leave its pictures
+    /// out after a while. The sound goes on.
+    fn set_in_hidden_tab(&self, _is_hidden: bool) {}
     /// Sanderling: waits a moment for the first picture after pictures were left out, for a script
     /// that reads it.
     fn wait_for_picture(&self) {}

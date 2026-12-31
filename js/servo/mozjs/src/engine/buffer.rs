@@ -74,6 +74,12 @@ pub(crate) unsafe fn UnwrapArrayBuffer(obj: *mut root::JSObject) -> *mut root::J
     only(obj, is_buffer(obj, false))
 }
 
+/// Of an `ArrayBuffer` or a `SharedArrayBuffer`.
+pub(crate) unsafe fn unwrap_any_buffer(obj: *mut root::JSObject) -> *mut root::JSObject {
+    let obj = UnwrapObjectStatic(obj);
+    only(obj, is_buffer(obj, false) || is_buffer(obj, true))
+}
+
 pub(crate) unsafe fn UnwrapArrayBufferView(obj: *mut root::JSObject) -> *mut root::JSObject {
     let obj = UnwrapObjectStatic(obj);
     only(obj, view(obj).is_some())

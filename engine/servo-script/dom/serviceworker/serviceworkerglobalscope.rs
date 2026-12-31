@@ -20,6 +20,7 @@ use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use net_traits::CustomResponseMediator;
 use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::policy_container::EmbedderPolicy;
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer, RequestBuilder,
 };
@@ -458,7 +459,12 @@ impl ServiceWorkerGlobalScope {
                         worker_global_scope.clear_js_runtime();
                         return;
                     },
-                    Ok((metadata, bytes, _)) => (metadata.final_url, bytes),
+                    Ok((metadata, bytes, _)) => {
+                        let embedder_policy = (metadata.headers.as_ref())
+                            .map(|headers| EmbedderPolicy::from_response(&metadata.final_url, headers));
+                        worker_global_scope.set_embedder_policy(embedder_policy.unwrap_or_default());
+                        (metadata.final_url, bytes)
+                    },
                 };
 
                 unsafe {

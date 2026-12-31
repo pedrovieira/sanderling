@@ -1312,6 +1312,7 @@ fn buffers() {
                     buffer: &buffer,
                     in_use: &in_use,
                     offset,
+                    size: 256,
                 },
                 ..pixels(format, UNSIGNED_BYTE, &[])
             };
@@ -1325,6 +1326,27 @@ fn buffers() {
             let too_large =
                 texture.tex_image(&mut recorder, TEXTURE_2D, 0, format, [30, 30, 1], &source);
             assert_eq!(too_large, Err(INVALID_OPERATION));
+        }
+        // What the page asked for counts, not the space behind it.
+        for (size, want) in [(24, Ok(())), (23, Err(INVALID_OPERATION))] {
+            let source = Pixels {
+                data: Data::Buffer {
+                    buffer: &buffer,
+                    in_use: &in_use,
+                    offset: 0,
+                    size,
+                },
+                ..pixels(RGBA, UNSIGNED_BYTE, &[])
+            };
+            let got = Texture::new(TEXTURE_2D).tex_image(
+                &mut recorder,
+                TEXTURE_2D,
+                0,
+                RGBA,
+                [3, 2, 1],
+                &source,
+            );
+            assert_eq!(got, want);
         }
         let picture = noise(3 * 2 * 4);
         let mut texture = rgba(&mut recorder, [3, 2], &picture);

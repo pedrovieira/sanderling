@@ -18,6 +18,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A wait on the isolate's thread that a termination cuts short.
 struct Wait {
     wake: Wake,
+    /// Whether an interrupt wakes it too, which it serves and waits on.
+    interrupts: bool,
     over: AtomicBool,
 }
 
@@ -64,15 +66,19 @@ fn rearmed(s: u8) -> u8 {
 }
 
 impl Termination {
-    /// The calling thread parks until the guard goes: a termination asked for from now on unparks it.
+    /// The calling thread parks until the guard goes: a termination or interrupt asked for from now on unparks it.
     pub(crate) fn blocked_wait(&self) -> Blocked<'_> {
         let thread = std::thread::current();
-        self.wait_for(Arc::new(move || thread.unpark()))
+        self.wait_with(Arc::new(move || thread.unpark()), true)
     }
 
     /// Either the caller, checking after this, sees a termination, or who asks for it sees the wait.
     fn wait_for(&self, wake: Wake) -> Blocked<'_> {
-        let wait = Arc::new(Wait { wake, over: AtomicBool::new(false) });
+        self.wait_with(wake, false)
+    }
+
+    fn wait_with(&self, wake: Wake, interrupts: bool) -> Blocked<'_> {
+        let wait = Arc::new(Wait { wake, interrupts, over: AtomicBool::new(false) });
         self.waits.push(Arc::clone(&wait));
         fence(Ordering::SeqCst);
         Blocked { stop: self, wait }
@@ -80,23 +86,27 @@ impl Termination {
 
     pub fn request(&self) {
         if self.state.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| (s & TERMINATE == 0).then_some(s | REQUESTED)).is_ok() {
-            fence(Ordering::SeqCst);
-            let mut wakes: Vec<Wake> = Vec::new();
-            self.waits.walk(|w| {
-                if !w.over.load(Ordering::SeqCst) {
-                    wakes.push(Arc::clone(&w.wake));
-                }
-                ControlFlow::Continue(())
-            });
-            for wake in wakes {
-                wake();
+            self.wake(|_| true);
+        }
+    }
+
+    fn wake(&self, which: impl Fn(&Wait) -> bool) {
+        fence(Ordering::SeqCst);
+        let mut wakes: Vec<Wake> = Vec::new();
+        self.waits.walk(|w| {
+            if !w.over.load(Ordering::SeqCst) && which(w) {
+                wakes.push(Arc::clone(&w.wake));
             }
+            ControlFlow::Continue(())
+        });
+        for wake in wakes {
+            wake();
         }
     }
 
     /// Has every termination asked for from now on call `wake`.
     pub fn on_request(&self, wake: Wake) {
-        self.waits.push(Arc::new(Wait { wake, over: AtomicBool::new(false) }));
+        self.waits.push(Arc::new(Wait { wake, interrupts: false, over: AtomicBool::new(false) }));
     }
 
     pub fn cancel(&self) {
@@ -166,6 +176,7 @@ impl Termination {
 
     pub fn interrupt(&self) {
         self.state.fetch_or(INTERRUPT, Ordering::SeqCst);
+        self.wake(|w| w.interrupts);
     }
 
     pub fn has_interrupt(&self) -> bool {

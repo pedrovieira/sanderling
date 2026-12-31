@@ -25,7 +25,8 @@ use std::fs::File;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -35,7 +36,7 @@ use sanderling::ad_block::lists::{self, Folders};
 use sanderling::proxy::{Proxies, Runner};
 use serde_json::Value;
 use servo::{
-    EventLoopWaker, Opts, Preferences, RenderingContext, Servo, ServoBuilder,
+    EventLoopWaker, Opts, Preferences, RefreshDriver, RenderingContext, Servo, ServoBuilder,
     SoftwareRenderingContext,
 };
 use winit::dpi::PhysicalSize;
@@ -52,6 +53,9 @@ use crate::settings::Settings;
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 900;
+/// The time from one picture to the next, and how short it can be while an agent waits.
+const FRAME: Duration = Duration::from_micros(16_667);
+const FAST_FRAME: Duration = Duration::from_millis(2);
 /// The start of the names of the folders for profiles.
 const PROFILE: &str = "sanderling-agent-";
 /// Folders this old are of browsers that were ended before they could clean up.
@@ -121,10 +125,13 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
     if options.job == Job::Serve {
         listen(input.clone(), waker.clone(), output.try_clone()?)?;
     }
+    let is_working = Arc::new(AtomicBool::new(false));
     let (context, scale): (Rc<dyn RenderingContext>, f64) = match &front {
         Front::Window(window) => (window.context.clone(), window.window.scale_factor()),
         Front::Hidden(_) => {
-            let context = SoftwareRenderingContext::new(PhysicalSize::new(WIDTH, HEIGHT))
+            let size = PhysicalSize::new(WIDTH, HEIGHT);
+            let pace = Rc::new(Pace::new(is_working.clone())?);
+            let context = SoftwareRenderingContext::new_with_refresh_driver(size, pace)
                 .map_err(|error| format!("could not set up drawing: {error:?}"))?;
             (Rc::new(context), 1.0)
         }
@@ -187,6 +194,7 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         pages: pages.clone(),
         input: input.clone(),
         current: RefCell::default(),
+        is_working,
         is_stopped: Cell::default(),
     };
     let session = Session::new(pages.clone(), requests, context, &engine);
@@ -221,6 +229,7 @@ fn serve(
             }
             continue;
         };
+        engine.is_working.store(true, Ordering::Relaxed);
         engine.current.replace(Some(call.id.clone()));
         let result = Call::parse(&call.name, call.arguments).and_then(|call| session.call(call));
         engine.current.take();
@@ -232,6 +241,7 @@ fn serve(
                 return Ok(());
             }
         }
+        engine.is_working.store(false, Ordering::Relaxed);
         if engine.is_stopped.get() {
             return Ok(());
         }
@@ -264,6 +274,8 @@ struct Engine {
     input: Arc<Input>,
     /// The request that is being worked on.
     current: RefCell<Option<Value>>,
+    /// Whether an agent waits for an answer.
+    is_working: Arc<AtomicBool>,
     /// Whether the person has closed the window.
     is_stopped: Cell<bool>,
 }
@@ -376,6 +388,32 @@ fn listen(input: Arc<Input>, waker: Waker, mut output: File) -> std::io::Result<
     };
     std::thread::Builder::new().name("Agent".into()).spawn(listen)?;
     Ok(())
+}
+
+/// Says when the next picture is drawn, without a window. Nobody watches, so they come as fast as
+/// they are needed while an agent waits, and at the usual pace for the rest of the time.
+struct Pace(mpsc::Sender<Box<dyn Fn() + Send>>);
+
+impl Pace {
+    fn new(is_working: Arc<AtomicBool>) -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::channel::<Box<dyn Fn() + Send>>();
+        std::thread::Builder::new().name("Pace".into()).spawn(move || {
+            while let Ok(first) = receiver.recv() {
+                let is_fast = is_working.load(Ordering::Relaxed);
+                std::thread::sleep(if is_fast { FAST_FRAME } else { FRAME });
+                first();
+                receiver.try_iter().for_each(|start| start());
+            }
+        })?;
+        Ok(Self(sender))
+    }
+}
+
+impl RefreshDriver for Pace {
+    fn observe_next_frame(&self, start: Box<dyn Fn() + Send + 'static>) {
+        // The thread ends only when this does.
+        let _ = self.0.send(start);
+    }
 }
 
 /// Wakes the main thread when there is no window.

@@ -161,9 +161,8 @@ fn pages_go_on_in_another_window() {
 
     // Everything is there without the page doing anything, and it goes on.
     let move_to = |context: &Rc<SoftwareRenderingContext>, window: &Rc<Window>| {
-        view.hide();
+        // Without hiding it, which would slow down its timers.
         view.move_to(context.clone(), window.clone());
-        view.show();
     };
     move_to(&second, &other_window);
     wait_for_colors(&servo, &view, &second, "moved", expected);

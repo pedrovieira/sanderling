@@ -142,7 +142,7 @@ impl WaitQueues {
         waits
     }
 
-    pub(super) fn wait(&self, place: Place, read: impl Fn(usize) -> u64, timeout: Option<Duration>, stop: &Termination) -> Result<WaitResult, Error> {
+    pub(super) fn wait(&self, place: Place, read: impl Fn(usize) -> u64, timeout: Option<Duration>, stop: &Termination, serve: &mut dyn FnMut()) -> Result<WaitResult, Error> {
         if read(place.size) != place.expected {
             return Ok(WaitResult::NotEqual);
         }
@@ -156,6 +156,9 @@ impl WaitQueues {
         let _blocked = stop.blocked_wait();
         let start = Instant::now();
         let result = loop {
+            if stop.has_interrupt() {
+                serve();
+            }
             if stop.observe() {
                 break Err(Error::Terminated);
             }

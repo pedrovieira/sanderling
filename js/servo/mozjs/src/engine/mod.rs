@@ -51,6 +51,7 @@ pub(crate) use buffer::*;
 pub(crate) use builtin::*;
 pub(crate) use class::*;
 pub(crate) use clone::*;
+pub use clone::SharedObjects;
 pub(crate) use error::*;
 pub(crate) use eval::*;
 pub(crate) use function::*;

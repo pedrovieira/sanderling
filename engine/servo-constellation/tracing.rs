@@ -162,6 +162,7 @@ mod from_script {
                     target!("ChangeWorkerAnimationFrameProviderState")
                 },
                 Self::CreateCanvasPaintThread(..) => target!("CreateCanvasPaintThread"),
+                Self::InputEventsHandled(..) => target!("InputEventsHandled"),
                 Self::RefuseFocusOfFrame(..) => target!("RefuseFocusOfFrame"),
                 Self::FocusAncestorBrowsingContextsForFocusingSteps(..) => {
                     target!("FocusAncestorBrowsingContextsForFocusingSteps")

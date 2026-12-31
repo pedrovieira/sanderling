@@ -11,6 +11,7 @@ use std::time::Duration;
 use accesskit::ActionRequest;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 pub use embedder_traits::*;
+use embedder_traits::extension_clipboard::clipboard_access;
 use env_logger::Builder as EnvLoggerBuilder;
 use fonts::{SystemFontService, SystemFontServiceProxy};
 #[cfg(all(
@@ -84,6 +85,7 @@ use servo_constellation::UnprivilegedContent;
 use servo_constellation::content_process_sandbox_profile;
 use servo_constellation::{
     Constellation, ConstellationToEmbedderMsg, FromEmbedderLogger, InitialConstellationState,
+    is_active,
 };
 #[cfg(feature = "multiprocess")]
 use servo_constellation::{FromScriptLogger, NewScriptEventLoopProcessInfo};
@@ -94,6 +96,7 @@ use servo_geometry::{
     DeviceIndependentIntRect, convert_rect_to_css_pixel, convert_size_to_css_pixel,
 };
 use servo_media::ServoMedia;
+use servo_url::outside::OutsideLink;
 use servo_media::player::context::GlContext;
 use servo_wakelock::DefaultWakeLockDelegate;
 use storage::new_storage_threads;
@@ -103,7 +106,7 @@ use style::global_style_data::StyleThreadPool;
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
 
-use crate::clipboard_delegate::{ClipboardFilesRequest, StringRequest};
+use crate::clipboard_delegate::{ClipboardFilesRequest, ClipboardWriteRequest, StringRequest};
 #[cfg(feature = "gamepad")]
 use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectRequestType};
 use crate::geolocation_delegate::{PositionRequest, PositionWatch};
@@ -544,6 +547,29 @@ impl ServoInner {
                 self.site_data_manager
                     .handle_cookie_response(operation_id, CookieOperationResponse::Done);
             },
+            NetToEmbedderMsg::OutsideLink(webview_id, link) => {
+                self.request_outside_link(webview_id, link);
+            },
+            NetToEmbedderMsg::ClearStorageForOrigin(url, is_private) => {
+                // The origin is derived here from the net-authenticated response URL, never from a
+                // value the page supplied. Clear-Site-Data "storage" is scoped per origin, so a
+                // sibling subdomain's storage is left alone (unlike cookies, which are domain-wide).
+                // Only the store of the window the response belongs to (private or normal) is
+                // cleared, so a private sign-out never wipes normal-window data or vice versa.
+                let serialization = url.origin().ascii_serialization().into_owned();
+                if serialization != "null" {
+                    self.site_data_manager.forget_storage(
+                        &net_traits::sites::Sites::Origins(vec![serialization]),
+                        is_private,
+                    );
+                }
+            },
+        }
+    }
+
+    fn request_outside_link(&self, webview_id: WebViewId, link: OutsideLink) {
+        if let Some(webview) = self.get_webview_handle(webview_id) {
+            webview.delegate().request_outside_link(webview, link);
         }
     }
 
@@ -662,6 +688,23 @@ impl ServoInner {
             EmbedderMsg::SetClipboardText(webview_id, string) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.clipboard_delegate().set_text(webview, string);
+                }
+            },
+            // The gateway has noted it.
+            EmbedderMsg::BeginClipboardWrite(_) => {},
+            EmbedderMsg::SetClipboard(webview_id, contents, result_sender) => {
+                let request = ClipboardWriteRequest::new(contents, result_sender);
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.clipboard_delegate().set_contents(webview, request);
+                }
+            },
+            EmbedderMsg::GetClipboardAccess(webview_id, extension, response_sender) => {
+                let mut access = clipboard_access(&extension);
+                // Extensions have frames in web pages, and get to know about keys and clicks from
+                // the page around them. Chrome lets them write even without any.
+                access.can_write |= is_active(webview_id);
+                if let Err(error) = response_sender.send(access) {
+                    warn!("Failed to respond to GetClipboardAccess: {error}");
                 }
             },
             EmbedderMsg::Passkey(webview_id, origin, request, callback) => {
@@ -968,6 +1011,9 @@ impl ServoInner {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.request_create_new(url, has_activation, response_sender);
                 }
+            },
+            ConstellationToEmbedderMsg::OutsideLink(webview_id, link) => {
+                self.request_outside_link(webview_id, link);
             },
             ConstellationToEmbedderMsg::PageChanged(webview_id) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {

@@ -442,6 +442,28 @@ fn requests_go_through_proxies() {
     private.refresh();
     assert_eq!(routes(&private, "https://bird.example"), ["direct"]);
 
+    // From variables such as ALL_PROXY, which is for what has no proxy of its own.
+    let through = |http: &str, https: &str, all: &str, url: &str| {
+        let rules = Rules::from_variables(http, https, all, "direct.example");
+        routes(&Proxies::new(rules, false, |_| {}), url).join(" ")
+    };
+    for (http, https, all, ways) in [
+        ("", "", "socks5h://all:1", ["socks5://all:1"; 4]),
+        ("http://a:1", "", "all:1", ["http://a:1", "http://all:1", "http://all:1", "http://all:1"]),
+        ("", "b:1", "socks4://all:1", ["socks4://all:1", "http://b:1", "http://b:1", "http://b:1"]),
+        ("a:1", "b:1", "all:1", ["http://a:1", "http://b:1", "http://b:1", "http://b:1"]),
+        ("a:1", "", "", ["http://a:1", "direct", "http://a:1", "http://a:1"]),
+    ] {
+        for (scheme, way) in ["http", "https", "ws", "wss"].into_iter().zip(ways) {
+            assert_eq!(through(http, https, all, &format!("{scheme}://bird.example")), way, "{scheme}");
+            assert_eq!(through(http, https, all, &format!("{scheme}://direct.example")), "direct");
+        }
+    }
+    let all = format!("socks5h://127.0.0.1:{second}");
+    Proxies::new(Rules::from_variables("", "", &all, ""), false, |_| {}).use_for_all();
+    assert_eq!(browser.read("http://all.example/n"), "second socks5 all.example /n");
+    proxies.use_for_all();
+
     extensions.stop();
     proxies.choose(&Url::parse("http://a.example").unwrap());
     let _ = std::fs::remove_dir_all(folder);

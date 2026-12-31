@@ -514,7 +514,7 @@ mod parser_parse {
         }
 
         /// Parses the statements from `start` on, up to the first that starts at `end` or behind it, or to the end of the list they are in. The list is the
-        /// body of a function, neither `async` nor a generator, or that of the program. None when there is any error; what it is may depend on what is around.
+        /// body of a function, neither `async` nor a generator, or a block in one, or that of the program. None when there is any error; what it is may depend on what is around.
         ///
         /// With the statements comes the context they were parsed in, to compare with that of the list.
         pub fn parse_piece(self, start: u32, end: u32, in_function: bool) -> Option<(Piece<'a>, u16)> {

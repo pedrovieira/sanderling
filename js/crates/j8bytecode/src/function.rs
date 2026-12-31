@@ -105,6 +105,8 @@ pub struct WasmMemArg {
 pub const fn atomic_shape(code: u8) -> (usize, usize) {
     match code {
         0x00 => (2, 1),
+        // A fence.
+        0x03 => (0, 0),
         0x01 | 0x02 => (3, 1),
         0x10..=0x16 => (1, 1),
         0x17..=0x1d => (2, 0),

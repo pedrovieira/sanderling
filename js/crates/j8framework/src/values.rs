@@ -15,7 +15,7 @@ mod value;
 mod places;
 mod views;
 
-pub use buffer::{ArgumentsMap, BufferData, ElementKind, ViewData};
+pub use buffer::{ArgumentsMap, BufferData, ElementKind, SharedBuffer, ViewData};
 pub use collection::{Collection, Shift};
 pub(crate) use places::changed;
 pub(crate) use places::globals_changed;

@@ -179,6 +179,9 @@ pub enum ScriptThreadMessage {
     Resize(PipelineId, ViewportDetails, WindowSizeType),
     /// Inform the ScriptThread that some aspect of the WebViewState has changed.
     UpdateWebViewState(WebViewState),
+    /// Added for Sanderling: whether this window shows a page that must not have anything to do with
+    /// those here, because of `Cross-Origin-Opener-Policy`. To them it looks closed.
+    SetWindowIsElsewhere(BrowsingContextId, bool),
     /// Notifies script that window has been resized but to not take immediate action.
     ResizeInactive(PipelineId, ViewportDetails),
     /// Window switched from fullscreen mode.
@@ -213,6 +216,9 @@ pub enum ScriptThreadMessage {
     SetDocumentActivity(PipelineId, DocumentActivity),
     /// Set whether to use less resources by running timers at a heavily limited rate.
     SetThrottled(PipelineId, bool),
+    /// Added for Sanderling: whether the page is in a tab that is hidden. Unlike pages that are
+    /// throttled, this leaves out those that have been left.
+    SetHidden(PipelineId, bool),
     /// Notifies script thread that a url should be loaded in this iframe.
     /// PipelineId is for the parent, BrowsingContextId is for the nested browsing context
     NavigateIframe(

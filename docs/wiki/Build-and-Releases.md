@@ -1,0 +1,83 @@
+# Build and releases
+
+How the source becomes a signed file, and what we learned from publishing some twenty previews in five days. How to build it yourself is in [docs/building.md](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/building.md).
+
+## The profile for downloads
+
+Releases use a Cargo profile named `preview` in [Cargo.toml](https://github.com/sanderlingbrowser/sanderling/blob/main/Cargo.toml):
+
+- **Thin LTO and one code unit per crate.** More optimization across crates, for more build time.
+- **`opt-level = 2` in general, 3 for nearly ninety crates that pages wait for** (scripts, styles, layout, drawing, images, encryption), **"s" for code that runs seldom.** Level 3 everywhere made the program larger and nothing faster. Level "s" for the DOM would save another 8 MB, and cost pages full of scripts 6 to 11 %.
+- **No `panic = "abort"`**, though it would be smaller. A panic in a page ends the page and not the browser, and that needs unwinding.
+
+The program has some 125 to 140 MB. What fills it, on Windows at an early point: two thirds code, 18 MB of tables for unwinding, 14 MB of language data for `Intl`. 
+
+## A record of what runs often
+
+Profile-guided optimization tells the compiler which functions and branches are used. Chrome and Firefox do it. A special build counts while it opens pages. The real build uses the counts to put hot code together, inline where it helps, and make the rest small.
+
+It gave about 10 % on Speedometer and 11 % on forty recorded pages on Linux, more than any single optimization by hand. On Windows, a record made there gave 5.5 % on top, better in 12 of 12 rounds.
+
+**The trap:** a record finds functions by their names. Rust's symbol names contain a hash, and Cargo computes it from compiler flags, among other things. The recording build has different flags from the final one, *so nothing fits*, and the compiler says nothing. We had a wonderful record that did nothing at all. So [wrapper.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/packaging/profile/wrapper.rs) stands between Cargo and rustc and sets that hash from package name and version, and `build.py` ends with an error if too few functions are found.
+
+A record stays good for a long time. After a day with many merges, a fresh one gained only 1 to 5 %.
+
+What isn't in the record gets treated as seldom used. Generators weren't, and got slower. What you record is a decision about what will be fast.
+
+[packaging/profile/README.md](https://github.com/sanderlingbrowser/sanderling/blob/main/packaging/profile/README.md) has the steps.
+
+## Only Rust
+
+[rust_only.py](https://github.com/sanderlingbrowser/sanderling/blob/main/packaging/rust_only.py) looks at what Cargo has compiled and stops a release if a crate brought C or C++. Without such a check, "100% Rust" would be true until the next `cargo update`. [One Hundred Percent Rust](One-Hundred-Percent-Rust.md) has the list of what was replaced, and what is still not Rust.
+
+## Each system
+
+**Windows.** The C runtime is linked in, so there are no DLLs next to the program, and it starts on a fresh Windows 10. The packaging script stops if the program needs a DLL that Windows doesn't have. Installed for one user, without an administrator. Files carry a signature that Microsoft trusts. New programs still get a warning from Windows until enough people have run them, and no signature helps with that.
+
+**Linux.** Built on Ubuntu 22.04, since a program needs at least the glibc that it was built with, and 2.35 covers Debian 12, Fedora 36 and later. There are `.deb`, `.rpm`, AppImage and a plain archive. FFmpeg isn't included because of patents.
+
+**macOS.** Apple silicon, macOS 12 or later. We have no Mac of our own. Everything is built and tested on GitHub's, which are virtual machines without a real graphics card. What we know about real Macs comes from people who write to us.
+
+## Updates
+
+On Windows, the installed copy updates itself ([updater/](https://github.com/sanderlingbrowser/sanderling/blob/main/updater/README.md)). Every four hours it asks for one small file, the same for everybody, with no information about who asks. This file is signed with a key that isn't on any server. It names a version, its size and its hash. Only then is the package fetched and compared, unpacked next to the running version, and used at the next start.
+
+Some decisions in there:
+
+- **The signature is checked before anything else is read.** The parser of the file never sees unsigned bytes.
+- **It expires.** Otherwise someone who controls the network could show an old file forever and keep a hole open. After 30 days without news, the button says so.
+- **A version that fails to start three times is given up**, and the one before comes back, unless that one is known to have a hole.
+- **There is a second key** in a drawer. If the first is lost, an update signed with the second replaces it. If both are lost, nobody can be reached any more. That is the one mistake in this project that couldn't be repaired.
+
+Copies on macOS and Linux, and from the zip, don't update themselves yet.
+
+## How a release happens
+
+1. Pull requests go to a working branch. Linux tests run there, with pages in processes of their own and without.
+2. Windows and macOS builds start for a candidate. They take over an hour.
+3. All test programs run on all three systems. A browser is opened by script on real sites, and errors in their scripts are compared with the last version.
+4. Packages, checksums, signatures. The notes are written, with the known limits.
+5. A person says yes. Then it is published, and the update after that.
+
+The public repository gets the source of each release as one commit. Work between releases isn't public step by step, so its history reads as a series of large commits. This isn't ideal for people who want to follow, and it is one of the reasons for this wiki.
+
+### What went wrong
+
+- **preview.19** had passed everything, and stopped a video player and froze a news site. We had only looked at first screens. Now there is a round over 40 sites with their errors.
+- **preview.14** was the first that knew of proxies. No test machine had one, so nobody had noticed that nothing loaded behind them.
+- **Mac title bars** couldn't be dragged until preview.22. Our scripts had moved windows by other means than a mouse.
+
+What these have in common is that the tests did what we thought of, on machines like ours.
+
+## Dependencies
+
+`Cargo.lock` names about a thousand packages, not all of which end up in any one build. About forty are [changed copies](Working-on-the-Servo-Fork.md) in `engine/`, and two are in `vendor/`. `Cargo.lock` is part of the repository, and releases are built with `--locked`. The toolchain is fixed in `rust-toolchain.toml`.
+
+## What is left
+
+- **Updates for macOS and Linux.**
+- **Builds that others can reproduce** bit for bit. The signatures change the files, and paths are in there.
+- **A channel for finished versions** next to the one for previews.
+- **Public tests**: running the tests for pull requests in the public repository.
+- **Intel Macs, ARM Linux, ARM Windows.** Graviola and Cranelift support ARM. Our packaging doesn't.
+- **Flatpak** and the systems' own stores.

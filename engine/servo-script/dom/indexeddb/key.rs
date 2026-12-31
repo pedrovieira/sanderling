@@ -283,10 +283,13 @@ pub fn convert_value_to_key(
 
             // If input is a buffer source type:
             if IsArrayBufferObject(*object) || JS_IsArrayBufferViewObject(*object) {
+                // Added for Sanderling: a view of shared memory is not one.
+                if js::typedarray::is_shared(*object) {
+                    return Ok(ConversionResult::Invalid);
+                }
                 let is_detached = if IsArrayBufferObject(*object) {
                     IsDetachedArrayBufferObject(*object)
                 } else {
-                    // Shared ArrayBuffers are not supported here, so this stays false.
                     let mut is_shared = false;
                     rooted!(
                         in (cx.raw_cx()) let view_buffer =

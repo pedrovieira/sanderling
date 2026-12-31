@@ -17,6 +17,7 @@ use net_traits::request::{
 use percent_encoding::percent_decode_str;
 use serde_json::json;
 use servo::ServoUrl;
+use servo::extension_clipboard::ClipboardAccess;
 use servo::protocol_handler::{
     DoneChannel, FetchContext, NetworkError, ProtocolHandler, Request, ResourceFetchTiming,
     Response, ResponseBody,
@@ -24,7 +25,7 @@ use servo::protocol_handler::{
 use url::Url;
 
 use super::downloads;
-use super::manifest::{Extension, fill_in_messages, resolve};
+use super::manifest::{CLIPBOARD_READ, Extension, fill_in_messages, resolve};
 use super::moving;
 use super::requests::Fetched;
 use super::rules::Rules;
@@ -36,6 +37,11 @@ pub const SCHEME: &str = "chrome-extension";
 const FETCH_PATH: &str = "_sanderling/fetch";
 /// Where they save files through.
 const DOWNLOAD_PATH: &str = "_sanderling/download";
+
+/// The least that pages of newer extensions forbid, whatever their manifest says: scripts that are
+/// not among the extension's files, and code from strings. Chrome does not install an extension that
+/// allows itself more.
+const LEAST_POLICY: &str = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'";
 
 const NO_FILE: &str = "the extension has no such file";
 
@@ -73,6 +79,16 @@ impl Served {
     pub fn remove(&self, id: &str) {
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.remove(id);
+    }
+
+    /// What an extension may do with the clipboard at any time.
+    pub fn clipboard_access(&self, id: &str) -> ClipboardAccess {
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        let has = |name| (entries.get(id)).is_some_and(|entry| entry.extension.has_permission(name));
+        ClipboardAccess {
+            can_read: has(CLIPBOARD_READ),
+            can_write: has("clipboardWrite"),
+        }
     }
 
     pub(super) fn set_moving(&self, id: &str, page: Option<Arc<moving::Page>>) {
@@ -294,6 +310,17 @@ impl Entry {
             if let Ok(value) = value.parse() {
                 response.headers.insert(name, value);
             }
+        }
+        // In addition to the extension's own policy. What one of them forbids is forbidden.
+        if extension.manifest_version > 2 && !is_sandboxed {
+            let mut least = with_own_address(LEAST_POLICY, &extension.id);
+            if self.background_html(path).is_some() {
+                least = with_nonce(&least, &self.nonce);
+            }
+            match least.parse() {
+                Ok(least) => response.headers.append(http::header::CONTENT_SECURITY_POLICY, least),
+                Err(_) => return failure(NO_FILE),
+            };
         }
         response
     }

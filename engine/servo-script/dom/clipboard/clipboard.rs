@@ -7,13 +7,18 @@ use std::str::FromStr;
 use data_url::mime::Mime;
 use dom_struct::dom_struct;
 use embedder_traits::EmbedderMsg;
+use embedder_traits::extension_clipboard::ClipboardAccess;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::HandleValue as SafeHandleValue;
 use script_bindings::reflector::reflect_dom_object;
+use servo_base::generic_channel;
 use servo_constellation_traits::BlobImpl;
+use servo_url::ImmutableOrigin;
+use servo_url::origin::EXTENSION_SCHEME;
 
-use super::clipboarditem::Representation;
+use super::clipboarditem::{ClipboardItem, Representation};
+use super::writing;
 use crate::dom::bindings::codegen::Bindings::ClipboardBinding::{
     ClipboardMethods, PresentationStyle,
 };
@@ -94,10 +99,27 @@ impl Clipboard {
         reflect_dom_object(cx, Box::new(Clipboard::new_inherited()), global)
     }
 
-    /// Sanderling: whether this is a page of an extension, which has its manifest to answer for what
-    /// it does with the clipboard.
-    fn is_for_extension(&self) -> bool {
-        self.global().get_url().scheme() == "chrome-extension"
+    /// Sanderling: what this page may do with the clipboard at any time. That is nothing, except
+    /// for the pages of extensions with permission. Sandboxed pages of extensions have no origin,
+    /// and none of the extension's rights. The browser checks all of this again, see `gateway.rs`.
+    fn access(&self) -> ClipboardAccess {
+        let global = self.global();
+        let extension = match global.origin().immutable() {
+            ImmutableOrigin::Tuple(scheme, host, _) if scheme == EXTENSION_SCHEME => {
+                host.to_string()
+            },
+            _ => return ClipboardAccess::default(),
+        };
+        let window = global.as_window();
+        let Some((sender, receiver)) = generic_channel::channel() else {
+            return ClipboardAccess::default();
+        };
+        window.send_to_embedder(EmbedderMsg::GetClipboardAccess(
+            window.webview_id(),
+            extension,
+            sender,
+        ));
+        receiver.recv().unwrap_or_default()
     }
 }
 
@@ -118,8 +140,8 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         // to reject p with "NotAllowedError" DOMException in realm.
         // Step 3.2.2 Abort these steps.
         // Sanderling: there is no way to ask the user yet, so web pages cannot read the clipboard.
-        // They still get what the user pastes.
-        if !self.is_for_extension() {
+        // They still get what the user pastes. Extensions need `clipboardRead`.
+        if !self.access().can_read {
             p.reject_error(realm, Error::NotAllowed(None));
             return p;
         }
@@ -151,8 +173,8 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
         // to reject p with "NotAllowedError" DOMException in realm.
         // Step 3.2.2 Abort these steps.
-        // Sanderling: web pages can only write right after a click or a key.
-        if !self.is_for_extension() && !global.as_window().has_transient_activation() {
+        // Sanderling: only right after a click or a key, or for an extension with `clipboardWrite`.
+        if !global.as_window().has_transient_activation() && !self.access().can_write {
             p.reject_error(realm, Error::NotAllowed(None));
             return p;
         }
@@ -193,6 +215,18 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
         );
 
         // Step 3.4 Return p.
+        p
+    }
+
+    /// <https://w3c.github.io/clipboard-apis/#dom-clipboard-write>
+    fn Write(&self, realm: &mut CurrentRealm, data: Vec<DomRoot<ClipboardItem>>) -> RootedPromise {
+        let p = Promise::new_in_realm(realm);
+        // The same rule as for `WriteText`.
+        if !self.global().as_window().has_transient_activation() && !self.access().can_write {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
+        writing::write(realm, self, &data, &p);
         p
     }
 }

@@ -37,6 +37,19 @@ fn fits(width: u64, height: u64) -> bool {
     width.saturating_mul(height).saturating_mul(4) <= MOST_BYTES
 }
 
+/// Added for Sanderling: the pixels of a PNG file, as red, green, blue and alpha, not multiplied, with
+/// its width and height. Of an animated one, this is the picture for programs without animations.
+/// None if it is no such file, or has more than `most_pixels`.
+pub fn decode_png(file: &[u8], most_pixels: u64) -> Option<(u32, u32, Vec<u8>)> {
+    let decoder = png::PngDecoder::with_limits(Cursor::new(file), Limits::default()).ok()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > most_pixels {
+        return None;
+    }
+    let picture = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
+    Some((width, height, picture.into_raw()))
+}
+
 enum GenericImageDecoder<'a> {
     Apng(Box<png::ApngDecoder<Cursor<&'a [u8]>>>),
     Png(Box<png::PngDecoder<Cursor<&'a [u8]>>>),

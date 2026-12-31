@@ -453,11 +453,17 @@ impl DedicatedWorkerGlobalScope {
         let worker_name = worker_options.name.to_string();
         let credentials = worker_options.credentials.convert();
 
+        let isolated_for = script_bindings::shared_memory::isolated_for();
+
         thread::Builder::new()
             .name(format!("WW:{}", worker_url.debug_compact()))
             .spawn(move || {
                 thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
                 ScriptEventLoopId::install(event_loop_id);
+                // Added for Sanderling.
+                if let Some(origin) = isolated_for {
+                    script_bindings::shared_memory::isolate_for(origin);
+                }
 
                 let WorkerScriptLoadOrigin {
                     referrer_url,
@@ -1052,7 +1058,7 @@ impl DedicatedWorkerGlobalScope {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        let data = structuredclone::write(cx, message, Some(transfer))?;
+        let data = structuredclone::write_shared(cx, self.upcast(), message, Some(transfer))?;
         let worker = self.worker.borrow().as_ref().unwrap().clone();
         let global_scope = self.upcast::<GlobalScope>();
         let pipeline_id = global_scope.pipeline_id();

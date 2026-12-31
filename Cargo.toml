@@ -41,8 +41,8 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Takes accents off letters. The version that `url` uses.
 icu_normalizer = "2"
-# For the icons of extensions, with the formats that Servo has anyway.
-image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
+# For the icons of extensions and for copying pictures, with the formats that Servo has anyway.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 # The JavaScript engine, as Servo names it.
 js = { package = "mozjs", version = "=0.28.0", default-features = false }
 memchr = "2"
@@ -172,7 +172,14 @@ winresource = "0.1"
 name = "companions"
 harness = false
 
+[[test]]
+# The same for an app that opens addresses.
+name = "other_apps"
+harness = false
+
 [dev-dependencies]
+# For the ids of tabs.
+servo-base = "=0.9.0"
 # For tests/channels.rs.
 ipc-channel = "0.23.2"
 # For tests/compression.rs.
@@ -252,6 +259,8 @@ mozjs = { path = "js/servo/mozjs" }
 # The channels between processes, changed so that pages can run in a sandbox on Windows.
 ipc-channel = { path = "engine/ipc-channel" }
 servo-webgl = { path = "engine/servo-webgl" }
+# The clipboard, changed so that other programs on Windows find the end of copied HTML.
+arboard = { path = "engine/arboard" }
 # The WebP decoder, changed for speed.
 image-webp = { path = "engine/image-webp" }
 # Draws SVG, changed for speed and so that large numbers do no harm.

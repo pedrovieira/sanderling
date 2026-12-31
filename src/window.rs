@@ -14,10 +14,19 @@ use crate::frame::Frame;
 const SMALLEST: LogicalSize<f64> = LogicalSize::new(500.0, 200.0);
 const USUAL: LogicalSize<f64> = LogicalSize::new(1280.0, 800.0);
 
+/// Whether a window of the usual size would stick out, or leaves no room for a taskbar. That is so on
+/// many laptops: at 150 %, 1920 x 1080 leaves 1280 x 720, and 1920 x 1200 leaves 1280 x 800.
+pub fn is_small(screen: LogicalSize<f64>) -> bool {
+    screen.width <= USUAL.width || screen.height <= USUAL.height
+}
+
 /// How large a window opens. The size that it had the last time can be from a larger screen.
 pub fn first_size(last: Option<(f64, f64)>, screen: Option<LogicalSize<f64>>) -> LogicalSize<f64> {
     let Some((width, height)) = last else {
-        return USUAL;
+        // It opens maximized on a small screen. This is what it goes back to from there.
+        return (screen.filter(|screen| is_small(*screen))).map_or(USUAL, |screen| {
+            LogicalSize::new(screen.width * 0.8, screen.height * 0.8)
+        });
     };
     let most = screen.unwrap_or(LogicalSize::new(f64::MAX, f64::MAX));
     LogicalSize::new(
@@ -136,7 +145,6 @@ mod tests {
     #[test]
     fn opens_as_large_as_the_last_time() {
         let screen = Some(LogicalSize::new(1024.0, 768.0));
-        assert_eq!(first_size(None, screen), USUAL);
         assert_eq!(
             first_size(Some((900.0, 700.0)), screen),
             LogicalSize::new(900.0, 700.0)
@@ -152,5 +160,23 @@ mod tests {
         );
         // Changed by hand.
         assert_eq!(first_size(Some((-1.0, 0.0)), None), SMALLEST);
+    }
+
+    #[test]
+    fn fits_on_the_screen_the_first_time() {
+        let full_hd = LogicalSize::new(1920.0, 1080.0);
+        assert!(!is_small(full_hd));
+        assert_eq!(first_size(None, Some(full_hd)), USUAL);
+        // It would fit, but not above a taskbar.
+        assert!(is_small(USUAL));
+        assert_eq!(first_size(None, None), USUAL);
+        // The same screen at 150 %.
+        let laptop = LogicalSize::new(1280.0, 720.0);
+        assert!(is_small(laptop));
+        assert_eq!(
+            first_size(None, Some(laptop)),
+            LogicalSize::new(1024.0, 576.0)
+        );
+        assert!(is_small(LogicalSize::new(1024.0, 1366.0)));
     }
 }

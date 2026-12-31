@@ -40,6 +40,8 @@ pub struct TabDrag {
     start: DevicePoint,
     /// Where on the tab that was, before scaling.
     grip: (f64, f64),
+    /// The place of the tab then, before the mouse moved it past others.
+    from: usize,
     is_moving: bool,
     /// Whether letting go opens a window for it, where the tab cannot go with the mouse.
     is_out: bool,
@@ -65,6 +67,7 @@ impl Browser {
             tab,
             start: self.cursor,
             grip,
+            from: index,
             is_moving: false,
             is_out: false,
         });
@@ -77,11 +80,11 @@ impl Browser {
         let Some(drag) = &self.tab_drag else {
             return;
         };
-        let (tab, start, grip) = (drag.tab, drag.start, drag.grip);
+        let (tab, start, grip, from) = (drag.tab, drag.start, drag.grip, drag.from);
         let moved = cursor - start;
         let has_moved = moved.length() > DRAG_START * scale as f32;
         let is_out = self.is_pulled_out(start, has_moved);
-        if is_out && self.start_travel(tab, grip) {
+        if is_out && self.start_travel(tab, grip, from) {
             self.tab_drag = None;
             return;
         }

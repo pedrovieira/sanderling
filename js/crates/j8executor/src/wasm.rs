@@ -1,4 +1,6 @@
 use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{Ordering, fence};
+use core::time::Duration;
 use std::sync::{Mutex, PoisonError};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -20,13 +22,13 @@ use j8bytecode::{
     Constant, Insn, Op, WasmCatchKind, WasmCompositeType, WasmExternKind, WasmFuncType, WasmGlobalType, WasmImportKind, WasmMemArg, WasmMemoryType, WasmRefType, WasmSegmentMode, WasmStorageType,
     WasmTableType, WasmValType,
 };
-use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, Termination, WordSlot};
+use j8framework::{ExternalCharge, GcSlot, IsoCell, Mutation, ScopeLocal, Static, Termination, WaitResult, WordSlot};
 use j8lockfree::AtomicRefCell;
 use jit::WasmJit;
 pub use entity::{Make as WasmMake, WasmTableLayout, WasmTypeOf};
 pub use gc::WasmObject;
 pub use jit::{WasmCtx, WasmJitFunction, WasmMachine, WasmMemoryOwner};
-pub use js::WebAssembly;
+pub use js::{WasmShared, WebAssembly};
 pub use types::{Field as WasmField, Types as WasmSupertypes};
 use types::{Field, Hierarchy, Layout, Types};
 
@@ -224,6 +226,16 @@ pub trait WasmHost<'scope> {
         Ok(())
     }
 
+    /// Whether other threads can have the memories that a module asks for as shared. If not, those are this thread's own.
+    fn shares_memory(&self) -> bool {
+        true
+    }
+
+    /// Whether this thread may wait for others.
+    fn can_wait(&self) -> bool {
+        true
+    }
+
     /// Pay for `n` instructions that ran.
     fn spent(&mut self, _n: usize) {}
 
@@ -349,7 +361,7 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     /// A memory of type `ty`, or None when the host refuses its bytes or there is no memory for them.
     pub fn host_memory(&mut self, ty: WasmMemoryType) -> Option<ScopeLocal<'scope, WasmMemory<'scope>>> {
         let charge = self.host.charge(self.mc, WasmMemory::initial_bytes(ty)?)?;
-        Some(self.mc.alloc(WasmMemory::new(ty, charge)?))
+        Some(self.mc.alloc(WasmMemory::new(ty, self.host.shares_memory(), charge)?))
     }
 
     pub fn host_global(&self, ty: WasmGlobalType, v: (u64, u128)) -> ScopeLocal<'scope, WasmGlobal<'scope>> {
@@ -430,7 +442,10 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             }
             (WasmImportKind::Memory(t), WasmExtern::Memory(x)) => {
                 let have = x.get();
-                have.ty.memory64 == t.memory64 && have.ty.page_size_log2 == t.page_size_log2 && Self::limits_match((have.pages(), have.ty.limits.max), (t.limits.min, t.limits.max))
+                have.ty.memory64 == t.memory64
+                    && have.ty.shared == t.shared
+                    && have.ty.page_size_log2 == t.page_size_log2
+                    && Self::limits_match((have.pages(), have.ty.limits.max), (t.limits.min, t.limits.max))
             }
             (WasmImportKind::Global(t), WasmExtern::Global(g)) => {
                 let have = *g.get().ty;
@@ -713,21 +728,16 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
     /// Grow `memory` by `delta` pages, counting the new bytes with what `charge` gives for them: the old size in pages, or `u64::MAX` (and nothing changed)
     /// past the memory's maximum or when `charge` refuses the bytes or there is no memory for them.
     pub fn grow_memory(mc: &Mutation<'scope>, memory: &WasmMemory<'scope>, delta: u64, charge: impl FnOnce(usize) -> Option<ExternalCharge>) -> u64 {
-        let page = 1u64 << memory.ty.page_size_log2;
-        let old = memory.pages();
-        let limit = memory.ty.limits.max.unwrap_or(u64::MAX).min(if memory.ty.page_size_log2 == 16 { MAX_PAGES } else { u64::from(u32::MAX) });
-        match old.checked_add(delta) {
-            Some(n) if n <= limit => {
-                let (Ok(len), Ok(more)) = (usize::try_from(n * page), usize::try_from(delta * page)) else { return u64::MAX };
-                let Some(more) = charge(more) else { return u64::MAX };
-                if !memory.bytes.grow(len, more) {
-                    return u64::MAX;
-                }
-                js::Js::detach(mc, memory);
-                old
-            }
-            _ => u64::MAX,
-        }
+        let most = WasmMemory::most_bytes(*memory.ty);
+        let grown = || {
+            let by = usize::try_from(u128::from(delta) << memory.ty.page_size_log2).ok()?;
+            // Before anything is counted for what cannot be.
+            memory.data().len().checked_add(by).filter(|&len| len <= most)?;
+            memory.bytes.grow(by, most, charge(by)?)
+        };
+        let Some(old) = grown() else { return u64::MAX };
+        js::Js::detach(mc, memory);
+        u64::try_from(old).unwrap_or(u64::MAX) >> memory.ty.page_size_log2
     }
 
     pub fn grow_table(mc: &Mutation<'scope>, table: &WasmTable<'scope>, init: u64, delta: u64) -> u64 {
@@ -941,13 +951,16 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
         Ok(())
     }
 
-    /// An atomic access, whose operands are in the registers from `base` on. A memory belongs to one thread here, also one that was asked for as shared, so
-    /// nothing can come between the parts of an access, nobody waits, and whoever waited would do so for ever.
+    /// An atomic access, whose operands are in the registers from `base` on.
     fn atomic(&mut self, instance: &'scope WasmInstance<'scope>, access: WasmMemArg, base: usize) -> Result<(), WasmTrap> {
         /// How many bytes the operators of each kind take, in their order: those of i32, i64, i32 with 8 and 16 bits, and i64 with 8, 16 and 32.
         const SIZES: [usize; 7] = [4, 8, 1, 2, 1, 2, 4];
-        let m = instance.memory(access.memory as usize);
         let code = usize::from(access.lane);
+        if code == 3 {
+            fence(Ordering::SeqCst);
+            return Ok(());
+        }
+        let m = instance.memory(access.memory as usize);
         let of_kind = code.checked_sub(0x10).map(|at| (at / 7, at % 7));
         let size = match (code, of_kind) {
             (0 | 1, _) => 4,
@@ -959,43 +972,73 @@ impl<'a, 'scope> WasmStore<'a, 'scope> {
             return Err(WasmTrap::UnalignedAtomic);
         }
         let at = m.address(self.stack[base], access.offset, size)?;
-        let bytes = &mut m.data()[at..at + size];
-        let mut old = [0u8; 8];
-        old[..size].copy_from_slice(bytes);
-        let old = u64::from_le_bytes(old);
         // The registers of an i32 may have anything in their upper half.
         let is_i32 = matches!(of_kind, Some((_, 0 | 2 | 3))) || code == 1;
         let operand = |i: usize| if is_i32 { self.stack[base + i] & u64::from(u32::MAX) } else { self.stack[base + i] };
-        let (new, result) = match (code, of_kind) {
-            (0, _) => (None, Some(0)),
-            (1 | 2, _) if !m.ty.shared => return Err(WasmTrap::NotShared),
-            // Nobody else could end the wait.
-            (1 | 2, _) if old == operand(1) => return Err(WasmTrap::CannotWait),
-            (1 | 2, _) => (None, Some(1)),
-            (_, Some((kind, _))) => match kind {
-                0 => (None, Some(old)),
-                1 => (Some(operand(1)), None),
-                2 => (Some(old.wrapping_add(operand(1))), Some(old)),
-                3 => (Some(old.wrapping_sub(operand(1))), Some(old)),
-                4 => (Some(old & operand(1)), Some(old)),
-                5 => (Some(old | operand(1)), Some(old)),
-                6 => (Some(old ^ operand(1)), Some(old)),
-                7 => (Some(operand(1)), Some(old)),
-                8 => {
-                    let expected = operand(1) & (u64::MAX >> (64 - 8 * size));
-                    ((old == expected).then(|| operand(2)), Some(old))
-                }
-                _ => return Err(WasmTrap::Unsupported),
-            },
-            _ => return Err(WasmTrap::Unsupported),
+        let Some((kind, _)) = of_kind else {
+            let shared = m.bytes.shared();
+            let (value, count) = (operand(1), self.stack[base + 1] & u64::from(u32::MAX));
+            self.stack[base] = if code == 0 {
+                shared.map_or(0, |memory| memory.notify(at, usize::try_from(count).unwrap_or(usize::MAX))) as u64
+            } else if m.ty.shared {
+                let timeout = u64::try_from(self.stack[base + 2].cast_signed()).ok().map(Duration::from_nanos);
+                self.wait(m, at, size, value, timeout)?
+            } else {
+                return Err(WasmTrap::NotShared);
+            };
+            return Ok(());
         };
-        if let Some(new) = new {
-            bytes.copy_from_slice(&new.to_le_bytes()[..size]);
+        if kind > 8 {
+            return Err(WasmTrap::Unsupported);
         }
-        if let Some(result) = result {
-            self.stack[base] = result;
+        // Only the instructions with that many operands have more than one.
+        let (x, y) = (if kind == 0 { 0 } else { operand(1) }, if kind == 8 { operand(2) } else { 0 });
+        let new = |old: u64| match kind {
+            0 => None,
+            2 => Some(old.wrapping_add(x)),
+            3 => Some(old.wrapping_sub(x)),
+            4 => Some(old & x),
+            5 => Some(old | x),
+            6 => Some(old ^ x),
+            8 => (old == x & (u64::MAX >> (64 - 8 * size))).then_some(y),
+            _ => Some(x),
+        };
+        let old = if let Some(memory) = m.bytes.shared() {
+            memory.update(at, size, new)
+        } else {
+            let bytes = &mut m.data()[at..at + size];
+            let mut old = [0u8; 8];
+            old[..size].copy_from_slice(bytes);
+            let old = u64::from_le_bytes(old);
+            if let Some(new) = new(old) {
+                bytes.copy_from_slice(&new.to_le_bytes()[..size]);
+            }
+            old
+        };
+        if kind != 1 {
+            self.stack[base] = old;
         }
         Ok(())
+    }
+
+    /// Waits until another thread notifies `at`, if the number of `size` bytes there is `expected`: 0 if one did, 1 if it is another number, 2 when `timeout`
+    /// is over.
+    fn wait(&mut self, m: &WasmMemory<'scope>, at: usize, size: usize, expected: u64, timeout: Option<Duration>) -> Result<u64, WasmTrap> {
+        let Some(memory) = m.bytes.shared() else {
+            // Nobody else has it, so nobody could end the wait.
+            let mut now = [0u8; 8];
+            now[..size].copy_from_slice(&m.data()[at..at + size]);
+            return if u64::from_le_bytes(now) == expected { Err(WasmTrap::CannotWait) } else { Ok(1) };
+        };
+        let Some(stop) = self.stop.filter(|_| self.host.can_wait()) else { return Err(WasmTrap::CannotWait) };
+        let host = &mut *self.host;
+        // Whether the code is to end, `stop` says after this.
+        match memory.wait_and_serve(at, size, expected, timeout, stop, &mut || drop(host.halted())) {
+            Ok(WaitResult::Ok) => Ok(0),
+            Ok(WaitResult::NotEqual) => Ok(1),
+            Ok(WaitResult::TimedOut) => Ok(2),
+            Err(_) => Err(WasmTrap::Terminated),
+        }
     }
 
     /// SIMD instructions: their fields in the order of the WebAssembly operator's (see `simd::Vector::run`).

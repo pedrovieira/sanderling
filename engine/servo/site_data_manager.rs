@@ -287,6 +287,19 @@ impl SiteDataManager {
         self.private_storage_threads.forget(sites) && is_forgotten
     }
 
+    /// Sanderling: clears only the storage (localStorage, sessionStorage, IndexedDB, Cache
+    /// Storage) of these sites, leaving cookies and machine code alone. Used for the
+    /// `Clear-Site-Data: "storage"` directive, whose cookies and cache parts are handled in the
+    /// net process. `is_private` selects which store to clear, so a private-window response never
+    /// clears normal-window storage or vice versa. Returns whether all of it is gone.
+    pub fn forget_storage(&self, sites: &Sites, is_private: bool) -> bool {
+        if is_private {
+            self.private_storage_threads.forget(sites)
+        } else {
+            self.public_storage_threads.forget(sites)
+        }
+    }
+
     /// Sanderling: forgets the machine code of the scripts of all sites. It shows which ones were
     /// visited, so it goes with the history too.
     pub fn forget_machine_code(&self) {

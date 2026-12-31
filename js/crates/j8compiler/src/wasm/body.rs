@@ -917,7 +917,11 @@ impl<'a, 'm> Body<'a, 'm> {
                 let d = self.dst(h - 2);
                 self.e.mov(d, y, 2);
             }
-            Operator::AtomicFence { .. } => {}
+            // It has no memory, and no operands.
+            Operator::AtomicFence { .. } => {
+                let k = self.e.constant(Constant::MemArg(WasmMemArg { op: Op::MemoryAtomic, memory: 0, offset: 0, lane: 3 }));
+                self.e.op(Op::MemoryAtomic, 0, Self::index(at, k, "constant")?, 0);
+            }
             _ if self.module[at] == ATOMIC => self.atomic(at, h)?,
             _ => {
                 if let Operator::ArrayGet { array_type_index } | Operator::ArrayGetS { array_type_index } | Operator::ArrayGetU { array_type_index } | Operator::ArraySet { array_type_index } = *op {

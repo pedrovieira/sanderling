@@ -390,6 +390,10 @@ impl WebRequests {
                 let Ok(answer) = receiver.await else {
                     continue;
                 };
+                // The permission can be gone by now.
+                if !extension.may_call("webRequest") {
+                    continue;
+                }
                 if let Ok(Returned {
                     value: Some(decision),
                 }) = serde_json::from_str(&answer)

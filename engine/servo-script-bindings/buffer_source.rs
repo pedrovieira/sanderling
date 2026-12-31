@@ -116,8 +116,8 @@ impl<'a> From<&'a ArrayBufferViewOrArrayBuffer> for ArrayBufferViewOrArrayBuffer
 ///   `GetArrayBuffer(LengthAndData|ViewLengthAndData)` returns a null pointer
 ///   and zero length. `to_vec()` thus produces an empty `Vec<u8>`.
 ///
-/// - **SharedArrayBuffer**: Not applicable — `ArrayBufferViewOrArrayBuffer`
-///   does not include a SharedArrayBuffer variant.
+/// - **SharedArrayBuffer**: Only in what [`allow_shared_buffer_source`] gives, where it is an
+///   `ArrayBuffer`. The bytes are copied as they are at that moment.
 pub fn get_buffer_source_copy(source: ArrayBufferViewOrArrayBufferRef<'_>) -> Vec<u8> {
     match source {
         ArrayBufferViewOrArrayBufferRef::ArrayBufferView(view) => view.to_vec(),
@@ -126,7 +126,22 @@ pub fn get_buffer_source_copy(source: ArrayBufferViewOrArrayBufferRef<'_>) -> Ve
     .unwrap_or(vec![])
 }
 
-/// Returns a slice referencing the bytes in the buffer source, without copying.
+/// Sanderling: an argument that is an `AllowSharedBufferSource`. The code generator has no such
+/// type.
+///
+/// <https://webidl.spec.whatwg.org/#AllowSharedBufferSource>
+#[expect(clippy::not_unsafe_ptr_arg_deref, reason = "Only looks at what it is given")]
+pub fn allow_shared_buffer_source(object: *mut JSObject) -> Fallible<ArrayBufferViewOrArrayBuffer> {
+    if let Ok(view) = TypedArray::from_even_shared(object) {
+        return Ok(ArrayBufferViewOrArrayBuffer::ArrayBufferView(RootedTraceableBox::new(view)));
+    }
+    TypedArray::from_even_shared(object)
+        .map(|buffer| ArrayBufferViewOrArrayBuffer::ArrayBuffer(RootedTraceableBox::new(buffer)))
+        .map_err(|()| Error::Type(c"The argument is not a buffer or a view of one.".to_owned()))
+}
+
+/// Returns a slice referencing the bytes in the buffer source, without copying, unless the memory
+/// is shared.
 ///
 /// Use this instead of [`get_buffer_source_copy`] when the data is consumed
 /// synchronously — it avoids the allocation of a `Vec<u8>`.
@@ -135,8 +150,8 @@ pub fn get_buffer_source_slice<'a>(
     no_gc: &'a NoGC,
 ) -> &'a [u8] {
     match source {
-        ArrayBufferViewOrArrayBuffer::ArrayBufferView(view) => view.as_slice_safe(no_gc),
-        ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => buffer.as_slice_safe(no_gc),
+        ArrayBufferViewOrArrayBuffer::ArrayBufferView(view) => view.part_safe(no_gc, 0..view.len()),
+        ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => buffer.part_safe(no_gc, 0..buffer.len()),
     }
     .unwrap_or(&[])
 }

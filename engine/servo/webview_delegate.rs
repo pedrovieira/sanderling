@@ -19,6 +19,7 @@ use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
 use servo_base::id::PipelineId;
 use servo_constellation_traits::{EmbedderToConstellationMessage, NavigationRequestId};
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
+use servo_url::outside::OutsideLink;
 use tokio::sync::oneshot::Sender;
 use url::Url;
 use webrender_api::units::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
@@ -992,6 +993,11 @@ pub trait WebViewDelegate {
     /// Sanderling: another page has taken the place of the one that was there, or the same one was
     /// loaded again. Comes before anything that the new page asks for, unlike the load status.
     fn notify_page_changed(&self, _webview: WebView) {}
+
+    /// Sanderling: a page wants to go to an address that is for another app on the computer, or to
+    /// open a window for one. Nothing happens unless the embedder does it. Any page can ask at any
+    /// time, so ask the user first.
+    fn request_outside_link(&self, _webview: WebView, _link: OutsideLink) {}
 
     /// Sanderling: this [`WebView`] is on its way to another page, or not any more. Meanwhile the
     /// load status is that of the page which is still there.

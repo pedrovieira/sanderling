@@ -113,6 +113,11 @@ impl BufferData {
         Self { bytes: Some(bytes), max: None, shared: false, immutable: false, wasm_memory: true, charge: None }
     }
 
+    /// The bytes of a WebAssembly memory that several threads have, which counts them itself.
+    pub fn for_shared_wasm_memory(bytes: crate::SharedBytes) -> Self {
+        Self { bytes: Some(bytes.into()), max: None, shared: true, immutable: false, wasm_memory: true, charge: None }
+    }
+
     pub fn is_detachable(&self) -> bool {
         !self.shared && !self.immutable && !self.wasm_memory
     }
@@ -155,7 +160,7 @@ impl BufferData {
     }
 
     pub fn detach_wasm_memory(&mut self) {
-        if self.wasm_memory {
+        if self.wasm_memory && !self.shared {
             super::bytes_moved();
             self.bytes = None;
         }
@@ -175,6 +180,34 @@ impl BufferData {
             charge.release(charge.bytes().saturating_sub(len));
         }
         true
+    }
+}
+
+/// A `SharedArrayBuffer` on its way to another thread, which gets one with the same bytes.
+#[derive(Clone)]
+pub struct SharedBuffer {
+    bytes: crate::SharedBytes,
+    max: Option<usize>,
+    wasm_memory: bool,
+}
+
+impl SharedBuffer {
+    pub fn of(v: crate::Value<'_>) -> Option<Self> {
+        let o = v.as_object()?;
+        let crate::ObjectKind::ArrayBuffer(data) = &o.borrow().kind else { return None };
+        let Some(Backing::Shared(bytes)) = data.bytes().filter(|_| data.shared) else { return None };
+        Some(Self { bytes: bytes.clone(), max: data.max, wasm_memory: data.wasm_memory })
+    }
+
+    pub fn into_object<'scope>(self, a: &mut crate::Scope<'scope, '_>) -> Result<JsObject<'scope>, crate::Error> {
+        let data = if self.wasm_memory {
+            BufferData::for_shared_wasm_memory(self.bytes)
+        } else {
+            let charge = a.charge_external(self.bytes.len())?;
+            BufferData::new(self.bytes.into(), self.max, true, charge)
+        };
+        let kind = crate::ObjectKind::ArrayBuffer(alloc::boxed::Box::new(data));
+        Ok(crate::ObjectData { kind, proto: Some(a.context.shared_array_buffer_proto), ..crate::ObjectData::default() }.alloc(a.mc))
     }
 }
 

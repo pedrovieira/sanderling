@@ -134,6 +134,9 @@ pub struct Response {
     /// <https://fetch.spec.whatwg.org/#response-request-includes-credentials>
     /// A response has an associated request-includes-credentials, which is initially true.
     pub request_includes_credentials: bool,
+
+    /// Sanderling: whether this is for a page that is isolated, see [`crate::page_policies::settle`].
+    pub is_isolated: bool,
 }
 
 impl Response {
@@ -159,6 +162,7 @@ impl Response {
             range_requested: false,
             request_includes_credentials: true,
             redirect_taint: Default::default(),
+            is_isolated: false,
         }
     }
 
@@ -193,6 +197,7 @@ impl Response {
             range_requested: false,
             request_includes_credentials: true,
             redirect_taint: Default::default(),
+            is_isolated: false,
         }
     }
 
@@ -348,6 +353,7 @@ impl Response {
                 .tls_security_info
                 .clone_from(&response.tls_security_info);
             metadata.redirect_taint = response.redirect_taint;
+            metadata.is_isolated = response.is_isolated;
             metadata
         }
 

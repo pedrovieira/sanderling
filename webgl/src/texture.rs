@@ -58,6 +58,8 @@ pub enum Data<'a> {
         buffer: &'a wgpu::Buffer,
         in_use: &'a Use,
         offset: u64,
+        /// The size that the page gave it. There can be more space.
+        size: u64,
     },
 }
 
@@ -73,7 +75,7 @@ impl Data<'_> {
         match self {
             Data::None => u64::MAX,
             Data::Bytes(bytes) => bytes.len() as u64,
-            Data::Buffer { buffer, offset, .. } => buffer.size().saturating_sub(*offset),
+            Data::Buffer { offset, size, .. } => size.saturating_sub(*offset),
         }
     }
 }
@@ -872,6 +874,7 @@ impl Texture {
                 buffer,
                 in_use,
                 offset: start,
+                ..
             } => {
                 if source.copy_buffer(recorder, buffer, in_use, start, &self.in_use, place, size) {
                     return Ok(());

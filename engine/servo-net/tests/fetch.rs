@@ -673,6 +673,41 @@ fn test_fetch_response_is_opaque_filtered() {
 }
 
 #[test]
+fn test_nosniff_is_checked_against_internal_headers_of_a_filtered_response() {
+    // The check goes by the headers of the internal response.
+    static MESSAGE: &'static [u8] = b"globalThis.ran = true;";
+    let handler =
+        move |_: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            response.headers_mut().insert(
+                HeaderName::from_static("x-content-type-options"),
+                HeaderValue::from_static("nosniff"),
+            );
+            *response.body_mut() = make_body(MESSAGE.to_vec());
+        };
+    let (server, url) = make_server(handler);
+
+    // An opaque origin against the server's origin makes this cross-origin, so the response is
+    // opaque-filtered.
+    let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url, Referrer::NoReferrer)
+        .origin(ImmutableOrigin::new_opaque())
+        .destination(Destination::Script)
+        .mode(RequestMode::NoCors)
+        .policy_container(Default::default())
+        .build();
+    let fetch_response = fetch(request, None);
+    let _ = server.close();
+
+    assert!(
+        fetch_response.is_network_error(),
+        "a nosniff script served as text/plain must be blocked even when cross-origin"
+    );
+}
+
+#[test]
 fn test_fetch_response_is_opaque_redirect_filtered() {
     static MESSAGE: &'static [u8] = b"";
     let handler =

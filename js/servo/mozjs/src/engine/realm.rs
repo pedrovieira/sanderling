@@ -327,6 +327,10 @@ pub(crate) unsafe fn JS_NewGlobalObject(
     if !shared.sharedMemoryAndAtomics_ || !shared.defineSharedArrayBufferConstructor_ {
         global.remove(a.mc, "SharedArrayBuffer");
     }
+    if !shared.sharedMemoryAndAtomics_ {
+        // `WebAssembly.Memory` must not give it either.
+        realm.context().keep_memory();
+    }
     let kind = class_kind(clasp, realm);
     global.borrow_mut(a.mc).kind = kind;
     from_object(global)

@@ -122,8 +122,16 @@ impl Registered {
         })
     }
 
-    /// Adds all of them, in place of those that it has added before.
+    /// Adds all of them, in place of those that it has added before. None while the extension does
+    /// not have the permission.
     pub fn install(&mut self, manager: &UserContentManager, prepare: Prepare) {
+        let permission = match self.origin {
+            Origin::Extension => "scripting",
+            Origin::User => "userScripts",
+        };
+        if !self.extension.has_permission(permission) {
+            return self.uninstall(manager);
+        }
         for index in 0..self.scripts.len() {
             let details = self.scripts[index].details.clone();
             match self.prepare(details, prepare) {

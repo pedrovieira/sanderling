@@ -385,6 +385,13 @@ impl FetchResponseListener for StylesheetContext {
             return;
         };
 
+        // Sanderling: rules that were cut off would style the page differently than its author wrote.
+        if status.is_err() {
+            let empty_stylesheet = self.empty_stylesheet(&document);
+            self.do_post_parse_tasks(false, empty_stylesheet, cx);
+            return;
+        }
+
         let element = self.element.root();
 
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:process-the-linked-resource

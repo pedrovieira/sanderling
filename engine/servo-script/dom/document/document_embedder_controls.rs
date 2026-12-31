@@ -28,6 +28,7 @@ use script_bindings::root::{Dom, DomRoot};
 use servo_base::Epoch;
 use servo_base::generic_channel::GenericSend;
 use servo_url::ServoUrl;
+use style::values::computed::Image;
 use style_traits::CSSPixel;
 
 use crate::dom::activation::Activatable;
@@ -37,8 +38,9 @@ use crate::dom::iterators::ShadowIncluding;
 use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElementTraits;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::types::{
-    Element, HTMLAnchorElement, HTMLElement, HTMLImageElement, HTMLInputElement, HTMLMediaElement,
-    HTMLSelectElement, HTMLVideoElement, Window,
+    Element, HTMLAnchorElement, HTMLBodyElement, HTMLElement, HTMLHtmlElement, HTMLImageElement,
+    HTMLInputElement, HTMLMediaElement, HTMLSelectElement, HTMLTextAreaElement, HTMLVideoElement,
+    Window,
 };
 use crate::messaging::MainThreadScriptMsg;
 
@@ -312,9 +314,21 @@ impl DocumentEmbedderControls {
             }
 
             if image_element.is_none() &&
-                let Some(candidate_image_element) = node.downcast::<HTMLImageElement>()
+                let Some(candidate_image_element) = node.downcast::<HTMLImageElement>() &&
+                !is_spacer(candidate_image_element)
             {
                 image_element = Some(DomRoot::from_ref(candidate_image_element))
+            }
+        }
+
+        // Sanderling: sites lay links, buttons and shades over their pictures and videos.
+        let mut background_url = None;
+        if image_element.is_none() && media_element.is_none() {
+            match self.media_below(cx, hit_test_result) {
+                Some(Below::Image(element)) => image_element = Some(element),
+                Some(Below::Media(element)) => media_element = Some(element),
+                Some(Below::Background(url)) => background_url = Some(url),
+                None => {},
             }
         }
 
@@ -341,10 +355,12 @@ impl DocumentEmbedderControls {
             ]);
         }
 
-        if let Some(image_element) = image_element.as_ref() {
+        if image_element.is_some() || background_url.is_some() {
             info.flags.insert(ContextMenuElementInformationFlags::Image);
             info.image_url = image_element
-                .full_image_url_for_user_interface()
+                .as_ref()
+                .and_then(|element| element.full_image_url_for_user_interface())
+                .or(background_url)
                 .map(ServoUrl::into_url);
 
             items.extend(vec![
@@ -385,6 +401,10 @@ impl DocumentEmbedderControls {
             info.frame = Some((WorldDocumentId(self.window.pipeline_id()), url));
         }
         if let Some(media_element) = media_element {
+            if media_element.is_stream() {
+                info.flags
+                    .insert(ContextMenuElementInformationFlags::Stream);
+            }
             let url = media_element.current_src_url().map(ServoUrl::into_url);
             if media_element.is::<HTMLVideoElement>() {
                 info.video_url = url;
@@ -457,6 +477,63 @@ impl DocumentEmbedderControls {
         );
     }
 
+    /// Sanderling: the picture or video that the user sees at a point, although something else is
+    /// over it that lets it through.
+    fn media_below(&self, cx: &mut JSContext, hit_test_result: &HitTestResult) -> Option<Below> {
+        let is_text_field = hit_test_result
+            .node
+            .inclusive_ancestors(ShadowIncluding::Yes)
+            .any(|node| {
+                node.is::<HTMLInputElement>() ||
+                    node.is::<HTMLTextAreaElement>() ||
+                    node.is_editing_host()
+            });
+        if is_text_field {
+            return None;
+        }
+        for node in self
+            .window
+            .nodes_at_point(cx, hit_test_result.point_in_frame)
+        {
+            // Text is on its element, which comes later. Only that one can hide something.
+            let Some(element) = node.downcast::<Element>() else {
+                continue;
+            };
+            if let Some(image) = element.downcast::<HTMLImageElement>() {
+                if is_spacer(image) {
+                    continue;
+                }
+                return Some(Below::Image(DomRoot::from_ref(image)));
+            }
+            // What a video consists of is in its shadow tree.
+            let media = node
+                .inclusive_ancestors(ShadowIncluding::Yes)
+                .find_map(DomRoot::downcast::<HTMLMediaElement>);
+            if let Some(media) = media {
+                return Some(Below::Media(media));
+            }
+            // These are about the page, not about something on it.
+            if element.is::<HTMLHtmlElement>() || element.is::<HTMLBodyElement>() {
+                return None;
+            }
+            let Some(style) = element.style(cx) else {
+                continue;
+            };
+            if style.get_effects().opacity == 0. {
+                continue;
+            }
+            let background = style.get_background();
+            if let Some(url) = background.background_image.0.iter().find_map(address) {
+                return Some(Below::Background(url));
+            }
+            let color = style.resolve_color(&background.background_color);
+            if color.alpha >= 1. {
+                return None;
+            }
+        }
+        None
+    }
+
     pub(crate) fn hide_tooltip(&self) {
         self.visible_elements
             .borrow_mut()
@@ -491,6 +568,28 @@ impl DocumentEmbedderControls {
             EmbedderControlRequest::Tooltip(TooltipRequest { text }),
             Some(point_in_frame.map(Au::from_f32_px)),
         );
+    }
+}
+
+/// Sanderling: what is below the place of a click.
+enum Below {
+    Image(DomRoot<HTMLImageElement>),
+    Media(DomRoot<HTMLMediaElement>),
+    Background(ServoUrl),
+}
+
+/// Sanderling: whether a picture has a single pixel. Some sites put these over the real ones, so that
+/// nobody saves those.
+fn is_spacer(image: &HTMLImageElement) -> bool {
+    image.NaturalWidth() == 1 && image.NaturalHeight() == 1
+}
+
+/// Sanderling: the address of a picture in CSS.
+fn address(image: &Image) -> Option<ServoUrl> {
+    match image {
+        Image::Url(url) => Some(url.url()?.clone().into()),
+        Image::ImageSet(set) => address(&set.items.get(set.selected_index)?.image),
+        _ => None,
     }
 }
 

@@ -9,7 +9,7 @@ use core::ptr::NonNull;
 use j8bytecode::{WasmExternKind, WasmFuncType, WasmGlobalType, WasmHeapType, WasmImportKind, WasmLimits, WasmMemoryType, WasmModule, WasmRefType, WasmTableType, WasmValType};
 use j8compiler::{CompileWasm, WasmError};
 use j8framework::{
-    Backing, BufferData, Capability, Context, Error, ErrorKind, External, Host, HostObject, Intrinsics, JsObject, Mutation, NativeClosure, ObjectData, ObjectKind, Property, Reaction, Scope, ScopeLocal, Slot, Trace,
+    Backing, BufferData, Capability, Context, Error, ErrorKind, External, Host, HostObject, Integrity, Intrinsics, JsObject, Mutation, NativeClosure, ObjectData, ObjectKind, Property, Reaction, Scope, ScopeLocal, SharedBytes, SharedMemory, Slot, Trace,
     Tracer, Value, ValueCell, ValueKind, WordSlot,
 };
 use num_bigint::BigInt;
@@ -46,6 +46,47 @@ impl<I: Intrinsics> Intrinsics for WebAssembly<I> {
     fn install<'scope>(&self, mc: &Mutation<'scope>, context: ScopeLocal<'scope, Context<'scope>>) {
         self.intrinsics.install(mc, context);
         Api { mc, cx: context.get() }.install(self.streaming);
+    }
+}
+
+/// A `WebAssembly.Module` or a shared `WebAssembly.Memory` on its way to another thread of the process, which gets one with the same code or bytes.
+#[derive(Clone)]
+pub struct WasmShared(Shared);
+
+#[derive(Clone)]
+enum Shared {
+    Module(Compiled),
+    Memory(WasmMemoryType, Arc<SharedMemory>),
+}
+
+impl WasmShared {
+    pub fn of(v: Value<'_>) -> Option<Self> {
+        if let Some(module) = Js::seen(v, Kind::Module) {
+            return module.module.map(|module| Self(Shared::Module(module)));
+        }
+        let memory: &WasmMemory<'_> = Ptr::get(Js::seen(v, Kind::Memory)?.word)?;
+        Some(Self(Shared::Memory(*memory.ty, Arc::clone(memory.bytes.shared()?))))
+    }
+
+    pub fn is_memory(&self) -> bool {
+        matches!(self.0, Shared::Memory(..))
+    }
+
+    /// The same in the realm of `a`, or None if that must not have it.
+    pub fn into_object<'scope>(self, a: &mut Scope<'scope, '_>) -> Option<JsObject<'scope>> {
+        let realm = Realm::of((*a.context.web_assembly.get())?)?;
+        match self.0 {
+            Shared::Module(module) => Some(Js::module_object(a, realm, module)),
+            Shared::Memory(ty, memory) if a.context.shares_memory() => {
+                // Whoever made it counts its bytes.
+                let nothing = a.mc.gc_scope().charge_external(0);
+                let memory = a.mc.alloc(WasmMemory::of_shared(ty, memory, nothing));
+                let o = Js::wrap(a.mc, Kind::Memory, Ptr::of(memory), None, &[], Some(realm.proto(Kind::Memory)));
+                memory.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
+                Some(o)
+            }
+            Shared::Memory(..) => None,
+        }
     }
 }
 
@@ -381,6 +422,7 @@ impl<'scope> Api<'_, 'scope> {
         let types = WasmTypes::alloc(mc);
         let realm_obj = Js::wrap(mc, Kind::Realm, Ptr::of(types), None, &[Value::Undefined; REALM_LEN], None);
         let realm: Value<'scope> = realm_obj.into();
+        self.cx.web_assembly.set(mc, Some(realm_obj));
         let ns = self.plain();
         self.tag(ns, "WebAssembly");
         self.cx.global.define(mc, "WebAssembly", Property::hidden(ns.into()));
@@ -497,6 +539,14 @@ impl<'scope> WasmHost<'scope> for JsHost<'_, 'scope, '_> {
             e.serve_interrupts(a);
         }
         if a.stop.observe() { Err(WasmThrow::Trap(WasmTrap::Terminated)) } else { Ok(()) }
+    }
+
+    fn shares_memory(&self) -> bool {
+        self.a.context.shares_memory()
+    }
+
+    fn can_wait(&self) -> bool {
+        self.a.can_block()
     }
 
     fn spent(&mut self, n: usize) {
@@ -1424,7 +1474,7 @@ impl Js {
         let no_room = || a.throw(ErrorKind::Range, "WebAssembly.Memory(): could not allocate memory");
         let bytes = WasmMemory::initial_bytes(ty).ok_or_else(no_room)?;
         let charge = a.try_charge_external(bytes).ok_or_else(no_room)?;
-        let mem = a.mc.alloc(WasmMemory::new(ty, charge).ok_or_else(no_room)?);
+        let mem = a.mc.alloc(WasmMemory::new(ty, a.context.shares_memory(), charge).ok_or_else(no_room)?);
         let o = Self::create(a, realm, Kind::Memory, Ptr::of(mem), None, &[])?;
         mem.get().js.set(a.mc.gc_scope(), Value::from(o).bits());
         Ok(o.into())
@@ -1437,6 +1487,22 @@ impl Js {
 
     fn memory_buffer<'scope>(a: &mut Scope<'scope, '_>, _: Realm<'scope>, _: JsObject<'scope>, this: Value<'scope>, _: &[Value<'scope>]) -> Result<Value<'scope>, Error> {
         let m = Self::memory_of(a, this)?;
+        if let Some(memory) = m.bytes.shared() {
+            let now = SharedBytes::now(Arc::clone(memory));
+            // Any thread may have made it longer.
+            // SAFETY: the slot holds an object, or 0.
+            let last = if m.buffer.get() == 0 { None } else { unsafe { Value::from_bits(m.buffer.get()) }.as_object() };
+            if let Some(o) = last
+                && matches!(&o.borrow().kind, ObjectKind::ArrayBuffer(b) if b.bytes().is_some_and(|b| b.len() == now.len()))
+            {
+                return Ok(o.into());
+            }
+            let kind = ObjectKind::ArrayBuffer(Box::new(BufferData::for_shared_wasm_memory(now)));
+            let o = ObjectData { kind, proto: Some(a.context.shared_array_buffer_proto), ..ObjectData::default() }.alloc(a.mc);
+            a.set_integrity_level(o, Integrity::Frozen)?;
+            m.buffer.set(a.mc.gc_scope(), Value::from(o).bits());
+            return Ok(o.into());
+        }
         Ok(Self::cached(a, &m.buffer, || {
             let data = m.data();
             let owner: Box<dyn Send> = Box::new(m.bytes.0.clone());

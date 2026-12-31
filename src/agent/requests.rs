@@ -52,6 +52,8 @@ enum Standing {
 
 struct Running {
     webview: WebViewId,
+    /// Whether this is for another page, and not a part of the one that is there.
+    is_page: bool,
     since: Instant,
     limit: Duration,
 }
@@ -79,6 +81,13 @@ impl Requests {
         lock(&self.running)
             .values()
             .any(|running| running.webview == webview && running.since.elapsed() < running.limit)
+    }
+
+    /// Whether a tab still waits for the page itself.
+    pub fn is_waiting_for_page(&self, webview: WebViewId) -> bool {
+        lock(&self.running)
+            .values()
+            .any(|running| running.webview == webview && running.is_page && running.since.elapsed() < running.limit)
     }
 
     pub fn changes(&self) -> u64 {
@@ -249,6 +258,7 @@ impl RequestFilter for Requests {
                     .filter(|_| matches!(request.current_url().scheme(), "http" | "https"))?;
                 let running = Running {
                     webview,
+                    is_page: request.destination == Destination::Document,
                     since: Instant::now(),
                     limit,
                 };

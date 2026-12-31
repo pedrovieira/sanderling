@@ -657,7 +657,9 @@ impl ScriptThreadFactory for ScriptThread {
         let script_thread_id = state.id;
         thread::Builder::new()
             .name(format!("Script#{script_thread_id}"))
-            .stack_size(8 * 1024 * 1024) // 8 MiB stack to be consistent with other browsers.
+            // Style and layout walk the DOM recursively. The stack is reserved address space, committed only
+            // as it is used.
+            .stack_size(32 * 1024 * 1024)
             .spawn(move || {
                 profile_traits::debug_event!(
                     "ScriptThread::spawned",
@@ -2026,7 +2028,9 @@ impl ScriptThread {
         // slow down rAFs that don't change the DOM.
         //
         // TODO: Should either of these delays be reduced to also reduce update latency?
-        let animation_delay = if running_animations && !needs_rendering_update {
+        let animation_delay = if crate::dom::userscripts::is_agent_waiting() {
+            Duration::from_millis(2)
+        } else if running_animations && !needs_rendering_update {
             // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
             // so it isn't a problem to slow down rAF callback calls. In addition, this allows
             // renderer-based ticks to arrive first.
@@ -2715,6 +2719,11 @@ impl ScriptThread {
             ScriptThreadMessage::UpdateWebViewState(state) => {
                 self.handle_update_webview_state(cx, state);
             },
+            ScriptThreadMessage::SetWindowIsElsewhere(browsing_context_id, is_elsewhere) => {
+                if let Some(proxy) = self.window_proxies.find_window_proxy(browsing_context_id) {
+                    proxy.set_is_elsewhere(is_elsewhere);
+                }
+            },
             ScriptThreadMessage::GetDocumentOrigin(pipeline_id, result_sender) => {
                 self.handle_get_document_origin(pipeline_id, result_sender);
             },
@@ -2727,6 +2736,9 @@ impl ScriptThread {
             },
             ScriptThreadMessage::SetThrottled(pipeline_id, throttled) => {
                 self.handle_set_throttled_msg(pipeline_id, throttled)
+            },
+            ScriptThreadMessage::SetHidden(pipeline_id, is_hidden) => {
+                self.handle_set_hidden_msg(pipeline_id, is_hidden)
             },
             ScriptThreadMessage::PostMessage {
                 target: target_pipeline_id,
@@ -3870,6 +3882,21 @@ impl ScriptThread {
         warn!("SetThrottled sent to nonexistent pipeline");
     }
 
+    /// Added for Sanderling: the tab of a page is now hidden, or shown.
+    fn handle_set_hidden_msg(&self, pipeline_id: PipelineId, is_hidden: bool) {
+        let document = self.documents.borrow().find_document(pipeline_id);
+        if let Some(document) = document {
+            document.set_tab_hidden(is_hidden);
+        } else if let Some(load) = self
+            .incomplete_loads
+            .borrow_mut()
+            .iter_mut()
+            .find(|load| load.pipeline_id == pipeline_id)
+        {
+            load.is_hidden = is_hidden;
+        }
+    }
+
     /// Handles activity change message
     fn handle_set_document_activity_msg(
         &self,
@@ -4311,6 +4338,10 @@ impl ScriptThread {
         };
 
         let load = self.incomplete_loads.borrow_mut().remove(idx);
+        // Added for Sanderling.
+        if load.parent_info.is_none() && metadata.is_some_and(|metadata| metadata.is_isolated) {
+            script_bindings::shared_memory::isolate_for(origin.immutable().clone());
+        }
         metadata.map(|meta| self.load(cx, meta, load, origin))
     }
 
@@ -4874,6 +4905,14 @@ impl ScriptThread {
         //   navigation start time set to navigationParams's response's timing
         //   info's start time.
         document.set_navigation_start(incomplete.navigation_start);
+        // Sanderling: a frame is made here before the constellation can say whether it is hidden.
+        let is_parent_hidden = incomplete
+            .parent_info
+            .and_then(|parent| self.documents.borrow().find_document(parent))
+            .is_some_and(|parent| parent.is_tab_hidden());
+        if incomplete.is_hidden || is_parent_hidden {
+            document.start_in_hidden_tab();
+        }
         document.set_parent_place(incomplete.load_data.parent_place);
         document.set_scroll_to(incomplete.load_data.scroll_to);
 
@@ -4883,6 +4922,17 @@ impl ScriptThread {
             .and_then(|h| h.typed_get::<ReferrerPolicyHeader>())
             .into();
         document.set_referrer_policy(referrer_policy);
+        // An `Origin-Agent-Cluster: ?1` response header asks for an origin-keyed agent cluster, so
+        // document.domain must not relax the origin (see Document::SetDomain).
+        let origin_keyed = metadata
+            .headers
+            .as_deref()
+            .and_then(|headers| headers.get("origin-agent-cluster"))
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == "?1");
+        // <https://html.spec.whatwg.org/multipage/#obtain-similar-origin-window-agent>
+        let is_isolated = script_bindings::shared_memory::isolated_for().is_some();
+        document.set_origin_keyed(origin_keyed || is_isolated);
 
         self.documents
             .borrow_mut()
@@ -5340,7 +5390,7 @@ impl ScriptThread {
         }
 
         let source_origin = origin_from_snapshot();
-        let context = ParserContext::new(
+        let mut context = ParserContext::new(
             incomplete.webview_id(),
             incomplete.pipeline_id,
             incomplete.load_data.url.clone(),
@@ -5349,6 +5399,7 @@ impl ScriptThread {
             incomplete.target_snapshot_params,
             source_origin,
         );
+        context.set_initiator_policy_container(incomplete.load_data.policy_container.clone());
         self.incomplete_parser_contexts
             .0
             .borrow_mut()

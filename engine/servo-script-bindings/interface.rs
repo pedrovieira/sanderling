@@ -159,7 +159,11 @@ pub(crate) unsafe fn create_global_object<D: DomTypes>(
 
     let mut options = RealmOptions::default();
     options.creationOptions_.traceGlobal_ = Some(trace);
-    options.creationOptions_.sharedMemoryAndAtomics_ = false;
+    // Added for Sanderling.
+    let shares_memory = matches!(compartment, NewGlobalCompartment::Shared) &&
+        crate::shared_memory::is_isolated(origin);
+    options.creationOptions_.sharedMemoryAndAtomics_ = shares_memory;
+    options.creationOptions_.defineSharedArrayBufferConstructor_ = shares_memory;
     let use_system_compartment = matches!(compartment, NewGlobalCompartment::System);
     match compartment {
         NewGlobalCompartment::System => {

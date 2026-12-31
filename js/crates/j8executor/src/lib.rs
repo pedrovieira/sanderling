@@ -36,6 +36,7 @@ mod meter;
 mod module;
 mod naming;
 pub use module::ModuleHooks;
+mod scopes;
 mod source;
 mod tails;
 mod twins;
@@ -53,7 +54,7 @@ pub use ic::{Case, Reaches, Shapes, What};
 pub use meter::{Meter, Purse, Usage, Verdict};
 pub use wasm::{
     CellsBrand, FuncBrand, GlobalBrand, InstanceBrand, MemoryBrand, TableBrand, TagBrand, TypesBrand, WasmCells, WasmCompiled, WasmCtx, WasmExtern, WasmFunc, WasmGlobal, WasmHost, WasmInstance,
-    WasmInstantiateError, WasmField, WasmJitFunction, WasmLinkError, WasmMake, WasmMachine, WasmMemory, WasmMemoryOwner, WasmObject, WasmRef, WasmStore, WasmSupertypes, WasmTable, WasmTableLayout, WasmTag, WasmThrow, WasmTrap, WasmTypeOf, WasmTypes, WasmValue, WebAssembly,
+    WasmInstantiateError, WasmField, WasmJitFunction, WasmLinkError, WasmMake, WasmMachine, WasmMemory, WasmMemoryOwner, WasmObject, WasmRef, WasmShared, WasmStore, WasmSupertypes, WasmTable, WasmTableLayout, WasmTag, WasmThrow, WasmTrap, WasmTypeOf, WasmTypes, WasmValue, WebAssembly,
 };
 
 const STACK_LIMIT: usize = 10_000;
@@ -1199,6 +1200,7 @@ pub struct Executor<'p> {
     spare_callbacks: machine::callback::Spare,
     active: Active,
     lookups: lookups::Lookups,
+    scopes: scopes::Scopes,
     bindings: bindings::Bindings,
     /// How to enter machine code, once there is some.
     launcher: Cell<Option<&'static machine::Launcher>>,
@@ -2108,6 +2110,8 @@ impl Executor<'_> {
     }
 
     fn script_slot<'scope>(&self, a: &Scope<'scope, '_>, name: &str) -> Option<(JsEnv<'scope>, usize, Mutability)> {
+        // The names of all of them.
+        a.context.script_scope.get().props().position(name)?;
         a.context.script_contexts.get().iter().find_map(|e| {
             let (i, n) = self.context_shape(e.shape?).slot(name)?;
             Some((*e, i, Mutability::from(n)))
@@ -2200,7 +2204,16 @@ impl Executor<'_> {
             return Ok(self.lexical_slot(env, name));
         }
         let mut e = env;
+        let mut way = scopes::Way::new();
+        match env.and_then(|c| self.scopes.find(c, name)) {
+            Some(Some((c, i, mutability))) => return Ok(Found::Slot(c, i, mutability)),
+            // It is in none of them.
+            Some(None) => e = None,
+            None => {}
+        }
+        let looked = e;
         while let Some(c) = e {
+            way.pass(c);
             if let Some(ext) = c.extension {
                 let with = c.shape.is_some_and(|s| self.context_shape(s).kind == ContextKind::With);
                 let has = if with { a.has_property(Value::Object(ext), name)? } else { ext.get_own(a.mc, name).is_some() };
@@ -2210,7 +2223,14 @@ impl Executor<'_> {
             }
             if let Some(shape) = c.shape.map(|s| self.context_shape(s)) {
                 if let Some((i, n)) = shape.slot(name) {
-                    return Ok(Found::Slot(c, i, Mutability::from(n)));
+                    let mutability = Mutability::from(n);
+                    if let Some(first) = looked {
+                        self.scopes.keep(first, name, way, Some((i, mutability)));
+                    }
+                    return Ok(Found::Slot(c, i, mutability));
+                }
+                if matches!(shape.kind, ContextKind::Module | ContextKind::With) {
+                    way.lose();
                 }
                 if shape.kind == ContextKind::Module
                     && let Some(module) = a.modules().iter().find(|m| ScopeLocal::ptr_eq(m.env, c))
@@ -2220,6 +2240,9 @@ impl Executor<'_> {
                 }
             }
             e = c.parent;
+        }
+        if let Some(first) = looked {
+            self.scopes.keep(first, name, way, None);
         }
         if let Some((e, i, constant)) = self.script_slot(a, name) {
             return Ok(Found::Slot(e, i, constant));
@@ -3901,6 +3924,10 @@ enum Found<'scope> {
 struct ExecutorBrand;
 
 impl<'scope> Invoke<'scope> for Executor<'_> {
+    fn serve_interrupts(&self, agent: &mut Scope<'scope, '_>) {
+        Self::serve_interrupts(self, agent);
+    }
+
     fn spend(&self, a: &Scope<'scope, '_>, units: usize) {
         self.owe_nested(a, units);
     }

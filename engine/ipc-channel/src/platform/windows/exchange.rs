@@ -46,6 +46,11 @@ use super::{make_pipe, make_pipe_id, make_pipe_name, OsIpcReceiver, WinHandle};
 /// The most handles in one message. Real messages have a few.
 const MAX_HANDLES: usize = 4096;
 
+/// Even with so many, each with a size of up to 10 bytes, a message fits into the pipe. Only its data
+/// can be too large, and goes as shared memory then. So [`super::Message::is_too_large`] refuses
+/// nothing that is sent.
+const _: () = assert!(MAX_HANDLES * 10 + 1024 <= super::PIPE_BUFFER_SIZE);
+
 /// How long to wait for the handles of a ticket. They are always deposited before the message with
 /// the ticket is sent, so this only happens with tickets that were made up.
 const PATIENCE: Duration = Duration::from_secs(5);

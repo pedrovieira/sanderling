@@ -1,0 +1,95 @@
+# Processes and the sandbox
+
+A browser runs programs from strangers all day. This page describes how we keep a page away from the computer and from other sites' data if it takes over the code that displays it.
+
+Two warnings. Nobody outside the project has reviewed any of this. And it is young: Windows has had the sandbox since the first preview, Linux and macOS since preview.5. [SECURITY.md](https://github.com/sanderlingbrowser/sanderling/blob/main/SECURITY.md) says what we advise against using the browser for. If you find a hole, please [report it privately](https://github.com/sanderlingbrowser/sanderling/security/advisories/new) and not in an issue, and not on this wiki.
+
+## Why Rust isn't enough
+
+It is fair to ask why a browser in Rust needs a sandbox. There are several reasons.
+
+- A JavaScript engine with a compiler writes machine code and jumps into it. No compiler proves anything about that code. If our compiler wrongly drops a check of an array's length, a page can read and write where it shouldn't, whatever language the compiler is written in.
+- The engine, the garbage collector and the graphics code have a lot of `unsafe`.
+- Drivers, video decoders and the system's font code are C and C++.
+
+So we assume that a page *can* take over its process, and ask what it has then.
+
+## The shape of it
+
+```mermaid
+flowchart TB
+  subgraph browser["The browser's process"]
+    ui["Window, tabs, settings"]
+    constellation["Constellation:<br>which page is where"]
+    gateway{{"gateway.rs<br>is this process allowed to ask that?"}}
+    net["Network, cookies"]
+    store["Storage"]
+    paint["Drawing, WebGL, decoders"]
+  end
+  subgraph a["Locked in: pages of example.com"]
+    pa["HTML, styles, layout, scripts"]
+  end
+  subgraph b["Locked in: pages of example.org"]
+    pb["HTML, styles, layout, scripts"]
+  end
+  pa -- messages --> gateway
+  pb -- messages --> gateway
+  gateway --> constellation & net & store & paint
+```
+
+There is one process for each site, where a site is a registered domain, as in `example.com`. It parses, lays out and runs scripts. It can't open files, connect to anything, start programs, or see other processes. For everything else it sends a message to the browser.
+
+## The walls
+
+Each system has different tools, so there are three implementations in [sandbox/](https://github.com/sanderlingbrowser/sanderling/blob/main/sandbox/src/lib.rs). The common principle is to deny everything and to allow what turned out to be necessary.
+
+**Windows** ([launch.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/sandbox/src/launch.rs)). The process is started in an app container without any capabilities, of the kind with even fewer rights that Windows calls LPAC. It belongs to a job that forbids child processes and ends everything when the browser goes. On top come the mitigations that Windows offers for a process. The most valuable one switches off `win32k`, the part of the kernel that manages windows. A large share of all known escapes from browser sandboxes went through it. The price is that nothing in a page's process may load `user32.dll` or `gdi32.dll`. A library that does this on its own kills the process at start with a bare error number, which has cost us a day more than once.
+
+**Linux** ([linux.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/sandbox/src/linux.rs)). The process locks itself in before it hears of any page. It closes everything it inherited, gives up any way of getting more rights, shuts out all files with Landlock, and lets the kernel refuse all system calls outside a list with seccomp. We use no helper program with special rights and no user namespaces, which Chromium's sandbox needs, because Ubuntu now restricts the latter. Without Landlock, on kernels before 5.13, seccomp still refuses all files. Without seccomp there is no sandbox, and so no page.
+
+**macOS** ([macos.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/sandbox/src/macos.rs)). A Seatbelt profile, as Chromium and Safari use. Apple calls the interface deprecated and offers nothing in its place for this case. It allows reading the system's frameworks and fonts and generating code.
+
+### No sandbox, no page
+
+If the system refuses one of these, no page opens, and the tab says why. An early version went on without protection and wrote a line to a log that nobody reads. A protection that fails silently is worse than none, since people act as though they had it.
+
+### Testing walls
+
+`sandbox/tests` has a program that tries to get out: open files, connect, start programs, reach the browser's process, use forbidden system calls. There are 17 ways on Windows and 41 on Linux. All have to fail, on real systems. This says that those doors are shut and nothing about doors that we don't know.
+
+## The guard at the door
+
+A locked-in process that can send any message to an almighty one isn't locked in. The engine's own code asks only for what is right, but a process that was taken over can ask anything. So every message is checked on the browser's side, in [gateway.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-constellation/gateway.rs), the most security-critical file that we have. Its head comment explains the rules and also what isn't checked.
+
+The basic one is that a process belongs to the sites that the *browser* has put into it. It gets no cookies or storage of other sites, and can't speak in their name. What makes this work is that a page can't choose who joins it. A redirect to another site ends the load, and the browser starts it anew in the right process.
+
+For people who work on the engine, this has consequences:
+
+- **A new message from pages needs an entry in the gateway**, or it is dropped. This is by design, and the usual reason why something works in a test without processes and not in the browser. Run the tests in both ways.
+- **A global variable set by the browser doesn't exist in a page's process.** Whatever a page needs to know travels with its start.
+- **Messages on different channels arrive in any order.**
+- **Claims about a click** are checked against clicks that the browser itself has passed on. [Pop-ups](Browser-Shell.md#pop-ups) and the clipboard rely on that.
+- **Handles and shared memory** go through the browser, which checks what they are. Memory that a page's process could still change or shrink is copied before use.
+
+## What it costs
+
+About 20 to 75 MB for each site, and at first a fifth of the loading time. Where did that go? One news site read `document.cookie` 174 times while loading. Within one process that is a lookup. Between two it is a question for which the page waits. The same was true for `localStorage`, the size of the screen, and fonts. An answer is now kept for the rest of the current task, during which it can't change for the page anyway. That left 30 questions, and the difference in loading time vanished in the noise: 3.47 s with the sandbox and 3.48 without.
+
+As a rule: count the questions for which something waits. How long each one takes hardly matters if there are few.
+
+## Compiled code and its memory
+
+The JavaScript compiler needs memory that is first written and then run. Windows can forbid this for a process, and we can't switch that on without giving up the compiler. Chrome has the same conflict. It could be solved by compiling in another process, at some cost for each function.
+
+## Reviews that we do ourselves
+
+Security work here means going through what goes wrong in other browsers. For each published hole in Chrome that was used in attacks, we ask whether something like it is possible in ours. We attack our own engine with random programs and compare it with V8, and since the fixes came quickly we publish them quickly, sometimes several previews in a day. Details of holes stay out of the release notes until people had time to update.
+
+None of this replaces a review by somebody else.
+
+## What is left
+
+- **Drawing, video decoding and the network still run in the browser's process.** The README says this openly. It is the largest gap, and moving these into locked-in processes of their own is the first item on the [roadmap](Roadmap.md).
+- **A review from outside**, and continuous fuzzing of everything that reads foreign data.
+- **Keeping secrets.** On Linux, saved cookies aren't encrypted on disk.
+- **A sandbox on ARM Linux** and older kernels hasn't been tested.

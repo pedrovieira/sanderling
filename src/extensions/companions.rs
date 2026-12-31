@@ -146,10 +146,15 @@ impl Companions {
         self.refused.clear();
         self.allowed.clear();
         self.saved.clear();
+        self.end_all(session);
+        self.save()
+    }
+
+    /// Ends all programs, and tells the pages.
+    pub(super) fn end_all(&mut self, session: &mut Session) {
         for link in std::mem::take(&mut self.links) {
             link.end(session, EXITED);
         }
-        self.save()
     }
 
     fn save(&self) -> Result<(), String> {

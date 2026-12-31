@@ -1,10 +1,12 @@
 //! Small pictures for the strip: the icons of sites and extensions.
 
+use std::io::Cursor;
 use std::path::Path;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use image::ImageEncoder;
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
+use net::image_cache::draw_svg_file;
 use serde_json::Value;
 use servo::{Image, PixelFormat};
 use vello_cpu::Pixmap;
@@ -67,6 +69,28 @@ pub fn kept_size(image: &Image, most: u32) -> u32 {
 pub fn to_text(image: &Image, most: u32) -> Option<String> {
     let size = kept_size(image, most);
     encode(&favicon(image, size)?)
+}
+
+/// A picture file as it is shown, for the clipboard. An animation becomes its first picture.
+pub fn whole(bytes: &[u8]) -> Option<RgbaImage> {
+    /// How many pixels it can have. Each takes four bytes, once here and once in the clipboard.
+    const MOST_PIXELS: u64 = 100_000_000;
+
+    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    if reader.format().is_none() {
+        let (width, height, pixels) = draw_svg_file(bytes)?;
+        return RgbaImage::from_raw(width, height, pixels);
+    }
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MOST_PIXELS {
+        return None;
+    }
+    // Photos can lie on their side, with a note that says so.
+    let orientation = decoder.orientation().ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    Some(image.into_rgba8())
 }
 
 fn encode(picture: &Pixmap) -> Option<String> {
@@ -243,6 +267,50 @@ mod tests {
         assert!(color(&json!(null)).is_none());
         assert!(color(&json!([1])).is_none());
         assert!(color(&json!("no color")).is_none());
+    }
+
+    #[test]
+    fn whole_pictures() {
+        use image::ImageFormat::{Bmp, Gif, Png, WebP};
+
+        let color = |x, y| image::Rgba([x as u8 * 80, y as u8 * 80, 7, 255]);
+        let picture = RgbaImage::from_fn(3, 2, color);
+        for format in [Bmp, Gif, Png, WebP] {
+            let mut file = Cursor::new(Vec::new());
+            picture.write_to(&mut file, format).unwrap();
+            assert_eq!(whole(file.get_ref()), Some(picture.clone()), "{format:?}");
+        }
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='2'>\
+            <path d='M0 0h2v2H0z' fill='red'/></svg>";
+        let drawn = whole(svg.as_bytes()).unwrap();
+        assert_eq!(drawn.dimensions(), (4, 2));
+        assert_eq!(drawn.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(drawn.get_pixel(3, 0).0[3], 0);
+        // It gets nothing from the user's disk.
+        let path = std::env::temp_dir().join(format!("sanderling-picture-{}.png", std::process::id()));
+        picture.save(&path).unwrap();
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='3' height='2'><image href='{}' width='3' height='2'/></svg>",
+            path.display()
+        );
+        let drawn = whole(svg.as_bytes()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(drawn.pixels().all(|pixel| pixel.0[3] == 0));
+        // Nor does one of a huge size, or with thousands of groups in each other, end the browser.
+        let mut huge = Cursor::new(Vec::new());
+        picture.write_to(&mut huge, Bmp).unwrap();
+        let mut huge = huge.into_inner();
+        huge[18..26].copy_from_slice(&[0, 0, 1, 0, 0, 0, 1, 0]);
+        assert!(whole(&huge).is_none());
+        let deep = 20_000;
+        let deep = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='2'>{}{}</svg>",
+            "<g opacity='.9'>".repeat(deep),
+            "</g>".repeat(deep)
+        );
+        whole(deep.as_bytes());
+        assert!(whole(b"<html>no picture").is_none());
+        assert!(whole(b"").is_none());
     }
 
     #[test]

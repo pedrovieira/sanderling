@@ -8,6 +8,7 @@
 
 pub mod encoding;
 pub mod origin;
+pub mod outside;
 
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;

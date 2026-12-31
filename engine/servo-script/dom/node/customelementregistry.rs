@@ -48,6 +48,7 @@ use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::document::Document;
 use crate::dom::domexception::{DOMErrorName, DOMException};
 use crate::dom::element::Element;
+use crate::dom::element::element::subtree_filter_bits;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
@@ -293,11 +294,10 @@ impl CustomElementRegistry {
         // namespace is the HTML namespace, and whose local name is localName,
         // in shadow-including tree order. Additionally, if name is not localName,
         // only include elements whose is value is equal to name.
-        for candidate in document
-            .upcast::<Node>()
-            .traverse_preorder_unrooted(cx, ShadowIncluding::Yes)
-            .filter_map(UnrootedDom::downcast::<Element>)
-        {
+        let upgrade = |candidate: UnrootedDom<'_, Element>| {
+            if *candidate.local_name() != *local_name || *candidate.namespace() != ns!(html) {
+                return;
+            }
             // Note: If the registry is scoped, only include elements whose custom
             // element registry is explicitly set to this registry. Otherwise,
             // include elements with no explicit registry (they inherit the
@@ -311,15 +311,28 @@ impl CustomElementRegistry {
                     .custom_element_registry()
                     .is_none_or(|registry| *registry == *self)
             };
-            if *candidate.local_name() == *local_name &&
-                *candidate.namespace() == ns!(html) &&
-                registry_matches &&
+            if registry_matches &&
                 (*name == *local_name || candidate.get_is().as_ref() == Some(name))
             {
                 // Step 2. For each element element of upgradeCandidates: enqueue a
                 // custom element upgrade reaction given element and definition.
                 ScriptThread::enqueue_upgrade_reaction(cx, &candidate, definition.clone());
             }
+        };
+
+        // Changed for Sanderling: pages define many elements before there is any in the document, so
+        // the walk leaves out what cannot have the name. That is not known of shadow trees below an
+        // element, so everything is walked if one of them may have it.
+        let bits = subtree_filter_bits(local_name);
+        let node = document.upcast::<Node>();
+        if document.shadow_trees_may_have(cx, bits) {
+            node.traverse_preorder_unrooted(cx, ShadowIncluding::Yes)
+                .filter_map(UnrootedDom::downcast::<Element>)
+                .for_each(upgrade);
+        } else {
+            node.traverse_preorder_unrooted(cx, ShadowIncluding::No)
+                .elements_in_subtrees_with(bits)
+                .for_each(upgrade);
         }
     }
 

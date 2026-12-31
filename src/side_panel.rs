@@ -9,7 +9,7 @@ use euclid::{Point2D, Rect as Area, Scale, Size2D};
 use sanderling::extensions::{self, Extensions, PanelId, SCHEME};
 use servo::{
     ConsoleLogLevel, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
-    EmbedderControlId, InputEvent, LoadStatus, MouseLeftViewportEvent, NavigationRequest,
+    EmbedderControlId, InputEvent, LoadStatus, MouseLeftViewportEvent, NavigationRequest, OutsideLink,
     OffscreenRenderingContext, RenderingContext, ScreenGeometry, Servo, StringRequest, Theme,
     UserContentManager, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     WindowRenderingContext, WorldDocumentId, WorldMessage,
@@ -22,7 +22,7 @@ use winit::dpi::PhysicalSize;
 use crate::canvas::Canvas;
 use crate::on_screen;
 use crate::strip::{CROSS, colors, draw_icon, draw_lines, mix, rounded, scaled};
-use crate::tabs::Tabs;
+use crate::tabs::{AppLink, Tabs};
 use crate::text::Fonts;
 use crate::window::Window;
 
@@ -216,6 +216,21 @@ impl WebViewDelegate for State {
             tabs.open(Some(url.clone()), true);
         }
         request.deny();
+    }
+
+    fn request_outside_link(&self, _: WebView, link: OutsideLink) {
+        // The question comes over the tab beside it.
+        if let Some(tabs) = self.tabs.upgrade()
+            && !link.is_in_frame
+        {
+            tabs.app_links.borrow_mut().push(AppLink {
+                page: tabs.page().map(|page| page.id()),
+                url: link.url.into_url(),
+                from: Url::parse(&link.from.ascii_serialization()).ok(),
+                is_from_user: false,
+            });
+        }
+        self.window.request_redraw();
     }
 
     fn request_create_new(&self, _: WebView, request: CreateNewWebViewRequest) {

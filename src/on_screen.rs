@@ -179,6 +179,20 @@ pub fn pointer(_: &Window) -> Option<(PhysicalPosition<i32>, bool)> {
     Some((PhysicalPosition::new(point.x, point.y), is_down))
 }
 
+/// Whether Escape is down, or has been since this was last asked. Unlike an event, it also says so
+/// while another program or none has the keyboard. False if the system does not tell.
+pub fn is_escape_pressed() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+
+        // SAFETY: only reads the state of a key.
+        unsafe { GetAsyncKeyState(VK_ESCAPE.into()) != 0 }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 #[cfg(target_os = "macos")]
 pub fn pointer(window: &Window) -> Option<(PhysicalPosition<i32>, bool)> {
     use objc2_app_kit::NSEvent;

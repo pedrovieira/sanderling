@@ -1133,9 +1133,11 @@ pub struct ExtensionRules {
 }
 
 impl ExtensionRules {
+    /// None while the extension does not have the permission for them.
     fn sets(&self) -> impl Iterator<Item = &RuleSet> {
         let sets = self.files.values().chain([&self.dynamic, &self.session]);
-        sets.map(Arc::as_ref)
+        let may_use = self.extension.may_call("declarativeNetRequest");
+        sets.filter(move |_| may_use).map(Arc::as_ref)
     }
 }
 

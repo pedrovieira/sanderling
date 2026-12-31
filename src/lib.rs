@@ -14,6 +14,7 @@ pub mod identity;
 pub mod local_network;
 pub mod measure;
 pub mod memory;
+pub mod other_apps;
 pub mod pop_ups;
 #[cfg(windows)]
 pub mod processes;

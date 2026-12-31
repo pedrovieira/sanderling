@@ -1969,6 +1969,32 @@ impl HTMLElement {
         }
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#interactive-content>
+    pub(crate) fn is_interactive_content(&self) -> bool {
+        let element = self.as_element();
+        match self.upcast::<Node>().type_id() {
+            NodeTypeId::Element(ElementTypeId::HTMLElement(type_id)) => match type_id {
+                HTMLElementTypeId::HTMLAnchorElement => element.has_attribute(&local_name!("href")),
+                HTMLElementTypeId::HTMLMediaElement(_) => {
+                    element.has_attribute(&local_name!("controls"))
+                },
+                HTMLElementTypeId::HTMLImageElement => {
+                    element.has_attribute(&local_name!("usemap"))
+                },
+                HTMLElementTypeId::HTMLInputElement => self.is_labelable_element(),
+                HTMLElementTypeId::HTMLButtonElement |
+                HTMLElementTypeId::HTMLDetailsElement |
+                HTMLElementTypeId::HTMLEmbedElement |
+                HTMLElementTypeId::HTMLIFrameElement |
+                HTMLElementTypeId::HTMLLabelElement |
+                HTMLElementTypeId::HTMLSelectElement |
+                HTMLElementTypeId::HTMLTextAreaElement => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#form-associated-custom-element>
     pub(crate) fn is_form_associated_custom_element(&self) -> bool {
         if let Some(definition) = self.as_element().get_custom_element_definition() {

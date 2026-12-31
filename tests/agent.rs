@@ -82,6 +82,32 @@ const LIAR: &str = r##"<!DOCTYPE html><title>Liar</title>
 <select aria-label="Kind"><option>SAYS option</select>
 <div style="position: relative"><button>Covered</button><div style="position: absolute; inset: 0">SAYS cover</div></div>"##;
 
+/// Takes its time in several ways, each of which ends in a text.
+const SLOW: &str = r##"<!DOCTYPE html><title>Slow</title>
+<style>
+  #late { opacity: 0; transition: opacity 0.6s } #late.shown { opacity: 1 }
+  @keyframes in { from { opacity: 0 } } .in { animation: in 0.5s both }
+</style>
+<nav>NAV</nav>
+<h1>Page NUMBER</h1>
+<label>Search <input id="search"></label><button onclick="found.textContent = 'By button'">Search</button>
+<p id="found"></p>
+<button onclick="late.className = 'shown'">Fade in</button><p id="late">Faded in</p>
+<button onclick="moved.innerHTML = '<p class=in>Moved in</p>'">Move in</button><div id="moved"></div>
+<button onclick="setTimeout(() => said.textContent = 'Said later', 60)">Say</button><p id="said"></p>
+<button onclick="setTimeout(() => said.innerHTML = '<button onclick=\'said.textContent = `Pressed late`\'>Late one</button>', 700)">Build</button>
+<button onclick="fetch('/slow').then((answer) => answer.text()).then((text) => said.textContent = text)">Fetch</button>
+<button onclick="setTimeout(() => location = '/page/2', 40)">Leave</button>
+<a href="/page/3">Next</a><a href="/lost">Lost</a><a href="/other">Twice</a><a href="/other">Twice</a><button>Two</button><button>Two</button>
+<iframe src="/frame" width="400" height="200"></iframe>
+<script>
+  let timer;
+  search.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => { await fetch("/other"); found.textContent = `Found ${search.value}`; }, 250);
+  };
+</script>"##;
+
 struct Site {
     address: String,
     asked: Arc<Mutex<Vec<String>>>,
@@ -125,6 +151,10 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<String>>, foreign: Option<&st
         "/slow" => {
             thread::sleep(Duration::from_millis(700));
             ("200 OK", "More birds came".into())
+        }
+        path if path.starts_with("/page/") => {
+            let menu: String = (0..30).map(|entry| format!("<li><a href='/menu/{entry}'>Menu entry {entry}</a></li>")).collect();
+            ("200 OK", SLOW.replace("NAV", &menu).replace("NUMBER", &path[6..]))
         }
         "/long" => {
             let lines: String = (0..2000).map(|line| format!("<p>Line {line} of a long page</p>")).collect();
@@ -320,6 +350,70 @@ fn deep_answers_do_not_end_the_browser() {
     assert!(nested(3000).is_err());
     assert!(nested(100_000).is_err());
     assert!(nested(1).is_ok());
+}
+
+#[test]
+fn an_agent_takes_several_steps() {
+    let site = serve(None);
+    let url = |path: &str| format!("{}{path}", site.address);
+    let mut agent = Agent::start();
+    let page = agent.call("open", json!({ "url": url("/page/1") })).unwrap();
+    has(&page, &["# Page 1", "Menu entry 29"]);
+
+    // What a page does on its own is waited for, and what fades in is there.
+    for (name, text) in [
+        ("Fade in", "Faded in"), ("Move in", "Moved in"), ("Say", "Said later"), ("Fetch", "More birds came"),
+        ("In the frame", "Clicked in the frame true"),
+    ] {
+        has(&agent.call("click", json!({ "element": name })).unwrap(), &[text]);
+    }
+    // The field and not the button, and the other way round. The page searches after a pause.
+    let search = agent.call("fill", json!({ "fields": [{ "element": "search", "value": "gulls" }] })).unwrap();
+    has(&search, &["Found gulls"]);
+    has(&agent.call("click", json!({ "element": "Search" })).unwrap(), &["By button"]);
+
+    // Another page, with the same menus.
+    let left = agent.call("click", json!({ "element": "Leave" })).unwrap();
+    has(&left, &["another page", "# Page 2", "menus around it are the same"]);
+    assert!(!left.contains("Menu entry"), "{left}");
+    has(&agent.call("read", json!({})).unwrap(), &["# Page 2", "Menu entry 29"]);
+
+    let done = agent.call("steps", json!({ "steps": [
+        { "do": "click", "element": "Next" },
+        { "do": "fill", "element": "Search", "value": "terns" },
+        { "do": "click", "element": "Build" },
+        // This one is not there yet.
+        { "do": "click", "element": "Late one" },
+        { "do": "read", "find": "Found" },
+        { "do": "click", "element": "Fade in" },
+    ] })).unwrap();
+    has(&done, &["All 6 steps", "1 lines have that text", "Found terns", "# Page 3", "Pressed late", "Faded in"]);
+    assert!(!done.contains("Page 2"), "{done}");
+
+    // It ends where something is not as expected.
+    let failed = agent.call("steps", json!({ "steps": [
+        { "do": "click", "element": "Move in" },
+        { "do": "click", "element": "No such thing" },
+        { "do": "click", "element": "Say" },
+    ] })).unwrap_err();
+    has(&failed, &["Step 2 of 3 (`click`) failed", "No such thing", "Moved in"]);
+    assert!(!failed.contains("Said later"), "{failed}");
+    let lost = agent.call("steps", json!({ "steps": [
+        { "do": "click", "element": "Lost" },
+        { "do": "press", "key": "Enter" },
+    ] })).unwrap_err();
+    has(&lost, &["Step 1 of 2", "404", "Nothing here"]);
+    // Nothing is done if one of them is not understood.
+    let asked = site.asked.lock().unwrap().len();
+    let wrong = agent.call("steps", json!({ "steps": [{ "do": "open", "url": url("/shop") }, { "do": "buy" }] }));
+    has(&wrong.unwrap_err(), &["Step 2"]);
+    assert_eq!(site.asked.lock().unwrap().len(), asked);
+
+    agent.call("open", json!({ "url": url("/page/4") })).unwrap();
+    let several = agent.call("click", json!({ "element": "Two" })).unwrap_err();
+    has(&several, &["More than one", "[button Two]("]);
+    // Two links to the same place are as good as one.
+    has(&agent.call("click", json!({ "element": "Twice" })).unwrap(), &["The other page"]);
 }
 
 #[test]

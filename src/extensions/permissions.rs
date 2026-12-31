@@ -207,9 +207,6 @@ pub fn wishes(access: &Access) -> Vec<String> {
 
 /// Gives the extension what the user has allowed before.
 pub fn load(extension: &Extension, folder: &Path) -> Result<(), Box<dyn Error>> {
-    if extension.optional.is_empty() {
-        return Ok(());
-    }
     match std::fs::read(path(folder)) {
         Ok(bytes) => extension.set_granted_access(serde_json::from_slice(&bytes)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

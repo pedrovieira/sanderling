@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::ReferrerPolicy;
 use crate::blob_url_store::UrlWithBlobClaim;
 use crate::cookie_context::FramePlace;
-use crate::policy_container::{PolicyContainer, RequestPolicyContainer};
+use crate::policy_container::{EmbedderPolicyValue, PolicyContainer, RequestPolicyContainer};
 use crate::pub_domains::{Site, is_same_site};
 use crate::resource_fetch_timing::ResourceTimingType;
 use crate::response::{RedirectTaint, Response};
@@ -1058,6 +1058,22 @@ impl Request {
     pub fn keep_alive_body_length(&self) -> u64 {
         assert!(self.keep_alive);
         self.body.body_length() as u64
+    }
+
+    /// Whether <https://fetch.spec.whatwg.org/#cross-origin-embedder-policy-allows-credentials>
+    /// returns false. Added for Sanderling.
+    pub fn embedder_policy_forbids_credentials(&self) -> bool {
+        let is_credentialless = self.client.as_ref().is_some_and(|client| {
+            client.policy_container.embedder_policy.value == EmbedderPolicyValue::Credentialless
+        });
+        if self.mode != RequestMode::NoCors || !is_credentialless {
+            return false;
+        }
+        let is_same_origin = matches!(
+            &self.origin,
+            Origin::Origin(origin) if *origin == self.current_url_with_blob_claim().origin()
+        );
+        !is_same_origin || self.redirect_taint_for_request() != RedirectTaint::SameOrigin
     }
 
     /// <https://fetch.spec.whatwg.org/#total-request-length>

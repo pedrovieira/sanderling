@@ -152,6 +152,19 @@ impl Unit for u16 {
     }
 }
 
+/// Whole characters.
+impl Unit for u32 {
+    const PARTS: bool = false;
+
+    fn find(units: &[Self], unit: u8) -> Option<usize> {
+        units.iter().position(|&u| u == Self::from(unit))
+    }
+
+    fn find_few(units: &[Self], few: [u8; 3]) -> Option<usize> {
+        units.iter().position(|&u| few.iter().any(|&f| u == Self::from(f)))
+    }
+}
+
 #[inline(always)]
 fn find_wide(units: &[u16], is: impl Fn(u16) -> bool) -> Option<usize> {
     const AT_ONCE: usize = 32;

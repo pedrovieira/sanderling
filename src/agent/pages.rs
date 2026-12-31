@@ -12,7 +12,7 @@ use sanderling::pop_ups::Gate;
 use servo::user_contents::UserScriptWorld;
 use servo::{
     ClipboardDelegate, CreateNewWebViewRequest, EmbedderControl, InputEventId, InputEventResult,
-    LoadStatus, NavigationRequest, PermissionRequest, RenderingContext, Servo, SimpleDialog,
+    LoadStatus, NavigationRequest, OutsideLink, PermissionRequest, RenderingContext, Servo, SimpleDialog,
     StringRequest, UserContentManager, UserScript, WebView, WebViewBuilder, WebViewDelegate,
     WebViewId, WorldDocumentId, WorldMessage,
 };
@@ -451,6 +451,16 @@ impl WebViewDelegate for Pages {
         } else {
             request.allow();
         }
+    }
+
+    /// Agents have the browser and not the computer.
+    fn request_outside_link(&self, _: WebView, link: OutsideLink) {
+        self.quote(
+            "The page wanted to open another app on this computer, which agents cannot do. The \
+             address starts with:"
+                .into(),
+            format!("{}:", link.url.scheme()),
+        );
     }
 
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {

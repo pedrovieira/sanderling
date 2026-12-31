@@ -1,0 +1,54 @@
+# AI agents
+
+`sanderling --mcp` turns the browser into a tool for an AI agent on the same computer. [The guide](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/guide.md) says how to use it. This page is about the choices behind it.
+
+## Why not just CDP
+
+Programs that drive a browser normally use Chrome's DevTools protocol, or WebDriver, through a library such as Playwright. We looked at that first and decided against it, for two reasons.
+
+**Safety.** CDP opens a port on the computer. Anything that can reach the port controls the browser with all of its sessions. Other programs on the same machine can, and with some tricks so can web pages.
+
+**Fit.** CDP is made for programs that know a page's structure. An agent doesn't. It has to read, decide, and act, and each step costs a round through a language model, which takes seconds and money. What helps an agent is fewer rounds and less text.
+
+So there is an [MCP](https://modelcontextprotocol.io/) server inside, over standard input and output. The agent starts the browser as its own child process. There is nothing to connect to. The price is that Playwright scripts don't run, and WebDriver is on the [roadmap](Roadmap.md) for tests.
+
+## Rules
+
+- **An empty profile**, deleted at the end. An agent never gets the tabs, cookies or history of the person. It would be convenient to let it use your signed-in browser, and one sentence on a hostile page would be enough to misuse that.
+- **A browser that you have opened can't be driven.**
+- **Pages from the internet can't reach the local network**, by a redirect or a name either. The agent itself may, to test your own site. Nobody can open the addresses at which cloud machines hand out keys.
+- **Text from a page is fenced.** Everything a page says stands between marks that the page can't know, and the agent is told that it is a quotation and not an order. Text that people couldn't see is left out, since that is where such orders are usually hidden. This makes prompt injection harder and doesn't prevent it. Give an agent only what it may get wrong.
+- **`navigator.webdriver` is true.** Sites may know that a program is there.
+- With `--show` there is a window to watch, to help with a sign-in, or to stop it all by closing it.
+
+Every answer that contains words of a page has to go through `fence()` in [session.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/agent/session.rs). If you add a tool, that is the rule not to forget.
+
+## What an agent sees
+
+Text, with a number for each link, button and field. At most 10,000 characters at a time. After a click, only what is *new* on the page comes back, without the menus that it has seen already. There are screenshots for when text isn't enough.
+
+Twelve tools are few on purpose. Each one takes a place in the agent's context all the time, and a model chooses better among twelve than among sixty.
+
+## Not waiting
+
+Our first version took 1,503 ms for eight small tasks in a row, a test of our own. Now it takes 617. For comparison, on the same machine, Playwright's MCP server with Chrome needed 3,275, and a Playwright script written by hand, which knows the pages, 490. These are single runs of our own tasks on local pages. They say little about yours.
+
+Nearly all of it was waiting for nothing:
+
+- **When is a page done?** Tools wait until the network is quiet for half a second, or just a fixed time. We have the engine at hand. It knows which requests, timers and layouts the click has started, and says when they are finished. So the answer goes out at that moment. No fixed waits may be added to `session.rs`.
+- **`steps`** does several things in one call. The agent can name a button by its words: open the shop, search for a kettle, click the first result.
+- **Frames.** Without a display there is no reason to draw at 60 a second. While an agent waits, the next frame comes after 2 ms.
+
+### What came back
+
+All that speed gave wrong answers on slow machines. On an ordinary Linux computer every test passed. On small Windows machines, "done" was said too early, because one of the things a click had started wasn't counted yet. We now test every change to the waiting on one processor that is shared with several busy programs. If you work on this, do the same. A fast machine hides precisely the faults that this kind of code has.
+
+Another one: letters typed right after a click in a frame went to the wrong frame, because the message "this frame has the focus" and the keys took different ways through the browser. It was found by giving one thread the lowest priority.
+
+## What is left
+
+1. Uploads, downloads and permissions.
+2. HTTP sign-in.
+3. Very long pages, which take most of the time that is left.
+4. WebDriver, for tests written by people.
+5. A way for a person to hand over *one* tab or *one* signed-in site on purpose. We don't know yet what a safe form of that would look like.

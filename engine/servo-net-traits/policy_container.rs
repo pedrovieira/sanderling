@@ -5,10 +5,13 @@
 use std::sync::Arc;
 
 use content_security_policy::CspList;
+use http::HeaderMap;
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
+use servo_url::ServoUrl;
 
 use crate::ReferrerPolicy;
+use crate::structured_token::token_in_header;
 
 /// When a policy container is associated with a request, it has an additional state of "Client". As
 /// per the spec:
@@ -73,13 +76,39 @@ pub struct EmbedderPolicy {
     pub value: EmbedderPolicyValue,
 }
 
+impl EmbedderPolicy {
+    /// <https://html.spec.whatwg.org/multipage/#obtain-an-embedder-policy>
+    ///
+    /// Added for Sanderling. Reports are not sent, and `Cross-Origin-Embedder-Policy-Report-Only`
+    /// is ignored.
+    pub fn from_response(url: &ServoUrl, headers: &HeaderMap) -> Self {
+        if !url.is_potentially_trustworthy() {
+            return Self::default();
+        }
+        let value = match token_in_header(headers, "cross-origin-embedder-policy") {
+            Some("require-corp") => EmbedderPolicyValue::RequireCorp,
+            Some("credentialless") => EmbedderPolicyValue::Credentialless,
+            _ => EmbedderPolicyValue::UnsafeNone,
+        };
+        Self { value }
+    }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#embedder-policy-value>
-#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub enum EmbedderPolicyValue {
     /// "unsafe-none"
     #[default]
     UnsafeNone,
     /// "require-corp"
     RequireCorp,
-    // TODO "credentialless"
+    /// "credentialless"
+    Credentialless,
+}
+
+impl EmbedderPolicyValue {
+    /// <https://html.spec.whatwg.org/multipage/#compatible-with-cross-origin-isolation>
+    pub fn is_compatible_with_isolation(self) -> bool {
+        self != Self::UnsafeNone
+    }
 }

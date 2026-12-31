@@ -76,9 +76,7 @@ impl TextEncoderMethods<crate::DomTypeHolder> for TextEncoder {
         source: USVString,
         mut destination: CustomAutoRooterGuard<typedarray::Uint8Array>,
     ) -> TextEncoderEncodeIntoResult {
-        let dest = destination.as_mut_slice_safe(no_gc).unwrap_or(&mut []);
-
-        let available = dest.len();
+        let available = destination.len();
 
         // Bail out if the destination has no space available.
         if available == 0 {
@@ -90,6 +88,9 @@ impl TextEncoderMethods<crate::DomTypeHolder> for TextEncoder {
 
         let mut read = 0;
         let mut written = 0;
+        // Sanderling: no more than fits, as it may be shared memory, which cannot be written to in
+        // place.
+        let mut bytes = String::with_capacity(available.min(source.0.len()));
 
         // Step 3, 4, 5, 6
         // Turn the source into a queue of scalar values.
@@ -102,8 +103,7 @@ impl TextEncoderMethods<crate::DomTypeHolder> for TextEncoder {
                 read += if result > '\u{FFFF}' { 2 } else { 1 };
 
                 // Write the bytes in result into destination, with startingOffset set to written.
-                let target = &mut dest[written..written + utf8_len];
-                result.encode_utf8(target);
+                bytes.push(result);
 
                 // Increment written by the number of bytes in result.
                 written += utf8_len;
@@ -113,6 +113,7 @@ impl TextEncoderMethods<crate::DomTypeHolder> for TextEncoder {
                 break;
             }
         }
+        destination.write_safe(no_gc, 0, bytes.as_bytes());
 
         TextEncoderEncodeIntoResult {
             read: Some(read),

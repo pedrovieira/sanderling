@@ -17,6 +17,69 @@ pub enum Call {
     Wait(Wait),
     Screenshot(Screenshot),
     Evaluate(Evaluate),
+    Steps(Steps),
+}
+
+/// Something on a page: the number behind it, or the name it has there.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Number(u64),
+    Name(String),
+}
+
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if let Some(number) = value.as_u64() {
+            return Ok(Self::Number(number));
+        }
+        let text = value.as_str().map(str::trim).filter(|text| !text.is_empty());
+        let text = text.ok_or_else(|| {
+            serde::de::Error::custom("an element is its number on the page, such as 12, or its name")
+        })?;
+        // Models often send numbers as text.
+        Ok(text.parse().map_or_else(|_| Self::Name(text.to_owned()), Self::Number))
+    }
+}
+
+/// Several calls in one. Each has the name of the tool in `do`, and its arguments beside it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Steps {
+    pub steps: Vec<Value>,
+}
+
+/// The tools that can be a step.
+const STEPS: [&str; 8] = ["open", "click", "fill", "press", "scroll", "go", "wait", "read"];
+
+impl Steps {
+    /// Understands all of them, so that nothing is done if one is wrong.
+    pub fn parse(self) -> Result<Vec<(String, Call)>, String> {
+        if self.steps.is_empty() {
+            return Err("There are no steps.".into());
+        }
+        let steps = self.steps.into_iter().enumerate();
+        steps.map(|(index, step)| parse_step(step).map_err(|error| format!("Step {}: {error}", index + 1))).collect()
+    }
+}
+
+fn parse_step(step: Value) -> Result<(String, Call), String> {
+    let Value::Object(mut arguments) = step else {
+        return Err("A step is an object, such as {\"do\": \"click\", \"element\": \"Sign in\"}.".into());
+    };
+    let name = match arguments.remove("do") {
+        Some(Value::String(name)) if STEPS.contains(&name.as_str()) => name,
+        _ => return Err(format!("`do` has to be one of: {}.", STEPS.join(", "))),
+    };
+    if name == "fill" && !arguments.contains_key("fields") {
+        let mut field = serde_json::Map::new();
+        for key in ["element", "value"] {
+            field.extend(arguments.remove_entry(key));
+        }
+        arguments.insert("fields".into(), json!([field]));
+    }
+    let call = Call::parse(&name, Value::Object(arguments))?;
+    Ok((name, call))
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,8 +101,7 @@ pub struct Read {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Click {
-    #[serde(deserialize_with = "number")]
-    pub element: u64,
+    pub element: Target,
     #[serde(default)]
     pub how: How,
     pub dialog: Option<String>,
@@ -67,8 +129,7 @@ pub struct Fill {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Field {
-    #[serde(deserialize_with = "number")]
-    pub element: u64,
+    pub element: Target,
     pub value: Value,
 }
 
@@ -83,8 +144,7 @@ pub struct Press {
 #[serde(deny_unknown_fields)]
 pub struct Scroll {
     pub to: To,
-    #[serde(default, deserialize_with = "maybe_number")]
-    pub element: Option<u64>,
+    pub element: Option<Target>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -136,22 +196,6 @@ pub struct Evaluate {
     pub script: String,
 }
 
-/// Models often send numbers as text.
-fn number<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    maybe_number(deserializer)?.ok_or_else(|| serde::de::Error::custom("the element is missing"))
-}
-
-fn maybe_number<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
-    let value = Value::deserialize(deserializer)?;
-    if value.is_null() {
-        return Ok(None);
-    }
-    let number = value.as_u64().or_else(|| value.as_str()?.trim().parse().ok());
-    number.map(Some).ok_or_else(|| {
-        serde::de::Error::custom("an element is the number behind it on the page, such as 12")
-    })
-}
-
 impl Call {
     pub fn parse(name: &str, arguments: Value) -> Result<Self, String> {
         let arguments = if arguments.is_null() { json!({}) } else { arguments };
@@ -166,7 +210,7 @@ pub fn has(name: &str) -> bool {
 
 /// Kept short, because an agent has all of it in mind all the time.
 pub fn list() -> Vec<Value> {
-    let element = json!({ "type": "integer", "description": "Number of the element on the page" });
+    let element = json!({ "type": ["integer", "string"], "description": "Its number on the page, or its name there" });
     let dialog = json!({
         "type": "string",
         "description": "Answer if the page asks \"are you sure?\" and the like: \"accept\", or the text it asks for. Without it, the answer is cancel."
@@ -238,6 +282,24 @@ pub fn list() -> Vec<Value> {
                 "dialog": dialog,
             }),
             &["fields"],
+        ),
+        tool(
+            "steps",
+            "Do several things",
+            "Do several things one after the other, and get the page at the end. Much faster than one call for each. Each step waits for the page and for its element. Stops at the first that fails. For what you would do anyway, whatever the pages in between say.",
+            false,
+            json!({
+                "steps": {
+                    "type": "array",
+                    "description": "Such as [{\"do\":\"open\",\"url\":\"example.com\"},{\"do\":\"fill\",\"element\":\"Search\",\"value\":\"shoes\",\"submit\":true},{\"do\":\"click\",\"element\":\"Red shoes\"}]. The arguments are those of the tool with that name.",
+                    "items": {
+                        "type": "object",
+                        "properties": { "do": { "type": "string", "enum": STEPS } },
+                        "required": ["do"],
+                    },
+                },
+            }),
+            &["steps"],
         ),
         tool(
             "press",
@@ -321,7 +383,7 @@ mod tests {
                 .map(|key| {
                     let key = key.as_str().unwrap();
                     let property = &tool["inputSchema"]["properties"][key];
-                    let value = match property["type"].as_str().unwrap() {
+                    let value = match property["type"].as_str().unwrap_or("integer") {
                         "integer" => json!(1),
                         "array" => json!([{ "element": "2", "value": true }]),
                         _ => property["enum"].get(0).cloned().unwrap_or(json!("text")),
@@ -335,9 +397,35 @@ mod tests {
 
     #[test]
     fn mistakes_are_explained() {
-        let error = Call::parse("click", json!({ "element": "Sign in" })).unwrap_err();
+        let error = Call::parse("click", json!({ "element": true })).unwrap_err();
         assert!(error.contains("such as 12"), "{error}");
         let error = Call::parse("open", json!({})).unwrap_err();
         assert!(error.contains("url"), "{error}");
+    }
+
+    #[test]
+    fn steps() {
+        let parse = |steps| match Call::parse("steps", json!({ "steps": steps })) {
+            Ok(Call::Steps(steps)) => steps.parse(),
+            other => panic!("{other:?}"),
+        };
+        let steps = parse(json!([
+            { "do": "fill", "element": "Email", "value": "a@b.c", "submit": true },
+            { "do": "click", "element": " 12 " },
+        ]));
+        let steps = steps.unwrap();
+        assert!(matches!(&steps[0].1, Call::Fill(fill) if fill.submit && fill.fields[0].element == Target::Name("Email".into())));
+        assert!(matches!(&steps[1].1, Call::Click(click) if click.element == Target::Number(12)));
+        for wrong in [
+            json!([]),
+            json!(["click"]),
+            json!([{ "element": 1 }]),
+            json!([{ "do": "evaluate", "script": "1" }]),
+            json!([{ "do": "steps", "steps": [] }]),
+            json!([{ "do": "click", "element": 1 }, { "do": "click", "elment": 2 }]),
+            json!([{ "do": "click", "element": "" }]),
+        ] {
+            assert!(parse(wrong.clone()).is_err(), "{wrong}");
+        }
     }
 }

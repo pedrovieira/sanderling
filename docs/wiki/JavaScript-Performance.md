@@ -1,0 +1,93 @@
+# JavaScript performance: where the time goes
+
+This page collects what we know about how fast the engine is, what it spends its time on, and what is worth doing next. All numbers are our own, from single machines, and nobody has reviewed them. [How we measure](Measuring.md) explains why so many first impressions turned out to be wrong.
+
+## Where we stand
+
+| Test | Ours | Compared with |
+|---|---|---|
+| Speedometer 3.1, one Windows PC, preview.11 | 7.8 | Brave: 26 |
+| JetStream 3, one cloud machine, development builds | 17 to 22 | Chromium: 142 to 170 |
+| Octane, one cloud machine | 8,696 | Boa 0.22: 678 |
+
+So we are about three times slower than a Chromium browser on a test of whole web apps, and seven to eight times on a test of pure computation. The first number is the one that people feel. The caveats of each are in the [README](https://github.com/sanderlingbrowser/sanderling/blob/main/README.md).
+
+## Speedometer is flat
+
+Speedometer runs twenty small web apps. Averaged with the weights that the score uses, the page's thread spends its time like this:
+
+| Share | On what |
+|---|---|
+| 38 % | JavaScript: 13 interpreting, 11 in machine code, 8 in its helpers, 6 in built-ins |
+| 33 % | Styles and layout |
+| 21 % | Functions of the DOM |
+| 2 % | Garbage collection |
+
+The largest single function takes 1 %. That is the most important fact here. There is no hot spot left. If compiled code were twice as fast tomorrow, the score would rise by about 6 %. Making one of the twenty apps 12 % faster gives 0.6 %.
+
+So a change only shows if it touches a cost that all parts share. The ones that did:
+
+| Change | Gain |
+|---|---|
+| Building with a [record of what runs often](Build-and-Releases.md#a-record-of-what-runs-often) | about 10 % |
+| Keeping up to 32 MB of [freed memory](Garbage-Collection-and-Heap.md#freed-memory) for a second | about 7 % |
+| Collecting garbage [while idle](Garbage-Collection-and-Heap.md#collecting-while-idle) | removed most of 7 %, the share of collections before it |
+| Drawing groups in SVG without scaling each layer like a photo | one chart test took half the time |
+
+By part, the distance to Chromium runs from 1.8 times for a canvas chart library to between 5 and 6 times for the older frameworks such as jQuery and Backbone. The canvas test is close because most of it is drawing.
+
+## The start of a page
+
+Speedometer's apps run long enough to be compiled. Real pages mostly don't. When they do run into the engine's limits, it is right at the start, where all code is cold:
+
+- For eleven popular libraries, the first run takes 1.3 to 3.6 times as long as in Node. Once warm, it is 2.6 to 10 times.
+- Parsing is level with Node. The time goes into interpreting functions that are called a few times each.
+- Machine code comes late, see [the open question of a first tier](JavaScript-Compiler.md#the-open-question-a-first-tier).
+
+In real pages that is less dramatic than it sounds. Over our 40 recorded pages, scripts take about 45 ms each, of about 150 ms until the page has loaded.
+
+## Large differences that remain
+
+| What | Compared with Chromium or Node |
+|---|---|
+| Many small calls between JavaScript and WebAssembly | 48 times slower, in one JetStream test |
+| `async` functions and promises in a tight loop | 26 to 45 times in JetStream. Three calls with waits: 1.35 µs against 0.13 |
+| `split`, sorting with a function, rest parameters | up to 8 times |
+| Creating a `Date` from parts, a new `Proxy`, `defineProperty` | several times |
+| Setting up an `Intl` formatter | several microseconds each, which hurts if a page makes one per call |
+
+The cause of the second one is instructive. An `async` function in our engine used to be a promise, a generator and a state object, with three trips through the queue of microtasks. Taking away one object gave nothing. Shortening the *path*, so that machine code starts, suspends and finishes such a function directly and jobs of one page run together, gave 30 %. What remains is copying the state out of the frame at each wait and back into it.
+
+## What a 3D game taught us
+
+Our hardest test is a 3D city that you ride through, with three.js, 800,000 live objects and thousands of matrix computations a frame. When our engine first ran it, on one PC, it reached 28 frames a second, where the same browser with SpiderMonkey reached 96. It has improved a great deal since, and is still clearly slower than with SpiderMonkey.
+
+- **About a quarter of all time is waiting for memory.** Not in any one place: in hundreds, none with more than 1 %. This is what a scene graph is, and why a loop measured on its own tells you little. In a small loop everything is in the cache.
+- **Prefetching helped a little.** Loops over lists of objects ask for the next few objects ahead of time. That gave 3 %.
+- **Calls dominate what is left.** Look-ups in weak maps take 5 %, entering functions 3.4 %.
+- **Vectors of numbers in objects** were ten times slower at one point, when several typed arrays in one loop competed for the same place in a small table. It happened in one start out of seventy. If something is slow now and then, it is worth starting it a hundred times.
+
+## Things we tried that gave nothing
+
+This list exists so that nobody repeats it without a new idea.
+
+- Keeping freed heap blocks for a second (1.7 % at best, more memory).
+- Huge memory pages for the heap (3 % on one page) or for code (nothing).
+- Handling two neighbouring instructions as one in the interpreter (0.6 % slower, in two versions).
+- Comparing the lengths of names first (1.2 % slower). A filter for missing names (0.8 % slower).
+- Merging calls earlier in hot loops: 4 to 6 % on one page written for it, and 4 % slower in lodash with 12 % more processor time.
+- Collecting less when a frame is replaced (3 to 7 % slower).
+- Making machine code smaller. 95 MB of it cost about 3 %.
+- Compiling sooner, in several variants. See [the compiler](JavaScript-Compiler.md#when-to-compile).
+
+## Where to go next
+
+In the order in which we would do them:
+
+1. **Repeated layouts.** Two of Speedometer's apps, the ones that imitate news sites, force about 150 layouts per iteration by reading sizes between changes, and a third forces about 90. Styles and layout take a third of the total. Finding out why each of these is needed, and answering more of them from what is already known, is the best lead we have. It isn't in the JavaScript engine at all.
+2. **A first tier** that makes machine code within microseconds, for the start of pages.
+3. **Bindings made for our engine** rather than for an imitated interface, for the fifth of the time spent in DOM functions.
+4. **`async` functions**: resuming in place instead of copying the state.
+5. **The border to WebAssembly**, if real pages turn out to need it.
+
+Work on the engine's raw speed is paused at the time of writing, with exceptions for what holds up large web apps. Sites that don't work matter more to people than sites that take 100 ms longer.

@@ -20,7 +20,9 @@ use net_traits::fetch::headers::{determine_nosniff, extract_mime_type_as_mime};
 use net_traits::filemanager_thread::{FileTokenCheck, RelativePos};
 use net_traits::http_status::HttpStatus;
 use net_traits::page_redirects;
-use net_traits::policy_container::PolicyContainer;
+use net_traits::opener_policy::{self, Decision, NewPlace, OpenerPolicy, Question};
+use net_traits::page_policies::{self, PagePolicy};
+use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
 use net_traits::request::{
     CredentialsMode, Destination, Initiator,
     InsecureRequestsPolicy, InternalRequest, Origin, ParserMetadata, RedirectMode, Referrer,
@@ -39,9 +41,11 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
+use servo_config::opts;
 use servo_url::origin::EXTENSION_SCHEME;
+use servo_url::outside::leads_outside;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
-use tokio::sync::{Mutex as TokioMutex, Notify};
+use tokio::sync::{Mutex as TokioMutex, Notify, oneshot};
 use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
 
 use crate::connector::CACertificates;
@@ -56,7 +60,11 @@ use crate::fetch::fetch_params::{
 };
 use crate::filemanager_thread::FileManager;
 use crate::http_cache::tidy_up_later;
-use crate::http_loader::{HttpState, determine_requests_referrer, http_fetch, note_page_redirect, set_default_accept};
+use crate::http_loader::{
+    CrossOriginResourcePolicy, ForNavigation, HttpState, cross_origin_resource_policy_check,
+    determine_requests_referrer, http_fetch, note_page_redirect, set_default_accept,
+};
+use crate::outside_links;
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_filter::{self, Action, Stage, Verdict};
 use crate::written_pages;
@@ -132,6 +140,11 @@ pub struct CancellationListener {
     /// Sanderling: the request for the same page that was made when the mouse came to its link. The
     /// page waits for its answer, so it ends with the page.
     early: Mutex<Option<Arc<CancellationListener>>>,
+    /// Sanderling: whether another page may be about to take over the answer, or has done so. Then
+    /// the one that has asked for it no longer decides when it ends.
+    is_held: AtomicBool,
+    /// Sanderling: whether that one wanted to end it in the meantime.
+    was_unwanted: AtomicBool,
 }
 
 impl CancellationListener {
@@ -158,11 +171,32 @@ impl CancellationListener {
     }
 
     pub(crate) fn cancel(&self) {
+        self.was_unwanted.store(true, Ordering::SeqCst);
+        if !self.is_held.load(Ordering::SeqCst) {
+            self.cancel_held();
+        }
+    }
+
+    /// Sanderling: like `cancel`, also if another page has taken over the answer.
+    fn cancel_held(&self) {
         if !self.is_detached() {
             self.cancel_detached();
-            if let Some(early) = self.early.lock().take() {
-                early.cancel();
+            let early = self.early.lock().take();
+            if let Some(early) = early {
+                early.cancel_held();
             }
+        }
+    }
+
+    fn hold(&self) {
+        self.is_held.store(true, Ordering::SeqCst);
+    }
+
+    /// Undoes `hold`.
+    fn let_go(&self) {
+        self.is_held.store(false, Ordering::SeqCst);
+        if self.was_unwanted.load(Ordering::SeqCst) {
+            self.cancel_held();
         }
     }
 
@@ -467,10 +501,117 @@ pub(crate) fn describe<'a>(response: &'a Response, moment: &mut request_filter::
 }
 
 /// Sanderling: where a page's address leads to. The page's thread makes a new request for it.
-fn redirect_of_page<'a>(request: &Request, response: &'a Response) -> Option<&'a ServoUrl> {
+pub(crate) fn redirect_of_page<'a>(request: &Request, response: &'a Response) -> Option<&'a ServoUrl> {
     match &response.actual_response().location_url {
         Some(Ok(url)) if request.mode == RequestMode::Navigate => Some(url),
         _ => None,
+    }
+}
+
+/// Added for Sanderling: whether a page may be in the frame or the window it is for, as for the
+/// policy of the page around it. Notes what this page's server says. The page's own thread cannot do
+/// this, as the page around it can be in another process.
+///
+/// <https://html.spec.whatwg.org/multipage/#check-a-navigation-response's-adherence-to-its-embedder-policy>
+fn fits_its_place(request: &Request, response: &Response) -> bool {
+    let Some(page) = request.pipeline_id else {
+        return true;
+    };
+    let around = page_policies::around(page);
+    // What has no server is of the page that opens it, as in Chromium.
+    if let Some(around) = &around &&
+        !request.current_url().is_local_scheme() &&
+        cross_origin_resource_policy_check(
+            &Origin::Origin(around.origin.clone()),
+            around.embedder,
+            response.actual_response(),
+            ForNavigation::Yes,
+        ) == CrossOriginResourcePolicy::Blocked
+    {
+        return false;
+    }
+    let is_in_frame = page_policies::is_in_frame(page);
+    let is_redirect = redirect_of_page(request, response).is_some();
+    if is_redirect && is_in_frame {
+        return true;
+    }
+    let url = request.current_url();
+    // A page that has no server has the policies of the page that opened it.
+    let known = page_policies::of(page).filter(|_| url.is_local_scheme());
+    let headers = &response.actual_response().headers;
+    let embedder = match request.client.as_ref().filter(|_| url.is_local_scheme()) {
+        Some(client) => client.policy_container.embedder_policy.value,
+        None => EmbedderPolicy::from_response(&url, headers).value,
+    };
+    let opener = match &known {
+        Some(known) => known.opener,
+        None if is_in_frame => OpenerPolicy::UnsafeNone,
+        None => OpenerPolicy::from_response(&url, headers, embedder),
+    };
+    let origin = match known {
+        Some(known) if url.scheme() == "about" => known.origin,
+        _ => url.origin(),
+    };
+    let policy = PagePolicy {
+        origin,
+        embedder,
+        opener,
+        is_isolated: false,
+    };
+    if !page_policies::note(page, policy) {
+        return false;
+    }
+    is_redirect || around.is_none_or(|around| {
+        !around.embedder.is_compatible_with_isolation() || embedder.is_compatible_with_isolation()
+    })
+}
+
+/// Added for Sanderling: sees to it that a page gets a process that has nothing to do with the
+/// windows that knew the page before it, if one of them has asked for that. Returns whether it has
+/// one now, and the page that takes over the answer, if the process that has asked cannot have it.
+async fn leave_group(
+    request: &Request,
+    context: &FetchContext,
+) -> Result<(bool, Option<NewPlace>), NetworkError> {
+    let Some(page) = request.pipeline_id else {
+        return Ok((false, None));
+    };
+    if !opts::get().multiprocess || !page_policies::is_new_group_needed(page) {
+        return Ok((false, None));
+    }
+    let (answer, decision) = oneshot::channel();
+    let listener = &context.cancellation_listener;
+    // If the page moves, the process that has asked for it hears that its page is closed, and says
+    // that it does not want this any longer.
+    listener.hold();
+    let is_asked = opener_policy::ask(Question {
+        page,
+        url: request.current_url(),
+        is_plain: request.method == Method::GET && request.body.is_none(),
+        answer,
+    });
+    if !is_asked {
+        listener.let_go();
+        return Ok((false, None));
+    }
+    match decision.await {
+        Ok(Decision::Stay) => {
+            listener.let_go();
+            Ok((true, None))
+        },
+        Ok(Decision::Move(place)) => {
+            if let Ok(new) = place.cancellation.clone().downcast::<CancellationListener>() {
+                new.set_early(listener.clone());
+                if new.cancelled() {
+                    listener.cancel_held();
+                }
+            }
+            Ok((true, Some(place)))
+        },
+        Err(_) => {
+            listener.cancel_held();
+            Err(NetworkError::LoadCancelled)
+        },
     }
 }
 
@@ -891,10 +1032,12 @@ pub async fn main_fetch(
     let internal_error = {
         // Tests for steps 17 and 18, before step 15 for borrowing concerns.
         let response_is_network_error = response.is_network_error();
+        // These rules go by the headers of the internal response.
+        let actual_headers = &response.actual_response().headers;
         let should_replace_with_nosniff_error = !response_is_network_error &&
-            should_be_blocked_due_to_nosniff(request.destination, &response.headers);
+            should_be_blocked_due_to_nosniff(request.destination, actual_headers);
         let should_replace_with_mime_type_error = !response_is_network_error &&
-            should_be_blocked_due_to_mime_type(request.destination, &response.headers);
+            should_be_blocked_due_to_mime_type(request.destination, actual_headers);
         let should_replace_with_mixed_content = !response_is_network_error &&
             should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
         let should_replace_with_csp_error = csp_request.is_some_and(|csp_request| {
@@ -1033,6 +1176,14 @@ pub async fn main_fetch(
         response
     };
 
+    // Added for Sanderling.
+    if request.mode == RequestMode::Navigate &&
+        !response.is_network_error() &&
+        !fits_its_place(request, &response)
+    {
+        response = Response::network_error(NetworkError::CrossOriginResponse);
+    }
+
     if !response.is_network_error() && redirect_of_page(request, &response).is_none() {
         request_filter::notify(Stage::ResponseStarted, request, |moment| {
             describe(&response, moment)
@@ -1055,6 +1206,43 @@ pub async fn main_fetch(
     if !response_loaded && let Some(handler) = download::handler(request, &response) {
         return download::run(handler, request, response, target, done_chan, context).await;
     }
+    if let Some((webview, link)) = outside_links::find(request, &response) {
+        return outside_links::leave(webview, link, request, response, target, context);
+    }
+
+    // Added for Sanderling.
+    let mut new_place = None;
+    let mut is_isolated = false;
+    if request.mode == RequestMode::Navigate &&
+        !response.is_network_error() &&
+        // The page before stays if there is nothing to show.
+        !matches!(response.actual_response().status.try_code(), Some(StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT)) &&
+        redirect_of_page(request, &response).is_none()
+    {
+        match leave_group(request, context).await {
+            Ok((has_moved, place)) => {
+                if let Some(place) = &place {
+                    request.id = place.request;
+                    request.pipeline_id = Some(place.page);
+                }
+                new_place = place;
+                is_isolated = opts::get().multiprocess &&
+                    (request.pipeline_id).is_some_and(|page| page_policies::settle(page, has_moved));
+            },
+            Err(error) => {
+                response = Response::network_error(error);
+            },
+        }
+    }
+    if request.mode == RequestMode::Navigate {
+        // In any case, as the answer can be one that was kept.
+        response.is_isolated = is_isolated;
+        response.actual_response_mut().is_isolated = is_isolated;
+    }
+    let target: Target<'_> = match &mut new_place {
+        Some(place) => &mut *place.target,
+        None => target,
+    };
 
     // Step 21.
     if request.body.is_some() && matches!(current_scheme, "http" | "https") {
@@ -1434,6 +1622,12 @@ pub fn should_request_be_blocked_as_mixed_content(
     // no parent browsing context.
     if request.destination == Destination::Document {
         // TODO: request's target browsing context has no parent browsing context
+        return false;
+    }
+
+    // Not in the specification: an address of another app never crosses the network, and nothing of
+    // it is shown in the frame that leads there. See `outside_links`.
+    if request.mode == RequestMode::Navigate && leads_outside(request.current_url().as_url()) {
         return false;
     }
 

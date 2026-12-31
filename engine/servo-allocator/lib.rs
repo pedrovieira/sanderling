@@ -235,7 +235,19 @@ mod platform {
     /// Sanderling: keep the heap small. Call this first thing in `main`.
     ///
     /// On Linux, the system may use huge pages, which keep a lot of memory that is never used.
+    ///
+    /// The decoders of films and the graphics driver use the C library's allocator there. It gives
+    /// large blocks back when they are freed, but only until the first one is: then it takes blocks of
+    /// that size for common, and keeps them for the thread. Each film has threads of its own, so the
+    /// pictures of every film that was ever played stayed, about 30 MB for one in full HD. With a
+    /// limit that is set, it does not learn.
     pub fn save_memory() {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: no preconditions.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 1 << 20);
+        }
         #[cfg(target_os = "linux")]
         unsafe {
             libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);

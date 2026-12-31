@@ -190,6 +190,7 @@ mod parse;
 mod position;
 mod scm;
 mod start;
+mod tried;
 mod startpredicate;
 mod types;
 mod unicode;

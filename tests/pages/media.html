@@ -174,7 +174,8 @@ const tests = {
     async soundWithoutClick() {
         const audio = element('audio', { src: 'tone.mp3' });
         await audio.play();
-        await sleep(300);
+        // The sound can start late on a busy computer. This is about whether it may at all.
+        for (let tries = 0; tries < 20 && audio.currentTime <= 0.1; tries++) await sleep(100);
         check(`time: ${audio.currentTime}`, audio.currentTime > 0.1);
         element('audio', { src: 'tone.ogg', autoplay: true, onplaying: () => window.began = true });
         await sleep(1000);

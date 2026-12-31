@@ -140,11 +140,60 @@ function run() {
         gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
         return same([layer(0, 0, 1), layer(1, 0, 1)], [31, 32]);
     });
+    // The buffer has a byte less than needed, exactly enough, or enough only from its start.
+    // Rows of three bytes take four, but not the last one.
+    for (const [name, needed, upload] of [
+        ["texSubImage3D", 32, (offset) => gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 1, 2, 2, 2,
+            gl.RGBA, gl.UNSIGNED_BYTE, offset)],
+        ["texImage3D", 15, (offset) => gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, 1, 2, 2, 0,
+            gl.RGB, gl.UNSIGNED_BYTE, offset)],
+        ["texImage2D", 7, (offset) => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, 1, 2, 0,
+            gl.RGB, gl.UNSIGNED_BYTE, offset)],
+        ["texImage2D of depth and stencil", 16, (offset) => gl.texImage2D(gl.TEXTURE_2D, 0,
+            gl.DEPTH32F_STENCIL8, 1, 2, 0, gl.DEPTH_STENCIL, gl.FLOAT_32_UNSIGNED_INT_24_8_REV, offset)],
+        ["texSubImage2D", 7, (offset) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 2,
+            gl.RGB, gl.UNSIGNED_BYTE, offset)],
+        ["texSubImage2D of nothing", 0, (offset) => gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 2,
+            gl.RGB, gl.UNSIGNED_BYTE, offset)],
+    ]) {
+        const attempt = (what, size, offset, error) => check(`${name} from a buffer, ${what}`, () => {
+            const made = [gl.TEXTURE_2D, gl.TEXTURE_3D].map((target) => [target, texture(target)]);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, 1, 2, 0, gl.RGB, gl.UNSIGNED_BYTE, null);
+            const buffer = gl.createBuffer();
+            gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, buffer);
+            gl.bufferData(gl.PIXEL_UNPACK_BUFFER, new Uint8Array(size).fill(77), gl.STATIC_DRAW);
+            const result = refuses(error, () => upload(offset));
+            gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+            gl.deleteBuffer(buffer);
+            for (const [target, one] of made) {
+                gl.bindTexture(target, null);
+                gl.deleteTexture(one);
+            }
+            gl.bindTexture(gl.TEXTURE_2D_ARRAY, array);
+            return result;
+        });
+        attempt("just enough", needed, 0, gl.NO_ERROR);
+        attempt("just enough from an offset", needed + 4, 4, gl.NO_ERROR);
+        if (needed) {
+            attempt("a byte short", needed - 1, 0, gl.INVALID_OPERATION);
+            attempt("too far in", needed + 3, 4, gl.INVALID_OPERATION);
+        }
+        attempt("behind the end", needed, needed + 1, gl.INVALID_VALUE);
+    }
+    check("array after uploads that were refused", () => {
+        const [before, buffer] = [layer(0, 0, 1), gl.createBuffer()];
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, buffer);
+        gl.bufferData(gl.PIXEL_UNPACK_BUFFER, colors(99), gl.STATIC_DRAW);
+        const result = refuses(gl.INVALID_OPERATION, () =>
+            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 1, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0));
+        gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+        return result === true ? same([layer(0, 0, 1)], [before]) : result;
+    });
     check("array from the drawing", () => {
         gl.clearColor(40 / 255, 0, 0, 1);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.copyTexSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 1, 1, 0, 0, 2, 1);
-        return same([layer(0, 1, 1), layer(0, 0, 1)], [40, 31]);
+        return same([layer(0, 1, 1), layer(0, 0, 1)], [40, 77]);
     });
     check("array outside", () => refuses(gl.INVALID_VALUE, () =>
         gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 1, 0, 0, 2, 2, 1, gl.RGBA, gl.UNSIGNED_BYTE,
@@ -392,9 +441,29 @@ function runTranslated() {
         debug.getTranslatedShaderSource(gl.createShader(gl.VERTEX_SHADER)) === "");
 }
 
+/** Transform-feedback ranges need both offset and size to be multiples of four. */
+function runBindBufferRange() {
+    check("bindBufferRange needs aligned offset and size", () => {
+        const buffer = gl.createBuffer();
+        gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, buffer);
+        gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 64, gl.STATIC_DRAW);
+        const range = (offset, size) =>
+            () => gl.bindBufferRange(gl.TRANSFORM_FEEDBACK_BUFFER, 0, buffer, offset, size);
+        const cases = [
+            refuses(gl.INVALID_VALUE, range(1, 4)),
+            refuses(gl.INVALID_VALUE, range(4, 3)),
+            refuses(gl.INVALID_VALUE, range(1, 3)),
+            refuses(gl.NO_ERROR, range(4, 4)),
+        ];
+        const bad = cases.filter((one) => one !== true);
+        return bad.length === 0 || bad.join("; ");
+    });
+}
+
 run();
 if (gl) runLater();
 if (gl) runTranslated();
+if (gl) runBindBufferRange();
 failures = failed.join("\n");
 document.title = failures || "all right";
 </script>

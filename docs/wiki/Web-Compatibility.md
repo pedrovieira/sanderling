@@ -1,0 +1,94 @@
+# Web compatibility
+
+Whether sites work. This is the part that decides if someone keeps the browser, and it is where most remaining work is.
+
+## Where we are
+
+On 30 December 2026 we opened the 100 most visited sites with preview.22 on GitHub's Windows machines, each next to Edge. 50 looked and worked right on their first screens, 30 had flaws, 9 were broken, and 11 couldn't be judged, mostly because they demand proof that you aren't a robot. In the first of these rounds, two days earlier, it was 38, 34, 15 and 13. About ten sites change their verdict from one round to the next without any change on our side, so differences of a few mean nothing.
+
+These numbers are our own. "Right" means that a script and a look at a picture found nothing wrong, not that somebody used the site for a day.
+
+## Chrome is the specification
+
+Servo is written from the standards, carefully. The web is written against Chrome. Mostly that is the same thing, and where it isn't, the standard loses. We didn't want to believe this at first, and learned it case by case:
+
+- **`document.all`** has to be falsy although it is an object. A large video site's search page stayed empty because it tests for it.
+- **`table-layout: fixed` with a width in percent** has, in Chrome, a preferred width of a million pixels. No specification says so. A booking calendar was one column wide without it.
+- **The minimum width of a flex row** isn't what the specification computes. A news portal's columns lay on top of each other.
+- **A `nowrap` line next to a float** stays there even if it doesn't fit, rather than moving below. In a mail client's list, every long subject dropped to the next line.
+- **Line names of a subgrid** should determine how many tracks it spans. In Chromium they don't.
+- **`webkitAnimationEnd`**, the old name of an event, is still what some libraries wait for. In one game no button worked after a pop-up had closed.
+- **A strict assignment to a missing global**, told under [conformance](JavaScript-Conformance-and-Regular-Expressions.md#the-one-that-fails).
+
+So the procedure for a broken page is: find the element, compare each size with Chromium, element by element, and find the first one that differs. Then find out whether we or the specification are at odds with Chrome. Only then read code.
+
+## What we added
+
+The full list is in [engine/README.md](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/README.md). The larger pieces, and what each was made for:
+
+| Feature | Why it couldn't wait |
+|---|---|
+| Container queries | A search engine sets its columns with them, and its results were hidden behind the sidebar |
+| `:has()` | Everywhere by now |
+| `mask-image` | Icons on most large sites are masks |
+| `subgrid`, `@scope`, `:host-context()` | One AI chat's answers use all three |
+| `text-overflow`, `line-clamp`, `text-wrap: balance` | Card layouts |
+| `contenteditable`, rewritten | You couldn't click into the text field of any AI chat |
+| Measuring text in SVG | Stock charts call `getBBox()` on their labels and stopped when it was missing |
+| `Element.animate` and its objects | Libraries for page transitions |
+| `foreignObject` | [Diagrams](Painting-and-Frame-Pacing.md#drawings-inside-pages) |
+| `aspect-ratio` in both directions | Logos and tiles without a width |
+
+### `:has()` and container queries
+
+Both break an assumption at the heart of style engines, that information flows down. With `.card:has(img)`, adding an image changes the style of an *ancestor*. With container queries, styles depend on layout, which depends on styles.
+
+For `:has()`, Stylo already knew how to match, since Firefox has it. What was missing in Servo was finding the elements to look at again after a change. [has_selector.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/has_selector.rs) notes which kinds of change matter to any `:has()` rule on the page, so that a change that matters to none costs nothing.
+
+For container queries, layout runs, sizes are compared, elements whose container changed size are styled again, and layout runs once more ([container_queries.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/container_queries.rs)). This normally settles in one extra round. A cycle is cut off after ten. An early version walked the entire page after each layout to find containers. In a large code editor that asks for sizes thirty times for each key you press, this alone took most of 2.5 seconds per letter.
+
+Both are tested with pages that change themselves at random and are run in Chrome too, with all sizes compared.
+
+### Editing
+
+`contenteditable` is the least specified part of the web. Every editor library works around the browsers' differences, so a new browser has to behave like one of the known ones, not sensibly. Ours follows Chrome. We tested by typing into Quill, ProseMirror, Lexical, Slate, Draft.js and CodeMirror until they behaved. Some findings: React's editors need the `textInput` event that nobody documents any more. Lexical stops at every paste if `DragEvent` isn't defined, even though no one drags anything. The code is in `dom/document/rich_text.rs`, `editing.rs` and `edit_history.rs` in [servo-script](https://github.com/sanderlingbrowser/sanderling/tree/main/engine/servo-script/dom).
+
+### Typing in large editors
+
+A related story, since it shows how three faults hide each other. In a web based code editor with a large file, letters appeared 2.5 s after the key. The editor asks for the position of things about thirty times per letter, with small changes in between. After each of these small layouts, container queries walked the whole page. After any scrolling, each question rebuilt the whole tree of scroll areas. And because keys had priority over all other tasks, the messages and timers that the editor needed waited until you stopped typing, at which point everything ran at once. Now it is 0.3 s. Chromium needs 0.03 s, and most of what remains is the page's own script.
+
+One key at a time never showed the fault in full. You have to type at the speed of a person.
+
+## Acid tests
+
+Acid2 passes, and Acid3 gives 100 of 100. The other large browsers give 96, because the web's rules have changed in four places since 2008 and they follow the new ones. We follow the old ones there, on all sites. That was a choice for the sake of a nice number, made knowingly, with no site known to be affected. We say so wherever the number appears. The four rules are in the [list of limits](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/README.md).
+
+The tests earned their keep in other ways. They found the [gaps between boxes](Painting-and-Frame-Pacing.md#whole-pixels) and a [realm fault](Hosting-the-Engine-in-Servo.md#realms-and-windows) in our JavaScript engine.
+
+## Robot checks
+
+Some sites use services that decide whether you are a person. A browser that nobody knows looks like a bot. What we do about it is to be correct: be a complete browser, answer honestly, and fix what is really broken. A box that a user clicks has to stay clicked, for example. What we don't do is go around a check. If a service decides that it doesn't want us, that is a conversation to have with the service.
+
+Our own ad blocker caused some of the trouble. The filter lists block scripts of some companies that do both tracking and bot checks, so sites never got an answer and took everybody for a robot. Such checks are now let through.
+
+## Finding faults before users do
+
+- **A round of 100 sites** on 16 machines, next to Edge, comparing scroll height, words on the page, pictures that loaded, script errors and speed.
+- **A page that changes itself at random**, with a seed. It finds crashes in layout within seconds and gives you the seed.
+- **40 real sites checked for script errors** before a release. preview.19 went out with two faults that stopped a video player and froze a news site, because we had only looked at first screens. That check has existed since.
+- **Real windows.** Pictures with several sizes vanished on a film site as soon as the window was resized. No automated test had ever resized a window.
+
+## What is missing
+
+In the order of how often sites stumble over it, by our estimate:
+
+1. **Service workers.** Many web apps start without them, but offline use, push messages and some logins don't work.
+2. **Notifications, camera, microphone, video calls, location**, and permissions for sites in general.
+3. **Multi-column layout, scroll snapping, view transitions**, scroll timelines, `@counter-style`.
+4. **SVG's own animations** (`<animate>`) and scripts in SVG files.
+5. **Dragging things on a page.** Files can be dropped from outside. Nothing on a page can be picked up.
+6. **`:nth-child(… of …)`**, masks that refer to SVG elements, and a number of smaller selectors and properties.
+7. **A PDF viewer.**
+8. **Pasting formatted text** into editors that don't handle it themselves.
+
+Beyond features there are single sites. If you want a task with a clear end, open one that you use, compare it with Chrome, and [report or fix](https://github.com/sanderlingbrowser/sanderling/blob/main/CONTRIBUTING.md) the first difference.

@@ -119,12 +119,12 @@ use embedder_traits::{
     JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus,
     MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
-    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
+    NewWebViewDetails, PaintHitTestResult, Theme, TouchEventType, ViewportDetails, WakeLockDelegate, WakeLockType,
     WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::default::Size2D as UntypedSize2D;
 use fonts::SystemFontServiceProxy;
-use http::Method;
+use http::{HeaderMap, Method};
 use http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION, CONTENT_TYPE,
 };
@@ -135,6 +135,8 @@ use log::{debug, error, info, trace, warn};
 use media::WindowGLContext;
 use net::image_cache::ImageCacheFactoryImpl;
 use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::opener_policy;
+use net_traits::page_policies::{self, AppLinks};
 use net_traits::page_redirects::{self, PageRedirect};
 use net_traits::pub_domains::Site;
 use net_traits::request::{Referrer, UpgradeInsecureNavigations};
@@ -184,6 +186,7 @@ use servo_constellation_traits::{
     TraversalDirection, UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
 };
 use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
+use servo_url::outside::{OutsideLink, leads_outside};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::cache_storage::CacheStorageThreadMessage;
@@ -265,6 +268,21 @@ struct WebRenderWGPU {
 
     /// WebGPU data that supplied to Webrender for rendering
     wgpu_image_map: WebGpuExternalImageMap,
+}
+
+/// Added for Sanderling. Each page keeps its group.
+pub(crate) type BrowsingContextGroupRef = Rc<RefCell<BrowsingContextGroup>>;
+
+/// Added for Sanderling: for a page whose address has led elsewhere, where no body is sent.
+fn remove_body_headers(headers: &mut HeaderMap) {
+    for name in [
+        CONTENT_ENCODING,
+        CONTENT_LANGUAGE,
+        CONTENT_LOCATION,
+        CONTENT_TYPE,
+    ] {
+        headers.remove(name);
+    }
 }
 
 /// A browsing context group.
@@ -557,7 +575,14 @@ pub struct Constellation<STF, SWF> {
     last_navigation_request_id: NavigationRequestId,
 
     /// Sanderling: the addresses that led these frames to another site, until the page there loads.
-    redirected_urls: FxHashMap<BrowsingContextId, Vec<UrlWithBlobClaim>>,
+    redirected_urls: FxHashMap<BrowsingContextId, (PipelineId, Vec<UrlWithBlobClaim>)>,
+
+    /// Sanderling: the groups of pages that are about to be loaded, if they are to have new ones.
+    /// See [`Self::handle_opener_policy`].
+    new_groups: FxHashMap<PipelineId, BrowsingContextGroupRef>,
+
+    /// Sanderling: where the network code asks about answers for pages that need a new group.
+    opener_policy_receiver: Receiver<opener_policy::Question>,
 
     /// Bitmask which indicates which combination of mouse buttons are
     /// currently being pressed.
@@ -734,6 +759,8 @@ where
                 let script_receiver = script_ipc_receiver.route_preserving_errors();
 
                 let (page_process_sender, page_process_receiver) = unbounded();
+                let (opener_policy_sender, opener_policy_receiver) = unbounded();
+                opener_policy::answer_with(opener_policy_sender);
 
                 let (namespace_ipc_sender, namespace_ipc_receiver) =
                     generic_channel::channel().expect("ipc channel failure");
@@ -853,6 +880,8 @@ where
                     pending_approval_navigations: Default::default(),
                     last_navigation_request_id: Default::default(),
                     redirected_urls: Default::default(),
+                    new_groups: Default::default(),
+                    opener_policy_receiver,
                     pressed_mouse_buttons: MouseButtons::empty(),
                     active_keyboard_modifiers: Modifiers::empty(),
                     hard_fail,
@@ -968,52 +997,52 @@ where
         pipeline_namespace_id
     }
 
-    fn browsing_context_group_for_webview_id(
+    /// Changed for Sanderling: the group in which a new page is loaded. The pages of one webview can
+    /// be in different ones, see [`Self::handle_opener_policy`].
+    fn group_for_new_pipeline(
         &self,
-        webview_id: &WebViewId,
-    ) -> Option<Rc<RefCell<BrowsingContextGroup>>> {
-        self.webviews
-            .get(webview_id)
-            .map(ConstellationWebView::browsing_context_group)
+        browsing_context_id: BrowsingContextId,
+        webview_id: WebViewId,
+        parent_pipeline_id: Option<PipelineId>,
+    ) -> Option<BrowsingContextGroupRef> {
+        let page_there = || Some(self.browsing_contexts.get(&browsing_context_id)?.pipeline_id);
+        parent_pipeline_id
+            .or_else(page_there)
+            .and_then(|page| self.pipelines.get(&page))
+            .map(|pipeline| pipeline.group.clone())
+            .or_else(|| Some(self.webviews.get(&webview_id)?.browsing_context_group()))
     }
 
-    fn get_event_loop(
-        &self,
-        host: &Host,
-        webview_id: &WebViewId,
-    ) -> Result<Weak<EventLoop>, &'static str> {
-        let Some(browsing_context_group) = self.browsing_context_group_for_webview_id(webview_id)
-        else {
-            return Err("Trying to get an event-loop for an unknown WebView");
-        };
-        browsing_context_group
-            .borrow()
-            .event_loops
-            .get(host)
-            .ok_or("Trying to get an event-loop from an unknown browsing context group")
-            .cloned()
+    /// Sanderling: whether scripts of a page may know of what is in this browsing context.
+    fn is_in_group_of(&self, page: PipelineId, browsing_context_id: BrowsingContextId) -> bool {
+        let other = (self.browsing_contexts.get(&browsing_context_id))
+            .and_then(|browsing_context| self.pipelines.get(&browsing_context.pipeline_id));
+        match (self.pipelines.get(&page), other) {
+            (Some(page), Some(other)) => Rc::ptr_eq(&page.group, &other.group),
+            _ => false,
+        }
     }
 
-    fn set_event_loop(&mut self, event_loop: &Rc<EventLoop>, host: Host, webview_id: &WebViewId) {
-        let Some(browsing_context_group) = self.browsing_context_group_for_webview_id(webview_id)
-        else {
-            return warn!("Trying to add an event loop to an unknown WebView ({webview_id})");
-        };
-
-        if browsing_context_group
+    fn set_event_loop(
+        &mut self,
+        event_loop: &Rc<EventLoop>,
+        host: Host,
+        group: &BrowsingContextGroupRef,
+    ) {
+        if group
             .borrow_mut()
             .event_loops
             .insert(host.clone(), Rc::downgrade(event_loop))
             .is_some_and(|old_event_loop| old_event_loop.strong_count() != 0)
         {
-            warn!("Double-setting an event loop for {host:?} in {webview_id:?}");
+            warn!("Double-setting an event loop for {host:?}");
         }
     }
 
     fn get_event_loop_for_new_pipeline(
         &self,
         load_data: &LoadData,
-        webview_id: WebViewId,
+        group: &BrowsingContextGroupRef,
         parent_pipeline_id: Option<PipelineId>,
         registered_domain_name: &Option<Host>,
     ) -> Option<Rc<EventLoop>> {
@@ -1039,6 +1068,7 @@ where
             if let Some(creator) = load_data
                 .creator_pipeline_id
                 .and_then(|pipeline_id| self.pipelines.get(&pipeline_id)) &&
+                Rc::ptr_eq(&creator.group, group) &&
                 creator.event_loop.may_run(&load_data.load_origin)
             {
                 return Some(creator.event_loop.clone());
@@ -1057,14 +1087,14 @@ where
             return None;
         };
 
-        self.get_event_loop(registered_domain_name, &webview_id)
-            .ok()?
+        (group.borrow().event_loops)
+            .get(registered_domain_name)?
             .upgrade()
     }
 
     fn get_or_create_event_loop_for_new_pipeline(
         &mut self,
-        webview_id: WebViewId,
+        group: &BrowsingContextGroupRef,
         parent_pipeline_id: Option<PipelineId>,
         load_data: &LoadData,
         is_private: bool,
@@ -1087,7 +1117,7 @@ where
 
         if let Some(event_loop) = self.get_event_loop_for_new_pipeline(
             load_data,
-            webview_id,
+            group,
             parent_pipeline_id,
             &registered_domain_name,
         ) {
@@ -1099,7 +1129,7 @@ where
             None => EventLoop::spawn(self, is_private, &load_data.url)?,
         };
         if let Some(registered_domain_name) = registered_domain_name {
-            self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
+            self.set_event_loop(&event_loop, registered_domain_name, group);
         }
         Ok(event_loop)
     }
@@ -1164,13 +1194,51 @@ where
             (webview.hidden(), webview.state())
         };
 
-        // Sanderling: see `follow_redirect`.
-        if let Some(urls) = self.redirected_urls.remove(&browsing_context_id) {
-            page_redirects::note_earlier_urls(new_pipeline_id, urls);
+        // Sanderling: a page without a server has the policy of the page that opened it.
+        let creator = load_data.creator_pipeline_id.or(parent_pipeline_id);
+        let has_server = matches!(load_data.url.scheme(), "http" | "https");
+        page_policies::open(
+            new_pipeline_id,
+            parent_pipeline_id,
+            creator.filter(|_| !has_server),
+        );
+        if parent_pipeline_id.is_some() {
+            let flags = load_data.creation_sandboxing_flag_set |
+                target_snapshot_params.sandboxing_flags;
+            page_policies::limit_app_links(new_pipeline_id, AppLinks::for_frame(flags));
         }
 
+        let page_there = (self.browsing_contexts.get(&browsing_context_id))
+            .and_then(|browsing_context| self.pipelines.get(&browsing_context.pipeline_id));
+        if parent_pipeline_id.is_none() &&
+            let Some(page) = page_there
+        {
+            page_policies::replaces(
+                new_pipeline_id,
+                page.id,
+                page.load_data.is_initial_about_blank,
+                !load_data.creation_sandboxing_flag_set.is_empty(),
+            );
+        }
+
+        // Sanderling: see `follow_redirect`.
+        if let Some((source_id, urls)) = self.redirected_urls.remove(&browsing_context_id) {
+            page_redirects::note_earlier_urls(new_pipeline_id, urls);
+            page_policies::goes_on(new_pipeline_id, source_id);
+        }
+
+        let group = match self.new_groups.remove(&new_pipeline_id) {
+            Some(group) => Some(group),
+            None => {
+                self.group_for_new_pipeline(browsing_context_id, webview_id, parent_pipeline_id)
+            },
+        };
+        let Some(group) = group else {
+            return warn!("{webview_id:?}: Tried to create a pipeline after closure");
+        };
+
         let event_loop = match self.get_or_create_event_loop_for_new_pipeline(
-            webview_id,
+            &group,
             parent_pipeline_id,
             &load_data,
             is_private,
@@ -1204,7 +1272,7 @@ where
             target_snapshot_params,
             frame_name: name,
         };
-        let pipeline = match Pipeline::spawn(new_pipeline_info, event_loop, self, webview_hidden) {
+        let pipeline = match Pipeline::spawn(new_pipeline_info, event_loop, group, self, webview_hidden) {
             Ok(pipeline) => pipeline,
             Err(error) => return self.handle_send_error(new_pipeline_id, error),
         };
@@ -1339,6 +1407,7 @@ where
             PageProcess(FromScript),
             BackgroundHangMonitor(HangAlert),
             Embedder(EmbedderToConstellationMessage),
+            OpenerPolicy(opener_policy::Question),
             #[cfg_attr(not(feature = "multiprocess"), expect(unused))]
             RemoveProcess(usize),
         }
@@ -1367,6 +1436,7 @@ where
         sel.recv(&self.background_hang_monitor_receiver);
         sel.recv(&self.embedder_to_constellation_receiver);
         sel.recv(&self.page_process_receiver);
+        sel.recv(&self.opener_policy_receiver);
 
         #[cfg(feature = "multiprocess")]
         self.process_manager.register(&mut sel);
@@ -1412,9 +1482,17 @@ where
                     .recv(&self.page_process_receiver)
                     .expect("The constellation has a sender itself")
                     .map(Request::PageProcess),
+                6 => match oper.recv(&self.opener_policy_receiver) {
+                    Ok(question) => Ok(Request::OpenerPolicy(question)),
+                    // Another constellation answers now.
+                    Err(_) => {
+                        self.opener_policy_receiver = crossbeam_channel::never();
+                        return;
+                    },
+                },
                 _ => {
                     // This can only be a error reading on a closed lifeline receiver.
-                    let process_index = index - 6;
+                    let process_index = index - 7;
                     #[cfg(feature = "multiprocess")]
                     let _ = oper.recv(self.process_manager.receiver_at(process_index));
                     Ok(Request::RemoveProcess(process_index))
@@ -1435,6 +1513,7 @@ where
                 self.handle_request_for_pipeline_namespace(message)
             },
             Request::Embedder(message) => self.handle_request_from_embedder(message),
+            Request::OpenerPolicy(question) => self.handle_opener_policy(question),
             Request::Script(message) => {
                 self.handle_request_from_script(message);
             },
@@ -1449,6 +1528,10 @@ where
                 }
                 if !self.names_own_pages(event_loop, &message.2) {
                     return warn!("A process has named the page of another one");
+                }
+                if !self.is_question_for(event_loop, message.1, &message.2) {
+                    warn!("A process has asked about a page that it cannot know");
+                    return gateway::answer_nothing(message.2);
                 }
                 self.handle_request_from_script(message);
             },
@@ -1972,8 +2055,43 @@ where
                 let frame = self.browsing_contexts.get(&load.info.browsing_context_id);
                 is_own(parent) && frame.is_none_or(|frame| frame.parent_pipeline_id == Some(parent))
             },
+            ScriptToConstellationMessage::RemoveIFrame(frame, _) => {
+                let frame = self.browsing_contexts.get(frame);
+                frame.is_none_or(|frame| frame.parent_pipeline_id.is_some_and(is_own))
+            },
             _ => true,
         }
+    }
+
+    /// Whether a process may ask this, if it is a question (`gateway::is_question`). It can be in
+    /// the name of the page of another process, and about one, but only of those in a browsing
+    /// context group where it has a page itself: the others are not to be found by any script.
+    fn is_question_for(
+        &self,
+        event_loop: ScriptEventLoopId,
+        source: PipelineId,
+        message: &ScriptToConstellationMessage,
+    ) -> bool {
+        if !gateway::is_question(message) {
+            return true;
+        }
+        let about = match message {
+            ScriptToConstellationMessage::GetBrowsingContextInfo(page, _) |
+            ScriptToConstellationMessage::GetDocumentOrigin(page, _) |
+            ScriptToConstellationMessage::GetDocumentOriginDetails(page, _) |
+            ScriptToConstellationMessage::IsCurrentlyFullyActive(page, _) => *page,
+            // These name a browsing context, which has to be in the group of `source`.
+            _ => source,
+        };
+        [source, about].into_iter().all(|page| {
+            let Some(page) = self.pipelines.get(&page) else {
+                return true;
+            };
+            page.event_loop.id() == event_loop ||
+                self.pipelines.values().any(|own| {
+                    own.event_loop.id() == event_loop && Rc::ptr_eq(&own.group, &page.group)
+                })
+        })
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -2276,6 +2394,9 @@ where
                 source_origin,
                 data,
             } => {
+                if !self.is_in_group_of(source_pipeline_id, browsing_context_id) {
+                    return debug!("{browsing_context_id}: PostMessage from another group");
+                }
                 self.handle_post_message_msg(
                     browsing_context_id,
                     source_pipeline_id,
@@ -2294,6 +2415,11 @@ where
                     sequence,
                 );
             },
+            ScriptToConstellationMessage::InputEventsHandled(outcomes) => {
+                self.constellation_to_embedder_proxy.send(
+                    ConstellationToEmbedderMsg::InputEventsHandled(webview_id, outcomes),
+                );
+            },
             ScriptToConstellationMessage::RefuseFocusOfFrame(refused, keeps_focus) => {
                 self.handle_refuse_focus_of_frame(source_pipeline_id, refused, keeps_focus);
             },
@@ -2301,6 +2427,9 @@ where
                 focused_browsing_context_id,
                 remote_focus_operation,
             ) => {
+                if !self.is_in_group_of(source_pipeline_id, focused_browsing_context_id) {
+                    return debug!("{focused_browsing_context_id}: Focus from another group");
+                }
                 self.handle_focus_remote_browsing_context(
                     focused_browsing_context_id,
                     remote_focus_operation,
@@ -2343,6 +2472,7 @@ where
                 let result = self
                     .browsing_contexts
                     .get(&browsing_context_id)
+                    .filter(|_| self.is_in_group_of(source_pipeline_id, browsing_context_id))
                     .map(|bc| bc.webview_id);
                 if let Err(e) = response_sender.send(result) {
                     warn!(
@@ -2353,9 +2483,12 @@ where
             },
             ScriptToConstellationMessage::GetIsClosed(browsing_context_id, response_sender) => {
                 let _ = response_sender
-                    .send(!self.browsing_contexts.contains_key(&browsing_context_id));
+                    .send(!self.is_in_group_of(source_pipeline_id, browsing_context_id));
             },
             ScriptToConstellationMessage::CloseWindow(browsing_context_id) => {
+                if !self.is_in_group_of(source_pipeline_id, browsing_context_id) {
+                    return;
+                }
                 self.handle_close_window(webview_id, browsing_context_id);
             },
             ScriptToConstellationMessage::GetChildBrowsingContextCount(
@@ -2365,6 +2498,7 @@ where
                 let count = self
                     .browsing_contexts
                     .get(&browsing_context_id)
+                    .filter(|_| self.is_in_group_of(source_pipeline_id, browsing_context_id))
                     .and_then(|browsing_context| self.pipelines.get(&browsing_context.pipeline_id))
                     .map(|pipeline| pipeline.children.len())
                     .unwrap_or_default();
@@ -2381,6 +2515,7 @@ where
                 let result = self
                     .browsing_contexts
                     .get(&browsing_context_id)
+                    .filter(|_| self.is_in_group_of(source_pipeline_id, browsing_context_id))
                     .and_then(|bc| self.pipelines.get(&bc.pipeline_id))
                     .and_then(|pipeline| pipeline.children.get(index))
                     .copied();
@@ -2631,16 +2766,10 @@ where
     #[cfg(feature = "webgpu")]
     fn webgpu_chan_for_pipeline(
         &self,
-        webview_id: WebViewId,
         source_pipeline_id: PipelineId,
     ) -> Option<WebGPU> {
         use webgpu::start_webgpu_thread;
 
-        let Some(browsing_context_group) = self.browsing_context_group_for_webview_id(&webview_id)
-        else {
-            warn!("WebView ({webview_id:?}) not found when handling WebGPU request");
-            return None;
-        };
         let Some(source_pipeline) = self.pipelines.get(&source_pipeline_id) else {
             warn!("{source_pipeline_id}: ScriptMsg from closed pipeline");
             return None;
@@ -2650,7 +2779,7 @@ where
             return None;
         };
 
-        let mut browsing_context_group = browsing_context_group.borrow_mut();
+        let mut browsing_context_group = source_pipeline.group.borrow_mut();
         match browsing_context_group.webgpus.entry(host) {
             Entry::Vacant(v) => start_webgpu_thread(
                 self.paint_proxy.cross_process_paint_api.clone(),
@@ -2681,7 +2810,7 @@ where
         source_pipeline_id: PipelineId,
         request: ScriptToConstellationMessage,
     ) {
-        let webgpu_chan = self.webgpu_chan_for_pipeline(webview_id, source_pipeline_id);
+        let webgpu_chan = self.webgpu_chan_for_pipeline(source_pipeline_id);
         match request {
             ScriptToConstellationMessage::RequestAdapter(response_sender, options, adapter_id) => {
                 match webgpu_chan {
@@ -3459,11 +3588,13 @@ where
             let receivers: Vec<_> = self
                 .webviews
                 .values()
-                .flat_map(|webview| {
+                .map(ConstellationWebView::browsing_context_group)
+                .chain(self.pipelines.values().map(|pipeline| pipeline.group.clone()))
+                .flat_map(|group| {
                     // This `take` is necessary as it ensures that WebViews that
                     // share a BrowsingContextGroup don't have their WebGPU
                     // entries processed more than once.
-                    std::mem::take(&mut webview.browsing_context_group().borrow_mut().webgpus)
+                    std::mem::take(&mut group.borrow_mut().webgpus)
                 })
                 .filter_map(|(_, webgpu)| {
                     let (sender, receiver) =
@@ -3565,6 +3696,8 @@ where
             return;
         };
         page_redirects::forget(pipeline_id);
+        page_policies::forget(pipeline_id);
+        opener_policy::forget(pipeline_id);
         self.pending_approval_navigations.remove(&pipeline_id);
         pipeline.event_loop.remove_page(pipeline_id);
 
@@ -3898,7 +4031,9 @@ where
         if matches!(
             event.event,
             InputEvent::MouseButton(_) | InputEvent::Keyboard(_) | InputEvent::EditingAction(_)
-        ) {
+        ) || matches!(&event.event, InputEvent::Touch(touch)
+            if matches!(touch.event_type, TouchEventType::Down | TouchEventType::Up))
+        {
             gateway::note_input(webview_id);
         }
 
@@ -4264,9 +4399,13 @@ where
             ..
         } = load_info.info;
 
-        let (script_sender, parent_browsing_context_id) =
+        let (script_sender, group, parent_browsing_context_id) =
             match self.pipelines.get(&parent_pipeline_id) {
-                Some(pipeline) => (pipeline.event_loop.clone(), pipeline.browsing_context_id),
+                Some(pipeline) => (
+                    pipeline.event_loop.clone(),
+                    pipeline.group.clone(),
+                    pipeline.browsing_context_id,
+                ),
                 None => {
                     return warn!(
                         "{}: Script loaded url in closed iframe pipeline",
@@ -4302,10 +4441,13 @@ where
             webview_id,
             None,
             script_sender,
+            group,
             self.paint_proxy.clone(),
             webview_hidden,
             load_info.load_data,
         );
+
+        page_policies::open(new_pipeline_id, Some(parent_pipeline_id), Some(parent_pipeline_id));
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
         self.pipelines.insert(new_pipeline_id, pipeline);
@@ -4379,10 +4521,22 @@ where
         let has_activation = load_data.has_transient_activation ||
             self.is_top_level_pipeline(opener_webview_id, opener_pipeline_id);
 
+        // Sanderling: there is nothing to show in a window.
+        if let Some(url) = url.as_ref().filter(|url| leads_outside(url.as_url())) {
+            self.tell_of_outside_link(
+                opener_webview_id,
+                opener_pipeline_id,
+                url,
+                &load_data.load_origin,
+            );
+            let _ = response_sender.send(None);
+            return;
+        }
+
         let Some(browsing_context_group) =
-            self.browsing_context_group_for_webview_id(&opener_webview_id)
+            self.pipelines.get(&opener_pipeline_id).map(|opener| opener.group.clone())
         else {
-            warn!("Opener WebView ({opener_webview_id:?}) not found for new auxiliary WebView");
+            warn!("Opener ({opener_pipeline_id:?}) not found for new auxiliary WebView");
             let _ = response_sender.send(None);
             return;
         };
@@ -4443,6 +4597,7 @@ where
             new_webview_id,
             Some(opener_browsing_context_id),
             script_sender,
+            browsing_context_group.clone(),
             self.paint_proxy.clone(),
             // New auxiliary WebViews start out as visible. The embedder can still
             // hide it with an explicit call to `WebView::hide()` in which case a
@@ -4450,6 +4605,7 @@ where
             false, /* hidden */
             load_data,
         );
+        page_policies::open(new_pipeline_id, None, Some(opener_pipeline_id));
         let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
             new_webview_id,
             new_pipeline_id,
@@ -4781,6 +4937,36 @@ where
         }
     }
 
+    /// Sanderling: a page wants to go to an address that is for another app, or to open a window for
+    /// it.
+    fn tell_of_outside_link(
+        &self,
+        webview: WebViewId,
+        page: PipelineId,
+        url: &ServoUrl,
+        origin: &LoadOrigin,
+    ) {
+        let is_in_frame = !self.is_top_level_pipeline(webview, page);
+        let app_links = page_policies::app_links(page);
+        if app_links == AppLinks::Never {
+            return;
+        }
+        let from = match origin {
+            LoadOrigin::Script(origin) => origin.immutable().clone(),
+            LoadOrigin::Constellation | LoadOrigin::WebDriver => ImmutableOrigin::new_opaque(),
+        };
+        self.constellation_to_embedder_proxy
+            .send(ConstellationToEmbedderMsg::OutsideLink(
+                webview,
+                OutsideLink {
+                    url: url.clone(),
+                    from,
+                    is_in_frame,
+                    needs_press: app_links == AppLinks::AfterPress,
+                },
+            ));
+    }
+
     /// Schedule a navigation(via load_url).
     /// 1: Ask the embedder for permission.
     /// 2: Store the details of the navigation, pending approval from the embedder.
@@ -4793,6 +4979,17 @@ where
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
     ) {
+        // Sanderling: the page stays, also while it is still loading. The network code does this for
+        // frames, after the policies of the page around them, and for redirects.
+        if leads_outside(load_data.url.as_url()) && self.is_top_level_pipeline(webview_id, source_id) {
+            return self.tell_of_outside_link(
+                webview_id,
+                source_id,
+                &load_data.url,
+                &load_data.load_origin,
+            );
+        }
+
         // Changed for Sanderling: Servo dropped the address if the page still waited for the answer
         // to another one, so a second click did nothing while the embedder was busy.
         self.last_navigation_request_id.0 += 1;
@@ -5137,17 +5334,10 @@ where
         } else {
             load_data.method = Method::GET;
             load_data.data = None;
-            for name in [
-                CONTENT_ENCODING,
-                CONTENT_LANGUAGE,
-                CONTENT_LOCATION,
-                CONTENT_TYPE,
-            ] {
-                load_data.headers.remove(name);
-            }
+            remove_body_headers(&mut load_data.headers);
         }
         self.redirected_urls
-            .insert(browsing_context_id, redirect.url_list);
+            .insert(browsing_context_id, (source_id, redirect.url_list));
 
         // The parent of a frame has to know of its new page, as in `load_url`. What it answers
         // replaces the change.
@@ -5184,6 +5374,123 @@ where
             webview.replace_pending_change(change, new_pipeline_id);
         }
         self.close_pipeline(source_id, DiscardBrowsingContext::No);
+    }
+
+    /// Sanderling: the answer for a page of a whole tab has come, and with `Cross-Origin-Opener-Policy`
+    /// that page or the one before it has asked not to have anything to do with the other's windows.
+    /// So the page gets a new group. If its process has not had any other page, it stays there.
+    /// Otherwise it goes on in a new process, which takes the answer over.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#obtain-browsing-context-navigation>
+    fn handle_opener_policy(&mut self, question: opener_policy::Question) {
+        let source_id = question.page;
+        let Some(source) = self.pipelines.get(&source_id) else {
+            return;
+        };
+        let webview_id = source.webview_id;
+        let Some(change) = self.webviews.get(&webview_id).and_then(|webview| {
+            let mut changes = webview.pending_changes.iter();
+            changes.find(|change| change.new_pipeline_id == source_id)
+        }) else {
+            return debug!("{source_id}: Answered after it was opened or closed");
+        };
+        let change = change.clone();
+        let host = event_loop_host(&question.url.origin());
+        let group = BrowsingContextGroupRef::default();
+
+        // The page has been told of these already.
+        let knows_others = source.opener.is_some() || source.frame_name.is_some();
+        if !knows_others &&
+            source.event_loop.is_only_for(source_id) &&
+            let Some(host) = &host
+        {
+            let event_loop = source.event_loop.clone();
+            let is_it = |kept: &mut Weak<EventLoop>| {
+                kept.upgrade().is_none_or(|kept| Rc::ptr_eq(&kept, &event_loop))
+            };
+            let mut before = source.group.borrow_mut();
+            before.event_loops.extract_if(|_, kept| is_it(kept)).for_each(drop);
+            drop(before);
+            self.set_event_loop(&event_loop, host.clone(), &group);
+            if let Some(pipeline) = self.pipelines.get_mut(&source_id) {
+                pipeline.group = group;
+            }
+            let _ = question.answer.send(opener_policy::Decision::Stay);
+            return;
+        }
+
+        let target_snapshot_params = source.target_snapshot_params;
+        let mut load_data = source.load_data.clone();
+        load_data.url = question.url;
+        if question.is_plain {
+            load_data.method = Method::GET;
+            load_data.data = None;
+            remove_body_headers(&mut load_data.headers);
+        }
+        let browsing_context_id = change.browsing_context_id;
+        let new_info = change.new_browsing_context_info.as_ref();
+        let is_private = match (new_info, self.browsing_contexts.get(&browsing_context_id)) {
+            (Some(info), _) => info.is_private,
+            (_, Some(context)) => context.is_private,
+            (None, None) => return warn!("{browsing_context_id}: Answered after closure"),
+        };
+
+        let new_pipeline_id = PipelineId::new();
+        self.new_groups.insert(new_pipeline_id, group);
+        page_policies::take_over(new_pipeline_id, source_id);
+        opener_policy::expect(new_pipeline_id, question.answer);
+        self.new_pipeline(
+            new_pipeline_id,
+            browsing_context_id,
+            webview_id,
+            None,
+            None,
+            change.viewport_details,
+            load_data,
+            is_private,
+            target_snapshot_params,
+            None,
+        );
+        if !self.pipelines.contains_key(&new_pipeline_id) {
+            // It could not start, and the tab has been told so.
+            self.new_groups.remove(&new_pipeline_id);
+            page_policies::forget(new_pipeline_id);
+            opener_policy::forget(new_pipeline_id);
+            return;
+        }
+        if let Some(webview) = self.webviews.get_mut(&webview_id) {
+            webview.replace_pending_change(change, new_pipeline_id);
+        }
+        self.close_pipeline(source_id, DiscardBrowsingContext::No);
+    }
+
+    /// Sanderling: another page has taken the place of this one in a tab. If it is of another group,
+    /// scripts of this one's see the window as closed.
+    fn note_change_of_group(&mut self, old_pipeline_id: PipelineId, new_pipeline_id: PipelineId) {
+        let (Some(old), Some(new)) = (
+            self.pipelines.get(&old_pipeline_id),
+            self.pipelines.get(&new_pipeline_id),
+        ) else {
+            return;
+        };
+        if Rc::ptr_eq(&old.group, &new.group) || old.browsing_context_id != old.webview_id {
+            return;
+        }
+        for (page, is_closed) in [(old, true), (new, false)] {
+            let group = page.group.borrow();
+            let others = group.event_loops.values().filter_map(Weak::upgrade);
+            for event_loop in others.chain([page.event_loop.clone()]) {
+                let message =
+                    ScriptThreadMessage::SetWindowIsElsewhere(old.browsing_context_id, is_closed);
+                if let Err(error) = event_loop.send(message) {
+                    warn!("Could not tell of a window that has gone elsewhere: {error}");
+                }
+            }
+        }
+        let group = new.group.clone();
+        if let Some(webview) = self.webviews.get_mut(&new.webview_id) {
+            webview.set_browsing_context_group(group);
+        }
     }
 
     /// Finds the script thread for the pipeline containing the iframe and issues an iframe load
@@ -5736,6 +6043,7 @@ where
 
         self.notify_page_changed(webview_id, browsing_context_id);
         self.unload_document(old_pipeline_id);
+        self.note_change_of_group(old_pipeline_id, new_pipeline_id);
 
         if let Some(new_pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
             #[cfg(feature = "devtools")]
@@ -6414,6 +6722,7 @@ where
         for pipeline in self.pipelines.values() {
             if pipeline.webview_id == webview_id {
                 pipeline.send_throttle_messages(hidden);
+                pipeline.send_hidden_message(hidden);
             }
         }
         if hidden {
@@ -6573,6 +6882,7 @@ where
         if let Some(old_pipeline_id) = old_pipeline_id {
             self.notify_page_changed(change.webview_id, change.browsing_context_id);
             self.unload_document(old_pipeline_id);
+            self.note_change_of_group(old_pipeline_id, change.new_pipeline_id);
         }
 
         let Some(webview) = self.webviews.get_mut(&change.webview_id) else {
@@ -7515,9 +7825,14 @@ where
         };
 
         // Sanderling: The menu can have been open for a while.
-        if let EmbedderControlResponse::ContextMenu(Some(ContextMenuAction::Paste)) = response {
-            gateway::note_input(id.webview_id);
-            pipeline.event_loop.note_paste(id.webview_id);
+        if let EmbedderControlResponse::ContextMenu(Some(action)) = &response {
+            use ContextMenuAction::*;
+            if matches!(action, Copy | CopyImageLink | CopyLink | Cut | Paste) {
+                gateway::note_input(id.webview_id);
+            }
+            if matches!(action, Paste) {
+                pipeline.event_loop.note_paste(id.webview_id);
+            }
         }
 
         if let Err(error) = pipeline

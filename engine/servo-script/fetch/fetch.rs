@@ -711,7 +711,9 @@ impl FetchCallState {
     ) {
         let mut realm = enter_auto_realm(cx, &*self.response);
         let cx = &mut realm.current_realm();
-        if let Err(NetworkError::DecompressionError) = response {
+        // Sanderling: also when the connection ended too early.
+        if let Err(NetworkError::DecompressionError | NetworkError::ResourceLoadError(_)) = response
+        {
             self.response
                 .error_stream(cx, Error::Type(c"Network error occurred".to_owned()));
         }

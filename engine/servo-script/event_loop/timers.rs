@@ -586,6 +586,16 @@ impl OneshotTimers {
         self.schedule_timer_call();
     }
 
+    /// How long it takes until the next `setTimeout` of a script is due.
+    pub(crate) fn next_timeout(&self) -> Option<Duration> {
+        let timers = self.timers.borrow();
+        let next = timers.iter().rev().find(|timer| {
+            matches!(&timer.callback, OneshotTimerOrJsCallback::Js(task)
+                if task.data.is_interval == IsInterval::NonInterval)
+        })?;
+        Some(next.data.scheduled_for.saturating_duration_since(self.base_time()))
+    }
+
     fn base_time(&self) -> Instant {
         let offset = self.suspension_offset.get();
         match self.suspended_since.get() {

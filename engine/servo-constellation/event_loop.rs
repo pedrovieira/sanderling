@@ -6,6 +6,7 @@
 //! view of a script thread. When an `EventLoop` is dropped, an `ExitScriptThread`
 //! message is sent to the script thread, asking it to shut down.
 
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 #[cfg(feature = "multiprocess")]
@@ -50,6 +51,8 @@ pub struct EventLoop {
     webviews: remote_page_filter::WebViews,
     /// Sanderling: what its process may ask for. `None` if it has no process of its own.
     rights: Option<Rights>,
+    /// Sanderling: the first page here, and whether there have been others.
+    pages: Cell<(Option<PipelineId>, bool)>,
     dont_send_or_sync: PhantomData<Rc<()>>,
 }
 
@@ -189,6 +192,7 @@ impl EventLoop {
             background_hang_monitor_sender: None,
             webviews: Default::default(),
             rights: None,
+            pages: Default::default(),
             dont_send_or_sync: PhantomData,
         }
     }
@@ -238,6 +242,7 @@ impl EventLoop {
             background_hang_monitor_sender: Some(background_hand_monitor_sender),
             webviews,
             rights: None,
+            pages: Default::default(),
             dont_send_or_sync: PhantomData,
         })
     }
@@ -266,6 +271,20 @@ impl EventLoop {
         if let Some(rights) = &self.rights {
             rights.add_page(page, load);
         }
+    }
+
+    /// Sanderling: call this for each page that is loaded here.
+    pub(crate) fn note_page(&self, page: PipelineId) {
+        let (first, has_others) = self.pages.get();
+        self.pages.set(match first {
+            None => (Some(page), has_others),
+            Some(first) => (Some(first), has_others || first != page),
+        });
+    }
+
+    /// Sanderling: whether there has never been another page here.
+    pub(crate) fn is_only_for(&self, page: PipelineId) -> bool {
+        self.pages.get() == (Some(page), false)
     }
 
     /// Sanderling: call this when the process has crashed.

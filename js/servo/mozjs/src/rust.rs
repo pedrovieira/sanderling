@@ -967,6 +967,29 @@ pub unsafe fn collect_early(cx: &mut crate::context::JSContext) -> bool {
     crate::engine::Cx::from_raw(cx.raw_cx()).collect_early()
 }
 
+pub use crate::engine::SharedObjects;
+
+/// What a clone shares with what was cloned: memory and compiled WebAssembly. Its bytes do not say. It stays in this process.
+///
+/// # Safety
+/// `data` is of a buffer that is alive.
+pub unsafe fn shared_objects(
+    data: *const crate::jsapi::JSStructuredCloneData,
+) -> SharedObjects {
+    crate::engine::shared_objects(data)
+}
+
+/// Goes with the bytes that `data` got from another buffer.
+///
+/// # Safety
+/// `data` is of a buffer that is alive.
+pub unsafe fn set_shared_objects(
+    data: *mut crate::jsapi::JSStructuredCloneData,
+    shared: SharedObjects,
+) {
+    crate::engine::set_shared_objects(data, shared)
+}
+
 #[inline]
 pub unsafe fn get_object_class(obj: *mut JSObject) -> *const JSClass {
     crate::engine::object_class(obj)

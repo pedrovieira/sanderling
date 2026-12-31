@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use embedder_traits::ClipboardFiles;
+use embedder_traits::{ClipboardContents, ClipboardFiles, ClipboardWriteResult};
 use image::RgbaImage;
 use servo_base::generic_channel::GenericCallback;
 
@@ -100,6 +100,56 @@ impl Drop for ClipboardFilesRequest {
     }
 }
 
+/// Sanderling: What a page writes to the system clipboard. Unless [`Self::done`] is called, the page
+/// is told that it did not work.
+pub struct ClipboardWriteRequest {
+    contents: ClipboardContents,
+    result_sender: Option<GenericCallback<ClipboardWriteResult>>,
+}
+
+impl ClipboardWriteRequest {
+    pub(crate) fn new(
+        contents: ClipboardContents,
+        result_sender: GenericCallback<ClipboardWriteResult>,
+    ) -> Self {
+        Self {
+            contents,
+            result_sender: Some(result_sender),
+        }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        self.contents.text.as_deref()
+    }
+
+    pub fn html(&self) -> Option<&str> {
+        self.contents.html.as_deref()
+    }
+
+    /// The picture. This copies it.
+    pub fn picture(&self) -> Option<RgbaImage> {
+        let picture = self.contents.picture.as_ref()?;
+        RgbaImage::from_raw(picture.width, picture.height, picture.pixels.to_vec())
+    }
+
+    /// All of it is in the clipboard now.
+    pub fn done(mut self) {
+        self.answer(ClipboardWriteResult::Written);
+    }
+
+    fn answer(&mut self, result: ClipboardWriteResult) {
+        if let Some(result_sender) = self.result_sender.take() {
+            let _ = result_sender.send(result);
+        }
+    }
+}
+
+impl Drop for ClipboardWriteRequest {
+    fn drop(&mut self) {
+        self.answer(ClipboardWriteResult::Failed);
+    }
+}
+
 fn png(picture: &RgbaImage) -> Option<Vec<u8>> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     let mut png = Vec::new();
@@ -127,6 +177,10 @@ pub trait ClipboardDelegate {
 
     /// A request to set the text contents of the system clipboard to `new_contents`.
     fn set_text(&self, _webview: WebView, _new_contents: String) {}
+
+    /// Sanderling: A request to put text, HTML or a picture into the system clipboard, in place of
+    /// all that is there.
+    fn set_contents(&self, _webview: WebView, _request: ClipboardWriteRequest) {}
 }
 
 pub(crate) struct DefaultClipboardDelegate;
@@ -146,6 +200,10 @@ impl ClipboardDelegate for DefaultClipboardDelegate {
 
     fn set_text(&self, _webview: WebView, new_contents: String) {
         clipboard::set_text(new_contents);
+    }
+
+    fn set_contents(&self, _webview: WebView, request: ClipboardWriteRequest) {
+        clipboard::set_contents(request);
     }
 }
 
@@ -190,11 +248,11 @@ mod fallback_clipboard {
 mod clipboard {
     use std::sync::OnceLock;
 
-    use arboard::Clipboard;
+    use arboard::{Clipboard, ImageData};
     use image::RgbaImage;
     use parking_lot::Mutex;
 
-    use super::{ClipboardFilesRequest, StringRequest};
+    use super::{ClipboardFilesRequest, ClipboardWriteRequest, StringRequest};
     use crate::clipboard_delegate::fallback_clipboard;
 
     /// A shared clipboard for use by the [`DefaultClipboardDelegate`](super::DefaultClipboardDelegate).
@@ -248,11 +306,36 @@ mod clipboard {
             fallback_clipboard::set_text(new_contents);
         }
     }
+
+    pub(super) fn set_contents(request: ClipboardWriteRequest) {
+        // A large picture takes a moment, because it is written as a new file.
+        std::thread::spawn(move || {
+            let result = if let Some(picture) = request.picture() {
+                let (width, height) = picture.dimensions();
+                let picture = ImageData {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: picture.into_raw().into(),
+                };
+                with_shared_clipboard(|clipboard| clipboard.set_image(picture))
+            } else if let Some(html) = request.html() {
+                with_shared_clipboard(|clipboard| clipboard.set_html(html, request.text()))
+            } else if let Some(text) = request.text() {
+                with_shared_clipboard(|clipboard| clipboard.set_text(text))
+            } else {
+                return;
+            };
+            match result {
+                Ok(()) => request.done(),
+                Err(error) => log::warn!("Could not write to the clipboard: {error}"),
+            }
+        });
+    }
 }
 
 #[cfg(all(feature = "clipboard", target_env = "ohos"))]
 mod clipboard {
-    use super::{ClipboardFilesRequest, StringRequest};
+    use super::{ClipboardFilesRequest, ClipboardWriteRequest, StringRequest};
     use crate::clipboard_delegate::fallback_clipboard;
 
     pub(super) fn clear() {
@@ -287,6 +370,13 @@ mod clipboard {
             fallback_clipboard::set_text(new_contents);
         }
     }
+
+    pub(super) fn set_contents(request: ClipboardWriteRequest) {
+        if let Some(text) = request.text() {
+            set_text(text.to_owned());
+            request.done();
+        }
+    }
 }
 
 #[cfg(any(
@@ -294,7 +384,7 @@ mod clipboard {
     all(feature = "clipboard", target_os = "android")
 ))]
 mod clipboard {
-    use super::{ClipboardFilesRequest, StringRequest};
+    use super::{ClipboardFilesRequest, ClipboardWriteRequest, StringRequest};
     use crate::clipboard_delegate::fallback_clipboard;
 
     pub(super) fn clear() {
@@ -309,5 +399,12 @@ mod clipboard {
 
     pub(super) fn set_text(new_contents: String) {
         fallback_clipboard::set_text(new_contents);
+    }
+
+    pub(super) fn set_contents(request: ClipboardWriteRequest) {
+        if let Some(text) = request.text() {
+            set_text(text.to_owned());
+            request.done();
+        }
     }
 }

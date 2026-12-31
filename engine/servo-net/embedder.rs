@@ -12,6 +12,7 @@ use embedder_traits::{
 use net_traits::CookieOperationId;
 use servo_base::id::WebViewId;
 use servo_url::ServoUrl;
+use servo_url::outside::OutsideLink;
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
 use tokio::sync::oneshot::Sender as TokioOneshotSender;
 
@@ -39,4 +40,14 @@ pub enum NetToEmbedderMsg {
     EmbedderCookieOperationResponseWithCookies(CookieOperationId, Vec<Cookie<'static>>),
     /// Response to an asynchronous request from SiteDataManager.
     EmbedderCookieOperationResponse(CookieOperationId),
+    /// Sanderling: a response asked, via `Clear-Site-Data: "storage"`, to clear the storage
+    /// (localStorage, sessionStorage, IndexedDB, Cache Storage) of its own origin. The URL is the
+    /// net-authenticated response URL, so the embedder derives the origin from it and the page can
+    /// never name another origin's data. Scoped per origin, so a sibling subdomain is untouched.
+    /// The bool is whether the response belongs to a private (incognito) window, so only that
+    /// window's store is cleared and a private sign-out never wipes normal-window data.
+    ClearStorageForOrigin(ServoUrl, bool),
+    /// Sanderling: the address of a page has led to one that is for another app, or a frame is to
+    /// go to one. What was there before stays.
+    OutsideLink(WebViewId, OutsideLink),
 }

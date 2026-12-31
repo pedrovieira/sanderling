@@ -334,6 +334,9 @@ impl CookieStorage {
                 Sites::Named(names) => names.contains(site),
                 // They have none of their own.
                 Sites::Extension(_) => false,
+                // Origins is for per-origin storage clearing; cookies are domain-wide and
+                // forgotten only through Named, never this variant.
+                Sites::Origins(_) => false,
             };
             for cookie in cookies {
                 let partition = cookie.partition.as_ref();

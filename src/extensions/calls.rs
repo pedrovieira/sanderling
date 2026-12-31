@@ -340,9 +340,6 @@ impl Installed {
             ),
 
             ("webNavigation", "getFrame" | "getAllFrames") => {
-                if !extension.has_permission("webNavigation") {
-                    return Err("The extension does not have the permission for this.".into());
-                }
                 let Some(tab) = first["tabId"]
                     .as_u64()
                     .and_then(|id| extensions.tab(id).ok())
@@ -374,8 +371,7 @@ impl Installed {
             },
             ("bookmarks", _) => {
                 let mut bookmarks = extensions.bookmarks.borrow_mut();
-                let (Some(all), true) = (&mut *bookmarks, extension.has_permission("bookmarks"))
-                else {
+                let Some(all) = &mut *bookmarks else {
                     return Err("The extension does not have the permission for this.".into());
                 };
                 let (value, events) = all.call(name, args)?;
@@ -390,9 +386,6 @@ impl Installed {
             }
             ("cookies", _) => cookies::call(extension, name, first).map(Some),
             ("notifications", _) => {
-                if !extension.has_permission("notifications") {
-                    return Err("The extension does not have the permission for this.".into());
-                }
                 let mut notifications = self.notifications.borrow_mut();
                 let done = notifications.call(extension, name, args)?;
                 drop(notifications);
@@ -415,6 +408,8 @@ impl Installed {
                 self.idle.borrow_mut().set_limit(idle::limit(first)?);
                 Ok(None)
             }
+            // The page finds out about the screen. This is only for the permission.
+            ("system", "display.getInfo") => Ok(None),
             ("fontSettings", "getFontList") => answer(json!([])),
             ("declarativeNetRequest", _) => match &mut *self.rule_sets.borrow_mut() {
                 Some(rule_sets) => {
@@ -425,9 +420,6 @@ impl Installed {
             },
             ("scripting" | "userScripts", _) => {
                 let is_user = namespace == "userScripts";
-                if is_user && !extension.has_permission(namespace) {
-                    return Err("The extension does not have the permission for this.".into());
-                }
                 let registered = if is_user {
                     &self.user_scripts
                 } else {
@@ -646,9 +638,6 @@ impl Installed {
     }
 
     fn call_alarms(&self, name: &str, args: &[Value]) -> Answer {
-        if !self.extension.has_permission("alarms") {
-            return Err("The extension does not have the alarms permission.".into());
-        }
         let alarm_name = args.first().and_then(Value::as_str).unwrap_or_default();
         let mut session = self.session.borrow_mut();
         match name {

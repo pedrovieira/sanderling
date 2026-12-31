@@ -3989,11 +3989,16 @@ impl<'a> Script<'a> {
         let shaped = self.more();
         let kind = self.b.append_block_param(shaped, I64);
         self.b.ins().brif(shape, shaped, &[BlockArg::Value(shape)], bare, &[]);
-        // Without properties the prototype stands for the shape, but does not say what kind of object it is.
+        // Without properties the prototype stands for the shape, but does not say what kind of object it is. A dictionary stands for itself.
         self.b.switch_to_block(bare);
-        self.no_dict(object, other);
         self.class(object, Layout::OBJECT_PLAIN_BIT, other);
-        let proto = self.load(I64, object, Layout::OBJECT_PROTO);
+        let first = self.load(I64, object, Layout::OBJECT_INLINE);
+        let is_dict = self.b.ins().icmp_imm_s(IntCC::Equal, first, Layout::DICT.cast_signed());
+        let at = self.b.ins().iconst(I64, Layout::OBJECT_PROTO as i64);
+        let of_dict = self.b.ins().iconst(I64, Layout::OBJECT_STORE as i64);
+        let at = self.b.ins().select(is_dict, of_dict, at);
+        let at = self.b.ins().iadd(object, at);
+        let proto = self.load(I64, at, 0);
         let proto = self.pointer(proto);
         self.b.ins().jump(shaped, &[BlockArg::Value(proto)]);
         self.b.switch_to_block(shaped);

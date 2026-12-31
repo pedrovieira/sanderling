@@ -321,6 +321,8 @@ bitflags! {
     pub struct HitTestFlags: u8 {
         /// Whether to populate [`HitTestResult::dom_position_for_selection`]
         const IncludeDomPosition = 0b0000_0001;
+        /// Sanderling: whether to find what `pointer-events: none` hides from the mouse too.
+        const IgnorePointerEvents = 0b0000_0010;
     }
 }
 

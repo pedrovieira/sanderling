@@ -20,6 +20,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
 use net_traits::cookie_context::CookieContext;
 use net_traits::filemanager_thread::FileTokenCheck;
+use net_traits::opener_policy::{self, NewPlace};
 use net_traits::page_redirects;
 use net_traits::pub_domains::public_suffix_list_size_of;
 use net_traits::request::{Destination, PreloadEntry, PreloadId, RequestBuilder, RequestId, RequestMode};
@@ -245,6 +246,7 @@ fn create_http_states(
         )),
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
+        is_private: false,
     };
 
     let override_manager = CertificateErrorOverrideManager::new();
@@ -262,6 +264,7 @@ fn create_http_states(
         )),
         override_manager,
         embedder_proxy,
+        is_private: true,
     };
 
     let http_state = Arc::new(http_state);
@@ -468,6 +471,20 @@ impl ResourceChannelManager {
                     }
                     let cancellation_listener =
                         self.get_or_create_cancellation_listener(request_builder.id);
+                    // Added for Sanderling: another process has asked for this page already, and
+                    // its answer has come.
+                    if request_builder.mode == RequestMode::Navigate &&
+                        let Some(page) = request_builder.pipeline_id &&
+                        opener_policy::is_expected(page) &&
+                        opener_policy::take_place(NewPlace {
+                            page,
+                            request: request_builder.id,
+                            target: Box::new(sender.clone()),
+                            cancellation: cancellation_listener.clone(),
+                        })
+                    {
+                        return true;
+                    }
                     self.join_early_page(&request_builder, &cancellation_listener);
                     self.resource_manager.fetch(
                         request_builder,

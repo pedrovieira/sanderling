@@ -1,5 +1,5 @@
-//! Saves pictures, links and whole pages where the user wants them. They are in the list of
-//! downloads from the moment that the user has chosen a place.
+//! Saves pictures, links and whole pages where the user wants them, and copies pictures. What is
+//! saved is in the list of downloads from the moment that the user has chosen a place.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use arboard::ImageData;
+use image::RgbaImage;
 use net::download::{Download, Sink};
 use sanderling::downloads::{Downloads, Problem, Wish, file_name};
 use servo::{
@@ -15,9 +17,9 @@ use servo::{
 };
 use url::Url;
 
-use super::{Browser, Waker};
+use super::{Browser, Waker, with_clipboard};
 use crate::saving::{self, Copy};
-use crate::{files, settings_page as own_pages};
+use crate::{files, picture, settings_page as own_pages};
 
 /// How long a server can take to say something about a file.
 const LONGEST_SILENCE: Duration = Duration::from_secs(60);
@@ -55,9 +57,67 @@ struct Saver {
 #[derive(Default)]
 pub(super) struct Saving {
     asks: Arc<Mutex<Vec<Ask>>>,
+    /// The picture that is to be copied, once it is there. Another one takes its place.
+    copied: Arc<Mutex<Copied>>,
+}
+
+#[derive(Default)]
+struct Copied {
+    /// Goes up with each picture that the user asks for.
+    number: u64,
+    picture: Option<RgbaImage>,
 }
 
 impl Browser {
+    /// Puts a picture itself into the clipboard. Its page has loaded it, so it is there soon.
+    pub(super) fn copy_picture(&self, url: Url, page: Url, webview: WebViewId) {
+        let Some(saver) = self.saver() else { return };
+        let copied = self.saving.copied.clone();
+        let number = {
+            let mut copied = copied.lock().unwrap_or_else(PoisonError::into_inner);
+            copied.number += 1;
+            copied.picture = None;
+            copied.number
+        };
+        thread::spawn(move || {
+            let is_wanted = || {
+                let copied = copied.lock().unwrap_or_else(PoisonError::into_inner);
+                copied.number == number
+            };
+            let file = saving::fetch(&saver.downloader, &url, &page, webview, is_wanted);
+            let picture = file.and_then(|file| picture::whole(file.bytes()));
+            let mut copied = copied.lock().unwrap_or_else(PoisonError::into_inner);
+            if copied.number != number {
+                return;
+            }
+            if picture.is_none() {
+                let download = download(&url, None);
+                let problem = Problem::File("This image could not be copied".into());
+                let _ = saver.downloads.failed(&download, Wish::default(), problem);
+            }
+            copied.picture = picture;
+            drop(copied);
+            saver.waker.wake();
+        });
+    }
+
+    /// The clipboard is only used from this thread.
+    pub(super) fn take_copied_picture(&self) {
+        let picture = {
+            let mut copied = (self.saving.copied.lock()).unwrap_or_else(PoisonError::into_inner);
+            copied.picture.take()
+        };
+        let Some(picture) = picture else { return };
+        let (width, height) = picture.dimensions();
+        with_clipboard(|clipboard| {
+            clipboard.set_image(ImageData {
+                width: width as usize,
+                height: height as usize,
+                bytes: picture.into_raw().into(),
+            })
+        });
+    }
+
     fn saver(&self) -> Option<Saver> {
         Some(Saver {
             downloads: self.downloads.clone()?,

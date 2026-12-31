@@ -307,6 +307,17 @@ impl Shared {
         true
     }
 
+    /// As [`Self::look`], for what `o` has at `place` in its dictionary with the number `stamp`: see [`crate::Props::dict_place`]. That address stands for
+    /// the shape, which there is none of.
+    pub fn keep_in_dict(&self, o: JsObject<'_>, name: u32, stamp: u64, place: usize) {
+        if name == 0 || name >= Self::NAMES || !o.get().is_plain() {
+            return;
+        }
+        if let Some((dict, cell)) = o.get().props().dict_place(stamp, place) {
+            self.keep(dict, name, cell.expose_provenance() as u64);
+        }
+    }
+
     /// As [`Self::look`], if an object above `o` has `getter` as property `text`, which returns property `inner` of the object and does nothing else:
     /// that is what is here for `text` then.
     pub fn look_given(&self, o: JsObject<'_>, name: u32, text: &str, getter: JsObject<'_>, inner: &str) -> bool {

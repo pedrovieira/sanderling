@@ -1,0 +1,79 @@
+# Painting, scrolling and frame pacing
+
+How a page's boxes become pictures at a steady rate. In Servo, layout makes a display list, a flat description of what is on the page, and WebRender draws it on the graphics card in a thread of the browser's process.
+
+## What must not depend on the page
+
+A page's thread can be busy for a second. The painter is another thread, so whatever it can do alone keeps working.
+
+**Scrolling.** The wheel moves the page without asking its scripts, unless the page has a listener that may prevent scrolling. Only pages with such a listener make the painter wait. Steps are smoothed into a glide ([glide.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-paint/glide.rs)). The glide had one nasty fault. It takes its next step when a frame is painted. A step that changed nothing visible caused no paint, so scrolling stopped for good. Whoever drives an animation from paint events has to ask for the next one explicitly.
+
+**Fades and movements.** Many pages have something that pulses for as long as they are open: grey boxes where content will be, or a dot next to "live". For each step, Servo computed styles, built a new display list of the *whole page*, and sent it to the painter. One news site used two and a half processor cores while nobody touched it.
+
+Now, once an element's opacity has changed, it gets a name in the display list, and the next steps send only that name and a number ([fades.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/fades.rs)). [moves.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/moves.rs) does it for `transform`: layout compares the new tree of stacking contexts with the last one, and if only transforms differ, only those are sent. That news site went from 261 % of a core to 12 %, and sixty moving boxes on a long text from 15 to between 48 and 62 pictures a second.
+
+Chromium and Firefox do the same in a more general way, with a compositor that runs animations by itself. Ours still wakes the page's thread for each step. That is fine as long as the thread is free.
+
+## At most two frames on the way
+
+After scrolling with the wheel on one test page, memory climbed from 0.6 to 2.1 GB within seconds and then slowly fell. The script on that page also scrolled in steps, and for every step WebRender was asked for a frame. It made all of them, late, and the finished ones piled up. Meanwhile the browser waited in a hit test, because the mouse was over the page.
+
+Now at most two frames may be pending (`generate_frame` in [painter.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-paint/painter.rs)). Peak memory in that test fell from 773 to 340 MB, and the longest stop from between 3.8 and 7.5 s to 0.07 s. If something produces frames, there must be a limit on frames that nobody has seen yet.
+
+## Frame pacing
+
+A 3D game ran at 65 to 71 frames a second on a 144 Hz display, where Brave and Chrome reached 143. Its scripts took 10 ms a frame. That is too long for 144 Hz, which leaves 6.9 ms. But then you would expect around 90, and not just half the rate.
+
+There were three faults, and all were about *when*:
+
+- A finished picture waited for the start of the next display frame, in a case where that start never came because nobody had asked for it.
+- The same picture was painted a second time just to trigger the next frame of the animation.
+- If the signal to begin a frame arrived while the page was still waiting for its canvas, it was lost, so the page sat out a whole period.
+
+To work on this without a 144 Hz display, we made the Linux build wait for a grid of 6.94 ms both before a frame and after presenting it. Without the second wait the fault didn't show at all.
+
+| Script time per frame | Pictures per second before | After |
+|---|---|---|
+| 0 ms | 0 | 144 |
+| 5 ms | 0 to 8 | 138 |
+| 8 ms | 72 | 107 |
+| 10 ms | 72 | 93 |
+
+The first row surprised everyone. A page that needed no time at all showed nothing, since it always asked for its frame at the one wrong moment.
+
+The second half of smoothness is the long frames. In games these came from collecting garbage, which [now waits longer](Garbage-Collection-and-Heap.md#when-to-collect-and-who-decides) while a page animates, and once from a small map in the corner. The game repainted it every hundred metres from an image that it scaled to 15,360 by 14,848 pixels, and we decoded and scaled the entire image each time. `SANDERLING_SLOW_STEPS=<file>` writes down every step of a page's thread that takes 20 ms or more, by name. That is how both were found.
+
+## Drawing surfaces
+
+WebRender draws shadows, blurs and round corners into textures first. Every one of these shared surfaces was 2048 by 2048 pixels, 16 MB, plus as much for depth, even if it held one small shadow. They now come in 512, 1024 and 2048 by need, go away when no frame has used them for 300 frames, and all of them go when the page has been still for some seconds. On one news site this saved 65 MB in the browser's process on Linux.
+
+What remains is a texture atlas of 16 MB for glyphs and icons, which exists as soon as a page does.
+
+## Whole pixels
+
+On a display at 125 %, one CSS pixel is 1.25 real ones, and two boxes that touch in CSS may end up with a gap of one pixel between them. WebRender rounded to whole *CSS* pixels, which is only right at 100 %. We changed that to pixels of the display ([spatial_tree.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/webrender/src/spatial_tree.rs)). Then gaps remained in grids and flex rows, because layout stores positions in 1/60 of a pixel and rounds down in several places, so three thirds don't make a whole. Those are fixed in layout. The painter's rounding must stay exactly at one half, which Acid3 checks.
+
+The lesson was about testing. Drawing something at one place proves nothing. Boxes have to be tried at many fractional positions and at several scales. The fault had shown on Macs but not on Linux only because fonts there are a little taller and moved everything by a fraction.
+
+## Drawings inside pages
+
+**Inline SVG.** Servo turned an inline `<svg>` into a `data:` address, loaded it like an image, and did so again at each change. An animated one never showed, because by the time a picture was ready it had changed again. Now a drawing belongs to its element and gets new pixels in place ([inline_svg.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net/inline_svg.rs)). Lottie animations run on that, at the rate Chromium has with software drawing.
+
+**HTML inside SVG.** `<foreignObject>` is how Mermaid labels its diagrams, which means that every diagram on GitHub had empty boxes. Such content now gets a layout of its own and is painted over the drawing ([foreign_objects.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/foreign_objects.rs)). That means it can't be *under* a shape or clipped by one, a known limit. The first version was pulled from a release: a page with 420 small SVGs, each with a `<style>`, had become 25 % slower on the second visit. The version after that costs nothing.
+
+**2D canvas** is drawn on the processor by vello's CPU renderer. For many small operations that is competitive. For large scenes it isn't, and a graphics card version is one of the obvious next steps.
+
+**resvg and tiny-skia**, which draw SVG, needed work for charts. Groups with opacity became layers of the size of the whole picture, which were then scaled as if they were photos. With layers as large as what is visible, a stock chart takes 4 ms and not 14.
+
+## Flicker
+
+When a page scrolled, advertisements in frames flashed. WebRender forgets all scroll positions with each new scene, and a frame's empty first scene was sent without them, so for one picture the whole page showed its top. The rule since: whoever sends a display list also sends all scroll offsets.
+
+## What is left
+
+- **Animations without the page's thread**, for smoothness while scripts run.
+- **2D canvas on the graphics card.**
+- **SVG** is drawn on the processor, including what lies outside the visible part.
+- **Brighter colours (HDR) and wide gamut** aren't supported.
+- **Hit testing and painting go through the whole page** for each frame. With tens of thousands of elements on a page, this shows.
+- **Text**: words in rounded boxes can have colored edges next to neighbours with grey ones. Our guess, not yet checked, is that WebRender only allows subpixel smoothing where it can prove that the background is opaque.

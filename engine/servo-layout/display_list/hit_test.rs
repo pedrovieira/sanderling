@@ -246,7 +246,8 @@ impl Fragment {
                     // <https://drafts.csswg.org/css-ui-4/#inertness>
                     // > Hit-testing must act as if the pointer-events property were set to none.
                     let inherited_ui = style.get_inherited_ui();
-                    if inherited_ui.pointer_events == PointerEvents::None ||
+                    if inherited_ui.pointer_events == PointerEvents::None &&
+                        !hit_test.flags.contains(HitTestFlags::IgnorePointerEvents) ||
                         inherited_ui._moz_inert == Inert::Inert ||
                         inherited_ui.interactivity == Interactivity::Inert
                     {

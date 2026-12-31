@@ -245,3 +245,66 @@ fn who_else_has_it() {
     drop(message);
     assert!(memory.is_only_one());
 }
+
+#[test]
+fn a_message_cannot_be_larger_than_any_that_is_sent() {
+    let (sender, receiver) = channel().unwrap();
+    let flood = thread::spawn(move || {
+        for _ in 0..256 {
+            super::write_buf(&sender.handle, &[0xff; 64 * 1024]).unwrap();
+        }
+    });
+    loop {
+        let result = receiver.recv();
+        assert!(receiver.reader.borrow().read_buf.capacity() <= 4 * super::PIPE_BUFFER_SIZE);
+        match result {
+            Err(WinIpcError::BadMessage) => {},
+            Err(WinIpcError::ChannelClosed) => break,
+            _ => panic!("this is no message"),
+        }
+    }
+    flood.join().unwrap();
+}
+
+#[test]
+fn the_channel_goes_on_after_a_message_that_is_too_large() {
+    let (sender, receiver) = channel().unwrap();
+    super::write_buf(&sender.handle, &[0xff; 100]).unwrap();
+    assert!(matches!(receiver.recv(), Err(WinIpcError::BadMessage)));
+    // As large as they get without shared memory, and with it.
+    for size in [super::PIPE_BUFFER_SIZE - 9, super::PIPE_BUFFER_SIZE, 1_000_000] {
+        let data = vec![7; size];
+        thread::scope(|scope| {
+            scope.spawn(|| sender.send(&data, vec![], vec![]).unwrap());
+            assert!(receiver.recv().unwrap().data == data);
+        });
+    }
+}
+
+/// The handles of a message do not count for its limit, as there is room for them beside the data.
+#[test]
+fn thousands_of_handles_go_with_a_message() {
+    let (sender, receiver) = channel().unwrap();
+    for (regions, channels) in [(2000, 0), (0, 2000), (2000, 2000), (4096, 0)] {
+        for size in [10, super::PIPE_BUFFER_SIZE - 9, 1_000_000] {
+            let data = vec![7; size];
+            // As large as a picture with 100 by 100 pixels. All are the same, to save memory.
+            let memory = OsIpcSharedMemory::from_bytes(&[3; 40_000]);
+            let (port, _keep) = channel().unwrap();
+            let ports = (0..channels)
+                .map(|_| OsIpcChannel::Sender(port.clone()))
+                .collect();
+            let memories = vec![memory; regions];
+            let mut message = thread::scope(|scope| {
+                scope.spawn(|| sender.send(&data, ports, memories).unwrap());
+                receiver.recv().unwrap()
+            });
+            assert!(message.data == data);
+            assert_eq!(message.os_ipc_channels.len(), channels);
+            // They must not go away unused.
+            message.os_ipc_channels.iter_mut().for_each(|port| drop(port.to_sender()));
+            assert_eq!(message.os_ipc_shared_memory_regions.len(), regions);
+            assert_eq!(message.os_ipc_shared_memory_regions.last().map_or(3, |last| last[39_999]), 3);
+        }
+    }
+}

@@ -180,6 +180,8 @@ pub(crate) struct InProgressLoad {
     pub(crate) activity: DocumentActivity,
     /// Window is throttled, running timers at a heavily limited rate.
     pub(crate) throttled: bool,
+    /// Added for Sanderling: whether the tab is hidden.
+    pub(crate) is_hidden: bool,
     /// Timestamp reporting the time when the browser started this load.
     #[no_trace]
     pub(crate) navigation_start: CrossProcessInstant,
@@ -217,6 +219,7 @@ impl InProgressLoad {
             viewport_details: new_pipeline_info.viewport_details,
             activity: DocumentActivity::FullyActive,
             throttled: false,
+            is_hidden: false,
             navigation_start: CrossProcessInstant::now(),
             load_data: new_pipeline_info.load_data,
             url_list: vec![UrlWithBlobClaim::from_url_without_having_claimed_blob(url)],
@@ -633,6 +636,7 @@ pub(crate) fn navigate(
             let target_window = target_window.root();
             let initiator_window = initiator_window.root();
             if ScriptThread::navigate_to_javascript_url(cx, initiator_window.upcast(), target_window.upcast(), &mut load_data, None, None) {
+                target_window.count_departure();
                 target_window
                     .as_global_scope()
                     .script_to_constellation_chan()
@@ -696,6 +700,7 @@ pub(crate) fn navigate(
     // given navigable, "navigate", sourceSnapshotParams, targetSnapshotParams,
     // userInvolvement, navigationId, navigationParams, cspNavigationType,
     // with allowPOST set to true and completionSteps set to the following step:
+    window.count_departure();
     window.send_to_constellation(ScriptToConstellationMessage::LoadUrl(
         load_data,
         history_handling,

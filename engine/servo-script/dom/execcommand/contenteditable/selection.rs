@@ -604,12 +604,17 @@ impl Selection {
             // Step 32.10. While children's first member's parent is not start block,
             // split the parent of children.
             loop {
-                if children
-                    .first()
-                    .and_then(|child| child.GetParentNode())
-                    .is_some_and(|parent_of_child| parent_of_child != start_block)
+                let parent_before = children.first().and_then(|child| child.GetParentNode());
+                if parent_before
+                    .as_ref()
+                    .is_some_and(|parent_of_child| *parent_of_child != start_block)
                 {
                     split_the_parent(cx, children.as_ref_slice());
+                    // Not every parent can be split.
+                    let parent_after = children.first().and_then(|child| child.GetParentNode());
+                    if parent_after == parent_before {
+                        break;
+                    }
                     continue;
                 }
                 break;
@@ -710,10 +715,15 @@ impl Selection {
             // Step 34.4. While end block has children,
             // append the first child of end block to start block, preserving ranges.
             loop {
+                let count_before = end_block.children_count();
                 if let Some(first_child) = end_block.children().nth(0) {
                     move_preserving_ranges(cx, &first_child, |cx| {
                         start_block.AppendChild(cx, &first_child)
                     });
+                    // Not every block can host it.
+                    if end_block.children_count() == count_before {
+                        break;
+                    }
                     continue;
                 }
                 break;

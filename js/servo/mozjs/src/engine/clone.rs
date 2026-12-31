@@ -12,6 +12,8 @@
 
 use std::collections::HashMap;
 
+use std::sync::Arc;
+
 use super::*;
 use crate::sys::jsapi::JSStructuredCloneCallbacks as Callbacks;
 
@@ -55,12 +57,45 @@ enum Tag {
     DataView,
     /// The embedder's: what its hook wrote follows.
     Host,
+    /// Something of [`Shared`], whose number follows.
+    Shared,
 }
 
 impl Tag {
     fn from_u8(b: u8) -> Option<Self> {
-        (b <= Tag::Host as u8).then(|| unsafe { std::mem::transmute::<u8, Tag>(b) })
+        (b <= Tag::Shared as u8).then(|| unsafe { std::mem::transmute::<u8, Tag>(b) })
     }
+}
+
+/// What a clone shares with what was cloned. Bytes cannot say this, so it only gets from one thread to another beside them, and never to another process.
+#[derive(Clone)]
+enum Shared {
+    Buffer(f::SharedBuffer),
+    Wasm(j8::executor::WasmShared),
+}
+
+/// What a clone shares with what was cloned, for who passes on its bytes: see [`crate::rust::shared_objects`].
+#[derive(Clone, Default)]
+pub struct SharedObjects(Arc<[Shared]>);
+
+impl SharedObjects {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// A clone, as the embedder's buffer keeps it.
+#[derive(Default)]
+struct Contents {
+    bytes: Vec<u8>,
+    shared: SharedObjects,
+}
+
+/// Whether modules, and whether memory, may be shared.
+fn may_share(policy: *const root::JS::CloneDataPolicy) -> (bool, bool) {
+    let Some(policy) = (unsafe { policy.as_ref() }) else { return (false, false) };
+    let same_agents = policy.allowIntraClusterClonableSharedObjects_;
+    (same_agents, same_agents && policy.allowSharedMemoryObjects_)
 }
 
 /// The clone failed; what the page is to see of it was already reported.
@@ -117,6 +152,8 @@ struct Writer<'a> {
     /// The same objects in a plain list, for a collection beneath this to find.
     order: Vec<*mut root::JSObject>,
     transferred: Vec<Object>,
+    shared: Vec<Shared>,
+    policy: *const root::JS::CloneDataPolicy,
     host: Host,
 }
 
@@ -131,6 +168,12 @@ impl Writer<'_> {
 
     fn tag(&mut self, t: Tag) {
         self.out.push(t as u8);
+    }
+
+    fn share(&mut self, shared: Shared) {
+        self.tag(Tag::Shared);
+        self.u32(self.shared.len() as u32);
+        self.shared.push(shared);
     }
 
     /// Makes room for `n` bytes: a text or buffer may be written any number of times.
@@ -245,6 +288,7 @@ impl Writer<'_> {
             Error,
             Buffer,
             Shared,
+            Wasm(j8::executor::WasmShared),
             View(Option<f::ElementKind>, f::ViewData<'static>),
             Host,
         }
@@ -284,7 +328,10 @@ impl Writer<'_> {
             f::ObjectKind::ArrayBuffer(_) => Kind::Buffer,
             f::ObjectKind::TypedArray(k, v) => Kind::View(Some(*k), *v),
             f::ObjectKind::DataView(v) => Kind::View(None, *v),
-            _ => Kind::Host,
+            _ => match j8::executor::WasmShared::of(o.into()) {
+                Some(shared) => Kind::Wasm(shared),
+                None => Kind::Host,
+            },
         };
         match kind {
             Kind::Object => {
@@ -328,7 +375,20 @@ impl Writer<'_> {
                 }
             }
             Kind::Error => self.error(o)?,
-            Kind::Shared => return Err(self.host.report(self.cx, root::JS_SCERR_NOT_CLONABLE)),
+            Kind::Shared => {
+                let buffer = f::SharedBuffer::of(o.into());
+                let Some(buffer) = buffer.filter(|_| may_share(self.policy).1) else {
+                    return Err(self.host.report(self.cx, root::JS_SCERR_NOT_CLONABLE));
+                };
+                self.share(Shared::Buffer(buffer));
+            }
+            Kind::Wasm(wasm) => {
+                let (modules, memory) = may_share(self.policy);
+                if !(if wasm.is_memory() { memory } else { modules }) {
+                    return Err(self.host.report(self.cx, root::JS_SCERR_UNSUPPORTED_TYPE));
+                }
+                self.share(Shared::Wasm(wasm));
+            }
             Kind::Buffer => {
                 self.tag(Tag::ArrayBuffer);
                 self.buffer(o)?;
@@ -467,10 +527,25 @@ impl Writer<'_> {
 
 const ERROR_FIELDS: [&str; 3] = ["message", "stack", "cause"];
 
-fn write_clone(cx: &Cx, v: Value, transferable: Value, host: Host) -> Outcome<Vec<u8>> {
+fn write_clone(
+    cx: &Cx,
+    v: Value,
+    transferable: Value,
+    policy: *const root::JS::CloneDataPolicy,
+    host: Host,
+) -> Outcome<Contents> {
     let _held = cx.raw();
     let out = vec![0; HEADER];
-    let mut w = Writer { cx, out, seen: HashMap::new(), order: Vec::new(), transferred: Vec::new(), host };
+    let mut w = Writer {
+        cx,
+        out,
+        seen: HashMap::new(),
+        order: Vec::new(),
+        transferred: Vec::new(),
+        shared: Vec::new(),
+        policy,
+        host,
+    };
     w.transferables(transferable)?;
     let count = w.transferred.len() as u32;
     w.value(v)?;
@@ -485,7 +560,7 @@ fn write_clone(cx: &Cx, v: Value, transferable: Value, host: Host) -> Outcome<Ve
         free_transferred(&w.out, host);
         return Err(Failed);
     }
-    Ok(w.out)
+    Ok(Contents { bytes: w.out, shared: SharedObjects(w.shared.into()) })
 }
 
 // Reading.
@@ -495,6 +570,7 @@ struct Reader<'a> {
     cx: &'a Cx,
     input: &'a [u8],
     objects: Vec<Value>,
+    shared: SharedObjects,
     policy: *const root::JS::CloneDataPolicy,
     host: Host,
 }
@@ -708,6 +784,21 @@ impl<'a> Reader<'a> {
                 self.objects[number] = v;
                 v
             }
+            Tag::Shared => {
+                let i = self.u32()? as usize;
+                let shared = self.shared.0.get(i).cloned();
+                let (modules, memory) = may_share(self.policy);
+                let memory = memory && cx.scope().context.get().shares_memory();
+                let mut a = cx.scope();
+                let o = match shared.ok_or_else(|| self.bad())? {
+                    Shared::Buffer(buffer) if memory => ok(cx, buffer.into_object(&mut a))?,
+                    Shared::Wasm(wasm) if if wasm.is_memory() { memory } else { modules } => {
+                        wasm.into_object(&mut a).ok_or_else(|| self.bad())?
+                    }
+                    _ => return Err(self.host.report(cx, root::JS_SCERR_NOT_CLONABLE)),
+                };
+                self.keep(o)
+            }
             Tag::Host => {
                 let number = self.reserve();
                 let (tag, data) = (self.u32()?, self.u32()?);
@@ -783,12 +874,12 @@ fn header(bytes: &[u8]) -> Option<(u32, usize)> {
 
 fn read_clone(
     cx: &Cx,
-    bytes: &mut [u8],
+    Contents { bytes, shared }: &mut Contents,
     policy: *const root::JS::CloneDataPolicy,
     host: Host,
 ) -> Outcome<Value> {
     let _held = cx.raw();
-    let mut r = Reader { cx, input: &[], objects: Vec::new(), policy, host };
+    let mut r = Reader { cx, input: &[], objects: Vec::new(), shared: shared.clone(), policy, host };
     let Some((count, list)) = header(bytes) else { return Err(r.bad()) };
     if count > 0 && std::mem::replace(&mut bytes[READ], 1) != 0 {
         return Err(host.report(cx, root::JS_SCERR_TRANSFERABLE_TWICE));
@@ -836,13 +927,13 @@ fn free_transferred(bytes: &[u8], host: Host) {
     }
 }
 
-// `JSStructuredCloneData` keeps a `Box<Vec<u8>>` of ours in its first word.
+// `JSStructuredCloneData` keeps a `Box<Contents>` of ours in its first word.
 
-unsafe fn storage<'a>(data: *const root::JSStructuredCloneData) -> &'a mut *mut Vec<u8> {
+unsafe fn storage<'a>(data: *const root::JSStructuredCloneData) -> &'a mut *mut Contents {
     &mut *data.cast_mut().cast()
 }
 
-unsafe fn contents<'a>(data: *const root::JSStructuredCloneData) -> &'a mut Vec<u8> {
+unsafe fn contents<'a>(data: *const root::JSStructuredCloneData) -> &'a mut Contents {
     let place = storage(data);
     if place.is_null() {
         *place = Box::into_raw(Box::default());
@@ -855,9 +946,9 @@ unsafe fn clear(data: *mut root::JSStructuredCloneData) {
     if place.is_null() {
         return;
     }
-    let bytes = Box::from_raw(std::mem::replace(place, ptr::null_mut()));
+    let contents = Box::from_raw(std::mem::replace(place, ptr::null_mut()));
     if (*data).ownTransferables_ == root::OwnTransferablePolicy::OwnsTransferablesIfAny {
-        free_transferred(&bytes, Host { callbacks: (*data).callbacks_, closure: (*data).closure_ });
+        free_transferred(&contents.bytes, Host { callbacks: (*data).callbacks_, closure: (*data).closure_ });
     }
     (*data).ownTransferables_ = root::OwnTransferablePolicy::NoTransferables;
 }
@@ -887,14 +978,14 @@ pub(crate) unsafe fn DeleteJSAutoStructuredCloneBuffer(
 pub(crate) unsafe fn GetLengthOfJSStructuredCloneData(
     data: *mut root::JSStructuredCloneData,
 ) -> usize {
-    contents(data).len()
+    contents(data).bytes.len()
 }
 
 pub(crate) unsafe fn CopyJSStructuredCloneData(
     src: *mut root::JSStructuredCloneData,
     dest: *mut u8,
 ) {
-    let bytes = contents(src);
+    let bytes = &contents(src).bytes;
     ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
 }
 
@@ -904,7 +995,7 @@ pub(crate) unsafe fn WriteBytesToJSStructuredCloneData(
     dest: *mut root::JSStructuredCloneData,
 ) -> bool {
     if len > 0 {
-        contents(dest).extend_from_slice(std::slice::from_raw_parts(src, len));
+        contents(dest).bytes.extend_from_slice(std::slice::from_raw_parts(src, len));
     }
     true
 }
@@ -914,16 +1005,17 @@ pub(crate) unsafe fn JS_WriteStructuredClone(
     v: root::JS::HandleValue,
     data: *mut root::JSStructuredCloneData,
     scope: root::JS::StructuredCloneScope,
-    _cloneDataPolicy: *const root::JS::CloneDataPolicy,
+    cloneDataPolicy: *const root::JS::CloneDataPolicy,
     optionalCallbacks: *const root::JSStructuredCloneCallbacks,
     closure: Data,
     transferable: root::JS::HandleValue,
 ) -> bool {
     let host = Host { callbacks: optionalCallbacks, closure };
     let (v, transferable) = (to_value(*v.ptr), to_value(*transferable.ptr));
-    let Ok(bytes) = write_clone(Cx::from_raw(cx), v, transferable, host) else { return false };
+    let clone = write_clone(Cx::from_raw(cx), v, transferable, cloneDataPolicy, host);
+    let Ok(clone) = clone else { return false };
     clear(data);
-    *contents(data) = bytes;
+    *contents(data) = clone;
     (*data).scope_ = scope;
     (*data).callbacks_ = optionalCallbacks;
     (*data).closure_ = closure;
@@ -944,8 +1036,8 @@ pub(crate) unsafe fn JS_StructuredClone(
         allowIntraClusterClonableSharedObjects_: false,
         allowSharedMemoryObjects_: false,
     };
-    let copy = write_clone(cx, to_value(*v.ptr), Value::Undefined, host)
-        .and_then(|mut bytes| read_clone(cx, &mut bytes, &policy, host));
+    let copy = write_clone(cx, to_value(*v.ptr), Value::Undefined, &policy, host)
+        .and_then(|mut clone| read_clone(cx, &mut clone, &policy, host));
     copy.map(|v| *vp.ptr = from_value(v)).is_ok()
 }
 
@@ -962,6 +1054,19 @@ pub(crate) unsafe fn JS_ReadStructuredClone(
     let host = Host { callbacks: optionalCallbacks, closure };
     let v = read_clone(Cx::from_raw(cx), contents(data), cloneDataPolicy, host);
     v.map(|v| *vp.ptr = from_value(v)).is_ok()
+}
+
+/// See [`crate::rust::shared_objects`].
+pub(crate) unsafe fn shared_objects(data: *const root::JSStructuredCloneData) -> SharedObjects {
+    contents(data).shared.clone()
+}
+
+/// See [`crate::rust::set_shared_objects`].
+pub(crate) unsafe fn set_shared_objects(
+    data: *mut root::JSStructuredCloneData,
+    shared: SharedObjects,
+) {
+    contents(data).shared = shared;
 }
 
 // For the hooks.

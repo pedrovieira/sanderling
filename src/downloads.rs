@@ -1,6 +1,7 @@
 //! Saves files that pages offer. The network's threads write them to disk as they arrive, and the
 //! window only looks at how far they are.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -18,6 +19,8 @@ const MOST_AT_ONCE: u32 = 5;
 /// How long after a click or a key a page can do that. Later it can save one file, as some take a
 /// while to put it together, and a frame none: that is most likely advertising.
 const INPUT_LIMIT: Duration = Duration::from_secs(10);
+/// How many tabs from other programs are remembered that have saved nothing yet.
+const MOST_FROM_OUTSIDE: usize = 100;
 /// How often the window hears about progress.
 const PROGRESS: Duration = Duration::from_millis(200);
 /// Some file systems allow no more than 255 bytes.
@@ -99,10 +102,19 @@ struct Shared {
     started: u32,
     /// Whether the person knows that the page has tried to save more.
     is_told: bool,
+    /// Tabs that another program has opened, the latest last. See [`Downloads::allow_one`].
+    from_outside: VecDeque<FromOutside>,
     is_changed: bool,
     /// Grows with every change.
     version: u64,
     folder: PathBuf,
+}
+
+struct FromOutside {
+    webview: WebViewId,
+    has_saved: bool,
+    /// As in [`Shared`].
+    is_told: bool,
 }
 
 impl Shared {
@@ -167,6 +179,22 @@ impl Downloads {
         shared.last_input = Some(Instant::now());
         shared.started = 0;
         shared.is_told = false;
+        shared.from_outside.retain(|tab| !tab.has_saved);
+    }
+
+    /// Another program has opened this tab, most likely because the user has clicked there. So it can
+    /// save one file, whatever others have saved since the last click here. A page that is in it
+    /// instead of a file gets no more than that either.
+    pub fn allow_one(&self, webview: WebViewId) {
+        let mut shared = self.shared();
+        if shared.from_outside.len() == MOST_FROM_OUTSIDE {
+            shared.from_outside.pop_front();
+        }
+        shared.from_outside.push_back(FromOutside {
+            webview,
+            has_saved: false,
+            is_told: false,
+        });
     }
 
     /// The network's thread notices, and removes the file.
@@ -241,20 +269,34 @@ impl Downloads {
         items.any(|item| item.id == id && item.state == State::Running)
     }
 
-    fn allowed(&self, is_in_frame: bool) -> Permission {
+    fn allowed(&self, webview: Option<WebViewId>, is_in_frame: bool) -> Permission {
         let mut shared = self.shared();
+        let shared = &mut *shared;
         let is_recent = shared
             .last_input
             .is_some_and(|last_input| last_input.elapsed() < INPUT_LIMIT);
-        let most = match (is_recent, is_in_frame) {
-            (true, _) => MOST_AT_ONCE,
-            (false, false) => 1,
-            (false, true) => return Permission::Refused,
+        if !is_recent && is_in_frame {
+            return Permission::Refused;
+        }
+        let mut from_outside = shared.from_outside.iter_mut();
+        let tab = from_outside.find(|tab| Some(tab.webview) == webview);
+        let (is_allowed, is_told) = match tab {
+            Some(tab) if !is_recent => {
+                (!std::mem::replace(&mut tab.has_saved, true), &mut tab.is_told)
+            }
+            tab => {
+                if let Some(tab) = tab {
+                    tab.has_saved = true;
+                }
+                let most = if is_recent { MOST_AT_ONCE } else { 1 };
+                let is_allowed = shared.started < most;
+                shared.started += u32::from(is_allowed);
+                (is_allowed, &mut shared.is_told)
+            }
         };
-        if shared.started < most {
-            shared.started += 1;
+        if is_allowed {
             Permission::Given
-        } else if std::mem::replace(&mut shared.is_told, true) {
+        } else if std::mem::replace(is_told, true) {
             Permission::Refused
         } else {
             Permission::RefusedAloud
@@ -342,7 +384,7 @@ impl Downloads {
 
 impl DownloadHandler for Downloads {
     fn start(&self, download: Download) -> Option<Box<dyn Sink>> {
-        match self.allowed(download.is_in_frame) {
+        match self.allowed(download.webview, download.is_in_frame) {
             Permission::Given => self.begin(download, Wish::default()).1,
             Permission::Refused => None,
             Permission::RefusedAloud => {
@@ -629,10 +671,15 @@ pub fn safe(name: &str) -> String {
     let name: String = name
         .chars()
         .filter(|character| {
-            // The latter turn text around, which makes `exe.txt` out of `txt.exe`.
+            // Control characters and invisible ones, which would hide what kind of file it is.
             !character.is_control()
                 && !matches!(character,
-                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' |
+                    '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' |
+                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' |
+                    '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' |
+                    '\u{fff0}'..='\u{fff8}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' |
+                    '\u{e0000}'..='\u{e0fff}')
         })
         .map(|character| match character {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
@@ -772,33 +819,6 @@ pub fn show_in_folder(path: &Path) {
     show_folder(path.parent().unwrap_or(path));
 }
 
-/// Opens a mail in the person's mail program. The address is a `mailto:` one that is encoded.
-pub fn open_mail(address: &str) {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let address: Vec<u16> = address.encode_utf16().chain([0]).collect();
-        let nothing = std::ptr::null();
-        // SAFETY: the address ends with a zero, and lives until this returns.
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                nothing,
-                address.as_ptr(),
-                nothing,
-                nothing,
-                SW_SHOWNORMAL,
-            )
-        };
-    }
-    #[cfg(target_os = "macos")]
-    run(std::process::Command::new("open").arg(address));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    run(std::process::Command::new("xdg-open").arg(address));
-}
-
 /// Shows a folder in the system's file manager.
 pub fn show_folder(path: &Path) {
     let program = if cfg!(windows) {
@@ -880,6 +900,8 @@ pub fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use servo_base::id::{PainterId, PipelineNamespace, PipelineNamespaceId};
+
     use super::*;
 
     struct Nobody;
@@ -943,6 +965,11 @@ mod tests {
         assert_eq!(safe(r"C:\Windows\system.ini"), "system.ini");
         assert_eq!(safe("a.txt:hidden.exe"), "a.txt_hidden.exe");
         assert_eq!(safe("photo\u{202e}gpj.exe"), "photogpj.exe");
+        // Invisible default-ignorable characters must not hide a name's real extension.
+        assert_eq!(safe("report.pdf\u{034f}.exe"), "report.pdf.exe");
+        assert_eq!(safe("report.pdf\u{061c}.exe"), "report.pdf.exe");
+        assert_eq!(safe("report.pdf\u{180e}.exe"), "report.pdf.exe");
+        assert_eq!(safe("report.pdf\u{fe0f}.exe"), "report.pdf.exe");
         assert_eq!(safe("a.exe. . "), "a.exe");
         assert_eq!(safe("CON.txt"), "_CON.txt");
         assert_eq!(safe("com1"), "_com1");
@@ -1010,6 +1037,41 @@ mod tests {
         );
         downloads.note_input();
         assert_eq!([start(true), start(false)], [true, true]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn from_other_programs() {
+        PipelineNamespace::install(PipelineNamespaceId(1));
+        let folder = std::env::temp_dir().join(format!("outside-downloads-{}", std::process::id()));
+        let downloads = Downloads::new(folder.clone(), Arc::new(Nobody));
+        let start = |webview, is_in_frame| {
+            let mut download = download("https://a.test/a.txt", "");
+            download.webview = Some(webview);
+            download.is_in_frame = is_in_frame;
+            downloads.start(download).is_some()
+        };
+        let [page, first, second, third] = [(); 4].map(|()| WebViewId::new(PainterId::next()));
+        assert!(start(page, false) && !start(page, false));
+        // Each of them can save its file, but nothing more, and no other tab gets anything of that.
+        for tab in [first, second] {
+            downloads.allow_one(tab);
+            assert!(!start(tab, true), "a frame");
+            assert!(start(tab, false));
+            assert!(!start(tab, false) && !start(tab, false));
+            assert!(!start(page, false));
+        }
+        // The list says it once for the page and for each tab.
+        let is_refused = |item: &Item| item.state == State::Failed(Problem::Unasked);
+        let count = || downloads.items().iter().filter(|item| is_refused(item)).count();
+        assert_eq!(count(), 3);
+        // A click counts for all tabs, and one from another program has then had its file.
+        downloads.allow_one(third);
+        downloads.note_input();
+        let saved = [(); 6].map(|()| start(third, false));
+        assert_eq!(saved, [true, true, true, true, true, false]);
+        downloads.shared().last_input = None;
+        assert!(!start(third, false));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

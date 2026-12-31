@@ -141,8 +141,9 @@ pub(crate) fn execute_insert_line_break_command(
     };
 
     // Step 8. Call insertNode(br) on the active range.
+    // Not every node can have children.
     if active_range.InsertNode(cx, &newline_node).is_err() {
-        unreachable!("The node should always be insertable.");
+        return false;
     }
 
     // Step 9. Call collapse() on the context object's selection, with br's parent as the first

@@ -22,9 +22,12 @@ use super::protocol::SCHEME;
 /// Manifest keys that do something Sanderling cannot do yet.
 const UNSUPPORTED_KEYS: [&str; 3] = ["devtools_page", "externally_connectable", "omnibox"];
 
+/// The user can also give this one to an extension that does not have it in its manifest. As in
+/// Chrome, any page of an extension can ask to read the clipboard.
+pub(super) const CLIPBOARD_READ: &str = "clipboardRead";
+
 /// Permissions for functions that Sanderling does not have yet.
-const UNSUPPORTED_PERMISSIONS: [&str; 6] = [
-    "clipboardRead",
+const UNSUPPORTED_PERMISSIONS: [&str; 5] = [
     "debugger",
     "desktopCapture",
     "history",
@@ -352,7 +355,6 @@ impl Extension {
     /// What it needs that Sanderling does not have yet, in words for the user.
     pub fn missing_parts(&self) -> String {
         let parts = self.unsupported.iter().map(|name| match name.as_str() {
-            "clipboardRead" => "reading what you copy",
             "debugger" => "controlling pages as a developer tool",
             "desktopCapture" => "recording the screen",
             "devtools_page" => "developer tools",
@@ -369,6 +371,34 @@ impl Extension {
     pub fn has_permission(&self, name: &str) -> bool {
         let has = |names: &[String]| names.iter().any(|permission| permission == name);
         has(&self.permissions) || has(&self.granted().access.permissions)
+    }
+
+    /// Whether it has the permission that a function or event of `chrome` needs now. The user or the
+    /// extension itself can take one back at any time.
+    ///
+    /// `api` is its name without `chrome.`, and may have more after it. Those that need none, or
+    /// not always the same, are for everyone here.
+    pub(super) fn may_call(&self, api: &str) -> bool {
+        if api.starts_with("system.display.") {
+            return self.has_permission("system.display");
+        }
+        let (namespace, name) = api.split_once('.').unwrap_or((api, ""));
+        match namespace {
+            "alarms" | "bookmarks" | "contextMenus" | "cookies" | "downloads" | "fontSettings"
+            | "idle" | "notifications" | "offscreen" | "proxy" | "sidePanel" | "userScripts"
+            | "webNavigation" | "webRequest" => self.has_permission(namespace),
+            "declarativeNetRequest" => {
+                self.has_permission(namespace)
+                    || self.has_permission("declarativeNetRequestWithHostAccess")
+            }
+            // Older ones have these as functions of `chrome.tabs`, which need no permission.
+            "scripting" if self.manifest_version == 2 => {
+                matches!(name, "executeScript" | "insertCSS" | "removeCSS")
+                    || self.has_permission(namespace)
+            }
+            "scripting" => self.has_permission(namespace),
+            _ => true,
+        }
     }
 
     /// Whether it has the permission, or can get it.
@@ -389,7 +419,7 @@ impl Extension {
         // A new version may have it in the manifest, or not ask for it any more.
         access
             .permissions
-            .retain(|name| self.optional.permissions.contains(name));
+            .retain(|name| self.optional.permissions.contains(name) || name == CLIPBOARD_READ);
         access
             .origins
             .retain(|origin| are_covered(origin, &self.optional.origins));

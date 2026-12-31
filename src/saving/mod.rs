@@ -85,6 +85,12 @@ pub struct File {
     bytes: Vec<u8>,
 }
 
+impl File {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Everything that has been fetched, by the address that was asked for. None is not there.
 type Fetched = HashMap<Url, Option<File>>;
 

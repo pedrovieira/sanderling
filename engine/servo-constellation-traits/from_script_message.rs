@@ -13,7 +13,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg};
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{
-    AnimationState, FocusSequenceNumber, JSValue, JavaScriptEvaluationError,
+    AnimationState, FocusSequenceNumber, InputEventOutcome, JSValue, JavaScriptEvaluationError,
     JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails, WakeLockType,
 };
 use encoding_rs::Encoding;
@@ -792,6 +792,10 @@ pub enum ScriptToConstellationMessage {
     /// The second field is a sequence number that the constellation should use
     /// when sending a focus-related message to the sender pipeline next time.
     FocusAncestorBrowsingContextsForFocusingSteps(Option<BrowsingContextId>, FocusSequenceNumber),
+    /// Sanderling: the sender has dealt with these input events. They come this way while an agent
+    /// drives the browser, behind what the sender said about the focus: the keys that the agent
+    /// sends next would otherwise go to where the focus was before.
+    InputEventsHandled(Vec<InputEventOutcome>),
     /// Sanderling: a frame of the sender, or one inside it, took the focus, but the frame is not
     /// rendered, so the focus stays where it was. The first field is that frame, the second the
     /// frame of the sender that keeps the focus, if it was in one.

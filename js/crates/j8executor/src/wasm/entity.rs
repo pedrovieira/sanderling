@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 use j8bytecode::{WasmGlobalType, WasmHandler, WasmMemoryType, WasmModule, WasmTableType};
 use j8framework::paragc::{Tlab, WORD_POINTER_MIN, word_pointer};
-use j8framework::{Collect, ExternalCharge, GcSlot, IsoCell, Layout, Mutation, ScopeLocal, Static, WordSlot, gc_from_raw};
+use j8framework::{Collect, ExternalCharge, GcSlot, IsoCell, Layout, Mutation, ScopeLocal, SharedMemory, Static, WordSlot, gc_from_raw};
 use j8lockfree::{AtomicRefCell, OnceBox};
 
 use super::gc::WasmObject;
@@ -216,8 +216,15 @@ const _: () = {
 
 /// A linear memory's bytes, counted in its heap's use by `charge` for as long as they live (buffer views share them).
 pub struct Bytes {
-    data: UnsafeCell<Vec<u8>>,
+    data: Held,
     charge: UnsafeCell<ExternalCharge>,
+}
+
+enum Held {
+    /// By one thread, which moves them to have more.
+    Own(UnsafeCell<Vec<u8>>),
+    /// By memories of several threads.
+    Shared(Arc<SharedMemory>),
 }
 
 unsafe impl Send for Bytes {}
@@ -226,19 +233,41 @@ unsafe impl Sync for Bytes {}
 
 impl Bytes {
     #[expect(clippy::mut_from_ref, reason = "linear memory belongs to its isolate's single thread, like IsoCell; no two slices are held at once")]
+    /// The bytes. Other threads may read and write those of a shared memory at any time, which gives the page wrong numbers if it does not order them itself:
+    /// look at each byte once, and never decide by what a byte was a moment ago.
     pub fn slice(&self) -> &mut [u8] {
-        unsafe { &mut *self.data.get() }
+        match &self.data {
+            // SAFETY: of this thread only.
+            Held::Own(data) => unsafe { &mut *data.get() },
+            // SAFETY: they have memory for as long as `self` lives, and never move.
+            Held::Shared(memory) => unsafe { core::slice::from_raw_parts_mut(memory.ptr().as_ptr(), memory.len()) },
+        }
     }
 
-    /// Grow to `len` bytes, counting the new ones with `more`. False, and nothing changed, when there is no memory for them.
-    pub fn grow(&self, len: usize, more: ExternalCharge) -> bool {
-        let data = unsafe { &mut *self.data.get() };
-        if len > data.len() && data.try_reserve_exact(len - data.len()).is_err() {
-            return false;
-        }
-        data.resize(len, 0);
+    /// The memory, if other threads can have it too.
+    pub fn shared(&self) -> Option<&Arc<SharedMemory>> {
+        if let Held::Shared(memory) = &self.data { Some(memory) } else { None }
+    }
+
+    /// Grow by `by` bytes, counting them with `more`. The length before, or None, and nothing changed, when there is no memory for them or the length
+    /// would be above `most`.
+    pub fn grow(&self, by: usize, most: usize, more: ExternalCharge) -> Option<usize> {
+        let old = match &self.data {
+            Held::Own(data) => {
+                // SAFETY: of this thread only.
+                let data = unsafe { &mut *data.get() };
+                let old = data.len();
+                let len = old.checked_add(by).filter(|&len| len <= most)?;
+                data.try_reserve_exact(by).ok()?;
+                data.resize(len, 0);
+                old
+            }
+            // It has a maximum itself, which is the same for all threads.
+            Held::Shared(memory) => memory.grow_by(by)?,
+        };
+        // SAFETY: of this thread only.
         unsafe { &mut *self.charge.get() }.merge(more);
-        true
+        Some(old)
     }
 }
 
@@ -257,14 +286,36 @@ impl WasmMemory<'_> {
         usize::try_from(ty.limits.min.checked_mul(1 << ty.page_size_log2)?).ok()
     }
 
-    /// A memory of type `ty`, its bytes counted by `charge` (for [`WasmMemory::initial_bytes`]); None when there is no memory for them.
-    pub fn new(ty: WasmMemoryType, charge: ExternalCharge) -> Option<Self> {
+    /// How many bytes a memory of type `ty` may have at most.
+    pub fn most_bytes(ty: WasmMemoryType) -> usize {
+        let most = if ty.page_size_log2 == 16 { super::MAX_PAGES } else { u64::from(u32::MAX) };
+        let pages = ty.limits.max.unwrap_or(u64::MAX).min(most);
+        usize::try_from(u128::from(pages) << ty.page_size_log2).unwrap_or(usize::MAX)
+    }
+
+    /// A memory of type `ty`, its bytes counted by `charge` (for [`WasmMemory::initial_bytes`]); None when there is no memory for them. Other threads can
+    /// have one that is `shared`, which only does something if `ty` says so too.
+    pub fn new(ty: WasmMemoryType, shared: bool, charge: ExternalCharge) -> Option<Self> {
         let n = Self::initial_bytes(ty)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(n).ok()?;
-        data.resize(n, 0);
-        let bytes = Bytes { data: UnsafeCell::new(data), charge: UnsafeCell::new(charge) };
-        Some(Self { ty: Static(ty), bytes: Static(Arc::new(bytes)), buffer: WordSlot::new(0), js: WordSlot::new(0) })
+        let data = if shared && ty.shared {
+            Held::Shared(SharedMemory::new(n, Some(Self::most_bytes(ty)))?)
+        } else {
+            let mut data = Vec::new();
+            data.try_reserve_exact(n).ok()?;
+            data.resize(n, 0);
+            Held::Own(UnsafeCell::new(data))
+        };
+        Some(Self::with(ty, data, charge))
+    }
+
+    /// This thread's entrance to the memory `shared` of type `ty`. Whoever made it counts its bytes.
+    pub fn of_shared(ty: WasmMemoryType, shared: Arc<SharedMemory>, nothing: ExternalCharge) -> Self {
+        Self::with(ty, Held::Shared(shared), nothing)
+    }
+
+    fn with(ty: WasmMemoryType, data: Held, charge: ExternalCharge) -> Self {
+        let bytes = Bytes { data, charge: UnsafeCell::new(charge) };
+        Self { ty: Static(ty), bytes: Static(Arc::new(bytes)), buffer: WordSlot::new(0), js: WordSlot::new(0) }
     }
 
     pub fn data(&self) -> &mut [u8] {

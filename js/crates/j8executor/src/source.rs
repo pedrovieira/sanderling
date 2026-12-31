@@ -81,7 +81,7 @@ impl Lines {
         while at < bytes.len() {
             let end = text.ceil_char_boundary(at + MARK_EVERY);
             let piece = &bytes[at..end];
-            for (i, _) in piece.iter().enumerate().filter(|&(_, &b)| matches!(b, b'\n' | b'\r' | 0xE2)) {
+            for i in memchr::memchr3_iter(b'\n', b'\r', 0xE2, piece) {
                 match bytes[at + i..] {
                     [b'\r', b'\n', ..] => {}
                     [b'\n' | b'\r', ..] => starts.push(position(at + i + 1)),

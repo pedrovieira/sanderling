@@ -422,6 +422,25 @@ struct ModuleContext {
     policy_container: Option<Arc<PolicyContainer>>,
 }
 
+impl ModuleContext {
+    /// Steps 1.1 to 1.4 of <https://html.spec.whatwg.org/multipage/#fetch-a-single-module-script>'s
+    /// step 13. Changed for Sanderling: these were in `process_response_eof`.
+    fn give_up(&self, cx: &mut JSContext, global: &GlobalScope) {
+        // Step 1.1. Let callbacks be moduleMap[(url, moduleType)].
+        // Step 1.2. Remove moduleMap[(url, moduleType)].
+        let Some(ModuleStatus::Fetching(callbacks)) = global.with_module_map(|module_map| {
+            module_map.safe_borrow_mut(cx).remove(&self.module_request)
+        }) else {
+            return error!("Processing response for a non pending module request");
+        };
+
+        // Step 1.3. For each callback of callbacks: run callback given null.
+        for callback in callbacks {
+            (callback)(cx, None);
+        }
+    }
+}
+
 impl FetchResponseListener for ModuleContext {
     // TODO(cybai): Perhaps add custom steps to perform fetch here?
     fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
@@ -470,21 +489,7 @@ impl FetchResponseListener for ModuleContext {
         // status is not an ok status, then:
         if let (Err(error), _) | (_, Err(error)) = (response.as_ref(), self.status.as_ref()) {
             error!("Fetching module script failed {:?}", error);
-            // Step 1.1. Let callbacks be moduleMap[(url, moduleType)].
-            // Step 1.2. Remove moduleMap[(url, moduleType)].
-            let Some(ModuleStatus::Fetching(callbacks)) = global.with_module_map(|module_map| {
-                module_map.safe_borrow_mut(cx).remove(&self.module_request)
-            }) else {
-                return error!("Processing response for a non pending module request");
-            };
-
-            // Step 1.3. For each callback of callbacks: run callback given null.
-            for callback in callbacks {
-                (callback)(cx, None);
-            }
-
-            // Step 1.4. Return.
-            return;
+            return self.give_up(cx, global);
         }
 
         let metadata = self.metadata.take().unwrap();
@@ -495,7 +500,10 @@ impl FetchResponseListener for ModuleContext {
             let workerscope = global.downcast::<WorkerGlobalScope>().expect(
                 "We only need a policy container when initializing a worker's globalscope.",
             );
-            workerscope.process_response_for_workerscope(&metadata, &policy_container);
+            if !workerscope.process_response_for_workerscope(&metadata, &policy_container) {
+                error!("A worker does not fit the embedder policy of its page");
+                return self.give_up(cx, global);
+            }
         }
 
         let final_url = metadata.final_url;

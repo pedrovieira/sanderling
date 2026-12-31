@@ -61,6 +61,19 @@ impl Saved {
         Self::join(windows)
     }
 
+    /// If nothing but pinned tabs was open, the others of the last time are still what someone wants
+    /// back: they were offered, and nobody has answered. This adds them.
+    fn with_unanswered(mut self, last: Option<Self>) -> Self {
+        if self.clone().only(false).is_none()
+            && let Some(last) = last.and_then(|last| last.only(false))
+        {
+            self.active = self.tabs.len() + last.active;
+            self.tabs.extend(last.tabs);
+            self.others.extend(last.others);
+        }
+        self
+    }
+
     /// Returns whether there was a pinned tab.
     fn unpin(&mut self) -> bool {
         let tabs = self.tabs.iter_mut();
@@ -102,9 +115,15 @@ impl Session {
     /// what was open.
     pub fn open(folder: PathBuf) -> io::Result<(Self, bool)> {
         fs::create_dir_all(&folder)?;
-        let left = take_left_behind(&folder);
-        if let Some(left) = &left {
-            write(&folder.join(LAST), &to_json(left))?;
+        let (left, files) = left_behind(&folder);
+        let has_crashed = left.is_some();
+        if let Some(left) = left {
+            let last = folder.join(LAST);
+            write(&last, &to_json(&left.with_unanswered(read(&last))))?;
+        }
+        // Not earlier, or a crash right now could lose them.
+        for file in files {
+            let _ = fs::remove_file(file);
         }
         let time = SystemTime::now().duration_since(UNIX_EPOCH);
         let time = time.map_or(0, |time| time.as_millis());
@@ -140,7 +159,7 @@ impl Session {
             due: None,
             writer: Some((sender, writer)),
         };
-        Ok((session, left.is_some()))
+        Ok((session, has_crashed))
     }
 
     /// Something about the tabs may have changed.
@@ -183,11 +202,15 @@ impl Session {
     }
 
     fn forget_pinned(&mut self) {
+        let path = self.folder.join(LAST);
         let mut saved = self.saved.clone();
-        if saved.unpin() {
+        if saved.clone().only(true).is_some() {
+            if self.has_pinned {
+                saved = saved.with_unanswered(read(&path));
+            }
+            saved.unpin();
             self.write(saved);
         }
-        let path = self.folder.join(LAST);
         if self.has_pinned
             && let Some(mut last) = read(&path)
             && last.unpin()
@@ -237,18 +260,9 @@ impl Session {
                 self.save(all);
             }
         }
-        // Nothing but the pinned tabs was open, so the others of the last time are still what
-        // someone wants back.
-        if is_last
-            && self.saved.clone().only(false).is_none()
-            && let Some(last) = self.last()
-            && self.has_pinned
-        {
-            let mut all = self.saved.clone();
-            all.active = all.tabs.len() + last.active;
-            all.tabs.extend(last.tabs);
-            all.others.extend(last.others);
-            self.save(all);
+        if is_last && self.has_pinned && !self.saved.tabs.is_empty() {
+            let last = read(&self.folder.join(LAST));
+            self.save(self.saved.clone().with_unanswered(last));
         }
         if let Some((sender, writer)) = self.writer.take() {
             drop(sender);
@@ -265,8 +279,8 @@ impl Session {
     }
 }
 
-/// Reads and removes the files of windows that no longer run.
-fn take_left_behind(folder: &Path) -> Option<Saved> {
+/// Reads the files of windows that no longer run. Also returns the files, which can go then.
+fn left_behind(folder: &Path) -> (Option<Saved>, Vec<PathBuf>) {
     let entries = folder.read_dir().into_iter().flatten().flatten();
     let mut locks: Vec<_> = entries
         .map(|entry| entry.path())
@@ -278,6 +292,7 @@ fn take_left_behind(folder: &Path) -> Option<Saved> {
     // Named after when they started.
     locks.sort();
     let mut windows = Vec::new();
+    let mut files = Vec::new();
     for lock_path in locks {
         let is_free = File::open(&lock_path).is_ok_and(|lock| lock.try_lock().is_ok());
         if !is_free {
@@ -285,10 +300,9 @@ fn take_left_behind(folder: &Path) -> Option<Saved> {
         }
         let path = lock_path.with_extension("json");
         windows.extend(read(&path));
-        let _ = fs::remove_file(path);
-        let _ = fs::remove_file(lock_path);
+        files.extend([path, lock_path]);
     }
-    Saved::join(windows)
+    (Saved::join(windows), files)
 }
 
 fn read(path: &Path) -> Option<Saved> {
@@ -443,6 +457,82 @@ mod tests {
         let json = to_json(&window(&[SavedTab { color, ..a }], 0));
         let colored: Saved = serde_json::from_slice(&json).unwrap();
         assert_eq!(colored.tabs[0].color, color);
+    }
+
+    #[test]
+    fn unanswered_tabs_survive_crashes() {
+        let folder =
+            std::env::temp_dir().join(format!("sanderling-unanswered-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let [a, b, c] = [
+            "https://a.example/",
+            "https://b.example/",
+            "https://c.example/",
+        ]
+        .map(|address| saved(address).tabs.remove(0));
+        let pin = SavedTab {
+            is_pinned: true,
+            ..a.clone()
+        };
+        let window = |tabs: &[SavedTab], active| Saved {
+            tabs: tabs.to_vec(),
+            active,
+            is_open: true,
+            ..Saved::default()
+        };
+        let open = || Session::open(folder.clone()).unwrap();
+        // Ended from outside, after the file was written.
+        let crash = |mut session: Session| {
+            let (sender, writer) = session.writer.take().unwrap();
+            drop(sender);
+            writer.join().unwrap();
+        };
+
+        let (mut session, _) = open();
+        session.save(window(&[pin.clone(), b.clone()], 1));
+        let (mut other, _) = open();
+        other.save(window(&[c.clone()], 0));
+        crash(session);
+        crash(other);
+        for _ in 0..3 {
+            let (mut session, has_crashed) = open();
+            assert!(has_crashed && session.pinned() == [pin.clone()] && session.has_last());
+            // The start writes what is open: only the pinned tab, and an empty one.
+            session.save(window(&[pin.clone()], 0));
+            crash(session);
+        }
+        // Also if it is closed in the meantime.
+        let (mut session, _) = open();
+        assert_eq!(session.pinned(), [pin.clone()]);
+        session.close(window(&[pin.clone()], 0), Some(Vec::new()));
+        let (mut session, has_crashed) = open();
+        assert!(!has_crashed && session.pinned() == [pin.clone()]);
+        // Now the pinned one is closed too, and only the empty tab stays.
+        session.save(window(&[pin.clone()], 0));
+        session.save(window(&[], 0));
+        crash(session);
+        let (mut session, has_crashed) = open();
+        assert!(has_crashed && session.pinned().is_empty());
+        let last = session.take_last().unwrap();
+        assert_eq!((last.tabs, last.active), (vec![a.clone(), b.clone()], 1));
+        assert_eq!(last.others.len(), 1);
+        assert_eq!(last.others[0].tabs, [c]);
+
+        // Once answered, they do not come again.
+        session.save(window(&[pin.clone()], 0));
+        crash(session);
+        let (mut session, _) = open();
+        assert_eq!(session.pinned(), [pin.clone()]);
+        assert!(!session.has_last());
+        // What was opened since then takes their place.
+        session.save(window(&[pin.clone(), b.clone()], 1));
+        crash(session);
+        let (mut session, _) = open();
+        session.pinned();
+        assert_eq!(session.take_last().unwrap().tabs, [b]);
+        session.close(Saved::default(), Some(Vec::new()));
+        assert_eq!(folder.read_dir().unwrap().count(), 0);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

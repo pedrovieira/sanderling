@@ -1111,7 +1111,7 @@ def getJSToNativeConversionInfo(
 
         templateBody = fill(
             f"""
-            match typedarray::${{ty}}::from($${{val}}.get().to_object()){map_call} {{
+            match typedarray::${{ty}}::${{from_}}($${{val}}.get().to_object()){map_call} {{
                 Ok(val) => val,
                 Err(()) => {{
                     $*{{failureCode}}
@@ -1119,6 +1119,8 @@ def getJSToNativeConversionInfo(
             }}
             """,
             ty=typeName,
+            # Added for Sanderling.
+            from_="from_even_shared" if type.hasAllowShared() else "from",
             failureCode=f"{unwrapFailureCode}\n",
         )
 
@@ -6416,6 +6418,17 @@ class CGUnionConversionStruct(CGThing):
             if interfaceObject:
                 assert not object
                 templateBody.prepend(interfaceObject)
+                # Added for Sanderling: shared memory is an error where it is not allowed. It must
+                # not count as a list or a text.
+                if any(is_typed_array(t) and not t.hasAllowShared() for t in interfaceMemberTypes):
+                    templateBody.append(
+                        CGGeneric(
+                            "if typedarray::is_shared(value.get().to_object()) {\n"
+                            '    throw_type_error(cx, c"Shared memory is not allowed here.");\n'
+                            "    return Err(());\n"
+                            "}\n"
+                        )
+                    )
             elif object:
                 templateBody.append(object)
             if mozMapObject:

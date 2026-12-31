@@ -6,9 +6,10 @@ use crate::codepointset::CodePointSet;
 use crate::insn::{CompiledRegex, Insn};
 use crate::start::Start;
 pub use crate::start::Unit;
+use crate::tried::Tried;
 use crate::unicode;
 #[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::ops::Range;
 
 /// No place, for a group.
@@ -19,6 +20,10 @@ const STEPS: u32 = 4096;
 
 /// At most this many places to go back to: some 40 MB.
 const MOST_BACKS: usize = 2_500_000;
+
+/// After this many steps, and [`MORE_STEPS`] for each unit of the text, a search notes what it has tried.
+const MANY_STEPS: u64 = 1 << 16;
+const MORE_STEPS: u64 = 8;
 
 /// Programs longer than this are left to the general matcher.
 const LONGEST: usize = 1 << 14;
@@ -198,6 +203,10 @@ pub struct Room {
     back: Vec<Back>,
     groups: Vec<[u32; 2]>,
     loops: Vec<[u32; 2]>,
+    /// Without a limit: how many steps there were when their count last began anew.
+    spent: u64,
+    /// Not in [`Run`], which is asked at each step: larger, that took up to 12 % longer.
+    tried: Option<Box<Tried>>,
 }
 
 impl Room {
@@ -329,25 +338,85 @@ impl Fast {
         Maker::new(re.compiled()).make()
     }
 
+    /// Where a search can go more than one way.
+    fn parts(op: &Op) -> bool {
+        matches!(op, Op::Alt { .. } | Op::Many { .. } | Op::Few { .. } | Op::Loop { .. } | Op::Again(_) | Op::Look { .. })
+    }
+
+    /// Notes for a search in `units` units. What a place in the program and in the text leads to depends on the loops around it too, and on what the
+    /// groups hold if one is matched again later.
+    fn tried(&self, units: usize) -> Tried {
+        let mut asks = vec![false; self.ops.len() + 1];
+        loop {
+            let mut same = true;
+            for (at, op) in self.ops.iter().enumerate().rev() {
+                let asked = match op {
+                    Op::Goal | Op::Fail => false,
+                    Op::BackRef { .. } => true,
+                    &Op::Jump(to) => asks[to as usize],
+                    &Op::Alt { a, b, .. } => asks[a as usize] || asks[b as usize],
+                    &Op::Loop { exit: to, .. } | &Op::Look { on: to, .. } => asks[at + 1] || asks[to as usize],
+                    &Op::Again(begin) => asks[begin as usize + 1] || asks[at + 1],
+                    _ => asks[at + 1],
+                };
+                same &= asked == asks[at];
+                asks[at] = asked;
+            }
+            if same {
+                break;
+            }
+        }
+        let mut tried = Tried::new(units, self.ops.iter().filter_map(|op| if let &Op::BackRef { group, .. } = op { Some(group) } else { None }));
+        for (at, op) in self.ops.iter().enumerate() {
+            tried.place(at, Self::parts(op), asks[at]);
+            match *op {
+                Op::Loop { id, min, max, exit, .. } => tried.enter_loop(id, min, max, exit as usize),
+                Op::Look { on, .. } => tried.enter_look(on as usize),
+                _ => {}
+            }
+        }
+        tried
+    }
+
     /// The first match from the unit `start` on, or if `here` only one that begins there. The groups are in `room` then. `steps`: how many it may take, if there is a limit.
     pub fn find<U: Unit>(&self, units: &[U], start: usize, here: bool, room: &mut Room, steps: Option<u32>, watch: &dyn Fn() -> bool) -> Result<Option<Range<usize>>, Left> {
+        self.search::<U, false>(units, start, here, room, steps, watch)
+    }
+
+    /// As [`Self::find`], but no way is tried twice.
+    #[cold]
+    #[inline(never)]
+    fn noted<U: Unit>(&self, units: &[U], start: usize, here: bool, room: &mut Room, watch: &dyn Fn() -> bool) -> Result<Option<Range<usize>>, Left> {
+        room.tried = Some(Box::new(self.tried(units.len())));
+        let found = self.search::<U, true>(units, start, here, room, None, watch);
+        room.tried = None;
+        found
+    }
+
+    /// What takes long without a limit is searched on with notes.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn search<U: Unit, const NOTES: bool>(
+        &self, units: &[U], start: usize, here: bool, room: &mut Room, steps: Option<u32>, watch: &dyn Fn() -> bool,
+    ) -> Result<Option<Range<usize>>, Left> {
         if start > units.len() || here && self.start.anchored && start != 0 {
             return Ok(None);
         }
         let next = |at| if self.start.line { self.start.find(units, at) } else { self.window.find(units, at) };
         let Some(mut at) = (if here { Some(start) } else { next(start) }) else { return Ok(None) };
+        room.spent = 0;
         room.back.clear();
         room.groups.clear();
         room.groups.resize(self.groups, [NONE; 2]);
         room.loops.clear();
         room.loops.resize(self.loops, [0; 2]);
         let mut run = Run { fast: self, units, room, steps: 0, most: steps.unwrap_or(u32::MAX), next: steps.unwrap_or(STEPS).min(STEPS), left: None, watch };
-        loop {
-            if let Some(end) = run.run::<true>(0, at) {
+        let left = loop {
+            if let Some(end) = run.run::<true, NOTES>(0, at) {
                 return Ok(Some(at..end));
             }
             if let Some(left) = run.left {
-                return Err(left);
+                break left;
             }
             if here || self.start.anchored || at >= units.len() {
                 return Ok(None);
@@ -356,9 +425,10 @@ impl Fast {
             at = more;
             run.room.groups.fill([NONE; 2]);
             if run.tick() {
-                return Err(run.left.unwrap_or(Left::Steps));
+                break run.left.unwrap_or(Left::Steps);
             }
-        }
+        };
+        if !NOTES && steps.is_none() && left == Left::Steps { self.noted(units, at, here, room, watch) } else { Err(left) }
     }
 }
 
@@ -392,9 +462,12 @@ impl<U: Unit> Run<'_, U> {
                 self.left = Some(Left::Halt(Halt::TooLong));
             } else if (self.watch)() {
                 self.left = Some(Left::Halt(Halt::Stopped));
+            } else if self.most == u32::MAX && self.room.tried.is_none() && self.room.spent > MANY_STEPS + MORE_STEPS * self.units.len() as u64 {
+                self.left = Some(Left::Steps);
             } else {
                 // With a limit the count goes on until then.
                 if self.most == u32::MAX {
+                    self.room.spent += u64::from(self.steps);
                     self.steps = 0;
                 }
                 self.next = (self.steps + STEPS).min(self.most);
@@ -433,6 +506,7 @@ impl<U: Unit> Run<'_, U> {
     }
 
     /// Where `pos` is after what the group holds, if that is there once more.
+    #[inline(always)]
     fn repeated<const FORWARD: bool>(&self, pos: usize, group: u32, icase: bool) -> Option<usize> {
         let [start, end] = self.room.groups[group as usize];
         if start == NONE || end == NONE {
@@ -462,6 +536,7 @@ impl<U: Unit> Run<'_, U> {
     }
 
     /// Takes the way back that is nearest. None if there is none down to `base`, or matching is given up.
+    #[inline(always)]
     fn back<const FORWARD: bool>(&mut self, base: usize) -> Option<(usize, usize)> {
         if self.left.is_some() || self.tick() {
             self.room.back.truncate(base);
@@ -568,11 +643,14 @@ impl<U: Unit> Run<'_, U> {
     }
 
     /// Whether what looks ahead or behind lets the match go on.
-    fn look(&mut self, at: usize, pos: usize, behind: bool, negate: bool, groups: &Range<u32>) -> bool {
+    fn look<const NOTES: bool>(&mut self, at: usize, pos: usize, behind: bool, negate: bool, groups: &Range<u32>) -> bool {
         let range = groups.start as usize..groups.end as usize;
         let saved = self.room.groups[range.clone()].to_vec();
         let base = self.room.back.len();
-        let found = if behind { self.run::<false>(at + 1, pos) } else { self.run::<true>(at + 1, pos) }.is_some();
+        let found = if behind { self.run::<false, NOTES>(at + 1, pos) } else { self.run::<true, NOTES>(at + 1, pos) }.is_some();
+        if let (true, true, Some(tried)) = (NOTES, found, &mut self.room.tried) {
+            tried.forget(at + 1);
+        }
         self.room.back.truncate(base);
         if found && !negate {
             self.room.back.extend((groups.start..).zip(saved).map(|(id, [start, end])| Back::Group { id, start, end }));
@@ -582,11 +660,21 @@ impl<U: Unit> Run<'_, U> {
         self.left.is_none() && found != negate
     }
 
-    /// Matches from the op `at` and the place `pos` on. Returns where the match ends. What it leaves on the stack is for the caller to take off.
-    fn run<const FORWARD: bool>(&mut self, mut at: usize, mut pos: usize) -> Option<usize> {
+    /// Whether the op `at` was tried at `pos` before, in vain. Notes that it is now.
+    fn again(&mut self, at: usize, pos: usize) -> bool {
+        self.room.tried.as_mut().is_some_and(|tried| tried.again(at, pos, &self.room.loops, &self.room.groups))
+    }
+
+    /// Matches from the op `at` and the place `pos` on. If `NOTES`, no way is tried twice: a way that is met again did not lead to a match, or the search
+    /// would be over; it cannot still be on its way either, as each round of a loop takes something or changes its count. Returns where the match ends. What it leaves on the stack is for the caller to take off.
+    fn run<const FORWARD: bool, const NOTES: bool>(&mut self, mut at: usize, mut pos: usize) -> Option<usize> {
         let base = self.room.back.len();
         let fast = self.fast;
         loop {
+            if NOTES && Fast::parts(&fast.ops[at]) && self.again(at, pos) {
+                (at, pos) = self.back::<FORWARD>(base)?;
+                continue;
+            }
             // Whether to go on with the next op, at the place `pos`.
             let goes = match &fast.ops[at] {
                 Op::Goal => return Some(pos),
@@ -722,7 +810,7 @@ impl<U: Unit> Run<'_, U> {
                     None => false,
                 },
                 Op::Look { behind, negate, groups, on } => {
-                    if self.look(at, pos, *behind, *negate, groups) {
+                    if self.look::<NOTES>(at, pos, *behind, *negate, groups) {
                         at = *on as usize;
                         continue;
                     }
@@ -1077,6 +1165,10 @@ mod tests {
             assert_eq!(found, expected, "/{pattern}/{flags} in {text:?} from {from}");
             let here = fast.find(&units, from, true, &mut room, None, &|| false).expect("nobody stops it").map(|r| (r, room.groups().collect::<Vec<_>>()));
             assert_eq!(here, expected.clone().filter(|(r, _)| r.start == from), "/{pattern}/{flags} at {from} in {text:?}");
+            for here in [false, true] {
+                let noted = fast.noted(&units, from, here, &mut room, &|| false).expect("nobody stops it").map(|r| (r, room.groups().collect::<Vec<_>>()));
+                assert_eq!(noted, expected.clone().filter(|(r, _)| !here || r.start == from), "/{pattern}/{flags} in {text:?} from {from} with notes");
+            }
             if text.is_ascii() {
                 let found = fast.find(text.as_bytes(), from, false, &mut room, None, &|| false).expect("nobody stops it").map(|r| (r, room.groups().collect::<Vec<_>>()));
                 assert_eq!(found, expected, "/{pattern}/{flags} in the bytes {text:?} from {from}");
@@ -1175,6 +1267,36 @@ mod tests {
                     assert_eq!(super::find_text(hay.as_bytes(), text[from..to].as_bytes()), hay.find(&text[from..to]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tries_no_way_twice() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let many = "a".repeat(300);
+        for (pattern, end, found) in [
+            ("^(a+)+$", "!", None),
+            ("^(a|a)*$", "!", None),
+            ("(a|aa)+$", "!", None),
+            ("^(a*)*b", "!", None),
+            ("^(a*){2,}b", "!", None),
+            ("^(?:a|a?){3,7}(a|a)*?$", "!", None),
+            ("^(?:(a+)+|b){0,40}$", "!", None),
+            ("^(?=(a+)+$)", "!", None),
+            ("^(?!(a+)+$)a", "!", Some(0..1)),
+            ("(?<=^(a+)+)b", "!b", None),
+            ("^(?:(?=(a+)+!)a)+b", "!", None),
+            ("^(\\w+\\s?)*$", "!", None),
+            ("(a)\\1(?:a+)+$", "!", None),
+            ("^(a+)+!", "!", Some(0..301)),
+            ("^(a+)+\\1$", "!", None),
+            ("^(?:(a|b)\\1|a|a)*$", "!", None),
+        ] {
+            let fast = Fast::new(&Regex::new(pattern).expect("a pattern")).expect("a short pattern");
+            let asked = core::cell::Cell::new(0);
+            let much = || asked.replace(asked.get() + 1) > 50_000;
+            let text = units(&(many.clone() + end));
+            assert_eq!(fast.find(&text, 0, false, &mut Room::default(), None, &much), Ok(found), "/{pattern}/");
         }
     }
 

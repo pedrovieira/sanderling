@@ -240,6 +240,8 @@ pub(crate) struct HTMLMediaElement {
     is_out_of_view: Cell<bool>,
     /// Added for Sanderling: whether a script has read the video's picture, to draw it elsewhere.
     is_read_by_script: Cell<bool>,
+    /// Added for Sanderling: the same, but only since the tab was hidden.
+    is_read_in_hidden_tab: Cell<bool>,
     /// Added for Sanderling: what the source is relative to, while it waits for somebody to look
     /// at the page.
     #[no_trace]
@@ -474,6 +476,7 @@ impl HTMLMediaElement {
             is_watched: Cell::new(false),
             is_out_of_view: Cell::new(false),
             is_read_by_script: Cell::new(false),
+            is_read_in_hidden_tab: Cell::new(false),
             waiting_base_url: Default::default(),
             delaying_the_load_event_flag: Default::default(),
             pending_play_promises: Default::default(),
@@ -611,7 +614,11 @@ impl HTMLMediaElement {
 
     /// Added for Sanderling: a script wants the picture. It gets all of them from now on.
     pub(crate) fn read_by_script(&self) {
-        if !self.is_read_by_script.replace(true) {
+        let is_first = !self.is_read_by_script.replace(true);
+        // Many pages draw a video only while they are seen.
+        let is_first_in_hidden_tab =
+            self.owner_document().is_tab_hidden() && !self.is_read_in_hidden_tab.replace(true);
+        if is_first || is_first_in_hidden_tab {
             self.update_out_of_sight();
             if let Some(ref player) = *self.player.borrow() {
                 player.lock().unwrap().wait_for_picture();
@@ -624,10 +631,20 @@ impl HTMLMediaElement {
     fn update_out_of_sight(&self) {
         let is_silent = self.is_muted() || self.volume.get() == 0.;
         if let Some(ref player) = *self.player.borrow() {
-            player.lock().unwrap().set_out_of_sight(
+            let player = player.lock().unwrap();
+            player.set_out_of_sight(
                 is_silent && self.is_out_of_view.get() && !self.is_read_by_script.get(),
             );
+            player.set_in_hidden_tab(
+                self.owner_document().is_tab_hidden() && !self.is_read_in_hidden_tab.get(),
+            );
         }
+    }
+
+    /// Added for Sanderling: the tab has been hidden or shown.
+    pub(crate) fn follow_tab_visibility(&self) {
+        self.is_read_in_hidden_tab.set(false);
+        self.update_out_of_sight();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#playing-the-media-resource>
@@ -663,6 +680,8 @@ impl HTMLMediaElement {
         let document = self.owner_document();
         if self.should_keep_alive() {
             document.register_active_media_element(self);
+            // Only those that play hear when the tab is hidden or shown.
+            self.update_out_of_sight();
         } else {
             document.unregister_active_media_element(self);
         }
@@ -3388,6 +3407,11 @@ impl HTMLMediaElement {
 
     pub(crate) fn current_src_url(&self) -> Option<ServoUrl> {
         ServoUrl::parse(&self.current_src.borrow()).ok()
+    }
+
+    /// Sanderling: whether there is no file behind this, but a script or a camera.
+    pub(crate) fn is_stream(&self) -> bool {
+        self.media_source.get().is_some() || self.src_object.borrow().is_some()
     }
 
     /// By default the audio is rendered through the audio sink automatically

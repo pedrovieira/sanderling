@@ -790,6 +790,20 @@ impl Ic {
         d.props().read_near(found.slot as usize)
     }
 
+    /// Whether the properties of `o` and its prototypes tell all there is about `name`: they are ordinary objects or lists, none of which makes
+    /// properties only when it is asked for them.
+    pub fn is_all_there(o: JsObject<'_>, name: &str) -> bool {
+        let mut next = Some(o);
+        while let Some(o) = next {
+            let d = o.get();
+            if !d.has_ordinary_properties() && (!d.is_array() || name == "length") {
+                return false;
+            }
+            next = d.proto();
+        }
+        true
+    }
+
     /// The accessor that a load or store found the last time, if `o` still leads to one there.
     #[inline]
     pub fn accessor<'scope>(&self, o: JsObject<'scope>) -> Option<Accessor<'scope>> {

@@ -19,6 +19,7 @@ j8compiler.workspace = true
 ryu-js.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
+memchr.workspace = true
 
 [dev-dependencies]
 j8platform.workspace = true

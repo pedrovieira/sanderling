@@ -819,9 +819,22 @@ impl Regexps {
         }
         // A search that begins in the middle of a pair begins with the pair.
         let mut from = Self::whole(start, |i| units.get(i).copied());
+        // How often it is asked whether to stop before the search goes on with notes of what it tried.
+        let left = core::cell::Cell::new(16 + units.len().saturating_sub(from) / 512);
         loop {
             Self::awake(stop)?;
-            let Some(m) = c.regex().first_from_utf16(units, from, &|| stop.observe()).map_err(Self::halted)? else { return Ok(None) };
+            let much = || {
+                left.set(left.get().saturating_sub(1));
+                left.get() == 0 && c.fast().is_some()
+            };
+            let found = c.regex().first_from_utf16(units, from, &|| stop.observe() || much());
+            if found.is_err() && left.get() == 0 {
+                Self::awake(stop)?;
+                if let Some(found) = Self::in_points(c, units, from, stop)? {
+                    return Ok(found);
+                }
+            }
+            let Some(m) = found.map_err(Self::halted)? else { return Ok(None) };
             let end = m.range().end;
             let splits = end > 0 && units.get(end - 1).is_some_and(|&u| Surrogate::lead(u.into())) && units.get(end).is_some_and(|&u| Surrogate::trail(u.into()));
             if !splits {
@@ -832,6 +845,22 @@ impl Regexps {
                 from += 1;
             }
         }
+    }
+
+    /// As [`Self::first_match`] for a pattern that takes pairs as one, with the program for single units: slower to begin, but no way is tried twice.
+    fn in_points(c: &Compiled, units: &[u16], from: usize, stop: &Termination) -> Result<Option<Option<regress::Match>>, Error> {
+        let (mut points, mut places) = (Vec::with_capacity(units.len()), Vec::with_capacity(units.len() + 1));
+        let mut at = 0;
+        for point in char::decode_utf16(units.iter().copied()) {
+            places.push(at);
+            at += point.as_ref().map_or(1, |c| c.len_utf16());
+            points.push(point.map_or_else(|e| e.unpaired_surrogate().into(), u32::from));
+        }
+        places.push(at);
+        let start = places.partition_point(|&at| at < from);
+        let there = |r: core::ops::Range<usize>| places[r.start]..places[r.end];
+        let found = Self::quickly(c, &points, start, false, None, stop, |r, room| (there(r), room.groups().map(|g| g.map(there)).collect()))?;
+        Ok(found.map(|found| found.map(|(range, groups)| c.regex().matched(range, groups))))
     }
 
     /// Searches with the program for single units: `take` gets the match and its groups. None if there is no such program, or the search took more

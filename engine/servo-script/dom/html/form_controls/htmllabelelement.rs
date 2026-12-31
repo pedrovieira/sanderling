@@ -12,9 +12,11 @@ use style::attr::AttrValue;
 
 use crate::dom::activation::Activatable;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
+use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
+use crate::dom::bindings::codegen::Bindings::UIEventBinding::UIEventMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
@@ -27,7 +29,9 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControlElementHelpers, HTMLFormElement};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
+use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::uievent::UIEvent;
 
 #[dom_struct]
 pub(crate) struct HTMLLabelElement {
@@ -80,10 +84,16 @@ impl Activatable for HTMLLabelElement {
     fn activation_behavior(
         &self,
         cx: &mut js::context::JSContext,
-        _event: &Event,
+        event: &Event,
         _target: &EventTarget,
     ) {
         if let Some(e) = self.GetControl(cx.no_gc()) {
+            // Added for Sanderling: as in other browsers, the control also gets the focus. Many
+            // sites cover or surround a small text field with its label.
+            if !self.click_ended_a_selection(cx, event) {
+                e.upcast::<Node>()
+                    .run_the_focusing_steps(cx, None, FocusTrigger::Click);
+            }
             e.Click(cx);
         }
     }
@@ -190,5 +200,42 @@ impl HTMLLabelElement {
             .traverse_preorder(ShadowIncluding::No)
             .filter_map(DomRoot::downcast::<HTMLElement>)
             .find(|elem| elem.is_labelable_element())
+    }
+
+    /// Sanderling: whether a click on this label came from selecting its text with the mouse, which
+    /// must not move the focus away from what is selected.
+    fn click_ended_a_selection(&self, cx: &mut js::context::JSContext, event: &Event) -> bool {
+        if !event.IsTrusted() ||
+            event
+                .downcast::<UIEvent>()
+                .is_none_or(|event| event.Detail() != 1)
+        {
+            return false;
+        }
+        let Some(selection) = self.upcast::<Node>().owner_doc().selection() else {
+            return false;
+        };
+        if selection.collapsed() {
+            return false;
+        }
+        let (start, _) = selection.start_boundary(cx);
+        self.upcast::<Node>()
+            .is_shadow_including_inclusive_ancestor_of(&start)
+    }
+
+    /// Whether a click on `target`, somewhere in this label, is meant for something else in it.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#the-label-element>
+    /// > The activation behavior of a label element for events targeted at interactive content
+    /// > descendants of a label element, and any descendants of those interactive content
+    /// > descendants, must be to do nothing.
+    pub(crate) fn has_interactive_content_around(&self, no_gc: &NoGC, target: &Node) -> bool {
+        target
+            .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
+            .take_while(|node| ***node != *self.upcast::<Node>())
+            .any(|node| {
+                node.downcast::<HTMLElement>()
+                    .is_some_and(HTMLElement::is_interactive_content)
+            })
     }
 }

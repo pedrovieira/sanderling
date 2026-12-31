@@ -1,0 +1,42 @@
+# Copies docs/wiki into the Wiki tab. Change the pages in docs/wiki, not there: the next run
+# overwrites what was changed in the tab. Commits that only change text say [skip ci], or Windows is
+# built for them, so whoever pushes one starts this by hand.
+name: Wiki
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["docs/wiki/**", ".github/workflows/wiki.yml"]
+
+permissions:
+  contents: write
+
+concurrency: wiki
+
+jobs:
+  copy:
+    if: github.repository == 'sanderlingbrowser/sanderling'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          git config --global credential.helper '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+          git clone --depth 1 --filter=blob:none --sparse "https://github.com/$GITHUB_REPOSITORY.git" source
+          git -C source sparse-checkout set docs/wiki
+          # The tab has no repository until somebody has saved its first page by hand.
+          if ! git clone --depth 1 "https://github.com/$GITHUB_REPOSITORY.wiki.git" tab; then
+            echo "::warning::The Wiki tab has no first page yet. Create one, then run this again."
+            exit 0
+          fi
+          rm -f tab/*.md
+          cp source/docs/wiki/*.md tab/
+          # Pages link to each other as files. In the tab, they have no ending.
+          sed -i -E 's/\]\(([A-Za-z0-9_-]+)\.md(#[^)]*)?\)/](\1\2)/g' tab/*.md
+          cd tab
+          git add -A
+          git diff --cached --quiet && exit 0
+          git -c user.name=sanderling-wiki -c user.email=wiki@users.noreply.github.com commit -qm "Copy docs/wiki of ${GITHUB_SHA:0:7}"
+          git push

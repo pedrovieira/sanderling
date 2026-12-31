@@ -47,7 +47,7 @@ use net_traits::cookie_context::CookieContext;
 use net_traits::pub_domains::{is_same_site, reg_suffix};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination, Initiator,
-    Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestClient, RequestMode,
+    Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
     ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts, get_cors_unsafe_header_names,
     is_cors_non_wildcard_request_header_name, is_cors_safelisted_method,
     is_cors_safelisted_request_header,
@@ -70,6 +70,7 @@ use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::HistoryStateId;
 use servo_config::pref;
 use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
+use servo_url::outside::leads_outside;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{
     Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
@@ -140,6 +141,9 @@ pub struct HttpState {
     pub client: StdArc<Clients>,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    /// Sanderling: whether this state belongs to private (incognito) windows. Used to clear only
+    /// the matching storage for a `Clear-Site-Data: "storage"` response.
+    pub is_private: bool,
 }
 
 impl HttpState {
@@ -461,6 +465,55 @@ fn set_cookies_from_headers(
         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
             set_cookie_for_url(cookie_jar, url, cookie_str, context);
         }
+    }
+}
+
+/// Which Clear-Site-Data directives a response asked for.
+/// <https://w3c.github.io/webappsec-clear-site-data/>
+#[derive(Default)]
+struct ClearSiteData {
+    cookies: bool,
+    cache: bool,
+    storage: bool,
+}
+
+/// Parses the `Clear-Site-Data` response header. Its value is a list of quoted tokens, e.g.
+/// `"cookies", "storage"`. The `executionContexts` directive is not honored.
+fn parse_clear_site_data(headers: &HeaderMap) -> ClearSiteData {
+    let mut result = ClearSiteData::default();
+    for value in headers.get_all("clear-site-data") {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for directive in value.split(',') {
+            match directive.trim().trim_matches('"') {
+                "cookies" => result.cookies = true,
+                "cache" => result.cache = true,
+                "storage" => result.storage = true,
+                "*" => {
+                    result.cookies = true;
+                    result.cache = true;
+                    result.storage = true;
+                },
+                _ => {},
+            }
+        }
+    }
+    result
+}
+
+/// Processes the `cookies` part of the `Clear-Site-Data` response header.
+///
+/// Only honored over a potentially trustworthy (secure) connection, so one site cannot clear
+/// another's cookies over plain HTTP.
+fn clear_site_data(url: &ServoUrl, headers: &HeaderMap, cookie_jar: &RwLock<CookieStorage>) {
+    if !url.is_potentially_trustworthy() {
+        return;
+    }
+    if parse_clear_site_data(headers).cookies {
+        // clear_storage keys on the registrable domain, which matches the cookie store's own
+        // scope, so this clears the origin's cookies across its subdomains and no further.
+        cookie_jar.write().clear_storage(Some(url));
     }
 }
 
@@ -1113,7 +1166,7 @@ pub(crate) async fn http_fetch(
         request.client.as_ref().is_some_and(|client| {
             cross_origin_resource_policy_check(
                 &request.origin,
-                client,
+                client.policy_container.embedder_policy.value,
                 &response,
                 ForNavigation::No,
             ) == CrossOriginResourcePolicy::Blocked
@@ -1171,6 +1224,15 @@ pub(crate) async fn http_fetch(
                         let Err(error) = note_page_redirect(request, &response, to)
                     {
                         return Response::network_error(error);
+                    }
+                    // Those of other apps are for `outside_links`, and an error page says so of the
+                    // rest.
+                    if let Some(Ok(to)) = &location_url &&
+                        !is_from_extension &&
+                        !matches!(to.scheme(), "http" | "https") &&
+                        !leads_outside(to.as_url())
+                    {
+                        return Response::network_error(NetworkError::UnsupportedScheme);
                     }
                     response.actual_response_mut().location_url = location_url;
                     response
@@ -1729,7 +1791,8 @@ async fn http_network_or_cache_fetch_once(
 
     // Step 8.4: If Cross-Origin-Embedder-Policy allows credentials with request returns false, then
     // set includeCredentials to false.
-    // TODO(#33616): Requires request's client object
+    let include_credentials =
+        include_credentials && !http_request.embedder_policy_forbids_credentials();
 
     // Step 8.5 Let contentLength be httpRequest’s body’s length, if httpRequest’s body is non-null;
     // otherwise null.
@@ -2033,7 +2096,24 @@ async fn http_network_or_cache_fetch_once(
         // we must wait for it to finish in case it is still receiving from the network.
         // Note: this means only the fetch from which the original network response originated
         // will be able to stream it; all others receive a cached response in one chunk.
+        let waits = done_chan.is_some();
         wait_for_inflight_requests(done_chan, &mut response).await;
+        // Sanderling: the other request ended before everything had come, so this one asks itself. The cache no
+        // longer answers with what that one got.
+        if waits &&
+            response
+                .as_ref()
+                .is_some_and(|response| response.aborted.load(Ordering::Acquire))
+        {
+            return http_network_or_cache_fetch_once(
+                fetch_params,
+                authentication_fetch_flag,
+                cors_flag,
+                done_chan,
+                context,
+            )
+            .await;
+        }
     }
 
     let http_request = &mut http_fetch_params.request;
@@ -2280,6 +2360,31 @@ fn spawn_stale_while_revalidate(
     });
 }
 
+/// Added for Sanderling: whether something can be shown when its connection ended too early, as in other
+/// browsers. A script or a stylesheet would do something else than its author wrote.
+fn makes_do_with_a_part(destination: Destination, headers: &HeaderMap) -> bool {
+    matches!(
+        destination,
+        Destination::Document |
+            Destination::Frame |
+            Destination::IFrame |
+            Destination::Embed |
+            Destination::Object |
+            Destination::Image |
+            Destination::Audio |
+            Destination::Video |
+            Destination::Track
+    ) ||
+        // `EventSource` connects again when its answer ends, which it always does like this.
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|kind| kind.to_str().ok())
+            .is_some_and(|kind| {
+                let kind = kind.split(';').next().unwrap_or_default().trim();
+                kind.eq_ignore_ascii_case("text/event-stream")
+            })
+}
+
 /// Added for Sanderling: see [`wait_for_inflight_requests`].
 const BODY_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -2320,21 +2425,23 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
 ///
 /// This is obtained from [cross_origin_resource_policy_check]
 #[derive(PartialEq)]
-enum CrossOriginResourcePolicy {
+pub(crate) enum CrossOriginResourcePolicy {
     Allowed,
     Blocked,
 }
 
-enum ForNavigation {
-    #[expect(dead_code)]
+pub(crate) enum ForNavigation {
     Yes,
     No,
 }
 
 /// <https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check>
-fn cross_origin_resource_policy_check(
+///
+/// Changed for Sanderling: takes the policy of the client instead of the client, as that of a page
+/// in a frame is the page around it, which has not asked for it if the frame navigates itself.
+pub(crate) fn cross_origin_resource_policy_check(
     origin: &Origin,
-    request_client: &RequestClient,
+    embedder_policy: EmbedderPolicyValue,
     response: &Response,
     for_navigation: ForNavigation,
 ) -> CrossOriginResourcePolicy {
@@ -2343,7 +2450,6 @@ fn cross_origin_resource_policy_check(
     // That's the default value of the enum
 
     // Step 2. Let embedderPolicy be settingsObject’s policy container’s embedder policy.
-    let embedder_policy = &request_client.policy_container.embedder_policy;
 
     // Step 3. If the cross-origin resource policy internal check with origin, "unsafe-none",
     // response, and forNavigation returns blocked, then return blocked.
@@ -2366,7 +2472,7 @@ fn cross_origin_resource_policy_check(
     // value, response, and forNavigation returns allowed, then return allowed.
     if cross_origin_resource_policy_internal_check(
         origin,
-        embedder_policy.value,
+        embedder_policy,
         response,
         &for_navigation,
     ) == CrossOriginResourcePolicy::Allowed
@@ -2410,6 +2516,11 @@ fn cross_origin_resource_policy_internal_check(
             EmbedderPolicyValue::UnsafeNone => None,
             // Set policy to `same-origin`.
             EmbedderPolicyValue::RequireCorp => Some("same-origin"),
+            // Set policy to `same-origin` if: response’s request-includes-credentials is true, or
+            // forNavigation is true.
+            EmbedderPolicyValue::Credentialless => (response.request_includes_credentials ||
+                matches!(for_navigation, ForNavigation::Yes))
+            .then_some("same-origin"),
         });
 
     // Step 5. Switch on policy:
@@ -2813,11 +2924,17 @@ async fn http_network_fetch(
     let cancellation_listener3 = cancellation_listener.clone();
     let response_body3 = response_body.clone();
     let done_sender4 = done_sender.clone();
+    // Sanderling: set before a body that is not whole counts as done, so that the cache never hands it out.
+    let aborted = response.aborted.clone();
+    let aborted2 = aborted.clone();
+    let aborted3 = aborted.clone();
+    let makes_do_with_a_part = makes_do_with_a_part(request.destination, &response.headers);
 
     let reading = response_stream
             .into_body()
             .try_fold(response_body, move |response_body_accumulator, chunk| {
                 if cancellation_listener.cancelled() {
+                    aborted.store(true, Ordering::Release);
                     *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
                     let _ = done_sender.send(Data::Cancelled);
                     return future::ready(Err(std::io::Error::new(
@@ -2873,6 +2990,7 @@ async fn http_network_fetch(
                 future::ready(Ok(()))
             })
             .map_err(move |error| {
+                aborted2.store(true, Ordering::Release);
                 if let std::io::ErrorKind::InvalidData = error.kind() {
                     debug!("Content decompression error for {:?}", url2);
                     let _ = done_sender3.send(Data::Error(NetworkError::DecompressionError));
@@ -2880,8 +2998,8 @@ async fn http_network_fetch(
 
                     *body = ResponseBody::Done(vec![]);
                 }
-                if cancellation_listener2.is_detached() {
-                    // A page makes do with what it has, but half a file is of no use.
+                if cancellation_listener2.is_detached() || !makes_do_with_a_part {
+                    // Half a file or half a script is of no use.
                     let error = NetworkError::ResourceLoadError(error.to_string());
                     let _ = done_sender3.send(Data::Error(error));
                 }
@@ -2901,6 +3019,7 @@ async fn http_network_fetch(
             biased;
             _ = reading => {},
             () = cancellation_listener3.wait() => {
+                aborted3.store(true, Ordering::Release);
                 *response_body3.lock() = ResponseBody::Done(vec![]);
                 let _ = done_sender4.send(Data::Cancelled);
             },
@@ -2937,6 +3056,24 @@ async fn http_network_fetch(
         .hsts_list
         .write()
         .update_hsts_list_from_response(&url, &response.headers);
+    clear_site_data(&url, &response.headers, &context.state.cookie_jar);
+    if url.is_potentially_trustworthy() {
+        let directives = parse_clear_site_data(&response.headers);
+        if directives.cache {
+            context.state.http_cache.clear_for_origin(&url).await;
+        }
+        if directives.storage {
+            // The embedder derives the site from this net-authenticated URL and clears the
+            // site's web/session/IndexedDB/Cache storage; the page cannot name another site.
+            context
+                .state
+                .embedder_proxy
+                .send(NetToEmbedderMsg::ClearStorageForOrigin(
+                    url.clone(),
+                    context.state.is_private,
+                ));
+        }
+    }
 
     // TODO these steps
     // Step 16
@@ -3497,5 +3634,101 @@ fn set_requests_referrer_policy_on_redirect(request: &mut Request, response: &Re
     // Step 2: If policy is not the empty string, then set request’s referrer policy to policy.
     if referrer_policy != ReferrerPolicy::EmptyString {
         request.referrer_policy = referrer_policy;
+    }
+}
+
+#[cfg(test)]
+mod clear_site_data_tests {
+    use http::HeaderValue;
+    use net_traits::CookieSource;
+    use net_traits::cookie_context::CookieContext;
+    use parking_lot::RwLock;
+    // For the list of public suffixes.
+    use servo_default_resources as _;
+    use servo_url::ServoUrl;
+
+    use super::{clear_site_data, parse_clear_site_data};
+    use crate::cookie::ServoCookie;
+    use crate::cookie_storage::CookieStorage;
+
+    fn jar_with_cookie(url: &ServoUrl) -> RwLock<CookieStorage> {
+        let mut storage = CookieStorage::new(5);
+        let cookie =
+            ServoCookie::from_cookie_string("sid=secret", url, CookieSource::HTTP).unwrap();
+        storage.push(cookie, url, CookieSource::HTTP);
+        RwLock::new(storage)
+    }
+
+    fn cookie_header(jar: &RwLock<CookieStorage>, url: &ServoUrl) -> Option<String> {
+        let mut jar = jar.write();
+        jar.remove_expired_cookies_for_url(url);
+        jar.cookies_for_url(url, CookieSource::HTTP, &CookieContext::unrestricted())
+    }
+
+    fn headers_with_clear_site_data(value: &str) -> super::HeaderMap {
+        let mut headers = super::HeaderMap::new();
+        headers.append("clear-site-data", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn cookies_are_cleared_over_a_secure_connection() {
+        let url = ServoUrl::parse("https://example.org/").unwrap();
+        let jar = jar_with_cookie(&url);
+        assert_eq!(cookie_header(&jar, &url).as_deref(), Some("sid=secret"));
+
+        clear_site_data(&url, &headers_with_clear_site_data("\"cookies\""), &jar);
+        assert_eq!(cookie_header(&jar, &url), None);
+    }
+
+    #[test]
+    fn the_wildcard_clears_cookies() {
+        let url = ServoUrl::parse("https://example.org/").unwrap();
+        let jar = jar_with_cookie(&url);
+        clear_site_data(&url, &headers_with_clear_site_data("\"*\""), &jar);
+        assert_eq!(cookie_header(&jar, &url), None);
+    }
+
+    #[test]
+    fn cookies_are_not_cleared_over_an_insecure_connection() {
+        // A non-loopback http: origin is not potentially trustworthy, so one site cannot clear
+        // another's cookies over plain HTTP.
+        let url = ServoUrl::parse("http://example.org/").unwrap();
+        let jar = jar_with_cookie(&url);
+        clear_site_data(&url, &headers_with_clear_site_data("\"cookies\""), &jar);
+        assert_eq!(cookie_header(&jar, &url).as_deref(), Some("sid=secret"));
+    }
+
+    #[test]
+    fn unrelated_directives_leave_cookies_alone() {
+        let url = ServoUrl::parse("https://example.org/").unwrap();
+        let jar = jar_with_cookie(&url);
+        clear_site_data(
+            &url,
+            &headers_with_clear_site_data("\"storage\", \"cache\""),
+            &jar,
+        );
+        assert_eq!(cookie_header(&jar, &url).as_deref(), Some("sid=secret"));
+    }
+
+    #[test]
+    fn the_cache_directive_is_parsed() {
+        let d = parse_clear_site_data(&headers_with_clear_site_data("\"cache\""));
+        assert!(d.cache && !d.cookies);
+
+        let d = parse_clear_site_data(&headers_with_clear_site_data("\"cookies\", \"cache\""));
+        assert!(d.cache && d.cookies);
+
+        let wildcard = parse_clear_site_data(&headers_with_clear_site_data("\"*\""));
+        assert!(wildcard.cache && wildcard.cookies);
+
+        let storage = parse_clear_site_data(&headers_with_clear_site_data("\"storage\""));
+        assert!(storage.storage && !storage.cache && !storage.cookies);
+
+        let wildcard_storage = parse_clear_site_data(&headers_with_clear_site_data("\"*\""));
+        assert!(wildcard_storage.storage);
+
+        let unrelated = parse_clear_site_data(&headers_with_clear_site_data("\"executionContexts\""));
+        assert!(!unrelated.cache && !unrelated.cookies && !unrelated.storage);
     }
 }

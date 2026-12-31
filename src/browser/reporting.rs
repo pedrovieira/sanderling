@@ -4,7 +4,8 @@
 use std::path::Path;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use sanderling::{NAME, crashes, downloads};
+use sanderling::{NAME, crashes, other_apps};
+use url::Url;
 
 use super::Browser;
 use super::bookmark_bar::Choice;
@@ -103,7 +104,10 @@ impl Browser {
 
     pub(super) fn write_report(&self, names_page: bool) {
         let page = self.page_to_report().filter(|_| names_page);
-        downloads::open_mail(&mail(&self.report_details(), page.as_deref()));
+        let Ok(mail) = Url::parse(&mail(&self.report_details(), page.as_deref())) else {
+            return;
+        };
+        std::thread::spawn(move || other_apps::open(&mail));
     }
 
     pub(super) fn copy_report(&self) {

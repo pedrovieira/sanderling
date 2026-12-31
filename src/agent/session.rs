@@ -20,17 +20,36 @@ use crate::no_sandbox;
 use super::mcp::Content;
 use super::pages::Pages;
 use super::requests::{self, Outcome, Requests};
-use super::tools::{self, Call, Direction, How, To};
+use super::tools::{self, Call, Direction, How, Target, To};
 
-/// How long a page has to stay as it is before it counts as done.
-const QUIET: Duration = Duration::from_millis(80);
+/// How long an element with some name is waited for.
+const NAME_LIMIT: Duration = Duration::from_millis(1500);
+/// How many numbers are kept for the elements of a page that has not answered in time.
+const RESERVED_NUMBERS: u64 = 5000;
+/// How many elements with the same name are listed.
+const MOST_CANDIDATES: usize = 12;
+/// Menus of fewer letters are shown each time.
+const SMALL_MENUS: usize = 200;
+/// How long a page has to stay as it is before it counts as done, when it has started nothing. The
+/// engine says whether it has, so this is only a few turns of its event loop.
+const QUIET: Duration = Duration::from_millis(12);
+/// How soon a timer of the page has to be due to be waited for.
+const TIMERS: Duration = Duration::from_millis(80);
+/// The same after typing. Pages often wait for a pause before they search.
+const TYPING_TIMERS: Duration = Duration::from_millis(350);
+/// How long a page is waited for that only keeps changing, such as one with a film of pictures.
+const MOVING_LIMIT: Duration = Duration::from_millis(1500);
+/// How long a page that has all but its pictures is waited for.
+const PICTURES_LIMIT: Duration = Duration::from_secs(1);
+/// How long it can take until the browser hears that a page goes elsewhere.
+const DEPARTURE_LIMIT: Duration = Duration::from_millis(500);
 /// How long to wait for that after opening a page, and after doing something on it.
 const OPEN_LIMIT: Duration = Duration::from_secs(20);
 const ACT_LIMIT: Duration = Duration::from_secs(6);
 /// The longest that a page which is there but never quiet is waited for.
 const RESTLESS_LIMIT: Duration = Duration::from_secs(4);
 /// How long to leave a page alone that shows nothing yet, before looking again.
-const EMPTY_PAUSE: Duration = Duration::from_millis(100);
+const EMPTY_PAUSE: Duration = Duration::from_millis(30);
 /// How long a script in a page has for an answer.
 const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 /// The same for frames, which the page can do without.
@@ -59,15 +78,32 @@ pub struct Session<'a> {
     pub turn: &'a dyn Turn,
     /// Which document has which elements: the first number, the last, and the document.
     owners: Vec<(u64, u64, WorldDocumentId)>,
-    /// The lines of each tab's page that the agent has seen, and how often each is there.
-    seen: HashMap<WebViewId, Lines>,
+    /// What the agent has seen of each tab.
+    seen: HashMap<WebViewId, Seen>,
+    /// Whether another step comes after this one, so that nobody reads what is on the page.
+    is_between: bool,
+    /// The document that was last used, until the page has been waited for.
+    acted: Cell<Option<WorldDocumentId>>,
     has_input_failed: Cell<bool>,
+    /// Whether the agent has typed something since the page was last waited for.
+    has_typed: Cell<bool>,
+}
+
+struct Seen {
+    document: WorldDocumentId,
+    /// The lines of the page, and how often each is there.
+    lines: Lines,
+    /// The menus around it, without numbers.
+    menus: Vec<String>,
 }
 
 struct Snapshot {
+    document: WorldDocumentId,
     title: String,
     url: String,
     lines: Vec<String>,
+    /// The line where the menus and the like begin.
+    menus: usize,
     hidden: u64,
     /// How far the page is scrolled, how high it is, and how high the window.
     place: [u64; 3],
@@ -91,19 +127,31 @@ impl<'a> Session<'a> {
             turn,
             owners: Vec::new(),
             seen: HashMap::new(),
+            is_between: false,
+            acted: Cell::default(),
             has_input_failed: Cell::default(),
+            has_typed: Cell::default(),
         }
     }
 
     pub fn call(&mut self, call: Call) -> Answer {
+        self.is_between = false;
+        let result = match call {
+            Call::Steps(steps) => self.steps(steps),
+            call => self.perform(call),
+        };
+        self.with_notes(result)
+    }
+
+    fn perform(&mut self, call: Call) -> Answer {
         self.pages.dialog_answer.take();
         self.pages.forget_answers();
-        let result = match call {
+        match call {
             Call::Open(open) => self.open(&open.url, open.new_tab),
             Call::Read(read) => self.read(&read),
             Call::Click(click) => {
                 self.pages.dialog_answer.replace(click.dialog);
-                self.click(click.element, click.how)
+                self.click(&click.element, click.how)
             }
             Call::Fill(fill) => {
                 self.pages.dialog_answer.replace(fill.dialog);
@@ -113,13 +161,51 @@ impl<'a> Session<'a> {
                 self.pages.dialog_answer.replace(press.dialog);
                 self.press(&press.key)
             }
-            Call::Scroll(scroll) => self.scroll(scroll.to, scroll.element),
+            Call::Scroll(scroll) => self.scroll(scroll.to, scroll.element.as_ref()),
             Call::Go(go) => self.go(go.to),
             Call::Tabs(tabs) => self.tabs(&tabs),
             Call::Wait(wait) => self.wait_for(&wait),
             Call::Screenshot(_) => self.screenshot(),
             Call::Evaluate(evaluate) => self.evaluate(evaluate.script),
-        };
+            Call::Steps(_) => Err("Steps cannot have steps in them.".into()),
+        }
+    }
+
+    fn steps(&mut self, steps: tools::Steps) -> Answer {
+        let steps = steps.parse()?;
+        let count = steps.len();
+        let mut content = Vec::new();
+        for (index, (name, call)) in steps.into_iter().enumerate() {
+            self.is_between = index + 1 < count;
+            match self.perform(call) {
+                Ok(found) => content.extend(found),
+                Err(error) => {
+                    self.is_between = false;
+                    let before = match index {
+                        0 => "Nothing was done before it.".to_owned(),
+                        1 => "The step before it was done.".to_owned(),
+                        _ => format!("The {index} steps before it were done."),
+                    };
+                    let mut message = format!("Step {} of {count} (`{name}`) failed: {error}\n{before}", index + 1);
+                    // What was read on the way, and where this has ended.
+                    for found in content.into_iter().chain(self.news("").into_iter().flatten()) {
+                        if let Content::Text(text) = found {
+                            message.push('\n');
+                            message.push_str(text.trim_start());
+                        }
+                    }
+                    return Err(message);
+                }
+            }
+        }
+        if count > 1 {
+            content.insert(0, Content::Text(format!("All {count} steps were done.")));
+        }
+        Ok(content)
+    }
+
+    /// Adds what else has happened, such as questions that the page has asked.
+    fn with_notes(&self, result: Answer) -> Answer {
         let notes = self.pages.notes.take();
         if notes.is_empty() {
             return result;
@@ -213,16 +299,24 @@ impl<'a> Session<'a> {
     fn settle(&self, webview: WebViewId, limit: Duration) -> Result<(), String> {
         let end = Instant::now() + limit;
         let mut restless_end = None;
+        let mut complete_since = None;
+        let timers = if self.has_typed.take() { TYPING_TIMERS } else { TIMERS };
         while Instant::now() < end {
             let is_loading = || {
                 let tabs = self.pages.tabs.borrow();
                 (self.pages.index(webview)).is_some_and(|index| tabs[index].is_loading)
             };
             let is_there = self.wait(end.saturating_duration_since(Instant::now()).min(RESTLESS_LIMIT), || {
-                self.has_crashed(webview)
-                    || !self.requests.is_waiting(webview)
-                        && !is_loading()
-                        && self.pages.document(webview).is_some()
+                if self.has_crashed(webview) {
+                    return true;
+                }
+                let has_all = !self.requests.is_waiting(webview) && self.pages.document(webview).is_some();
+                if !has_all {
+                    complete_since = None;
+                    return false;
+                }
+                // Only pictures are missing then. The page may do more once they are there, though.
+                !is_loading() || complete_since.get_or_insert_with(Instant::now).elapsed() > PICTURES_LIMIT
             })?;
             if self.has_crashed(webview) {
                 return Ok(());
@@ -232,16 +326,49 @@ impl<'a> Session<'a> {
             };
             let restless_end = *restless_end.get_or_insert_with(|| Instant::now() + RESTLESS_LIMIT);
             let changes = self.requests.changes();
-            let limit = restless_end.saturating_duration_since(Instant::now());
-            let options = json!({ "time": QUIET.as_millis(), "limit": limit.as_millis() });
-            let answer = self.ask(document, "quiet", options, limit + QUIET)?;
+            let limit = restless_end.saturating_duration_since(Instant::now()).min(MOVING_LIMIT);
+            let options = json!({
+                "time": QUIET.as_millis(),
+                "timers": timers.as_millis(),
+                "limit": limit.as_millis(),
+            });
+            let answer = self.ask(document, "quiet", options, limit + TIMERS)?;
             let answer = answer.unwrap_or_default();
+            if answer["isLeaving"] == true && Instant::now() < restless_end {
+                self.wait(DEPARTURE_LIMIT, || {
+                    self.requests.is_waiting(webview)
+                        || self.requests.changes() != changes
+                        || is_loading()
+                        || self.pages.document(webview) != Some(document)
+                })?;
+                continue;
+            }
             let is_done =
                 answer["isQuiet"] == true && is_there && self.requests.changes() == changes;
+            // What else it waits for has had its time. Often it is something that counts visitors.
+            let is_done = is_done
+                || answer["isQuiet"] == true && !is_there && !self.requests.is_waiting_for_page(webview);
             if is_done && answer["isEmpty"] != true {
-                return Ok(());
+                let acted = self.acted.take().filter(|acted| *acted != document && self.pages.is_open(*acted));
+                let Some(frame) = acted else {
+                    return Ok(());
+                };
+                // What was used is in a frame, which this one knows nothing of.
+                let limit = limit.min(FRAME_LIMIT);
+                let options = json!({
+                    "time": QUIET.as_millis(),
+                    "timers": timers.as_millis(),
+                    "limit": limit.as_millis(),
+                });
+                self.ask(frame, "quiet", options, limit + TIMERS)?;
+                self.wait(QUIET, || self.requests.changes() != changes)?;
+                continue;
             }
-            if Instant::now() >= restless_end && self.pages.is_open(document) {
+            let is_moving = answer["isQuiet"] == false && self.requests.changes() == changes;
+            if (is_moving || Instant::now() >= restless_end)
+                && self.pages.is_open(document)
+                && !self.requests.is_waiting_for_page(webview)
+            {
                 return Ok(());
             }
             if is_done {
@@ -256,11 +383,11 @@ impl<'a> Session<'a> {
 
     fn snapshot(&mut self, webview: WebViewId, links: bool) -> Result<Snapshot, String> {
         let mut tries = 0;
-        let top = loop {
+        let (document, top) = loop {
             let document = self.pages.document(webview);
             let document = document.ok_or("This page has nothing that can be read yet. `wait` a moment, or take a `screenshot`.")?;
             if let Some(top) = self.read_document(document, links, ANSWER_LIMIT)? {
-                break top;
+                break (document, top);
             }
             tries += 1;
             if self.pages.is_open(document) || tries == 3 {
@@ -270,9 +397,11 @@ impl<'a> Session<'a> {
             self.settle(webview, ACT_LIMIT)?;
         };
         let mut snapshot = Snapshot {
+            document,
             title: text(&top["title"]),
             url: text(&top["url"]),
             lines: Vec::new(),
+            menus: 0,
             hidden: top["hidden"].as_u64().unwrap_or_default(),
             place: ["scrolled", "height", "window"].map(|key| top[key].as_u64().unwrap_or_default()),
         };
@@ -286,6 +415,7 @@ impl<'a> Session<'a> {
         let mut left = MOST_FRAMES;
         let has_main = !main.is_empty();
         self.add(&mut snapshot, main, &frames, links, &mut left)?;
+        snapshot.menus = snapshot.lines.len();
         if has_main && !around.is_empty() {
             snapshot.lines.push("--- menus and the like ---".into());
         }
@@ -294,8 +424,23 @@ impl<'a> Session<'a> {
     }
 
     fn read_document(&mut self, document: WorldDocumentId, links: bool, limit: Duration) -> Result<Option<Value>, String> {
+        self.ask_with_numbers(document, "read", json!({ "links": links }), limit)
+    }
+
+    /// The same as `ask`, for what may give numbers to elements.
+    fn ask_with_numbers(
+        &mut self,
+        document: WorldDocumentId,
+        command: &str,
+        options: Value,
+        limit: Duration,
+    ) -> Result<Option<Value>, String> {
         let first = self.pages.next_element.get();
-        let answer = self.ask(document, "read", json!({ "links": links }), limit)?;
+        let answer = self.ask(document, command, options, limit)?;
+        if answer.is_none() {
+            // It may still do it later, and must not use the numbers of another page then.
+            self.pages.next_element.set(self.pages.next_element.get().max(first + RESERVED_NUMBERS));
+        }
         let next = self.pages.next_element.get();
         if next > first {
             self.owners.push((first, next - 1, document));
@@ -405,11 +550,30 @@ impl<'a> Session<'a> {
             ))]);
         }
         let part = wanted.part.unwrap_or(1).max(1);
-        Ok(vec![Content::Text(self.show(webview, snapshot, part, outcome))])
+        Ok(vec![Content::Text(self.show(webview, snapshot, part, outcome, false))])
     }
 
-    /// One part of a page, with what there is to know about it.
-    fn show(&mut self, webview: WebViewId, snapshot: Snapshot, part: usize, outcome: Option<Outcome>) -> String {
+    /// One part of a page, with what there is to know about it. `is_new` is for a page that the agent
+    /// has not asked to read, where the menus can be left out if they are those of the page before.
+    fn show(
+        &mut self,
+        webview: WebViewId,
+        mut snapshot: Snapshot,
+        part: usize,
+        outcome: Option<Outcome>,
+        is_new: bool,
+    ) -> String {
+        let menus = snapshot.lines[snapshot.menus..].iter();
+        let menus: Vec<String> = menus.map(|line| without_numbers(line)).collect();
+        let is_known = is_new
+            && snapshot.menus > 0
+            && menus.iter().map(String::len).sum::<usize>() > SMALL_MENUS
+            && self.seen.get(&webview).is_some_and(|seen| seen.menus == menus);
+        let lines = count_lines(&snapshot.lines);
+        if is_known {
+            snapshot.lines.truncate(snapshot.menus);
+        }
+        let seen = Seen { document: snapshot.document, lines, menus };
         let parts = split(&snapshot.lines, PART);
         let count = parts.len();
         let mut result = String::new();
@@ -430,6 +594,9 @@ impl<'a> Session<'a> {
         if count > 1 {
             result.push_str(&format!("\nThis is part {part} of {count}. `read` has the others, or finds a text in all of them."));
         }
+        if is_known {
+            result.push_str("\nThe menus around it are the same as on the page before. `read` shows them.");
+        }
         if lines.is_empty() {
             result.push_str("\nThere is no text on the page. A `screenshot` shows what there is.");
         }
@@ -443,28 +610,34 @@ impl<'a> Session<'a> {
                 snapshot.hidden
             ));
         }
-        self.seen.insert(webview, count_lines(snapshot.lines));
+        self.seen.insert(webview, seen);
         result
     }
 
     /// What has changed on the page after the agent did something.
-    fn news(&mut self, before: Option<WorldDocumentId>, first: &str) -> Answer {
+    fn news(&mut self, first: &str) -> Answer {
         let Ok(page) = self.page() else {
+            if self.is_between {
+                self.page()?;
+            }
             return Ok(vec![Content::Text(format!("{first} No tab is open now."))]);
         };
         let webview = page.id();
         self.settle(webview, ACT_LIMIT)?;
         self.page()?;
-        if self.pages.document(webview) != before || before.is_none() {
-            // It is another page, so that all of it is new.
-            let outcome = self.requests.take_outcome(webview);
-            let snapshot = self.snapshot(webview, false)?;
-            let shown = self.show(webview, snapshot, 1, outcome);
-            return Ok(vec![Content::Text(format!("{first} This is another page now.\n{shown}"))]);
+        if self.is_between {
+            return self.pass(webview);
         }
         let snapshot = self.snapshot(webview, false)?;
+        let is_same = self.seen.get(&webview).is_some_and(|seen| seen.document == snapshot.document);
+        if !is_same {
+            // It is another page, so that all of it is new.
+            let outcome = self.requests.take_outcome(webview);
+            let shown = self.show(webview, snapshot, 1, outcome, true);
+            return Ok(vec![Content::Text(format!("{first} This is another page now.\n{shown}"))]);
+        }
         // What is left of this at the end is gone from the page.
-        let mut seen = self.seen.remove(&webview).unwrap_or_default();
+        let mut seen = self.seen.get(&webview).map(|seen| seen.lines.clone()).unwrap_or_default();
         let mut new = Vec::new();
         for line in &snapshot.lines {
             match seen.get_mut(line) {
@@ -485,8 +658,27 @@ impl<'a> Session<'a> {
             let more = if is_cut { "\nThere is more. `read` has all of it." } else { "" };
             format!("{first} New on the page:\n{}{more}", fence(new))
         };
-        self.seen.insert(webview, count_lines(snapshot.lines));
+        let late = if self.requests.is_waiting_for_page(webview) {
+            "\nAnother page is still loading. `wait` for it."
+        } else {
+            ""
+        };
+        let result = result + late;
+        if let Some(seen) = self.seen.get_mut(&webview) {
+            seen.lines = count_lines(&snapshot.lines);
+        }
         Ok(vec![Content::Text(result)])
+    }
+
+    /// Goes on to the next step, unless the page is not what the agent has expected.
+    fn pass(&self, webview: WebViewId) -> Answer {
+        match self.requests.take_outcome(webview) {
+            Some(Outcome::Status(status)) if status >= 400 => {
+                Err(format!("The site answered with the error {status}."))
+            }
+            Some(Outcome::Failed(error)) => Err(format!("The page could not be loaded:\n{}", fence(&error))),
+            _ => Ok(Vec::new()),
+        }
     }
 
     // Going to pages
@@ -523,6 +715,9 @@ impl<'a> Session<'a> {
     fn arrive(&mut self, webview: WebViewId) -> Answer {
         self.settle(webview, OPEN_LIMIT)?;
         self.page()?;
+        if self.is_between && self.pages.document(webview).is_some() {
+            return self.pass(webview);
+        }
         let outcome = self.requests.take_outcome(webview);
         if self.pages.document(webview).is_none() {
             return Err(match outcome {
@@ -531,7 +726,7 @@ impl<'a> Session<'a> {
             });
         }
         let snapshot = self.snapshot(webview, false)?;
-        Ok(vec![Content::Text(self.show(webview, snapshot, 1, outcome))])
+        Ok(vec![Content::Text(self.show(webview, snapshot, 1, outcome, true))])
     }
 
     fn go(&mut self, to: Direction) -> Answer {
@@ -593,10 +788,9 @@ impl<'a> Session<'a> {
         let page = self.page()?;
         let seconds = wanted.seconds.unwrap_or(10.0).clamp(0.0, 60.0);
         let limit = Duration::from_secs_f64(seconds);
-        let before = self.pages.document(page.id());
         let Some(words) = &wanted.text else {
             self.wait(limit, || false)?;
-            return self.news(before, "Waited.");
+            return self.news("Waited.");
         };
         let end = Instant::now() + limit;
         loop {
@@ -606,17 +800,67 @@ impl<'a> Session<'a> {
                 is_there |= answer.is_some_and(|answer| answer["found"] == true);
             }
             if is_there != wanted.gone {
-                return self.news(before, if wanted.gone { "The text is gone." } else { "The text is there." });
+                return self.news(if wanted.gone { "The text is gone." } else { "The text is there." });
             }
             if Instant::now() >= end {
                 let state = if wanted.gone { "still there" } else { "not there" };
                 return Err(format!("After {seconds} seconds the text is {state}."));
             }
-            self.wait(Duration::from_millis(100), || false)?;
+            self.wait(Duration::from_millis(30), || false)?;
         }
     }
 
     // Acting on pages
+
+    /// The number of an element. Looks for a name in all frames of the page, and for a moment longer
+    /// if it is not there yet.
+    fn resolve(&mut self, target: &Target, is_field: bool) -> Result<u64, String> {
+        let name = match target {
+            Target::Number(number) => return Ok(*number),
+            Target::Name(name) => name,
+        };
+        let end = Instant::now() + NAME_LIMIT;
+        loop {
+            let webview = self.page()?.id();
+            let (mut same, mut similar) = (Vec::new(), Vec::new());
+            let mut has_answer = false;
+            for document in self.pages.documents(webview) {
+                let options = json!({ "name": name, "isField": is_field });
+                let is_top = self.pages.document(webview) == Some(document);
+                let limit = if is_top { ANSWER_LIMIT } else { FRAME_LIMIT };
+                let answer = self.ask_with_numbers(document, "look", options, limit)?;
+                has_answer |= is_top && answer.is_some();
+                let answer = answer.unwrap_or_default();
+                for (key, list) in [("same", &mut same), ("similar", &mut similar)] {
+                    list.extend(answer[key].as_array().into_iter().flatten().cloned());
+                }
+            }
+            let mut found = if same.is_empty() { similar } else { same };
+            let best = found.iter().map(|one| one["rank"].as_u64()).min();
+            found.retain(|one| Some(one["rank"].as_u64()) == best);
+            if let Some(first) = found.first() {
+                // Pages often link to the same place twice, with a picture and with words.
+                let leads = &first["leads"];
+                let is_one = leads != "" && found.iter().all(|one| one["leads"] == *leads);
+                if found.len() == 1 || is_one {
+                    return first["ref"].as_u64().ok_or_else(|| "The page gave no number.".into());
+                }
+                let list: Vec<String> = found.iter().take(MOST_CANDIDATES).map(|one| text(&one["text"])).collect();
+                return Err(format!(
+                    "More than one element has the name {name:?}. Use a number:\n{}",
+                    fence(&list.join("\n"))
+                ));
+            }
+            if Instant::now() >= end && !has_answer {
+                return Err("The page did not answer. It may be busy, or have gone elsewhere. `read` it again.".into());
+            }
+            if Instant::now() >= end {
+                let kind = if is_field { "field" } else { "element" };
+                return Err(format!("There is no {kind} with the name {name:?} on the page."));
+            }
+            self.wait(Duration::from_millis(50), || false)?;
+        }
+    }
 
     /// The document that has an element. Its tab becomes the current one.
     fn owner(&self, element: u64) -> Result<WorldDocumentId, String> {
@@ -627,6 +871,7 @@ impl<'a> Session<'a> {
         if let Some(index) = self.pages.index(webview) {
             self.pages.activate(index);
         }
+        self.acted.set(Some(owner));
         Ok(owner)
     }
 
@@ -705,9 +950,9 @@ impl<'a> Session<'a> {
         self.send(&page, events)
     }
 
-    fn click(&mut self, element: u64, how: How) -> Answer {
+    fn click(&mut self, element: &Target, how: How) -> Answer {
+        let element = self.resolve(element, false)?;
         let document = self.owner(element)?;
-        let before = self.pages.document(self.page()?.id());
         // Some are clicked by the script that looks for them. The others get their own chance.
         if how != How::Hover {
             self.pages.gate.borrow_mut().acted();
@@ -716,20 +961,18 @@ impl<'a> Session<'a> {
             self.pages.gate.borrow_mut().clear();
             self.mouse(point, how)?;
         }
-        self.news(before, if how == How::Hover { "Done." } else { "Clicked." })
+        self.news(if how == How::Hover { "Done." } else { "Clicked." })
     }
 
     fn fill(&mut self, fields: &[tools::Field], submit: bool) -> Answer {
-        let mut before = None;
         let mut problems = Vec::new();
-        for field in fields {
-            let document = self.owner(field.element)?;
-            before = self.pages.document(self.page()?.id());
-            if let Err(problem) = self.fill_one(document, field) {
+        for (index, field) in fields.iter().enumerate() {
+            let element = self.resolve(&field.element, true);
+            if let Err(problem) = element.and_then(|element| self.fill_one(element, &field.value)) {
                 if fields.len() == 1 {
                     return Err(problem);
                 }
-                problems.push(format!("Field {}: {problem}", field.element));
+                problems.push(format!("Field {}: {problem}", index + 1));
             }
         }
         if !problems.is_empty() {
@@ -739,29 +982,38 @@ impl<'a> Session<'a> {
             let page = self.page()?;
             self.send(&page, key_events(&Key::Named(NamedKey::Enter), Modifiers::empty()))?;
         }
-        self.news(before, if submit { "Filled in and submitted." } else { "Filled in." })
+        self.news(if submit { "Filled in and submitted." } else { "Filled in." })
     }
 
-    fn fill_one(&self, document: WorldDocumentId, field: &tools::Field) -> Result<(), String> {
-        let element = field.element;
-        let options = json!({ "ref": element, "value": field.value });
+    fn fill_one(&self, element: u64, value: &Value) -> Result<(), String> {
+        let document = self.owner(element)?;
+        self.has_typed.set(true);
+        let options = json!({ "ref": element, "value": value });
         let answer = self.demand(document, "set", options)?;
         if answer["done"] == true {
             return Ok(());
         }
         // As a person would, so that the page notices.
-        if let Some(point) = self.locate(document, element)? {
+        let point = self.locate(document, element)?;
+        if let Some(point) = point {
             self.mouse(point, How::Click)?;
         }
         if answer["click"] == true {
             return Ok(());
         }
-        let value = match &field.value {
+        let value = match value {
             Value::String(value) => value.replace("\r\n", "\n"),
             other => other.to_string(),
         };
         let page = self.page()?;
         let selected = self.demand(document, "selectAll", json!({ "ref": element }))?;
+        if let Some(point) = point
+            && selected["hasMoved"] == true
+        {
+            // The page answers this behind what it says about the focus, which has to be known
+            // before the first key.
+            self.mouse(point, How::Hover)?;
+        }
         if selected["holds"] == true {
             self.send(&page, key_events(&Key::Named(NamedKey::Backspace), Modifiers::empty()))?;
         }
@@ -791,15 +1043,16 @@ impl<'a> Session<'a> {
     fn press(&mut self, key: &str) -> Answer {
         let (key, modifiers) = parse_key(key)?;
         let page = self.page()?;
-        let before = self.pages.document(page.id());
         self.draw(&page);
+        self.has_typed.set(true);
         self.send(&page, key_events(&key, modifiers))?;
-        self.news(before, "Pressed.")
+        self.news("Pressed.")
     }
 
-    fn scroll(&mut self, to: To, element: Option<u64>) -> Answer {
+    fn scroll(&mut self, to: To, element: Option<&Target>) -> Answer {
         let webview = self.page()?.id();
         let top = self.pages.document(webview);
+        let element = element.map(|element| self.resolve(element, false)).transpose()?;
         let document = match element {
             Some(element) => self.owner(element)?,
             None => top.ok_or("There is no page to scroll yet.")?,
@@ -812,9 +1065,9 @@ impl<'a> Session<'a> {
         };
         let answer = self.demand(document, "scroll", json!({ "to": to, "ref": element }))?;
         let moved = if answer["moved"] == 0 { "It was at the end already." } else { "Scrolled." };
-        // Lists load more when they are seen, a moment later.
-        self.wait(Duration::from_millis(100), || false)?;
-        self.news(top, moved)
+        // Lists load more when they are seen, which is with the next pictures.
+        self.demand(document, "drawn", json!({}))?;
+        self.news(moved)
     }
 
     fn draw(&self, page: &WebView) {
@@ -830,7 +1083,9 @@ impl<'a> Session<'a> {
         let page = self.page()?;
         self.settle(page.id(), Duration::from_secs(3))?;
         // For what has just been laid out.
-        self.wait(Duration::from_millis(50), || false)?;
+        if let Some(document) = self.pages.document(page.id()) {
+            self.ask(document, "drawn", json!({}), FRAME_LIMIT)?;
+        }
         self.context.make_current().map_err(|error| format!("Nothing can be drawn: {error:?}"))?;
         self.context.prepare_for_rendering();
         page.paint();
@@ -940,10 +1195,21 @@ fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
 }
 
-fn count_lines(lines: Vec<String>) -> Lines {
+/// A line without the numbers of its elements, which are others on each page.
+fn without_numbers(line: &str) -> String {
+    let mut parts = line.split("](");
+    let mut result = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        result.push_str("](");
+        result.push_str(part.trim_start_matches(|letter: char| letter.is_ascii_digit()));
+    }
+    result
+}
+
+fn count_lines(lines: &[String]) -> Lines {
     let mut counts = Lines::new();
     for line in lines {
-        *counts.entry(line).or_default() += 1;
+        *counts.entry(line.clone()).or_default() += 1;
     }
     counts
 }
@@ -1094,6 +1360,12 @@ mod tests {
         assert_eq!(parse_key("ctrl+shift+Tab").unwrap(), (Key::Named(NamedKey::Tab), Modifiers::CONTROL | Modifiers::SHIFT));
         assert_eq!(parse_key("+").unwrap(), (Key::Character("+".into()), Modifiers::empty()));
         assert!(parse_key("hello").is_err());
+    }
+
+    #[test]
+    fn menus_without_numbers() {
+        assert_eq!(without_numbers("- [a 1](12) | [b](345) (6)"), "- [a 1]() | [b]() (6)");
+        assert_eq!(without_numbers("plain"), "plain");
     }
 
     #[test]

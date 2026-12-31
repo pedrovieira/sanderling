@@ -3230,7 +3230,7 @@ impl GlobalScope {
                 .map(|js| js.get())
                 .collect::<Vec<_>>());
 
-        let data = structuredclone::write(cx, value, Some(guard))?;
+        let data = structuredclone::write_shared(cx, self, value, Some(guard))?;
 
         structuredclone::read(cx, self, data, retval)?;
 

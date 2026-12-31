@@ -634,17 +634,55 @@ pub struct Dict<'scope> {
     keys: Vec<Option<(SmallStr, Attrs)>>,
     #[collect(require_static)]
     index: Option<Index>,
-    /// `undefined` for a hole.
-    slots: Vec<Slot<'scope>>,
+    /// As in a [`Store`], and [`Self::hole`] for a hole.
+    slots: Vec<ValueCell<'scope>>,
     holes: usize,
+    /// A number that no other dictionary has had, for as long as every property stays at its place; 0 if nobody asked for it since. New
+    /// properties change nothing about the places of the others.
+    #[collect(require_static)]
+    stamp: IsoCell<u64>,
+    /// How often a property was read by its place, up to a point.
+    #[collect(require_static)]
+    reads: IsoCell<u32>,
+    /// Somebody may know the address of a slot, until [`crate::values::places::changed`] is called.
+    #[collect(require_static)]
+    known: IsoCell<bool>,
 }
 
+/// The last [`Dict::stamp`].
+static STAMPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl<'scope> Dict<'scope> {
-    fn new(all: impl Iterator<Item = (SmallStr, Attrs, Slot<'scope>)>) -> Self {
-        let (keys, slots) = all.map(|(k, a, s)| (Some((k, a)), s)).unzip();
-        let mut d = Self { keys, index: None, slots, holes: 0 };
+    /// What says to whoever has its address that nothing is to be learned from the slot: it is no value of a property.
+    fn hole() -> Value<'scope> {
+        // SAFETY: nothing but bits.
+        unsafe { Value::from_bits(crate::ValueBits::NOTHING) }
+    }
+
+    fn new(mc: &Mutation<'scope>, all: impl Iterator<Item = (SmallStr, Attrs, Slot<'scope>)>) -> Self {
+        let (keys, slots) = all.map(|(k, a, s)| (Some((k, a)), ValueCell::new(s.encode(mc)))).unzip();
+        let mut d = Self { keys, index: None, slots, holes: 0, stamp: IsoCell::new(0), reads: IsoCell::new(0), known: IsoCell::new(false) };
         d.reindex();
         d
+    }
+
+    fn slot(&self, i: usize) -> Slot<'scope> {
+        Slot::decode(self.slots[i].get())
+    }
+
+    /// The slots are about to be elsewhere, or for other names.
+    fn moves(&self) {
+        if self.known.get() {
+            self.known.set(false);
+            crate::values::changed();
+        }
+    }
+
+    fn stamp(&self) -> u64 {
+        if self.stamp.get() == 0 {
+            self.stamp.set(STAMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1);
+        }
+        self.stamp.get()
     }
 
     /// The name at place `i`, which is no hole.
@@ -657,7 +695,7 @@ impl<'scope> Dict<'scope> {
     }
 
     fn property(&self, i: usize) -> Property<'scope> {
-        Property::from((self.slots[i], self.attrs(i)))
+        Property::from((self.slot(i), self.attrs(i)))
     }
 
     fn len(&self) -> usize {
@@ -665,7 +703,7 @@ impl<'scope> Dict<'scope> {
     }
 
     fn all(&self) -> impl Iterator<Item = (&SmallStr, Attrs, Slot<'scope>)> {
-        self.keys.iter().zip(&self.slots).filter_map(|(k, s)| k.as_ref().map(|(k, a)| (k, *a, *s)))
+        self.keys.iter().zip(&self.slots).filter_map(|(k, s)| k.as_ref().map(|(k, a)| (k, *a, Slot::decode(s.get()))))
     }
 
     /// There are no holes.
@@ -680,9 +718,12 @@ impl<'scope> Dict<'scope> {
         }
     }
 
-    fn push(&mut self, key: &str, attrs: Attrs, slot: Slot<'scope>) {
+    fn push(&mut self, mc: &Mutation<'scope>, key: &str, attrs: Attrs, slot: Slot<'scope>) {
+        if self.slots.len() == self.slots.capacity() {
+            self.moves();
+        }
         self.keys.push(Some((SmallStr::from(key), attrs)));
-        self.slots.push(slot);
+        self.slots.push(ValueCell::new(slot.encode(mc)));
         match &mut self.index {
             Some(m) => m.push(self.keys.len() - 1, |i| Self::name(&self.keys, i)),
             None if self.keys.len() > LINEAR => self.close(),
@@ -693,6 +734,8 @@ impl<'scope> Dict<'scope> {
     /// Takes the holes out.
     fn close(&mut self) {
         if self.holes > 0 {
+            self.stamp.set(0);
+            self.moves();
             let mut keys = self.keys.iter();
             self.slots.retain(|_| keys.next().is_some_and(Option::is_some));
             self.keys.retain(Option::is_some);
@@ -701,14 +744,16 @@ impl<'scope> Dict<'scope> {
         self.reindex();
     }
 
-    fn remove(&mut self, i: usize) {
+    fn remove(&mut self, mc: &Mutation<'scope>, i: usize) {
         let Some((key, _)) = self.keys[i].take() else { return };
+        self.stamp.set(0);
         if let Some(index) = &mut self.index {
             index.remove(i, &key);
         }
-        self.slots[i] = Slot::Data(Value::Undefined);
+        self.slots[i].set(mc, Self::hole());
         self.holes += 1;
-        while self.keys.last().is_some_and(Option::is_none) {
+        // Another name would come to the same place.
+        while !self.known.get() && self.keys.last().is_some_and(Option::is_none) {
             self.keys.pop();
             self.slots.pop();
             self.holes -= 1;
@@ -864,6 +909,47 @@ impl<'scope> Props<'scope> {
         }
     }
 
+    /// If the properties are in a dictionary, a number for it: as long as that is the same, a property stays at its [`Self::position`]. Whoever has the
+    /// same number later has the same dictionary, whatever was collected or moved meanwhile.
+    #[inline]
+    pub fn dict_stamp(&self) -> Option<u64> {
+        self.dict_cell().map(|d| d.borrow().stamp())
+    }
+
+    /// What the dictionary with the number `stamp` has at `place`, which a name had there under that number. None if this is another one, or if it is no
+    /// larger than `most` and was read so often in this way that a shape is worth its price.
+    #[inline]
+    pub fn dict_slot(&self, stamp: u64, place: usize, most: usize) -> Option<Slot<'scope>> {
+        let d = self.dict_cell()?.borrow();
+        let reads = d.reads.get();
+        if d.stamp.get() != stamp || reads as usize > d.keys.len() && d.keys.len() <= most {
+            return None;
+        }
+        d.reads.set(reads.saturating_add(1));
+        d.slots.get(place).map(|cell| Slot::decode(cell.get()))
+    }
+
+    /// The address of the dictionary, which stands for the shape, and that of the cell of [`Self::dict_slot`], for as long as nothing
+    /// [changes](crate::Places::changes). What is in the cell may become something else than a value.
+    pub fn dict_place(&self, stamp: u64, place: usize) -> Option<(usize, *const ValueCell<'scope>)> {
+        let d = self.dict_cell()?.borrow();
+        if d.stamp.get() != stamp {
+            return None;
+        }
+        let cell = core::ptr::from_ref(d.slots.get(place)?);
+        d.known.set(true);
+        Some((self.store_address()?.addr(), cell))
+    }
+
+    /// Counts a read of the dictionary that had to look for the name. Whether there were more than it has properties.
+    pub fn dict_read(&self) -> bool {
+        self.dict_cell().is_some_and(|d| {
+            let d = d.borrow();
+            d.reads.set(d.reads.get().saturating_add(1));
+            d.reads.get() as usize > d.keys.len()
+        })
+    }
+
     pub fn attrs(&self, i: usize) -> Attrs {
         match self.dict_cell() {
             Some(d) => d.borrow().attrs(i),
@@ -952,7 +1038,7 @@ impl<'scope> Props<'scope> {
     #[inline]
     pub fn slot(&self, i: usize) -> Slot<'scope> {
         match self.dict_cell() {
-            Some(d) => d.borrow().slots[i],
+            Some(d) => d.borrow().slot(i),
             None => Slot::decode(self.cell(i).map_or(Value::Undefined, ValueCell::get)),
         }
     }
@@ -977,7 +1063,7 @@ impl<'scope> Props<'scope> {
     #[inline]
     pub fn set_slot(&self, mc: &Mutation<'scope>, i: usize, slot: Slot<'scope>) {
         match self.dict_cell() {
-            Some(d) => d.borrow_mut(mc).slots[i] = slot,
+            Some(d) => d.borrow_mut(mc).slots[i].set(mc, slot.encode(mc)),
             None => {
                 if let Some(c) = self.cell(i) {
                     c.set(mc, slot.encode(mc));
@@ -1061,7 +1147,7 @@ impl<'scope> Props<'scope> {
 
     fn with_dict(&self, mc: &Mutation<'scope>, f: impl FnOnce(&mut Dict<'scope>)) {
         if !self.is_dict() {
-            let d = mc.alloc(GcCell::new(mc, Dict::new(self.all().into_iter())));
+            let d = mc.alloc(GcCell::new(mc, Dict::new(mc, self.all().into_iter())));
             self.shape.set(None);
             // Once in dictionary mode, only the dictionary should root property values.
             // SAFETY: it is an object of the heap, whatever kind of one.
@@ -1125,7 +1211,7 @@ impl<'scope> Props<'scope> {
                 return;
             }
         }
-        self.with_dict(mc, |d| d.push(key, attrs, slot));
+        self.with_dict(mc, |d| d.push(mc, key, attrs, slot));
     }
 
     pub fn push_to(&self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slot: Slot<'scope>) {
@@ -1244,7 +1330,7 @@ impl<'scope> Props<'scope> {
         }
         self.with_dict(mc, |d| {
             d.keys[i].as_mut().expect("a property's place").1 = attrs;
-            d.slots[i] = prop.slot;
+            d.slots[i].set(mc, prop.slot.encode(mc));
         });
     }
 
@@ -1254,7 +1340,7 @@ impl<'scope> Props<'scope> {
             all.remove(i);
             return self.reshape(mc, 0, all.into_iter());
         }
-        self.with_dict(mc, |d| d.remove(i));
+        self.with_dict(mc, |d| d.remove(mc, i));
     }
 
     pub fn retain(&self, mc: &Mutation<'scope>, keep: impl Fn(&str) -> bool) {
@@ -1265,6 +1351,7 @@ impl<'scope> Props<'scope> {
             for key in &mut d.keys {
                 if key.as_ref().is_some_and(|(k, _)| !keep(k)) {
                     *key = None;
+                    d.stamp.set(0);
                     d.holes += 1;
                 }
             }

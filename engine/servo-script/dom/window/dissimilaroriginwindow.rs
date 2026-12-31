@@ -106,8 +106,9 @@ impl DissimilarOriginWindow {
         self.pipeline_id
     }
 
-    /// Added for Sanderling: the global here can be that of a page that the window had before.
-    fn send_from_caller(&self, message: ScriptToConstellationMessage) {
+    /// Added for Sanderling: the constellation knows no page by the global here, and only answers pages
+    /// that may know of this window.
+    pub(crate) fn send_from_caller(&self, message: ScriptToConstellationMessage) {
         let caller = GlobalScope::incumbent();
         let caller = caller.as_deref().unwrap_or(&self.globalscope);
         let _ = caller.script_to_constellation_chan().send(message);
@@ -164,12 +165,10 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
         // Fall back to using messaging to get the count from another event loop.
         let parent_browsing_context_id = self.window_proxy.browsing_context_id();
         let (result_sender, result_receiver) = generic_channel::channel().unwrap();
-        let _ = self.globalscope.script_to_constellation_chan().send(
-            ScriptToConstellationMessage::GetChildBrowsingContextCount(
-                parent_browsing_context_id,
-                result_sender,
-            ),
-        );
+        self.send_from_caller(ScriptToConstellationMessage::GetChildBrowsingContextCount(
+            parent_browsing_context_id,
+            result_sender,
+        ));
         result_receiver.recv().unwrap_or_default() as u32
     }
 
@@ -189,7 +188,7 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
     fn Closed(&self) -> bool {
         // Changed for Sanderling: sites ask again and again whether someone has given up on
         // signing in.
-        if self.window_proxy.is_browsing_context_discarded() {
+        if self.window_proxy.is_browsing_context_discarded() || self.window_proxy.is_elsewhere() {
             return true;
         }
         let (result_sender, result_receiver) = generic_channel::channel().unwrap();
@@ -199,7 +198,8 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
         ));
         let is_closed = result_receiver.recv().unwrap_or_default();
         if is_closed {
-            self.window_proxy.discard_browsing_context();
+            // It may only have left the group.
+            self.window_proxy.set_is_elsewhere(true);
         }
         is_closed
     }
@@ -254,12 +254,10 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
     fn Focus(&self) {
         let browsing_context_id = self.window_proxy.browsing_context_id();
         debug!("Initiating a focus operation for {browsing_context_id:?}");
-        let _ = self.globalscope.script_to_constellation_chan().send(
-            ScriptToConstellationMessage::FocusRemoteBrowsingContext(
-                browsing_context_id,
-                RemoteFocusOperation::Viewport,
-            ),
-        );
+        self.send_from_caller(ScriptToConstellationMessage::FocusRemoteBrowsingContext(
+            browsing_context_id,
+            RemoteFocusOperation::Viewport,
+        ));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location>

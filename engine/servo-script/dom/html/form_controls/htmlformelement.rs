@@ -28,6 +28,7 @@ use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior
 use style::attr::AttrValue;
 use style::str::split_html_space_chars;
 use stylo_atoms::Atom;
+use servo_url::outside::leads_outside;
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
@@ -52,6 +53,7 @@ use crate::dom::bindings::root::{Dom, DomOnceCell, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
 use crate::dom::blob::Blob;
+use crate::dom::csp::CspReporting;
 use crate::dom::customelementregistry::CallbackReaction;
 use crate::dom::document::Document;
 use crate::dom::domtokenlist::DOMTokenList;
@@ -951,6 +953,17 @@ impl HTMLFormElement {
             target_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
 
+        // Sanderling: <https://w3c.github.io/webappsec-csp/#directive-form-action>
+        let csp_list = doc.get_csp_list().clone();
+        if csp_list.should_form_submission_request_be_blocked(
+            cx,
+            &self.global(),
+            &mut load_data,
+            Some(self.upcast::<Element>()),
+        ) {
+            return;
+        }
+
         // Step 26. Select the appropriate row in the table below based on scheme as given by the first cell of each row.
         // Then, select the appropriate cell on that row based on method as given in the first cell of each column.
         // Then, jump to the steps named in that cell and defined below the table.
@@ -992,8 +1005,17 @@ impl HTMLFormElement {
                 // https://html.spec.whatwg.org/multipage/#submit-mailto-body
             },
             ("mailto", FormMethod::Get) => {
-                // TODO: Mail with headers
+                // Mail with headers
                 // https://html.spec.whatwg.org/multipage/#submit-mailto-headers
+                self.mutate_action_url(&mut form_data, load_data, target_window, history_handling);
+            },
+            // Sanderling: addresses of other apps. The specification leaves these open and asks to do
+            // what is done for similar schemes. Apps get no body.
+            (_, FormMethod::Get) if leads_outside(load_data.url.as_url()) => {
+                self.mutate_action_url(&mut form_data, load_data, target_window, history_handling);
+            },
+            (_, FormMethod::Post) if leads_outside(load_data.url.as_url()) => {
+                self.plan_to_navigate(load_data, target_window, history_handling);
             },
             _ => (),
         }
@@ -1016,6 +1038,11 @@ impl HTMLFormElement {
                 )
             }),
         );
+        // From #submit-mailto-headers: mail programs do not take a plus for a space.
+        if load_data.url.scheme() == "mailto" {
+            let query = load_data.url.query().map(|query| query.replace('+', "%20"));
+            load_data.url.as_mut_url().set_query(query.as_deref());
+        }
 
         self.plan_to_navigate(load_data, target, history_handling);
     }

@@ -555,8 +555,13 @@ impl DocumentEventHandler {
             .dom_manipulation_task_source()
             .queue_unconditionally(task!(notify_webdriver_input_event_completed: move || {
                 let window = trusted_window.root();
-                window.send_to_embedder(
-                    EmbedderMsg::InputEventsHandled(window.webview_id(), input_event_outcomes));
+                if embedder_traits::IS_AUTOMATED.load(std::sync::atomic::Ordering::Relaxed) {
+                    window.send_to_constellation(
+                        ScriptToConstellationMessage::InputEventsHandled(input_event_outcomes));
+                } else {
+                    window.send_to_embedder(
+                        EmbedderMsg::InputEventsHandled(window.webview_id(), input_event_outcomes));
+                }
             }));
     }
 
@@ -1771,6 +1776,19 @@ impl DocumentEventHandler {
         hit_test_result: &HitTestResult,
         input_event: &ConstellationInputEvent,
     ) {
+        // Sanderling: with Shift the user gets the menu on sites that keep it from them, or have one
+        // of their own, as in Firefox.
+        if input_event
+            .active_keyboard_modifiers
+            .contains(Modifiers::SHIFT)
+        {
+            self.window
+                .Document()
+                .embedder_controls()
+                .show_context_menu(cx, hit_test_result);
+            return;
+        }
+
         // <https://w3c.github.io/pointerevents/#contextmenu>
         let menu_event = PointerEvent::new(
             cx,

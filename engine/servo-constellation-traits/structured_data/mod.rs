@@ -8,6 +8,10 @@
 mod serializable;
 mod transferable;
 
+use std::any::Any;
+use std::fmt;
+use std::sync::Arc;
+
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -59,6 +63,31 @@ pub struct StructuredSerializedData {
     pub image_data: Option<FxHashMap<ImageDataId, SerializableImageData>>,
     /// Serialized crypto key objects.
     pub crypto_keys: Option<FxHashMap<CryptoKeyId, SerializableCryptoKey>>,
+    /// Sanderling: shared memory. It never leaves the process: who reads the data in another one
+    /// finds nothing here, and an error in its place.
+    #[serde(skip)]
+    #[ignore_malloc_size_of = "Counted by the script engine"]
+    pub shared: SharedWithClone,
+}
+
+/// Sanderling: what the script engine shares with a clone.
+#[derive(Clone, Default)]
+pub struct SharedWithClone(Option<Arc<dyn Any + Send + Sync>>);
+
+impl SharedWithClone {
+    pub fn new<T: Any + Send + Sync>(shared: Option<T>) -> Self {
+        Self(shared.map(|shared| Arc::new(shared) as _))
+    }
+
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        self.0.as_ref()?.downcast_ref()
+    }
+}
+
+impl fmt::Debug for SharedWithClone {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        write!(formatter, "SharedWithClone({})", self.0.is_some())
+    }
 }
 
 impl StructuredSerializedData {

@@ -8,7 +8,7 @@ mod semantics;
 mod storage;
 mod values;
 
-pub use backing::{Backing, External, SharedMemory, WaitResult, keep_buffers};
+pub use backing::{Backing, External, SharedBytes, SharedMemory, WaitResult, keep_buffers};
 pub use j8macros::heap;
 pub use j8taskqueue::Quota;
 pub use paragc;

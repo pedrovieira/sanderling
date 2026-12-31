@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<style>
+  body { margin: 0; font: 16px/20px sans-serif }
+  body > * { position: absolute; left: 0; width: 300px; height: 50px }
+  #ready { top: 350px; background: #0f0 }
+  select, #link, #second { position: absolute; left: 150px; top: 0; width: 100px; height: 40px }
+</style>
+
+<!-- The title of a post on Reddit: the text field is a small part of what looks like the box. -->
+<title-box id="title" style="top: 0">
+  <template shadowrootmode="open">
+    <style>
+      label { display: block; height: 50px; position: relative }
+      .label-container { display: flex; height: 50px; background: #eee }
+      .input-boundary-box { display: flex; flex-grow: 1; padding: 0 16px }
+      .input-container { flex-grow: 1; position: relative }
+      .inner-label { position: absolute; top: 15px; left: 0 }
+      .text-area-wrapper { position: absolute; top: 40px; left: 0; right: 0 }
+      textarea { display: block; width: 100%; height: 5px; border: 0; padding: 0; resize: none }
+    </style>
+    <label><div class="label-container interior-label"><span class="input-boundary-box">
+      <slot name="leadingIcon"></slot>
+      <span class="input-container activated">
+        <span class="label-text inner-label" id="fp-input-label"><slot name="label"></slot></span>
+        <div class="text-area-wrapper"><textarea id="innerTextArea"></textarea></div>
+      </span>
+    </span></div></label>
+  </template>
+  <span slot="label" id="words">Title</span>
+</title-box>
+
+<div style="top: 50px"><label for="far" id="named">A field elsewhere</label></div>
+<input id="far" style="top: 300px; height: 20px">
+
+<!-- Something else in a label keeps what is meant for it. -->
+<label id="full" style="top: 100px">Words <input id="first" style="width: 60px">
+  <input id="second"></label>
+
+<label id="off" style="top: 150px">Switched off <input id="disabled" disabled style="width: 60px"></label>
+
+<label id="kept" style="top: 200px">Refused <input id="refused" style="width: 60px"></label>
+
+<div id="ready"></div>
+<script>
+  let clicks = 0, doubled = 0;
+  kept.onclick = (event) => event.preventDefault();
+  second.onclick = () => clicks++;
+  first.onclick = () => doubled++;
+  function focused() {
+    let element = document.activeElement;
+    while (element.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+    return element.id || element.localName;
+  }
+</script>

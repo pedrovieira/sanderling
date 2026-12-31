@@ -140,6 +140,10 @@ pub(crate) struct WindowProxy {
     /// Has the browsing context been discarded?
     discarded: Cell<bool>,
 
+    /// Added for Sanderling: whether the window looks closed to the pages here, because the page in
+    /// it has left their group. It comes back if the user goes back.
+    is_elsewhere: Cell<bool>,
+
     /// Has the browsing context been disowned?
     disowned: Cell<bool>,
 
@@ -190,6 +194,7 @@ impl WindowProxy {
             name: DomRefCell::new(name.traced()),
             currently_active: Cell::new(currently_active),
             discarded: Cell::new(false),
+            is_elsewhere: Cell::new(false),
             disowned: Cell::new(false),
             is_closing: Cell::new(false),
             frame_element: frame_element.map(Dom::from_ref),
@@ -495,7 +500,7 @@ impl WindowProxy {
                 }
             },
         };
-        if opener_proxy.is_browsing_context_discarded() {
+        if opener_proxy.is_browsing_context_discarded() || opener_proxy.is_elsewhere() {
             return retval.set(NullValue());
         }
         opener_proxy.to_jsval(cx, retval);
@@ -932,7 +937,7 @@ impl WindowProxy {
         name: &DOMString,
     ) -> Option<DomRoot<WindowProxy>> {
         // Never traverse or return a `WindowProxy` with a discarded browsing context.
-        if self.is_browsing_context_discarded() {
+        if self.is_browsing_context_discarded() || self.is_elsewhere() {
             return None;
         }
 
@@ -964,6 +969,14 @@ impl WindowProxy {
 
     pub(crate) fn discard_browsing_context(&self) {
         self.discarded.set(true);
+    }
+
+    pub(crate) fn set_is_elsewhere(&self, is_elsewhere: bool) {
+        self.is_elsewhere.set(is_elsewhere);
+    }
+
+    pub(crate) fn is_elsewhere(&self) -> bool {
+        self.is_elsewhere.get()
     }
 
     pub(crate) fn is_browsing_context_discarded(&self) -> bool {
@@ -2041,13 +2054,15 @@ impl WindowOrDissimilarOriginWindow {
         } else {
             let parent_browsing_context_id = window_proxy.browsing_context_id();
             let (result_sender, result_receiver) = generic_channel::channel().unwrap();
-            let _ = self.global_scope().script_to_constellation_chan().send(
-                ScriptToConstellationMessage::GetChildBrowsingContextId(
-                    parent_browsing_context_id,
-                    index as usize,
-                    result_sender,
-                ),
+            let message = ScriptToConstellationMessage::GetChildBrowsingContextId(
+                parent_browsing_context_id,
+                index as usize,
+                result_sender,
             );
+            match self {
+                Self::Window(window) => window.send_to_constellation(message),
+                Self::DissimilarOriginWindow(window) => window.send_from_caller(message),
+            }
             result_receiver.recv().ok().flatten()?
         };
         ScriptThread::window_proxies().find_window_proxy(browsing_context_id)
@@ -2078,15 +2093,18 @@ impl WindowOrDissimilarOriginWindow {
         cx: &mut CurrentRealm,
         id: HandleId,
     ) -> Option<DomRoot<WindowProxy>> {
-        // TODO: We cannot yet enumerate cross-origin child navigable target names.
-        let Self::Window(window) = &self else {
-            return None;
-        };
-
         let name = jsid_to_string(cx, id)?;
         if name.is_empty() {
             return None;
         }
+        // Changed for Sanderling: the frames of a page in another process are found as well, as far
+        // as they are in this one. The two frames of reCAPTCHA find each other this way.
+        let Self::Window(window) = &self else {
+            return (0..self.iframe_count())
+                .filter_map(|index| self.window_proxy_for_child_navigable_at_index(index))
+                .find(|window_proxy| window_proxy.get_name() == name);
+        };
+
         window
             .Document()
             .iframes()

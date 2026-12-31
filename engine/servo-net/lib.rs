@@ -23,6 +23,7 @@ pub mod image_cache;
 mod inline_svg;
 pub mod link_guesses;
 pub mod local_directory_listing;
+mod outside_links;
 mod page_order;
 pub mod preconnect;
 pub mod protocols;

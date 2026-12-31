@@ -126,6 +126,9 @@ bitflags! {
         /// Whether or not the element this context menu was activated for was covered by
         /// a selection.
         const Selection = 1 << 4;
+        /// Sanderling: whether the video or sound is put together by a script, so that its
+        /// address leads to no file.
+        const Stream = 1 << 5;
     }
 }
 

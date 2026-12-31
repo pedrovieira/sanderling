@@ -29,7 +29,7 @@ use js::rust::wrappers2::JS_GC;
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
 use net_traits::cookie_context::FramePlace;
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder, RequestId,
 };
@@ -240,7 +240,7 @@ impl FetchResponseListener for ScriptFetchContext {
 
         // The processResponseConsumeBody steps defined inside
         // [run a worker](https://html.spec.whatwg.org/multipage/#run-a-worker)
-        scope.process_response_for_workerscope(&metadata, &self.policy_container);
+        let may_run = scope.process_response_for_workerscope(&metadata, &self.policy_container);
 
         // The processResponseConsumeBody steps defined inside
         // [fetch a classic worker script](https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-script)
@@ -248,7 +248,7 @@ impl FetchResponseListener for ScriptFetchContext {
         // Step 1 Set response to response's unsafe response. Done in process_response
 
         // Step 2 If any of the following are true: bodyBytes is null or failure; or response's status is not an ok status,
-        if !metadata.status.is_success() {
+        if !may_run || !metadata.status.is_success() {
             // then run onComplete given null, and abort these steps.
             scope.on_complete(cx, None);
             return;
@@ -660,6 +660,24 @@ impl WorkerGlobalScope {
             .set_referrer_policy(referrer_policy);
     }
 
+    /// Added for Sanderling.
+    pub(crate) fn set_embedder_policy(&self, embedder_policy: EmbedderPolicy) {
+        Arc::make_mut(&mut *self.policy_container.borrow_mut()).embedder_policy = embedder_policy;
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#check-a-global-object's-embedder-policy>
+    ///
+    /// Added for Sanderling.
+    fn fits_embedder_policy_of_owner(&self, owner: &PolicyContainer) -> bool {
+        // Step 1. If workerGlobalScope is not a DedicatedWorkerGlobalScope object, then return true.
+        // Step 5. If ownerPolicy's value is compatible with cross-origin isolation and policy's
+        // value is not, then return false.
+        // Step 6. Return true.
+        !self.is::<DedicatedWorkerGlobalScope>() ||
+            !owner.embedder_policy.value.is_compatible_with_isolation() ||
+            (self.policy_container.borrow().embedder_policy.value).is_compatible_with_isolation()
+    }
+
     pub(crate) fn append_reporting_observer(&self, reporting_observer: &ReportingObserver) {
         self.reporting_observer_list
             .borrow_mut()
@@ -735,10 +753,18 @@ impl WorkerGlobalScope {
             // blob URL entry's environment's policy container.
             self.set_csp_list(parent_policy_container.csp_list.clone());
             self.set_referrer_policy(parent_policy_container.get_referrer_policy());
+            self.set_embedder_policy(parent_policy_container.embedder_policy.clone());
             return;
         }
         // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
         self.set_csp_list(parse_csp_list_from_metadata(&metadata.headers));
+        // Step 4. If environment is non-null, then set result's embedder policy to the result of
+        // obtaining an embedder policy given response and environment.
+        let embedder_policy = metadata
+            .headers
+            .as_ref()
+            .map(|headers| EmbedderPolicy::from_response(&metadata.final_url, headers));
+        self.set_embedder_policy(embedder_policy.unwrap_or_default());
         // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy`
         // header given response. [REFERRERPOLICY]
         let referrer_policy = metadata
@@ -814,11 +840,13 @@ impl WorkerGlobalScope {
 
     // The processResponseConsumeBody steps defined inside
     // [run a worker](https://html.spec.whatwg.org/multipage/#run-a-worker)
+    /// Changed for Sanderling: returns whether the worker may run.
+    #[must_use]
     pub(crate) fn process_response_for_workerscope(
         &self,
         metadata: &Metadata,
         policy_container: &PolicyContainer,
-    ) {
+    ) -> bool {
         // Step 1. Set worker global scope's url to response's url.
         self.set_url(metadata.final_url.clone());
 
@@ -832,6 +860,10 @@ impl WorkerGlobalScope {
             &metadata.final_url,
             &metadata.headers,
         ));
+
+        // Step 5. If the result of checking a global object's embedder policy with worker global
+        // scope, outside settings, and response is false, then set response to a network error.
+        self.fits_embedder_policy_of_owner(policy_container)
     }
 
     pub(crate) fn origin(&self) -> MutableOrigin {
@@ -1198,7 +1230,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-crossoriginisolated>
     fn CrossOriginIsolated(&self) -> bool {
-        false
+        script_bindings::shared_memory::is_isolated(&self.upcast::<GlobalScope>().origin())
     }
 
     /// <https://w3c.github.io/webappsec-secure-contexts/#dom-windoworworkerglobalscope-issecurecontext>

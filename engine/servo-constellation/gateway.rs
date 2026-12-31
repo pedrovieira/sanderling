@@ -58,9 +58,12 @@ use std::time::{Duration, Instant};
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
+use embedder_traits::extension_clipboard::clipboard_access;
 use embedder_traits::remote_page_filter::WebViews;
 use embedder_traits::user_contents::InheritedAddresses;
-use embedder_traits::{EmbedderMsg, EventLoopWaker, FilePickerRequest, ScriptToEmbedderChan};
+use embedder_traits::{
+    ClipboardContents, EmbedderMsg, EventLoopWaker, FilePickerRequest, ScriptToEmbedderChan,
+};
 use fonts_traits::{SystemFontServiceMessage, SystemFontServiceProxySender};
 use http::Method;
 use log::warn;
@@ -143,7 +146,13 @@ struct Known {
     drops: HashSet<WebViewId>,
     /// The tabs where the user has pasted into a page of the process.
     pastes: HashMap<WebViewId, Paste>,
+    /// When its pages have begun to write to the clipboard, the oldest first, as long as nothing
+    /// was written.
+    clipboard_writes: Vec<(WebViewId, Instant)>,
 }
+
+/// How many writes to the clipboard a process can have begun.
+const MOST_CLIPBOARD_WRITES: usize = 16;
 
 /// What a process may still ask for after the user has pasted into one of its pages.
 struct Paste {
@@ -303,6 +312,40 @@ impl Rights {
             }
             looked
         })
+    }
+
+    /// A page may begin to write to the clipboard. What it writes can take a while.
+    fn begin_clipboard_write(&self, webview: WebViewId) {
+        let mut known = self.known.write();
+        if known.clipboard_writes.len() == MOST_CLIPBOARD_WRITES {
+            known.clipboard_writes.remove(0);
+        }
+        known.clipboard_writes.push((webview, Instant::now()));
+    }
+
+    /// Whether a page has begun to write to the clipboard not long ago. Each time counts once.
+    fn end_clipboard_write(&self, webview: WebViewId) -> bool {
+        // The page has stopped to wait by then, see `Clipboard::Write` in script.
+        let most = ClipboardContents::TIME + Duration::from_secs(5);
+        let writes = &mut self.known.write().clipboard_writes;
+        writes.retain(|(_, begun)| begun.elapsed() < most);
+        let place = writes.iter().position(|(tab, _)| *tab == webview);
+        place.is_some_and(|place| {
+            writes.remove(place);
+            true
+        })
+    }
+
+    /// Whether this process may write to the clipboard now: just after input in this webview, or
+    /// with the permission `clipboardWrite`.
+    fn can_write_clipboard(&self, webview: WebViewId) -> bool {
+        self.has_webview(webview) &&
+            (was_there_input(webview, write_time()) ||
+                match &self.kind {
+                    Kind::Extension(id) => clipboard_access(id).can_write,
+                    Kind::Web | Kind::Files => false,
+                    Kind::Browser => true,
+                })
     }
 
     /// Whether this process has, or has had, a page in `webview`.
@@ -729,10 +772,31 @@ impl Rights {
             },
             Passkey(webview, origin, ..) => self.has_webview(*webview) && self.can_have(origin),
             // A page process may read the clipboard only just after input in the very webview it
-            // names, and only one of its own. An extension may read it at any time.
+            // names, and only one of its own. An extension with `clipboardRead` may read it at any
+            // time.
             GetClipboardText(webview, ..) => {
-                matches!(self.kind, Kind::Extension(_)) ||
-                    (self.has_webview(*webview) && was_there_input(*webview))
+                self.has_webview(*webview) &&
+                    (was_there_input(*webview, PASTE_TIME) ||
+                        matches!(&self.kind, Kind::Extension(id) if clipboard_access(id).can_read))
+            },
+            SetClipboardText(webview, ..) | ClearClipboard(webview) => {
+                self.can_write_clipboard(*webview)
+            },
+            BeginClipboardWrite(webview) => {
+                let is_allowed = self.can_write_clipboard(*webview);
+                if is_allowed {
+                    self.begin_clipboard_write(*webview);
+                }
+                is_allowed
+            },
+            SetClipboard(webview, contents, _) => {
+                self.has_webview(*webview) &&
+                    self.end_clipboard_write(*webview) &&
+                    contents.is_fine()
+            },
+            GetClipboardAccess(webview, extension, _) => {
+                self.has_webview(*webview) &&
+                    matches!(&self.kind, Kind::Extension(id) if id == extension)
             },
             // Pictures and files are only for the page that the user pastes into, once. This also
             // goes for the pages of extensions.
@@ -753,8 +817,6 @@ impl Rights {
             ShowSimpleDialog(webview, ..) |
             AllowProtocolHandlerRequest(webview, ..) |
             AllowUnload(webview, ..) |
-            ClearClipboard(webview) |
-            SetClipboardText(webview, ..) |
             CancelPasskey(webview) |
             HasOwnPasskeyDevice(webview, ..) |
             Print(webview) |
@@ -852,6 +914,21 @@ pub(crate) fn is_question(message: &ScriptToConstellationMessage) -> bool {
             Message::GetDocumentOriginDetails(..) |
             Message::IsCurrentlyFullyActive(..)
     )
+}
+
+/// Answers such a question as if the page were not there, as the process waits for an answer.
+pub(crate) fn answer_nothing(question: ScriptToConstellationMessage) {
+    use ScriptToConstellationMessage as Message;
+    match question {
+        Message::GetTopForBrowsingContext(_, answer) => drop(answer.send(None)),
+        Message::GetBrowsingContextInfo(_, answer) => drop(answer.send(None)),
+        Message::GetChildBrowsingContextCount(_, answer) => drop(answer.send(0)),
+        Message::GetChildBrowsingContextId(_, _, answer) => drop(answer.send(None)),
+        Message::GetIsClosed(_, answer) => drop(answer.send(true)),
+        Message::IsCurrentlyFullyActive(_, answer) => drop(answer.send(false)),
+        // Who asks for an origin hears that the channel is closed.
+        _ => {},
+    }
 }
 
 fn refuse(rights: &Rights, what: &str) {
@@ -973,6 +1050,11 @@ pub(crate) fn constellation(
                     _ = answer.send(rights.stored_code());
                     return;
                 },
+                Ok((webview, _, message @ ScriptToConstellationMessage::InputEventsHandled(_)))
+                    if !rights.has_webview(*webview) =>
+                {
+                    return refuse(&rights, message.into());
+                },
                 Ok((_, _, message)) if !rights.check_script_message(message) => {
                     return refuse(&rights, message.into());
                 },
@@ -1036,7 +1118,24 @@ pub(crate) fn forget_input(webview: WebViewId) {
     LAST_INPUT.write().remove(&webview);
 }
 
-fn was_there_input(webview: WebViewId) -> bool {
+/// How long input counts for a page, as in `Window::has_transient_activation` of script.
+fn activation_time() -> Duration {
+    Duration::from_millis(pref!(dom_transient_activation_duration_ms).max(0) as u64)
+}
+
+/// How long after input a page may write to the clipboard. A bit longer than input counts for pages,
+/// so that nothing is lost on the way here.
+fn write_time() -> Duration {
+    activation_time() + Duration::from_secs(1)
+}
+
+/// Whether the user has just done something in this webview, in any of its frames.
+pub fn is_active(webview: WebViewId) -> bool {
+    was_there_input(webview, activation_time())
+}
+
+/// Whether there was input in this webview, not longer ago than this.
+fn was_there_input(webview: WebViewId, time: Duration) -> bool {
     let Some(input) = LAST_INPUT.read().get(&webview).copied() else {
         return false;
     };
@@ -1044,16 +1143,18 @@ fn was_there_input(webview: WebViewId) -> bool {
     START
         .elapsed()
         .checked_sub(input)
-        .is_some_and(|time| time < PASTE_TIME)
+        .is_some_and(|passed| passed < time)
 }
 
 #[cfg(test)]
 mod tests {
+    use embedder_traits::ClipboardPicture;
+    use embedder_traits::extension_clipboard::{ClipboardAccess, set_clipboard_access};
     use net_traits::blob_url_store::UrlWithBlobClaim;
     use net_traits::request::{InsecureRequestsPolicy, RequestClient};
     use servo_base::cross_process_instant::CrossProcessInstant;
     use servo_base::id::{
-        PipelineNamespace, TEST_BROWSING_CONTEXT_ID, TEST_NAMESPACE, TEST_PIPELINE_ID,
+        PipelineNamespace, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID, TEST_NAMESPACE, TEST_PIPELINE_ID,
         TEST_WEBVIEW_ID,
     };
     use servo_url::MutableOrigin;
@@ -1510,13 +1611,13 @@ mod tests {
         let other = WebViewId::mock_for_testing(BrowsingContextId::new());
 
         // No input anywhere yet.
-        assert!(!was_there_input(typed_in));
-        assert!(!was_there_input(other));
+        assert!(!was_there_input(typed_in, PASTE_TIME));
+        assert!(!was_there_input(other, PASTE_TIME));
 
         // The user typed in one webview. Only that webview's recent input counts.
         note_input(typed_in);
-        assert!(was_there_input(typed_in));
-        assert!(!was_there_input(other));
+        assert!(was_there_input(typed_in, PASTE_TIME));
+        assert!(!was_there_input(other, PASTE_TIME));
 
         // Through the embedder check: a web process may read the clipboard only for a tab it owns
         // a page in, and only just after input in that tab.
@@ -1553,6 +1654,113 @@ mod tests {
         // After the tab closes its input no longer authorizes a read.
         forget_input(other);
         assert!(!rights.check_embedder_message(&clipboard(other)));
+    }
+
+    // Neither the page nor its process decides about the permissions of an extension.
+    #[test]
+    fn extensions_need_permission_for_the_clipboard() {
+        set_clipboard_access(|id| ClipboardAccess {
+            can_read: matches!(id, "reads" | "both"),
+            can_write: matches!(id, "writes" | "both"),
+        });
+        // Another one than that of the other tests, which would have the same tabs otherwise.
+        PipelineNamespace::install(PipelineNamespaceId(TEST_NAMESPACE.0 + 1));
+        let get = |webview| {
+            let (callback, _receiver) = GenericCallback::new_blocking().unwrap();
+            EmbedderMsg::GetClipboardText(webview, callback)
+        };
+        let set = |webview| EmbedderMsg::SetClipboardText(webview, "text".into());
+        let ask = |webview, id: &str| {
+            let (sender, _receiver) = generic_channel::channel().unwrap();
+            EmbedderMsg::GetClipboardAccess(webview, id.into(), sender)
+        };
+
+        for (id, can_read, can_write) in [
+            ("neither", false, false),
+            ("reads", true, false),
+            ("writes", false, true),
+            ("both", true, true),
+        ] {
+            let tab = WebViewId::mock_for_testing(BrowsingContextId::new());
+            let rights = process_at(&format!("chrome-extension://{id}/page.html"));
+            // Not in a tab where it has no page.
+            assert!(!rights.check_embedder_message(&get(tab)), "{id}");
+            assert!(!rights.check_embedder_message(&set(tab)), "{id}");
+            rights.note_webview(tab);
+            let may = |message| rights.check_embedder_message(&message);
+            assert_eq!(may(get(tab)), can_read, "{id}");
+            assert_eq!(may(set(tab)), can_write, "{id}");
+            assert_eq!(may(EmbedderMsg::ClearClipboard(tab)), can_write, "{id}");
+            // It learns only about itself.
+            assert!(may(ask(tab, id)));
+            assert!(!may(ask(tab, "other")));
+            // As web pages, after a key or a click.
+            note_input(tab);
+            assert!(may(get(tab)) && may(set(tab)), "{id}");
+        }
+
+        // Web pages, also those in files, can never write without either.
+        for url in ["https://example.com/", "file:///home/page.html"] {
+            let tab = WebViewId::mock_for_testing(BrowsingContextId::new());
+            let rights = process_at(url);
+            rights.note_webview(tab);
+            assert!(!rights.check_embedder_message(&set(tab)), "{url}");
+            assert!(!rights.check_embedder_message(&EmbedderMsg::ClearClipboard(tab)), "{url}");
+            note_input(tab);
+            assert!(rights.check_embedder_message(&set(tab)), "{url}");
+        }
+    }
+
+    // What is written can take longer than a click counts, but only once for each click.
+    #[test]
+    fn a_begun_write_to_the_clipboard_can_end_later() {
+        PipelineNamespace::install(PipelineNamespaceId(TEST_NAMESPACE.0 + 2));
+        let tab = WebViewId::mock_for_testing(BrowsingContextId::new());
+        let other = WebViewId::mock_for_testing(BrowsingContextId::new());
+        let rights = process_at("https://example.com/");
+        rights.note_webview(tab);
+        let may = |message| rights.check_embedder_message(&message);
+        let begin = |webview| EmbedderMsg::BeginClipboardWrite(webview);
+        let write = |webview, contents| {
+            let (callback, _receiver) = GenericCallback::new_blocking().unwrap();
+            EmbedderMsg::SetClipboard(webview, contents, callback)
+        };
+        let text = || ClipboardContents {
+            text: Some("text".into()),
+            ..Default::default()
+        };
+
+        assert!(!may(begin(tab)) && !may(write(tab, text())));
+        note_input(tab);
+        note_input(other);
+        assert!(!may(write(tab, text())), "nothing has begun");
+        assert!(!may(begin(other)));
+        assert!(may(begin(tab)));
+        forget_input(tab);
+        assert!(!may(write(other, text())));
+        assert!(may(write(tab, text())));
+        assert!(!may(write(tab, text())), "a second time");
+
+        let picture = |width, height, length| ClipboardContents {
+            picture: Some(ClipboardPicture {
+                width,
+                height,
+                pixels: GenericSharedMemory::from_byte(0, length),
+            }),
+            ..Default::default()
+        };
+        for (contents, is_fine) in [
+            (ClipboardContents::default(), false),
+            (picture(2, 3, 24), true),
+            (picture(2, 3, 23), false),
+            (picture(0, 0, 0), false),
+            (picture(u32::MAX, u32::MAX, 4), false),
+            (picture(1 << 31, 2, 0), false),
+        ] {
+            note_input(tab);
+            assert!(may(begin(tab)));
+            assert_eq!(may(write(tab, contents)), is_fine);
+        }
     }
 
     // A paste lets a page take the files only after it has looked at the paste. A process cannot

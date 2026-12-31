@@ -15,7 +15,7 @@ impl Nesting {
         Scan::new(text).run()
     }
 
-    /// As `of`, and tells `found` about pieces of the text that are statements of the program or of a function, one after another, each about `size` long or
+    /// As `of`, and tells `found` about pieces of the text that are statements of the program, of a function or of a block in one, one after another, each about `size` long or
     /// longer. No two overlap. That they are what they seem is only certain when the text has no errors.
     pub(crate) fn with_pieces(text: &str, size: usize, found: &mut dyn FnMut(Stretch)) -> Self {
         let mut s = Scan::new(text);
@@ -106,15 +106,19 @@ struct Level {
     /// `function` without its body so far: what the grammar allows after it.
     function: Option<Next>,
     class: Option<Next>,
-    /// The text itself, or the body of a function, as far as can be told.
+    /// Whether it is a list of statements that may be cut up: the text itself, the body of a function or a block in one, as far as can be told.
     body: bool,
+    /// Whether it is in a function, as far as can be told.
+    in_function: bool,
+    /// `switch` without its cases so far.
+    cases: bool,
     /// The first of its statements that are in no piece yet, and how many pieces there were then.
     run: Option<(usize, usize)>,
 }
 
 impl Level {
     fn new(kind: Kind, after: Next, outer: usize) -> Self {
-        Self { kind, after, outer, chain: 0, prefix: 0, ended: 0, ternaries: 0, dos: 0, function: None, class: None, body: false, run: None }
+        Self { kind, after, outer, chain: 0, prefix: 0, ended: 0, ternaries: 0, dos: 0, function: None, class: None, body: false, in_function: false, cases: false, run: None }
     }
 
     fn end_statement(&mut self) {
@@ -195,9 +199,10 @@ impl Scan<'_> {
         /// These go on with the statement before.
         const PARTS: [&[u8]; 4] = [b"else", b"while", b"catch", b"finally"];
         let (at, levels) = (self.at, self.max);
-        let in_function = self.levels.len() > 1;
         let (Some(l), Some(cutter)) = (self.levels.last_mut(), &mut self.cutter) else { return };
-        if !l.body {
+        // What follows `try`, `catch`, `else` or the condition of an `if` is a part of the statement that has begun
+        let begun = l.chain > 0 && self.last != Last::Brace && !matches!(b, b'}' | 0);
+        if !l.body || begun {
             return;
         }
         let Some((start, before)) = l.run else {
@@ -212,7 +217,7 @@ impl Scan<'_> {
         }
         // Around pieces the statements are left to who parses the whole
         if before == cutter.pieces {
-            (cutter.found)(Stretch { start, end: at, in_function, levels });
+            (cutter.found)(Stretch { start, end: at, in_function: l.in_function, levels });
             cutter.pieces += 1;
         }
         l.run = Some((at, cutter.pieces));
@@ -498,8 +503,13 @@ impl Scan<'_> {
                     (None, _) => (Kind::Brace, Next::Unknown),
                 };
                 let body = matches!(kind, Kind::Block | Kind::Brace) && !is_class && (function || last == Last::Arrow || last == Last::Operand);
+                let l = self.top();
+                let cases = core::mem::take(&mut l.cases);
+                let in_function = body || l.in_function;
                 self.push(kind, after);
-                self.top().body = body;
+                let l = self.top();
+                l.in_function = in_function;
+                l.body = body || (in_function && kind == Kind::Block && !is_class && !cases);
                 self.found(if kind == Kind::Block { Next::Statement } else { Next::Either }, Last::Other);
             }
         }
@@ -724,6 +734,7 @@ impl Scan<'_> {
             }
             b"if" | b"with" | b"switch" => {
                 self.deeper(1);
+                self.top().cases = word == b"switch";
                 self.found(Next::Operator, Last::Control);
             }
             b"for" => {

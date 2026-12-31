@@ -138,6 +138,8 @@ pub(crate) unsafe fn JS_NewContext(
         // Rust's tracing hooks run on this thread only (see `leave_to_caller`). The page stands still while these mark,
         // and with twice as many it does for little more than half as long.
         collector_threads: std::num::NonZeroUsize::new((f::Pool::threads(&*platform) / 2).clamp(1, 8)),
+        // Only a worker's thread may wait for others. That of a page has the user waiting.
+        allow_atomics_wait: !parentRuntime.is_null(),
         ..Default::default()
     };
     let isolate = Box::into_raw(Box::new(f::Isolate::new(&*platform, params)));

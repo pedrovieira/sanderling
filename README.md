@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://sanderlingbrowser.com"><img src="docs/pictures/banner.png" alt="Sanderling: a quick little browser, built in Rust. A small shorebird runs along the edge of the waves"></a>
+  <a href="https://sanderlingbrowser.com"><img src="docs/pictures/banner.png" alt="Sanderling: a quick little browser, 100% Rust. A small shorebird runs along the edge of the waves"></a>
 </p>
 
 <p align="center">
@@ -41,6 +41,10 @@ flowchart LR
   servo --> screen(["Your screen"])
   gl --> screen
 ```
+
+How they work, what failed and where they are still slow: [Inside Sanderling's engines](docs/blog/README.md), a series of seven posts.
+
+Why everything is as it is, what did not work and what is left to do: [the technical wiki](docs/wiki/Home.md), for engineers.
 
 ## Built for speed
 

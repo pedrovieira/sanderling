@@ -4,6 +4,7 @@
 mod ad_blocking;
 mod address_clicks;
 mod address_menu;
+mod app_links;
 mod bookmark_bar;
 mod extension_installs;
 mod extension_moves;
@@ -131,18 +132,22 @@ use crate::text_field::{Motion, TextField};
 use crate::text_size::TextSize;
 use crate::updates::{self, Updates};
 use crate::usage::Usage;
-use crate::window::{Window, first_size};
+use crate::window::{Window, first_size, is_small};
 
 /// How long a loaded page is left alone before its memory is measured.
 const SETTLE: Duration = Duration::from_secs(2);
 
 /// The file with what pages have downloaded. Give it another name when Servo's `CachedResource`
 /// changes, because Servo cannot tell.
-const DISK_CACHE: &str = "cache-0.9.0-2.redb";
+const DISK_CACHE: &str = "cache-0.9.0-3.redb";
 
 /// Those of earlier versions, which nothing reads any more. The first ones could have pages from
-/// the local network in them.
-const EARLIER_DISK_CACHES: [&str; 2] = ["cache-0.9.0.sqlite3", "cache-0.9.0-2.sqlite3"];
+/// the local network in them, and the last one files that had been cut off.
+const EARLIER_DISK_CACHES: [&str; 3] = [
+    "cache-0.9.0.sqlite3",
+    "cache-0.9.0-2.sqlite3",
+    "cache-0.9.0-2.redb",
+];
 
 /// How much of what pages have downloaded is kept for the next time, in bytes.
 const DISK_CACHE_SIZE: u64 = 256 * 1024 * 1024;
@@ -268,6 +273,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn Error>> {
         options,
         shared: None,
         windows: Vec::new(),
+        front: None,
+        is_front_due: false,
         failure: None,
         only,
     };
@@ -337,10 +344,13 @@ struct Browser {
     undrawn_since: Option<Instant>,
     /// The window comes before getting ready for pages.
     has_drawn: bool,
+    /// Whether the window has got another size since the last time something was drawn.
+    is_resized: bool,
     /// For `--pdf`. None before it has started.
     has_saved_pdf: Option<bool>,
     /// Lists, menus and messages of pages. Only those of the active tab show.
     overlays: Vec<Overlay>,
+    app_links: app_links::AppLinks,
     tabs: Rc<Tabs>,
     servo: Servo,
     strip: Strip,
@@ -519,7 +529,9 @@ impl Browser {
         });
 
         // Wayland does not say which one is the main one, and keeps windows from being too large.
+        // A measurement is as large on every screen.
         let screen = (event_loop.primary_monitor())
+            .filter(|_| !options.is_hidden())
             .map(|screen| screen.size().to_logical(screen.scale_factor()));
         let mut attributes = winit::window::Window::default_attributes()
             .with_title(NAME)
@@ -538,7 +550,13 @@ impl Browser {
                 attributes = attributes.with_position(position);
             }
         }
-        let is_maximized = (start.from.as_ref()).map_or(settings.is_maximized, |from| from.is_maximized);
+        let is_maximized = match &start.from {
+            Some(from) => from.is_maximized,
+            None => {
+                let is_first_size = settings.window_size.is_none();
+                settings.is_maximized || (is_first_size && screen.is_some_and(is_small))
+            }
+        };
         // The system's frame should not show for a moment, so Windows shows the window only once it
         // has ours.
         let has_own_frame = !options.is_hidden() && !settings.system_frame;
@@ -708,8 +726,10 @@ impl Browser {
             title: String::new(),
             undrawn_since: None,
             has_drawn: false,
+            is_resized: false,
             has_saved_pdf: None,
             overlays: Vec::new(),
+            app_links: app_links::AppLinks::default(),
             tabs,
             servo,
             strip,
@@ -874,10 +894,12 @@ impl Browser {
         }
         self.tabs.clean_up();
         self.update_controls();
+        self.update_app_links();
         self.update_password_windows();
         self.update_passkeys();
         self.open_chosen_files();
         self.ask_where_to_save();
+        self.take_copied_picture();
         self.update_extensions();
         self.take_chosen_folder();
         for webview in &changes.started_from {
@@ -906,6 +928,7 @@ impl Browser {
             self.page_input = None;
             self.close_popup();
             self.close_lists();
+            self.overlays.iter_mut().for_each(Overlay::hidden);
             self.close_find_bar();
             self.address.set("");
             // An empty tab is for typing an address in.
@@ -1024,6 +1047,13 @@ impl Browser {
         }
     }
 
+    /// For a page that was opened from outside of this process, where the click was.
+    fn allow_one_download(&self, page: Option<&servo::WebView>) {
+        if let (Some(downloads), Some(page)) = (&self.downloads, page) {
+            downloads.allow_one(page.id());
+        }
+    }
+
     fn note_input(&self) {
         self.tabs.last_input.set(Some(Instant::now()));
         self.extensions.note_input(Instant::now());
@@ -1071,7 +1101,7 @@ impl Browser {
     }
 
     fn draw(&mut self) {
-        self.tabs.is_frame_ready.set(false);
+        let has_new_frame = self.tabs.is_frame_ready.take();
         self.undrawn_since = None;
         self.has_drawn = true;
         self.update_popup();
@@ -1079,10 +1109,20 @@ impl Browser {
             popup.prepare();
         }
         self.prepare_side_panel();
+        let page = self.tabs.page();
+        if page.is_none()
+            && has_new_frame
+            && let Some(hidden) = self.tabs.any_page()
+        {
+            // While an empty tab is in front, the pages behind it have nothing to show. But the engine
+            // tells of its frame again and again until somebody paints it, and each time the
+            // window would be drawn again.
+            hidden.paint();
+        }
         // A page that has nothing to show yet draws nothing, and must not leave another page's
         // picture under its own address.
         self.clear();
-        if let Some(page) = self.tabs.page() {
+        if let Some(page) = page {
             page.paint();
         }
         if self.tabs.strip_height() > 0 {
@@ -1173,6 +1213,12 @@ impl Browser {
         self.draw_frame();
         self.window.pre_present_notify();
         self.context.present();
+        // On X11 without a driver for the graphics card, the first picture after that still goes into a
+        // buffer of the old size, and shows shifted. Pages soon draw another one, but the page of a new
+        // tab stayed like that until the mouse moved.
+        if std::mem::take(&mut self.is_resized) && cfg!(target_os = "linux") {
+            self.window.request_redraw();
+        }
     }
 
     fn draw_private_note(&mut self) {
@@ -1317,7 +1363,10 @@ impl Browser {
         }
         let panel = self.tabs.panel_page.get();
         self.overlays
-            .retain(|overlay| self.tabs.has(overlay.page) || Some(overlay.page) == panel);
+            .retain(|overlay| match overlay.page {
+                Some(page) => self.tabs.has(page) || Some(page) == panel,
+                None => self.tabs.page().is_none(),
+            });
         self.update_ime();
     }
 
@@ -1363,6 +1412,7 @@ impl Browser {
             Outcome::Copy(url) => copy(&address::for_copying(&url)),
             Outcome::SaveLink(page, url) => self.save_file(url, SavedFrom::Link, page),
             Outcome::SaveFile(page, url, from) => self.save_file(url, SavedFrom::Page(from), page),
+            Outcome::CopyPicture(page, url, from) => self.copy_picture(url, from, page),
             Outcome::SavePage => self.save_page(),
             Outcome::Extension(click) => self.extensions.menu_clicked(
                 click.page,
@@ -1370,6 +1420,7 @@ impl Browser {
                 &click.item,
                 &click.info,
             ),
+            Outcome::OpenApp(url) => self.open_app(url),
             Outcome::Stays | Outcome::Closed => {}
         }
         self.window.request_redraw();
@@ -1437,6 +1488,7 @@ impl Browser {
 
     /// Call this when the window has another size.
     fn resized(&mut self) {
+        self.is_resized = true;
         self.frame_changed();
         self.window.note_size();
         self.close_popup();
@@ -1452,7 +1504,7 @@ impl Browser {
         let panel = (self.tabs.panel_page.get()).map(|page| (page, self.panel_room()));
         for overlay in &mut self.overlays {
             match panel {
-                Some((page, room)) if page == overlay.page => overlay.center(room),
+                Some((page, room)) if Some(page) == overlay.page => overlay.center(room),
                 _ => overlay.center(room),
             }
         }
@@ -2760,6 +2812,11 @@ struct App {
     /// None before the first window.
     shared: Option<Rc<Shared>>,
     windows: Vec<Browser>,
+    /// The window that is to be in front although the mouse was pressed in another. macOS brings
+    /// that one to the front once more when the button is let go.
+    front: Option<u64>,
+    /// The button has been let go since then.
+    is_front_due: bool,
     failure: Option<Box<dyn Error>>,
     /// None for those that do not share, and once this one has finished.
     only: Option<running::Only>,
@@ -2919,6 +2976,7 @@ impl App {
                     if let Some(start) = self.current().map(|window| window.start(url, None)) {
                         self.open_window(event_loop, start);
                         if let Some(window) = self.windows.last() {
+                            window.allow_one_download(window.tabs.page().as_ref());
                             window.come_to_front(event_loop);
                         }
                     }
@@ -2941,7 +2999,8 @@ impl App {
     fn open_link(&mut self, event_loop: &ActiveEventLoop, url: Option<Url>) {
         if let Some(window) = self.current() {
             window.tabs.note_use();
-            window.tabs.open(url, true);
+            let page = window.tabs.open(url, true);
+            window.allow_one_download(page.as_ref());
             window.come_to_front(event_loop);
         }
     }
@@ -2996,7 +3055,10 @@ impl App {
     fn open_window(&mut self, event_loop: &ActiveEventLoop, start: Start) {
         let shared = self.shared.clone();
         match Browser::open(event_loop, &self.waker, &self.options, shared, start) {
-            Ok(window) => self.windows.push(window),
+            Ok(window) => {
+                self.front = Some(window.id);
+                self.windows.push(window);
+            }
             Err(error) => eprintln!("sanderling: could not open a window: {error}"),
         }
     }
@@ -3120,6 +3182,13 @@ impl ApplicationHandler<Wake> for App {
     /// Input and redraws are done. A busy page wakes the event loop all the time, and would never
     /// let them through if its work came first.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if cfg!(target_os = "macos") && std::mem::take(&mut self.is_front_due) {
+            // Only now, because macOS does it after the event.
+            let front = self.front.take();
+            if let Some(window) = self.windows.iter().find(|window| Some(window.id) == front) {
+                window.window.focus_window();
+            }
+        }
         if self.is_awake {
             self.turn(event_loop);
         }
@@ -3142,6 +3211,12 @@ impl ApplicationHandler<Wake> for App {
             // The memory that is given back while nobody uses the browser is that of all windows.
             for browser in &self.windows {
                 browser.tabs.note_use();
+            }
+        }
+        if let WindowEvent::MouseInput { state, .. } = &event {
+            match state {
+                ElementState::Pressed => self.front = None,
+                ElementState::Released => self.is_front_due = self.front.is_some(),
             }
         }
         if self.travel_takes(&event) {
@@ -3461,9 +3536,11 @@ pub fn proxies(
     follows_system: bool,
     allow: impl Fn(&str) + Send + Sync + 'static,
 ) -> Proxies {
+    let all = std::env::var("all_proxy").or_else(|_| std::env::var("ALL_PROXY"));
     let variables = Rules::from_variables(
         &preferences.network_http_proxy_uri,
         &preferences.network_https_proxy_uri,
+        &all.unwrap_or_default(),
         &preferences.network_http_no_proxy,
     );
     Proxies::new(variables, follows_system, allow)
@@ -3496,7 +3573,7 @@ fn overlay<'a>(overlays: &'a mut [Overlay], tabs: &Tabs) -> Option<&'a mut Overl
     overlays
         .iter_mut()
         .rev()
-        .find(|overlay| [page, panel].contains(&Some(overlay.page)))
+        .find(|overlay| overlay.page == page || overlay.page.is_some() && overlay.page == panel)
 }
 
 /// Whether a key pastes into a text box.

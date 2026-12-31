@@ -86,6 +86,11 @@ impl<Id: PartialEq> Gate<Id> {
         self.input = None;
     }
 
+    /// Whether the user has just done something, whatever the page has done with it.
+    pub fn is_open(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| !input.is_over())
+    }
+
     /// Whether the page may open a window now. `has_activation` is what the page's process says.
     pub fn opens(&mut self, url: Option<&Url>, has_activation: bool) -> bool {
         let Some(input) = &mut self.input else {

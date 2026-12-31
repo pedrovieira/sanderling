@@ -1288,6 +1288,11 @@ pub(crate) struct Callees {
     calls: core::cell::RefCell<Vec<Arc<[Direct]>>>,
     generation: Cell<u64>,
     table: core::cell::OnceCell<Box<[core::cell::UnsafeCell<Callee>]>>,
+    /// The functions that got newer machine code, by address, whose older code is still called, and how many calls there may be of that.
+    renewed: core::cell::RefCell<Vec<usize>>,
+    directs: Cell<usize>,
+    /// How often machine code was entered since the first of them.
+    entered: Cell<u32>,
 }
 
 impl Callees {
@@ -1300,6 +1305,12 @@ impl Callees {
         if self.generation.replace(generation) != generation {
             // SAFETY: no machine code runs, or what does goes on only after it was entered again.
             unsafe { self.forget() };
+        } else if self.entered.get() > 0 {
+            self.entered.set(self.entered.get() + 1);
+            if self.entered.get() > Self::PATIENCE {
+                // SAFETY: as above.
+                unsafe { self.lead_on() };
+            }
         }
         self.table.get_or_init(|| (0..Self::SIZE).map(|_| Self::none().into()).collect()).as_ptr().cast()
     }
@@ -1313,9 +1324,57 @@ impl Callees {
             // SAFETY: the caller's.
             unsafe { *callee.get() = Self::none() };
         }
+        self.renewed.borrow_mut().clear();
+        self.entered.set(0);
+        self.calls().iter().flat_map(|calls| &**calls).for_each(Direct::forget);
+    }
+
+    /// For each function with newer machine code there are so many calls to look through.
+    const EACH: usize = 1 << 10;
+    /// Machine code is entered so often at most until the newer code of a function is called.
+    const PATIENCE: u32 = 1 << 10;
+
+    /// The calls that are left.
+    fn calls(&self) -> core::cell::RefMut<'_, Vec<Arc<[Direct]>>> {
         let mut calls = self.calls.borrow_mut();
         calls.retain(|calls| Arc::strong_count(calls) > 1);
-        calls.iter().flat_map(|calls| &**calls).for_each(Direct::forget);
+        self.directs.set(calls.iter().map(|calls| calls.len()).sum());
+        calls
+    }
+
+    /// The function with `data` got newer machine code. The older code stays as good as it was, so that calls may go on to it for a while: a page that loads
+    /// has thousands of calls, and to look through all for each function takes longer than to run the older code.
+    ///
+    /// # Safety
+    /// As for [`Self::forget`].
+    unsafe fn renew(&self, data: &ExecutionData) {
+        self.renewed.borrow_mut().push(core::ptr::from_ref(data).addr());
+        self.entered.set(self.entered.get().max(1));
+        if self.renewed.borrow().len() * Self::EACH >= self.directs.get() {
+            // SAFETY: the caller's.
+            unsafe { self.lead_on() };
+        }
+    }
+
+    /// Calls of the functions that got newer machine code go there from now on.
+    ///
+    /// # Safety
+    /// As for [`Self::forget`].
+    #[cold]
+    unsafe fn lead_on(&self) {
+        self.entered.set(0);
+        let mut renewed = self.renewed.borrow_mut();
+        renewed.sort_unstable();
+        for callee in self.table.get().into_iter().flatten() {
+            // SAFETY: the caller's.
+            unsafe { *callee.get() = Self::none() };
+        }
+        for call in self.calls().iter().flat_map(|calls| &**calls) {
+            if renewed.binary_search(&call.data.get().addr()).is_ok() {
+                call.forget();
+            }
+        }
+        renewed.clear();
     }
 
     fn none() -> Callee {
@@ -2213,6 +2272,7 @@ impl Executor<'_> {
             if !records.is_empty() {
                 let new: Arc<[Direct]> = records.into();
                 calls.0 = new.as_ptr().expose_provenance();
+                self.callees.directs.set(self.callees.directs.get() + new.len());
                 self.callees.calls.borrow_mut().push(Arc::clone(&new));
                 heat.calls.borrow_mut().push(new);
             }
@@ -2287,7 +2347,7 @@ impl Executor<'_> {
                     heat.sites.set(machine.sites.as_ptr());
                 } else {
                     // SAFETY: the machine code that has the executor do this reads nothing there meanwhile.
-                    unsafe { self.callees.forget() };
+                    unsafe { self.callees.renew(prepared) };
                     // The older code goes on with the numbers it knows.
                     let sites: Box<[Site]> = machines.by_ref().flat_map(|m| &m.sites).map(Site::again).collect();
                     heat.sites.set(sites.as_ptr());
@@ -2631,6 +2691,9 @@ impl Executor<'_> {
         let near = if ic.met_many() { exe.lookups.near(o, name) } else { None };
         if near.is_some() {
             return near;
+        }
+        if o.get().props().is_dict() {
+            return exe.lookups.in_dict(o, name, || Self::name_at(loaded, usize::from(loaded.bytecode().insns[pc as usize].b())));
         }
         if let Some(found) = ic.accessor(o) {
             exe.lookups.keep_found(ic, o, name);
@@ -3008,6 +3071,17 @@ impl Executor<'_> {
         let name = Self::text_in(&prepared.code, usize::from(if w.op() == Some(Op::CallNamed) { w.d() } else { w.b() }));
         let number = prepared.property_name(self, pc as usize, name);
         let ic = prepared.property_ic(pc as usize);
+        if let Some(o) = of.as_object().filter(|o| o.get().props().is_dict())
+            && let Some(found) = self.lookups.in_dict(o, number, || name)
+        {
+            return match found {
+                Found::Value(v) => {
+                    self.lookups.share_in_dict(o, number);
+                    v.bits()
+                }
+                Found::Getter(getter) => self.without_call(a, o, getter),
+            };
+        }
         if let Some(o) = of.as_object().filter(|_| ic.met_many()) && let Some(found) = self.lookups.near(o, number) {
             return match found {
                 Found::Value(v) => {

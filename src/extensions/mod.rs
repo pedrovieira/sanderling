@@ -45,6 +45,7 @@ use net::request_filter::set_request_filter;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
+use servo::extension_clipboard::set_clipboard_access;
 use servo::protocol_handler::ProtocolRegistry;
 use servo::user_contents::{
     UserScriptFallback, UserScriptFilter, UserScriptRunAt, UserScriptWorld, UserStyleSheet,
@@ -66,7 +67,7 @@ use self::cookies::CookieChanges;
 pub use self::library::{Candidate, InstallQuestion, Opener};
 use self::library::{Library, short_name};
 pub use self::manifest::Extension;
-use self::manifest::{Access, ContentScript, ScriptPlace, SourceFile};
+use self::manifest::{Access, CLIPBOARD_READ, ContentScript, ScriptPlace, SourceFile};
 use self::menus::Menus;
 pub use self::menus::{MenuEntry, MenuKind};
 use self::moving::Move;
@@ -182,6 +183,9 @@ pub struct Extensions {
     /// The side panels that are open, by the number of the window.
     panels: RefCell<HashMap<u64, side_panel::Open>>,
     last_question: Cell<u64>,
+    /// The extensions that may not read the clipboard, as the user has said. They are not asked for
+    /// again until the browser starts anew.
+    kept_from_clipboard: RefCell<HashSet<String>>,
     /// Extensions from other browsers whose data is on its way.
     moves: RefCell<Vec<Move>>,
     /// The ids of those that the browser was closed in the middle of.
@@ -459,6 +463,7 @@ impl Extensions {
             last_input: Cell::new(Instant::now()),
             questions: RefCell::default(),
             last_question: Cell::default(),
+            kept_from_clipboard: RefCell::default(),
             moves: RefCell::default(),
             unfinished: RefCell::default(),
             moved: RefCell::default(),
@@ -601,8 +606,11 @@ impl Extensions {
         self.proxy_choices.borrow_mut().is_stale = true;
     }
 
-    /// Serves the extensions' files. For [`servo::ServoBuilder::protocol_registry`].
+    /// Serves the extensions' files. For [`servo::ServoBuilder::protocol_registry`]. Also tells the
+    /// engine what they may do with the clipboard.
     pub fn protocols(&self) -> ProtocolRegistry {
+        let served = self.served.clone();
+        set_clipboard_access(move |id| served.clipboard_access(id));
         let mut protocols = ProtocolRegistry::default();
         if protocols.register(SCHEME, self.served.clone()).is_err() {
             unreachable!("the scheme is allowed and there is no other handler");
@@ -1040,6 +1048,7 @@ impl Extensions {
     pub fn menu(&self, info: &ContextMenuElementInformation) -> Vec<MenuEntry> {
         self.all()
             .iter()
+            .filter(|installed| installed.extension.may_call("contextMenus"))
             .flat_map(|installed| {
                 let menus = installed.menus.borrow();
                 menus
@@ -1052,7 +1061,8 @@ impl Extensions {
 
     /// What an extension adds to the menu of its button.
     pub fn button_menu(&self, extension_id: &str) -> Vec<MenuEntry> {
-        let Some(installed) = self.get(extension_id) else {
+        let installed = self.get(extension_id);
+        let Some(installed) = installed.filter(|it| it.extension.may_call("contextMenus")) else {
             return Vec::new();
         };
         let menus = installed.menus.borrow();
@@ -1235,6 +1245,10 @@ impl Extensions {
         let Some(installed) = installed else {
             return request.failure("The extension is gone.".into());
         };
+        if !is_allowed && new.permissions.iter().any(|name| name == CLIPBOARD_READ) {
+            let id = question.extension_id.clone();
+            self.kept_from_clipboard.borrow_mut().insert(id);
+        }
         if is_allowed {
             let mut access = installed.extension.granted_access();
             access.permissions.extend(new.permissions.iter().cloned());
@@ -1253,6 +1267,7 @@ impl Extensions {
         extension.set_granted_access(access);
         permissions::save(extension, &self.storage_folder.join(&extension.id))?;
         self.use_permissions(extension);
+        self.stop_what_is_not_permitted(installed);
         if let Some(environment) = self.environment() {
             installed
                 .install_worlds(&environment.content, &self.language)
@@ -1260,6 +1275,41 @@ impl Extensions {
             installed.install_registered(&environment.content);
         }
         Ok(())
+    }
+
+    /// Ends what an extension has started with a permission that it does not have any more. Its
+    /// events, rules, registered scripts and menus go by the permissions of the moment, and are
+    /// there again if it gets them back.
+    fn stop_what_is_not_permitted(&self, installed: &Installed) {
+        let extension = &installed.extension;
+        installed.session.borrow_mut().check_request_events();
+        installed.update_request_events(&self.rules);
+        if !extension.may_call("alarms") {
+            let mut session = installed.session.borrow_mut();
+            if !session.alarms().is_empty() {
+                session.change_alarms(|alarms| alarms.clear());
+            }
+        }
+        if !extension.may_call("notifications") {
+            installed.notifications.take();
+            self.notifications_changed.set(true);
+        }
+        if !extension.may_call("offscreen") {
+            installed.close_offscreen(self);
+        }
+        if !extension.may_call("sidePanel") {
+            self.forget_panels_of(&extension.id);
+        }
+        if !extension.has_permission("nativeMessaging") {
+            let mut companions = installed.companions.borrow_mut();
+            companions.end_all(&mut installed.session.borrow_mut());
+        }
+        if extension.can_have_permission("proxy") {
+            self.proxy_choices.borrow_mut().is_stale = true;
+            self.pass_on_proxies();
+        }
+        // It can show how many requests were blocked.
+        self.buttons_changed.set(true);
     }
 
     /// `chrome.permissions.request`.
@@ -1273,30 +1323,46 @@ impl Extensions {
         });
         match missing {
             Err(error) => request.failure(error),
-            Ok(missing) if missing.is_empty() => request.success(r#"{"value":true}"#.into()),
-            Ok(access) => {
-                let mut questions = self.questions.borrow_mut();
-                // Asking again takes the place of asking before.
-                let is_old = |question: &mut Question| {
-                    question.extension_id == extension.id
-                        && matches!(question.wish, Wish::Access { .. })
-                };
-                for old in questions.extract_if(.., is_old) {
-                    if let Wish::Access { request, .. } = old.wish {
-                        request.success(r#"{"value":false}"#.into());
-                    }
-                }
-                let id = self.last_question.get() + 1;
-                self.last_question.set(id);
-                questions.push(Question {
-                    id,
-                    extension_id: extension.id.clone(),
-                    wish: Wish::Access { access, request },
-                    asked_at: Instant::now(),
-                });
-                self.notifications_changed.set(true);
+            Ok(missing) => self.ask_for(extension, missing, request),
+        }
+    }
+
+    /// When a page of an extension wants to read the clipboard, and it does not have the permission.
+    fn ask_for_clipboard(&self, extension: &Extension, request: StringRequest) {
+        if self.kept_from_clipboard.borrow().contains(&extension.id) {
+            return request.success(r#"{"value":false}"#.into());
+        }
+        let wanted = Access {
+            permissions: vec![CLIPBOARD_READ.into()],
+            ..Access::default()
+        };
+        self.ask_for(extension, permissions::missing(extension, wanted), request);
+    }
+
+    /// Asks the user for this, which the extension does not have.
+    fn ask_for(&self, extension: &Extension, access: Access, request: StringRequest) {
+        if access.is_empty() {
+            return request.success(r#"{"value":true}"#.into());
+        }
+        let mut questions = self.questions.borrow_mut();
+        // Asking again takes the place of asking before.
+        let is_old = |question: &mut Question| {
+            question.extension_id == extension.id && matches!(question.wish, Wish::Access { .. })
+        };
+        for old in questions.extract_if(.., is_old) {
+            if let Wish::Access { request, .. } = old.wish {
+                request.success(r#"{"value":false}"#.into());
             }
         }
+        let id = self.last_question.get() + 1;
+        self.last_question.set(id);
+        questions.push(Question {
+            id,
+            extension_id: extension.id.clone(),
+            wish: Wish::Access { access, request },
+            asked_at: Instant::now(),
+        });
+        self.notifications_changed.set(true);
     }
 
     /// The page that an extension has for new tabs. The last one that was added goes first.
@@ -1567,7 +1633,7 @@ impl Installed {
     ) -> Result<(), Box<dyn Error>> {
         let extension = &self.extension;
         let mut scripts = Vec::new();
-        if self.registered.borrow().is_some() {
+        if self.registered.borrow().is_some() && extension.has_permission("scripting") {
             // Makes a world in each page, so that there is one when the extension wants to run a
             // script in it.
             let everywhere = UserScriptFilter {
@@ -1661,7 +1727,7 @@ impl Installed {
                     return request.failure(error);
                 }
                 if event.starts_with("webNavigation.")
-                    && !self.extension.has_permission("webNavigation")
+                    && !self.extension.may_call(&event)
                 {
                     return request.failure(
                         "The extension does not have the webNavigation permission.".into(),
@@ -1771,6 +1837,10 @@ impl Installed {
             Request::Locks {} if place.is_page => {
                 return request.success(session.locks.describe().to_string());
             }
+            Request::Call { api, .. } if place.is_page && !self.extension.may_call(&api) => {
+                return request
+                    .failure("The extension does not have the permission for this.".into());
+            }
             Request::Call { api, args } if place.is_page => {
                 if let Some(name) = api.strip_prefix("scripting.")
                     && matches!(name, "executeScript" | "insertCSS" | "removeCSS")
@@ -1799,6 +1869,9 @@ impl Installed {
                 if api == "permissions.request" {
                     let details = args.first().unwrap_or(&Value::Null);
                     return extensions.ask_for_access(self, details, request);
+                }
+                if api == "clipboard.askToRead" {
+                    return extensions.ask_for_clipboard(&self.extension, request);
                 }
                 if let Some(name) = api.strip_prefix("offscreen.") {
                     let details = args.first().unwrap_or(&Value::Null);
@@ -1889,8 +1962,9 @@ impl Installed {
 
     fn update_request_events(&self, rules: &Rules) {
         if let Some(events) = self.session.borrow_mut().take_request_events()
-            && self.extension.has_permission("webRequest")
+            && self.extension.can_have_permission("webRequest")
         {
+            // Leaves out those that it has no permission for.
             rules.web_requests.set_listeners(&self.extension, &events);
         }
     }

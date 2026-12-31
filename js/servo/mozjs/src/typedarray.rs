@@ -6,7 +6,11 @@
 //! typed arrays or wrapping existing JS reflectors, and prevents reinterpreting
 //! existing buffers as different types except in well-defined cases.
 
+use std::cell::RefCell;
+use std::mem::size_of_val;
+use std::ops::Range;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use crate::context::JSContext;
 use crate::context::NoGC;
@@ -40,7 +44,6 @@ use crate::jsapi::JS_GetUint32ArrayData;
 use crate::jsapi::JS_GetUint8ArrayData;
 use crate::jsapi::JS_GetUint8ClampedArrayData;
 use crate::jsapi::Type;
-use crate::jsapi::UnwrapArrayBuffer;
 use crate::jsapi::UnwrapArrayBufferView;
 use crate::jsapi::UnwrapFloat32Array;
 use crate::jsapi::UnwrapFloat64Array;
@@ -134,9 +137,16 @@ enum ArrayData<T> {
 }
 
 /// A typed array wrapper.
+///
+/// Other threads may write to shared memory at any time, so nothing here borrows it: what is read
+/// from it is a copy, and what is written goes there byte by byte.
 pub struct TypedArray<T: TypedArrayElement, S: JSObjectStorage> {
     object: S,
+    /// Never of shared memory.
     computed: Cell<ArrayData<T::Element>>,
+    is_shared: bool,
+    /// What was read from shared memory. Each stays as long as this, as slices of it are handed out.
+    copies: RefCell<Vec<Box<[T::Element]>>>,
 }
 
 unsafe impl<T> CustomTrace for TypedArray<T, *mut JSObject>
@@ -151,8 +161,17 @@ where
 impl<T: TypedArrayElement, S: JSObjectStorage> TypedArray<T, S> {
     /// Create a typed array representation that wraps an existing JS reflector.
     /// This operation will fail if attempted on a JS object that does not match
-    /// the expected typed array details.
+    /// the expected typed array details, or whose memory is shared.
     pub fn from(object: *mut JSObject) -> Result<Self, ()> {
+        Self::from_even_shared(object).and_then(|array| match array.is_shared {
+            true => Err(()),
+            false => Ok(array),
+        })
+    }
+
+    /// Like `from`, but its memory may be shared. This is for the functions that WebIDL marks with
+    /// `[AllowShared]`.
+    pub fn from_even_shared(object: *mut JSObject) -> Result<Self, ()> {
         if object.is_null() {
             return Err(());
         }
@@ -165,11 +184,17 @@ impl<T: TypedArrayElement, S: JSObjectStorage> TypedArray<T, S> {
             Ok(TypedArray {
                 object: S::from_raw(unwrapped),
                 computed: Cell::new(ArrayData::NotYetComputed),
+                is_shared: JS_GetTypedArraySharedness(unwrapped),
+                copies: Default::default(),
             })
         }
     }
 
+    /// Where the elements are, if the memory is not shared.
     fn data(&self) -> Option<NonNull<[T::Element]>> {
+        if self.is_shared {
+            return None;
+        }
         if let ArrayData::Computed(data) = self.computed.get() {
             return Some(data);
         }
@@ -185,7 +210,72 @@ impl<T: TypedArrayElement, S: JSObjectStorage> TypedArray<T, S> {
 
     /// Returns the number of elements in the underlying typed array.
     pub fn len(&self) -> usize {
+        if self.is_shared {
+            return self.shared_data().len();
+        }
         self.data().map_or(0, |data| data.len())
+    }
+
+    /// Where the elements are in shared memory. That only ever grows.
+    fn shared_data(&self) -> NonNull<[T::Element]> {
+        unsafe { T::length_and_data(self.object.as_raw()) }
+            .unwrap_or(NonNull::slice_from_raw_parts(NonNull::dangling(), 0))
+    }
+
+    /// The elements of this range, or None if it reaches beyond the end or the buffer is detached.
+    /// Of shared memory it is a copy, made with this call.
+    pub fn part_safe<'a>(&'a self, no_gc: &'a NoGC, range: Range<usize>) -> Option<&'a [T::Element]> {
+        if !self.is_shared {
+            return self.as_slice_safe(no_gc)?.get(range);
+        }
+        let copy = self.copy_of_shared(range)?;
+        let place = NonNull::from(&*copy);
+        self.copies.borrow_mut().push(copy);
+        // SAFETY: nobody touches the copy again until this is dropped.
+        Some(unsafe { place.as_ref() })
+    }
+
+    /// What others write meanwhile gives torn elements, and no more, as only the copy is ever read
+    /// as such.
+    fn copy_of_shared(&self, range: Range<usize>) -> Option<Box<[T::Element]>> {
+        let data = self.shared_data();
+        if range.start > range.end || range.end > data.len() {
+            return None;
+        }
+        let mut copy: Vec<T::Element> = Vec::with_capacity(range.len());
+        // SAFETY: the range is in the memory, and the copy has room for it. Any bytes are an
+        // element.
+        unsafe {
+            let from = data.cast::<T::Element>().as_ptr().add(range.start);
+            let n = range.len() * size_of::<T::Element>();
+            read_shared(from.cast(), copy.as_mut_ptr().cast(), n);
+            copy.set_len(range.len());
+        }
+        Some(copy.into())
+    }
+
+    /// Writes the elements there, or none and returns false if they reach beyond the end or the
+    /// buffer is detached. Also works on shared memory.
+    pub fn write_safe(&mut self, no_gc: &NoGC, start: usize, elements: &[T::Element]) -> bool {
+        if self.is_shared {
+            return self.write_to_shared(start, elements);
+        }
+        let place = (start.checked_add(elements.len()))
+            .and_then(|end| self.as_mut_slice_safe(no_gc)?.get_mut(start..end));
+        place.map(|place| place.copy_from_slice(elements)).is_some()
+    }
+
+    fn write_to_shared(&self, start: usize, elements: &[T::Element]) -> bool {
+        let data = self.shared_data();
+        if start.checked_add(elements.len()).is_none_or(|end| end > data.len()) {
+            return false;
+        }
+        // SAFETY: as above.
+        unsafe {
+            let to = data.cast::<T::Element>().as_ptr().add(start);
+            write_shared(elements.as_ptr().cast(), to.cast(), size_of_val(elements));
+        }
+        true
     }
 
     /// # Unsafety
@@ -202,17 +292,29 @@ impl<T: TypedArrayElement, S: JSObjectStorage> TypedArray<T, S> {
 
     /// Retrieves an owned data that's represented by the typed array.
     /// Returns None if the underlying buffer is detached.
-    #[allow(deprecated)]
     pub fn to_vec(&self) -> Option<Vec<T::Element>>
     where
         T::Element: Clone,
     {
+        self.part_to_vec(0..self.len())
+    }
+
+    /// The elements of this range. Returns None if it reaches beyond the end, or if the underlying
+    /// buffer is detached.
+    #[allow(deprecated)]
+    pub fn part_to_vec(&self, range: Range<usize>) -> Option<Vec<T::Element>>
+    where
+        T::Element: Clone,
+    {
+        if self.is_shared {
+            return self.copy_of_shared(range).map(Vec::from);
+        }
         // This is safe, because we immediately copy from the underlying buffer
         // to an owned collection. Otherwise, one needs to be careful, since
         // the underlying buffer can easily invalidated when transferred with
         // postMessage to another thread (To remedy that, we shouldn't
         // execute any JS code between getting the data pointer and using it).
-        unsafe { self.as_slice().map(|slice| slice.to_vec()) }
+        unsafe { self.as_slice()?.get(range).map(|slice| slice.to_vec()) }
     }
 
     /// # Unsafety
@@ -230,6 +332,8 @@ impl<T: TypedArrayElement, S: JSObjectStorage> TypedArray<T, S> {
 
     /// Returns None if the underlying array buffer is detached.
     /// Otherwise, returns Some with the slice data.
+    ///
+    /// None if the memory is shared, see `part_safe` for that.
     pub fn as_slice_safe<'a>(&self, _no_gc: &'a NoGC) -> Option<&'a [T::Element]> {
         // SAFETY: The slice can only be invalidated by invoking JS engine
         //         behaviour that detaches the underlying typed array.
@@ -265,7 +369,7 @@ impl<T: TypedArrayElement, S: JSObjectStorage> TypedArray<T, S> {
     /// Return a boolean flag which denotes whether the underlying buffer
     /// is a SharedArrayBuffer.
     pub fn is_shared(&self) -> bool {
-        unsafe { JS_GetTypedArraySharedness(self.object.as_raw()) }
+        self.is_shared
     }
 }
 
@@ -296,6 +400,10 @@ impl<T: TypedArrayElementCreator + TypedArrayElement, S: JSObjectStorage> TypedA
 
     ///  Update an existed JS typed array
     pub fn update(&mut self, data: &[T::Element]) {
+        if self.is_shared {
+            assert!(self.write_to_shared(0, data));
+            return;
+        }
         unsafe {
             Self::update_raw(data, self.object.as_raw());
         }
@@ -311,6 +419,46 @@ impl<T: TypedArrayElementCreator + TypedArrayElement, S: JSObjectStorage> TypedA
             buffer.as_mut().as_mut_ptr(), /* as *mut T::Element*/
             data.len(),
         );
+    }
+}
+
+/// Also of shared memory, which only `TypedArray::from_even_shared` lets through.
+unsafe fn unwrap_buffer(object: *mut JSObject) -> *mut JSObject {
+    crate::engine::unwrap_any_buffer(object)
+}
+
+/// Whether this is a buffer of shared memory, or an array or view of one.
+pub fn is_shared(object: *mut JSObject) -> bool {
+    !object.is_null() && unsafe { JS_GetTypedArraySharedness(object) }
+}
+
+/// Copies from memory that other threads may write to.
+unsafe fn read_shared(mut from: *const u8, mut to: *mut u8, mut n: usize) {
+    while n > 0 {
+        let step = if n >= 8 && from.addr() % 8 == 0 {
+            let word = (*from.cast::<AtomicU64>()).load(Ordering::Relaxed);
+            to.cast::<u64>().write_unaligned(word);
+            8
+        } else {
+            to.write((*from.cast::<AtomicU8>()).load(Ordering::Relaxed));
+            1
+        };
+        (from, to, n) = (from.add(step), to.add(step), n - step);
+    }
+}
+
+/// Copies to memory that other threads may read and write.
+unsafe fn write_shared(mut from: *const u8, mut to: *mut u8, mut n: usize) {
+    while n > 0 {
+        let step = if n >= 8 && to.addr() % 8 == 0 {
+            let word = from.cast::<u64>().read_unaligned();
+            (*to.cast::<AtomicU64>()).store(word, Ordering::Relaxed);
+            8
+        } else {
+            (*to.cast::<AtomicU8>()).store(from.read(), Ordering::Relaxed);
+            1
+        };
+        (from, to, n) = (from.add(step), to.add(step), n - step);
     }
 }
 
@@ -352,7 +500,6 @@ macro_rules! typed_array_element {
                 let mut shared = false;
                 let mut data = ptr::null_mut();
                 $length_and_data(obj, &mut len, &mut shared, &mut data);
-                assert!(!shared);
                 NonNull::new(data).map(|data| NonNull::slice_from_raw_parts(data, len))
             }
         }
@@ -456,7 +603,7 @@ typed_array_element!(
 typed_array_element!(
     ArrayBufferU8,
     u8,
-    UnwrapArrayBuffer,
+    unwrap_buffer,
     GetArrayBufferLengthAndData,
     NewArrayBuffer,
     GetArrayBufferData

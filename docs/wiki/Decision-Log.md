@@ -1,0 +1,112 @@
+# Decision log
+
+The larger decisions in short: what we chose, what we didn't, what it cost, and what would make us think again. The pages linked at the end of each have the long version.
+
+A decision is only written down once something depends on it. "Chosen" means that it is in the public code.
+
+## Foundations
+
+### 1. Build on Servo
+**Instead of** changing Chromium, or writing an engine. **Because** it is the only Rust engine that shows real pages, with an architecture made for several processes. **Cost:** years of missing web features to catch up on, and our own copies of its crates. **Again if** Servo's direction and ours made merges impossible. [Origins](Origins-and-the-Choice-of-Servo.md)
+
+### 2. No C or C++ compiled in
+**Instead of** Rust with well-proven C libraries. **Because** it was the goal of the project, and "Rust" with a C++ engine for scripts inside would have been a label only. **Cost:** a slower JavaScript engine for now, and a lot of code that we have to maintain ourselves. **Not claimed:** faster, smaller, or free of unsafe code. [One Hundred Percent Rust](One-Hundred-Percent-Rust.md)
+
+### 3. Grow our JavaScript engine from j8
+**Instead of** SpiderMonkey (C++), Boa (which has no compiler to machine code), or one from nothing. **Because** j8 had a design modelled on V8, a compiler, and good conformance to start from. **Cost:** the largest single amount of work in the project. **Again if** another Rust engine became clearly faster. [Front end](JavaScript-Front-End.md)
+
+### 4. Keep SpiderMonkey's interface around it
+**Instead of** changing Servo's bindings to our engine's own interface. **Because** several hundred thousand lines of Servo call that interface, and each merge would conflict. **Cost:** a layer that imitates the peculiarities of another engine. **Again if** the layer ever shows up in profiles. [Hosting the engine](Hosting-the-Engine-in-Servo.md)
+
+### 5. Changed copies of crates, not a fork of Servo's repository
+**Because** untouched crates cost nothing and differences are visible. **Cost:** traits shared between crates pull more crates in. **Again** at the first move to a new Servo version, which hasn't happened yet. [The fork](Working-on-the-Servo-Fork.md)
+
+### 6. Nothing goes upstream
+**Because** Servo doesn't take contributions made with AI, and we respect that. **Cost:** we carry everything alone. **Again if** the projects change their rules.
+
+## JavaScript
+
+### 7. Cranelift for machine code
+**Instead of** j8's own code generator, or LLVM. **Because** it is written in Rust, built for this, used by Wasmtime for untrusted code, and runs on Apple silicon too, which j8's own didn't. **Cost:** it is slow for this purpose, 20 to 39 ms for a busy function. [Compiler](JavaScript-Compiler.md)
+
+### 8. An interpreter and one compiler that share a frame
+**Instead of** four tiers and deoptimization, as in V8. **Because** much of what goes wrong in browser engines goes wrong there. Our machine code keeps the function's state where the interpreter has it, so there is nothing to translate when a guess fails. **Cost:** functions run in the interpreter for longer than in other browsers, which is felt at the start of pages. **Again:** a first, quick tier is the most likely next large step. [The open question](JavaScript-Compiler.md#the-open-question-a-first-tier)
+
+### 9. Full collections only
+**Instead of** generations, which all fast engines have. **Because** they need a barrier at every place where Servo's code stores a reference, and one forgotten place frees an object in use. Without barriers, that whole class of faults can't exist. **Cost:** pauses grow with the heap. Marking on several threads and collecting while idle hide most of them. **Again if** somebody goes through all places where Servo writes such references. [Garbage collection](Garbage-Collection-and-Heap.md#why-every-collection-is-a-full-one)
+
+### 10. Follow V8 where it differs from test262
+**Because** a site broke that worked in every other browser. **Cost:** one of 54,111 tests. [Conformance](JavaScript-Conformance-and-Regular-Expressions.md#the-one-that-fails)
+
+## Graphics and pages
+
+### 11. WebGL on wgpu
+**Instead of** ANGLE (C++) or the system's OpenGL. **Cost:** an emulation of OpenGL's state, and guessing about pipelines. [WebGL](WebGL-on-wgpu.md)
+
+### 12. A checker for shaders of our own, that never accepts more than ANGLE
+**Because** whatever goes on from there reaches a graphics driver. **Cost:** a few valid oddities are refused. [The checker](WebGL-on-wgpu.md#the-checker)
+
+### 13. Wait for a calm first picture
+**Instead of** showing whatever there is at once. **Because** jumping pages feel slower than late ones. **Cost:** 30 to 200 ms until the first change, which looks bad in benchmarks that count only that. [The first view](Page-Loading.md#the-first-view-in-one-piece)
+
+### 14. Never show an old copy as if it were the page
+**Because** people click on what they see. **Cost:** a trick that would have won every speed film. [Page loading](Page-Loading.md#the-first-view-in-one-piece)
+
+### 15. Learn when to fetch a page before the click
+**Instead of** a fixed time, or never. **Cost:** some requests for pages that nobody opens. A site where this is often in vain is left alone. [Before the click](Page-Loading.md#before-the-click)
+
+### 16. Follow Chrome, not the specification, where they differ
+**Because** pages are tested in Chrome. **Cost:** some uneasiness, and less of the variety that we are in favour of. [Web compatibility](Web-Compatibility.md#chrome-is-the-specification)
+
+### 17. Old rules for Acid3
+**Because** 100 is a nice number. It is the one decision here without a technical reason, and it says little about real sites. **Again** as soon as one site breaks because of it. [Acid tests](Web-Compatibility.md#acid-tests)
+
+## Safety and privacy
+
+### 18. A process for each site, with the browser as guard
+**Instead of** a process per tab. **Because** what has to be kept apart is sites. **Cost:** 20 to 75 MB for each. [Processes](Processes-and-Sandbox.md)
+
+### 19. No sandbox, no page
+**Instead of** a warning. **Cost:** the browser is useless on systems that refuse it. [Processes](Processes-and-Sandbox.md#no-sandbox-no-page)
+
+### 20. Proven assembly for encryption
+**Instead of** Rust without exceptions. **Because** proofs beat purity here, and it takes half the time or less. **Cost:** we have to explain it. [Encryption](One-Hundred-Percent-Rust.md#encryption)
+
+### 21. Agents get an empty profile and no port
+**Instead of** the DevTools protocol. **Cost:** no Playwright. [AI agents](AI-Agents.md)
+
+### 22. Third-party cookies stay allowed, trackers are blocked
+**Instead of** blocking them all. **Because** sign-ins on many sites still need them. **Cost:** privacy, wherever a tracker isn't on the lists. **Again** when partitioned cookies are common. [Cookies](Networking-Cookies-and-Storage.md#cookies)
+
+### 23. Count copies without identifying them
+**Instead of** an id, or not counting. **Cost:** numbers that anyone could falsify, and that can't be looked at in detail. [Counting users](Browser-Shell.md#counting-users-without-knowing-them)
+
+## Product
+
+### 24. Built-in ad blocker, on from the start
+**Instead of** leaving it to extensions. **Cost:** we get the blame when a site breaks, and must decide about each rule of our own. [Ad blocking](Ad-Blocking.md)
+
+### 25. Use the system's video decoders
+**Instead of** shipping some. **Because** of patents, and since they use the graphics card. **Cost:** formats differ between computers. [Media](Media.md)
+
+### 26. No DRM
+**Because** it is a closed program that would need its owner's approval. **Cost:** no Netflix in our own window. [Media](Media.md#no-protected-video)
+
+### 27. Our own interface, drawn on change
+**Instead of** HTML or a toolkit. **Cost:** accessibility is still to be built. [The browser's own parts](Browser-Shell.md#no-toolkit-no-html)
+
+### 28. redb for all storage
+**Instead of** SQLite, RocksDB, or our own files. **Cost:** no SQL to look into a database, larger files, and one process per file. [Storage](Networking-Cookies-and-Storage.md#one-database)
+
+### 29. Early previews, with a list of what is wrong
+**Instead of** waiting until it is good. **Because** real computers and real sites find faults that we don't. **Cost:** the first impression. The warning not to use it for anything private stays until somebody else has reviewed it.
+
+## Open
+
+Not decided yet, with the arguments so far:
+
+- **A first compiler tier.** [Arguments](JavaScript-Compiler.md#the-open-question-a-first-tier)
+- **Developer tools**: our own, Firefox's by way of Servo's server, or Chrome's by way of its protocol. The last one has the most users and contradicts number 21, unless it is off by default.
+- **Installing extensions from the Chrome Web Store** with the store's own button.
+- **Service workers**: Servo's beginnings, or together with [the background pages of extensions](Extensions.md#the-background-page).
+- **Moving to a new Servo**, and when.

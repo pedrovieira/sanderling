@@ -78,6 +78,7 @@ impl State {
                     buffer: gpu,
                     in_use: &buffer.in_use,
                     offset: offset.into(),
+                    size: buffer.size,
                 };
                 then(self, &new(data))
             }
@@ -196,6 +197,7 @@ impl State {
                     buffer: buffer.gpu.as_ref().ok_or(INVALID_OPERATION)?,
                     in_use: &buffer.in_use,
                     offset: range.start.into(),
+                    size: buffer.size,
                 };
                 texture.compressed_tex_sub_image(recorder, target, level, offset, size, data)
             }

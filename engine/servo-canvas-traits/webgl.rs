@@ -2029,7 +2029,8 @@ impl TexDataType {
             TexDataType::UnsignedInt248 => 4,
             TexDataType::Float => 4,
             TexDataType::HalfFloat => 2,
-            TexDataType::Float32UnsignedInt248Rev => 4,
+            // Depth, 24 bits that are not used, and stencil.
+            TexDataType::Float32UnsignedInt248Rev => 8,
         }
     }
 

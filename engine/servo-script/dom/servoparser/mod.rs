@@ -26,7 +26,7 @@ use js::context::JSContext;
 use markup5ever::TokenizerResult;
 use mime::{self, Mime};
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
-use net_traits::policy_container::PolicyContainer;
+use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
 use net_traits::response::RedirectTaint;
 use net_traits::{
     FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
@@ -1181,6 +1181,8 @@ pub(crate) struct ParserContext {
     /// will be a non-aliased copy of the origin.
     source_origin: Option<MutableOrigin>,
     document: Option<Trusted<Document>>,
+    /// Added for Sanderling: the policies of the page that opened this one.
+    initiator_policy_container: Option<Arc<PolicyContainer>>,
 }
 
 impl ParserContext {
@@ -1214,7 +1216,13 @@ impl ParserContext {
             target_snapshot_params,
             source_origin,
             document: None,
+            initiator_policy_container: None,
         }
+    }
+
+    /// Added for Sanderling: the policies of the page that opened this one.
+    pub(crate) fn set_initiator_policy_container(&mut self, policies: Option<Arc<PolicyContainer>>) {
+        self.initiator_policy_container = policies;
     }
 
     pub(crate) fn set_policy_container(&mut self, policy_container: Option<Arc<PolicyContainer>>) {
@@ -1249,10 +1257,14 @@ impl ParserContext {
         PolicyContainer {
             // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
             csp_list: parse_csp_list_from_metadata(&metadata.headers),
-            // TODO Step 4. If environment is non-null, then set result's embedder policy to the
+            // Step 4. If environment is non-null, then set result's embedder policy to the
             // result of obtaining an embedder policy given response and environment.
             // Otherwise, set it to "unsafe-none".
-            embedder_policy: Default::default(),
+            embedder_policy: metadata
+                .headers
+                .as_ref()
+                .map(|headers| EmbedderPolicy::from_response(&metadata.final_url, headers))
+                .unwrap_or_default(),
             // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy` header given response. [REFERRERPOLICY]
             referrer_policy: ReferrerPolicy::parse_header_for_response(&metadata.headers),
         }
@@ -1622,7 +1634,7 @@ impl ParserContext {
         // Step 21.9. Set responsePolicyContainer to the result of creating a
         // policy container from a fetch response given response and request's
         // reserved client.
-        let (policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
+        let (mut policy_container, endpoints_list, link_headers, content_language, redirect_taint) =
             metadata
                 .as_ref()
                 .map(|metadata| {
@@ -1643,6 +1655,14 @@ impl ParserContext {
                     )
                 })
                 .unwrap_or_default();
+        // Added for Sanderling: a page without a server has the embedder policy of the page that
+        // opened it, see
+        // <https://html.spec.whatwg.org/multipage/#determining-navigation-params-policy-container>.
+        if let Some(initiator) = &self.initiator_policy_container &&
+            (metadata.as_ref()).is_some_and(|metadata| metadata.final_url.is_local_scheme())
+        {
+            policy_container.embedder_policy = initiator.embedder_policy.clone();
+        }
 
         // Step 21.10. Set finalSandboxFlags to the union of targetSnapshotParams's
         // sandboxing flags and responsePolicyContainer's CSP list's CSP-derived
@@ -1783,7 +1803,9 @@ impl ParserContext {
                         .expect("CrashHTML Resource not valid utf8");
                     page.replace("${details}", &details)
                 },
-                NetworkError::UnsupportedScheme |
+                NetworkError::UnsupportedScheme => {
+                    failed_page("Web pages may not open addresses of this kind.", false)
+                },
                 NetworkError::CorsGeneral |
                 NetworkError::CrossOriginResponse |
                 NetworkError::CorsCredentials |

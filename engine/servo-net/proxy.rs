@@ -191,6 +191,8 @@ static PREFERRED: LazyLock<Rules> = LazyLock::new(|| {
     Rules::from_variables(
         &servo_config::pref!(network_http_proxy_uri),
         &servo_config::pref!(network_https_proxy_uri),
+        // Servo has no preference for it.
+        "",
         &servo_config::pref!(network_http_no_proxy),
     )
 });
@@ -698,8 +700,10 @@ impl Rules {
         }
     }
 
-    /// From variables such as `http_proxy`, `https_proxy` and `no_proxy`.
-    pub fn from_variables(http: &str, https: &str, exceptions: &str) -> Self {
+    /// From variables such as `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`. As in curl,
+    /// `all` is for what has no proxy of its own.
+    pub fn from_variables(http: &str, https: &str, all: &str, exceptions: &str) -> Self {
+        let own_or_all = |own: &str| if own.trim().is_empty() { all } else { own }.to_owned();
         let read = |text: &str| {
             let server = Server::parse(text, Kind::Http)?;
             // These may have a name and a password.
@@ -717,8 +721,8 @@ impl Rules {
             Some(Arc::new([Route::Through(server)]) as Routes)
         };
         Self {
-            http: read(http),
-            https: read(https),
+            http: read(&own_or_all(http)),
+            https: read(&own_or_all(https)),
             other: None,
             bypass: Bypass::parse_names(exceptions.split(',')),
         }

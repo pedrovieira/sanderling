@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use servo::{AuthenticationRequest, DevicePoint, WebViewId};
 use vello_cpu::kurbo::Rect;
 use winit::dpi::PhysicalPosition;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
 
@@ -33,6 +33,8 @@ pub struct Travel {
     window: u64,
     /// Whether that is a window of its own, which goes with the mouse.
     is_alone: bool,
+    /// Whether an event has said that the button is up.
+    is_let_go: bool,
     /// Where on the tab the mouse holds it, before scaling.
     grip: (f64, f64),
     /// The window and the place there where it was, and where that window was, for Escape.
@@ -97,21 +99,22 @@ impl Browser {
         ((x - area.x0) / scale, (y - area.y0) / scale)
     }
 
-    /// Lets the tab go with the mouse from now on, which holds it at `grip`. Returns false if the
-    /// system does not say where windows and the mouse are.
-    pub(super) fn start_travel(&mut self, tab: TabId, grip: (f64, f64)) -> bool {
-        let Some(index) = self.tabs.index_of(tab) else {
-            return false;
-        };
+    /// Lets the tab go with the mouse from now on, which holds it at `grip`. Its place was `from`
+    /// when the mouse took it. Returns false if the system does not say where windows and the mouse
+    /// are.
+    pub(super) fn start_travel(&mut self, tab: TabId, grip: (f64, f64), from: usize) -> bool {
         if on_screen::pointer(&self.window).is_none() {
             return false;
         }
+        // Forgets an Escape from before.
+        on_screen::is_escape_pressed();
         self.shared.travelling.replace(Some(Travel {
             tab,
             window: self.id,
             is_alone: false,
+            is_let_go: false,
             grip,
-            from: (self.id, index),
+            from: (self.id, from),
             position: self.window.outer_position().ok(),
         }));
         // The other windows get nothing of this, and this one may not hear when the button is up.
@@ -149,7 +152,7 @@ impl Browser {
     /// Closes what belongs to a page that goes to another window. Returns the questions of its
     /// servers for a password, which it still waits for there.
     fn page_leaves(&mut self, page: WebViewId) -> Vec<(WebViewId, AuthenticationRequest)> {
-        self.overlays.retain(|overlay| overlay.page != page);
+        self.overlays.retain(|overlay| overlay.page != Some(page));
         self.tabs.cancel_passkeys_of(page);
         self.close_find_bar();
         let mut requests = Vec::new();
@@ -189,6 +192,16 @@ impl App {
                 }
                 true
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some(travel) = shared.travelling.borrow_mut().as_mut() {
+                    travel.is_let_go = true;
+                }
+                true
+            }
             WindowEvent::CursorMoved { .. }
             | WindowEvent::CursorLeft { .. }
             | WindowEvent::MouseInput { .. }
@@ -203,11 +216,21 @@ impl App {
         event_loop: &ActiveEventLoop,
         shared: &Shared,
     ) -> Option<Instant> {
+        if shared.travelling.borrow().is_none() {
+            return None;
+        }
+        if on_screen::is_escape_pressed() {
+            // Windows does not always give the keyboard to a window that has just opened.
+            self.cancel_travel(shared);
+            return None;
+        }
         let mut travel = shared.travelling.take()?;
         let mut index = self.window_index(travel.window)?;
         let window = &self.windows[index];
         window.tabs.index_of(travel.tab)?;
         let (pointer, is_down) = on_screen::pointer(&window.window)?;
+        // After a pause it can be down again already, for something else.
+        let is_down = is_down && !travel.is_let_go;
         if !travel.is_alone {
             let cursor = on_screen::mouse(&window.window)?;
             if window.tabs.count() == 1 {
@@ -228,6 +251,7 @@ impl App {
                     travel.is_alone = false;
                     index = to;
                     self.windows[index].come_to_front(event_loop);
+                    self.front = Some(travel.window);
                     self.windows[index].put_under_mouse(travel.tab, cursor);
                 }
                 None => self.windows[index].follow(&travel, pointer),
@@ -353,6 +377,7 @@ impl App {
         let place = self.windows[to].tabs.count();
         self.hand_over(shared, from, tab, to, place);
         self.windows[to].come_to_front(event_loop);
+        self.front = Some(self.windows[to].id);
     }
 
     /// Puts everything back to where it was.
@@ -369,6 +394,7 @@ impl App {
         if now != before {
             self.hand_over(shared, now, travel.tab, before, travel.from.1);
             self.windows[before].window.focus_window();
+            self.front = Some(travel.from.0);
         } else if travel.is_alone {
             if let Some(position) = travel.position {
                 self.windows[now].window.set_outer_position(position);

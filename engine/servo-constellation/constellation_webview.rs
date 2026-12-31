@@ -21,7 +21,7 @@ use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_constellation_traits::{ScreenshotReadinessResponse, SessionHistoryTraversalRequest};
 
 use crate::browsingcontext::{BrowsingContext, FullyActiveBrowsingContextsIterator};
-use crate::constellation::BrowsingContextGroup;
+use crate::constellation::{BrowsingContextGroup, BrowsingContextGroupRef};
 use crate::pipeline::Pipeline;
 use crate::screenshot_readiness_request::{ScreenshotReadinessRequest, ScreenshotRequestState};
 use crate::session_history::{JointSessionHistory, SessionHistoryChange};
@@ -142,6 +142,11 @@ impl ConstellationWebView {
             accessibility_active: false,
             screenshot_readiness_requests: Default::default(),
         }
+    }
+
+    /// Sanderling: that of the page it shows, or shall show first.
+    pub(crate) fn set_browsing_context_group(&mut self, group: BrowsingContextGroupRef) {
+        self.browsing_context_group = group;
     }
 
     pub(crate) fn browsing_context_group(&self) -> Rc<RefCell<BrowsingContextGroup>> {

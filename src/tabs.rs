@@ -15,7 +15,7 @@ use sanderling::pop_ups::Gate;
 use servo::{
     AuthenticationRequest, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
     EmbedderControlId, InputEventId, InputEventResult, JSValue, LoadStatus, MouseLeftViewportEvent,
-    NavigationRequest, PasskeyRequest, RenderingContext, ScreenGeometry, Servo, StringRequest, Theme,
+    NavigationRequest, OutsideLink, PasskeyRequest, RenderingContext, ScreenGeometry, Servo, StringRequest, Theme,
     UserContentManager, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     WindowRenderingContext, WorldDocumentId, WorldMessage,
 };
@@ -240,6 +240,20 @@ pub struct Tab {
     blocked: Blocked,
     /// The page that opened it, until the user does something in it.
     opener: Option<Opener>,
+    /// Whether it has led to another app since the user last did something in it. It cannot do so
+    /// again until then.
+    has_led_to_app: bool,
+}
+
+/// An address that is for another app. The user has not agreed to it yet.
+pub struct AppLink {
+    /// The page to ask on, if the tab has one.
+    pub page: Option<WebViewId>,
+    pub url: Url,
+    /// The site that leads there. None if that is not known, as for a page in a sandboxed frame.
+    pub from: Option<Url>,
+    /// Whether the user has typed or chosen it in the browser itself.
+    pub is_from_user: bool,
 }
 
 /// The windows that a page may not open.
@@ -358,6 +372,8 @@ pub struct Tabs {
     pub sign_in_requests: RefCell<Vec<(WebViewId, AuthenticationRequest)>>,
     /// Passkeys that pages have asked for, and those they no longer want.
     pub passkey_news: RefCell<Vec<PasskeyNews>>,
+    /// Links for other apps, which the user has to be asked about.
+    pub app_links: RefCell<Vec<AppLink>>,
     /// A page that has asked to be printed.
     pub print_request: Cell<Option<WebViewId>>,
     /// The key that saves the page, which gets it first and may do something else with it.
@@ -443,6 +459,7 @@ impl Tabs {
             hidden_controls: RefCell::default(),
             sign_in_requests: RefCell::default(),
             passkey_news: RefCell::default(),
+            app_links: RefCell::default(),
             print_request: Cell::default(),
             save_key: Cell::default(),
             is_save_wanted: Cell::default(),
@@ -480,6 +497,12 @@ impl Tabs {
     /// The page on the screen, if the active tab has one.
     pub fn page(&self) -> Option<WebView> {
         self.tabs.borrow().get(self.active.get())?.webview.clone()
+    }
+
+    /// One of the pages, also if its tab is hidden.
+    pub fn any_page(&self) -> Option<WebView> {
+        let tabs = self.tabs.borrow();
+        tabs.iter().find_map(|tab| tab.webview.clone())
     }
 
     pub fn url(&self) -> Option<Url> {
@@ -603,6 +626,11 @@ impl Tabs {
 
     /// Opens a tab after the others, or a tab with nothing in it.
     pub fn open(&self, url: Option<Url>, activate: bool) -> Option<WebView> {
+        if let Some(url) = url.as_ref().filter(|url| servo::leads_outside(url)) {
+            // There is nothing to show in a tab.
+            self.ask_about_app(url.clone());
+            return None;
+        }
         let page = url.clone().or_else(|| self.extensions.new_tab_page());
         let tab = Tab {
             webview: page.map(|page| self.new_page(page)),
@@ -639,8 +667,13 @@ impl Tabs {
     /// Puts a tab as close to a place as it can be. See `allowed_place`.
     fn add(&self, index: usize, tab: Tab, activate: bool) -> TabId {
         let index = self.allowed_place(tab.is_pinned, index);
-        if let Some(webview) = &tab.webview {
-            // It starts out on top of the others.
+        let is_first = self.count() == 0;
+        if let Some(webview) = &tab.webview
+            && !activate
+            && !is_first
+        {
+            // It starts out on top of the others. One that is chosen now is not hidden before, as
+            // the page would hear of it.
             webview.hide();
         }
         let mut tab = tab;
@@ -648,7 +681,6 @@ impl Tabs {
         self.last_id.set(self.last_id.get() + 1);
         let id = TabId(self.last_id.get());
         tab.id = id;
-        let is_first = self.count() == 0;
         self.tabs.borrow_mut().insert(index, tab);
         if index <= self.active.get() && !is_first {
             self.active.set(self.active.get() + 1);
@@ -708,6 +740,9 @@ impl Tabs {
 
     /// Goes to an address in the active tab.
     pub fn load(&self, url: Url) {
+        if servo::leads_outside(&url) {
+            return self.ask_about_app(url);
+        }
         let index = self.active.get();
         // The engine cannot go elsewhere before the first page has come, and that can take long.
         let unfinished = match self.tabs.borrow_mut().get_mut(index) {
@@ -732,6 +767,7 @@ impl Tabs {
             tab.noted = None;
             // The user goes there, and not the page that opened the tab.
             tab.opener = None;
+            tab.has_led_to_app = false;
         }
         match webview {
             Some(webview) => webview.load(url),
@@ -1814,6 +1850,10 @@ impl WebViewDelegate for Tabs {
         self.passkey_news.borrow_mut().push(news);
     }
 
+    fn request_outside_link(&self, webview: WebView, link: OutsideLink) {
+        self.leads_to_app(&webview, link);
+    }
+
     fn notify_print_requested(&self, webview: WebView) {
         self.print_request.set(Some(webview.id()));
         self.window.request_redraw();
@@ -1916,6 +1956,69 @@ impl WebViewDelegate for Tabs {
     }
 }
 
+/// Whether both are of one site. Hosts without a domain, such as `127.0.0.1`, are their own.
+pub fn is_of_same_site(one: &Url, other: &Url) -> bool {
+    one.host().is_some() && one.host() == other.host() || is_same_site(one, other)
+}
+
+/// Links for other apps
+impl Tabs {
+    pub fn url_of(&self, page: WebViewId) -> Option<Url> {
+        self.url_at(self.index(page)?)
+    }
+
+    /// The user wants to open such an address.
+    fn ask_about_app(&self, url: Url) {
+        self.app_links.borrow_mut().push(AppLink {
+            page: self.page().map(|page| page.id()),
+            url,
+            from: None,
+            is_from_user: true,
+        });
+        self.window.request_redraw();
+    }
+
+    /// A page leads there. It can do that once by itself, as for a sign-in that ends in an app, and
+    /// then once after each click or key.
+    fn leads_to_app(&self, webview: &WebView, link: OutsideLink) {
+        let Some(index) = self.index(webview.id()) else {
+            return;
+        };
+        // The origin of a sandboxed page is not an address.
+        let from = Url::parse(&link.from.ascii_serialization()).ok();
+        let (may_ask, was_going) = {
+            let mut tabs = self.tabs.borrow_mut();
+            let tab = &mut tabs[index];
+            // Frames of others, such as advertising, always need a click.
+            let is_foreign = link.is_in_frame
+                && !matches!((&from, &tab.url), (Some(from), Some(url)) if is_of_same_site(from, url));
+            let may_ask = !tab.has_led_to_app
+                && (!(link.needs_press || is_foreign) || tab.gate.is_open());
+            tab.has_led_to_app |= may_ask;
+            let was_going = !link.is_in_frame
+                && (!tab.has_page || tab.is_leaving || tab.url != webview.url());
+            (may_ask, was_going)
+        };
+        if was_going {
+            // The page that was there stays, or the tab closes if there was none.
+            self.download_started(webview.id());
+        }
+        if may_ask {
+            let page = match self.has(webview.id()) {
+                true => Some(webview.id()),
+                false => self.page().map(|page| page.id()),
+            };
+            self.app_links.borrow_mut().push(AppLink {
+                page,
+                url: link.url.into_url(),
+                from,
+                is_from_user: false,
+            });
+        }
+        self.window.request_redraw();
+    }
+}
+
 /// Whether the same people own both.
 fn is_same_site(one: &Url, other: &Url) -> bool {
     match (one.domain(), other.domain()) {
@@ -1934,6 +2037,7 @@ impl Tabs {
                 tab.gate.pressed(id, link);
                 tab.pressed_on = tab.url.clone();
                 tab.opener = None;
+                tab.has_led_to_app = false;
             } else {
                 tab.gate.released(id);
             }
@@ -1946,6 +2050,7 @@ impl Tabs {
             tab.gate.acted();
             tab.pressed_on = tab.url.clone();
             tab.opener = None;
+            tab.has_led_to_app = false;
         }
     }
 
@@ -2189,7 +2294,7 @@ impl Tabs {
             self.new_icons
                 .borrow_mut()
                 .retain(|(_, webview)| webview.id() != page);
-            webview.hide();
+            // It is not hidden meanwhile, because its timers would slow down.
         }
         self.link.take();
         let active = self.active.get();

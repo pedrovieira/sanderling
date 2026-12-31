@@ -1,6 +1,6 @@
 use core::fmt;
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::GcSlot as Slot;
 use crate::{Collect, Cow, GcCell, GcQueue, Mutation, ScopeLocal};
@@ -164,6 +164,8 @@ pub struct Context<'scope> {
     pub typed_makers: Cow<'scope, Option<[JsObject<'scope>; 2]>>,
     /// What `callee` asks for in the arguments of strict functions, from the first of them on.
     pub thrower: Cow<'scope, Option<JsObject<'scope>>>,
+    /// What the functions of `WebAssembly` keep for this realm, if it has them.
+    pub web_assembly: Cow<'scope, Option<JsObject<'scope>>>,
     pub known_shapes: KnownShapes,
     pub builtin_nexts: Cow<'scope, [Option<BuiltinNext<'scope>>; 6]>,
     /// The embedder's objects for this realm. No property, prototype or binding leads here from script.
@@ -179,6 +181,8 @@ pub struct Context<'scope> {
     named_shape: crate::HandleSlot<'scope, crate::Shape<'scope>>,
     pub indexed_cache: AtomicU64,
     pub async_evaluation_order: AtomicU64,
+    /// See [`Self::shares_memory`].
+    own_memory: AtomicBool,
 }
 
 /// What was found out about prototypes by their shapes, which holds until the next collection.
@@ -510,6 +514,17 @@ impl fmt::Debug for Context<'_> {
 }
 
 impl<'scope> Context<'scope> {
+    /// Whether other threads can have the WebAssembly memories that this realm makes, if they are to be shared. If not, a memory is of its realm's thread
+    /// alone and has an ordinary `ArrayBuffer`, which still runs programs that can do without threads.
+    pub fn shares_memory(&self) -> bool {
+        !self.own_memory.load(Ordering::Relaxed)
+    }
+
+    /// Has [`Self::shares_memory`] say no from now on.
+    pub fn keep_memory(&self) {
+        self.own_memory.store(true, Ordering::Relaxed);
+    }
+
     /// Lets go of the regular expressions kept for the next time they are asked for. Those in use stay.
     pub fn forget_regexps(&self, mc: &crate::Mutation<'scope>) {
         self.regexp_cache.iter().for_each(|slot| slot.set(mc.gc_scope(), None));
@@ -618,6 +633,7 @@ impl<'scope> Context<'scope> {
             document_all: Cow::new(mc, None),
             typed_makers: Cow::new(mc, None),
             thrower: Cow::new(mc, None),
+            web_assembly: Cow::new(mc, None),
             known_shapes: KnownShapes::default(),
             builtin_nexts: Cow::new(mc, [None; 6]),
             host: Cow::new(mc, None),
@@ -627,6 +643,7 @@ impl<'scope> Context<'scope> {
             named_shape: crate::HandleSlot::default(),
             indexed_cache: AtomicU64::new(0),
             async_evaluation_order: AtomicU64::new(0),
+            own_memory: AtomicBool::new(false),
             symbol_registry: mc.alloc(Cow::new(mc, alloc::vec::Vec::new())),
             modules: GcCell::new(mc, alloc::vec::Vec::new()),
             weak: GcCell::new(mc, crate::WeakState::default()),

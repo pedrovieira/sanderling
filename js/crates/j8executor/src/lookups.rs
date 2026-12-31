@@ -93,16 +93,13 @@ struct Constant {
     value: u64,
 }
 
-struct Dicts([Cell<(usize, u32)>; Self::SIZE]);
-
-impl Dicts {
-    const SIZE: usize = 1 << 8;
-}
-
-impl Default for Dicts {
-    fn default() -> Self {
-        Self([const { Cell::new((0, 0)) }; Self::SIZE])
-    }
+/// Where a dictionary has the property with a name.
+#[derive(Clone, Copy, Default)]
+struct InDict {
+    /// See [`j8framework::Props::dict_stamp`].
+    stamp: u64,
+    name: Name,
+    place: u32,
 }
 
 /// The shape and the key of lookups that came once, where another one was found that they do not take the place of yet.
@@ -129,8 +126,8 @@ pub struct Lookups {
     last: Cell<u32>,
     stored: Cell<Option<Box<[Cell<Stored>]>>>,
     constants: [Cell<Constant>; Self::CONSTANTS],
-    /// Dictionaries by address, and how often each was read since there was another in its place.
-    dicts: Dicts,
+    /// Where names are in dictionaries, once one is read. This stays true whatever is collected.
+    in_dicts: OnceCell<Box<[Cell<InDict>]>>,
     keyed: Keyed,
     /// The numbers of `get` and `set`, once they are asked for.
     traps: [Cell<Name>; 2],
@@ -155,7 +152,8 @@ impl Lookups {
     /// So many names are kept when the code with some goes.
     const NAMES: usize = 1 << 16;
     /// The most properties of a dictionary that gets a shape again.
-    const MOST: usize = 2048;
+    const MOST: usize = 1024;
+    const IN_DICTS: usize = 1 << 13;
     /// The `depth` of a lookup that was not done yet.
     const MARK: u8 = u8::MAX;
 
@@ -192,7 +190,6 @@ impl Lookups {
             table.into_iter().flatten().for_each(|place| place.set(Lookup::default()));
             stored.into_iter().flatten().for_each(|place| place.set(Stored::default()));
             self.constants.iter().for_each(|place| place.set(Constant::default()));
-            self.dicts.0.iter().for_each(|place| place.set((0, 0)));
             self.keyed.0.iter().for_each(|place| place.set((0, 0)));
         }
     }
@@ -288,15 +285,48 @@ impl Lookups {
         if !d.props().is_dict() || !d.has_ordinary_properties() || d.props().len() > Self::MOST {
             return;
         }
-        self.renew(mc);
-        let at = o.as_ptr().addr();
-        let place = &self.dicts.0[spread(at, 0, Dicts::SIZE)];
-        let count = if place.get().0 == at { place.get().1 + 1 } else { 1 };
-        place.set((at, count));
-        if count as usize > d.props().len() {
-            place.set((0, 0));
+        if d.props().dict_read() {
             d.settle_alone(mc);
         }
+    }
+
+    /// The own property `text`, whose number is `name`, of `o` if that is an ordinary object with its properties in a dictionary. Objects with thousands of
+    /// names stay ones, and scripts of Google keep all their functions in one.
+    #[inline]
+    pub fn in_dict<'scope, 't>(&self, o: JsObject<'scope>, name: Name, text: impl FnOnce() -> &'t str) -> Option<Found<'scope>> {
+        let d = o.get();
+        let stamp = d.props().dict_stamp()?;
+        if !d.is_plain() || !d.has_ordinary_properties() || name == Name::default() {
+            return None;
+        }
+        let places = self.in_dicts.get_or_init(|| (0..Self::IN_DICTS).map(|_| Cell::default()).collect::<Vec<_>>().into());
+        let place = &places[Self::in_dicts_place(stamp, name)];
+        let mut kept = place.get();
+        if (kept.stamp, kept.name) != (stamp, name) {
+            kept = InDict { stamp, name, place: u32::try_from(d.props().position(text())?).ok()? };
+            place.set(kept);
+        }
+        match d.props().dict_slot(stamp, kept.place as usize, Self::MOST)? {
+            Slot::Data(v) => v.as_lazy().is_none().then_some(Found::Value(v)),
+            Slot::Accessor { get, .. } => Some(get.map_or(Found::Value(Value::Undefined), Found::Getter)),
+        }
+    }
+
+    /// Has machine code find property `name` of `o` by itself, after [`Self::in_dict`] found it, if `o` is to stay a dictionary.
+    pub fn share_in_dict(&self, o: JsObject<'_>, name: Name) {
+        let props = o.get().props();
+        if let (Some(places), Some(kept), Some(stamp)) = (self.places.get(), self.in_dicts.get(), props.dict_stamp())
+            && props.len() > Self::MOST
+            && let kept = kept[Self::in_dicts_place(stamp, name)].get()
+            && (kept.stamp, kept.name) == (stamp, name)
+        {
+            places.shared.keep_in_dict(o, name.0, stamp, kept.place as usize);
+        }
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "to spread by")]
+    fn in_dicts_place(stamp: u64, name: Name) -> usize {
+        spread(stamp as usize, u64::from(name.0), Self::IN_DICTS)
     }
 
     /// The getter that `holder` has at `slot`, if there is an accessor. One without gives `undefined`.

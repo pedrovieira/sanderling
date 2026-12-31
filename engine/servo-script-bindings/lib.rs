@@ -53,6 +53,7 @@ pub mod routed_promise;
 pub mod script_runtime;
 pub mod serializable;
 pub mod settings_stack;
+pub mod shared_memory;
 pub mod str;
 pub mod structuredclone;
 pub mod tasks;

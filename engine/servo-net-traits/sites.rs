@@ -17,6 +17,10 @@ pub enum Sites {
     Named(Vec<String>),
     /// One that is removed, by its id.
     Extension(String),
+    /// Sanderling: exactly these origins, matched by their ASCII serialization (e.g.
+    /// `https://www.example.com`). Unlike [`Sites::Named`], a sibling subdomain is NOT included.
+    /// Used by the `Clear-Site-Data: "storage"` directive, which the spec scopes per origin.
+    Origins(Vec<String>),
 }
 
 impl Sites {
@@ -26,6 +30,7 @@ impl Sites {
             Self::All => site_of(origin).is_some(),
             Self::Named(names) => site_of(origin).is_some_and(|site| names.contains(&site)),
             Self::Extension(id) => origin.strip_prefix("chrome-extension://") == Some(id),
+            Self::Origins(origins) => origins.iter().any(|o| o == origin),
         }
     }
 }

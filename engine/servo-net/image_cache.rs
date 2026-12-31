@@ -163,6 +163,37 @@ fn svg_with_view(bytes: &[u8], id: &str) -> Option<String> {
     })
 }
 
+/// Sanderling: draws an SVG file in its own size, for copying it. Returns the width, the height and
+/// the pixels with red, green, blue and alpha. None for files with text, which has no fonts here.
+pub fn draw_svg_file(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if String::from_utf8_lossy(bytes).contains("<text") {
+        return None;
+    }
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(true);
+    let drawn = std::panic::catch_unwind(|| {
+        // As for the SVG files of pages: no other files, and not too deep.
+        let options = usvg::Options {
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_string: Box::new(|_, _| None),
+            },
+            max_depth: MAX_SVG_DEPTH,
+            ..Default::default()
+        };
+        let tree = parse_svg_document_in_memory(bytes, Arc::new(options)).ok()?;
+        let size = tree.size();
+        let most = MAX_SVG_PIXMAP_DIMENSION as f32;
+        let scale = (most / size.width().max(size.height())).min(1.);
+        let side = |length: f32| (length * scale).round().max(1.) as u32;
+        let mut pixmap = tiny_skia::Pixmap::new(side(size.width()), side(size.height()))?;
+        let transform = tiny_skia::Transform::from_scale(scale, scale);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        Some((pixmap.width(), pixmap.height(), pixmap.take_demultiplied()))
+    });
+    SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);
+    drawn.ok().flatten()
+}
+
 fn decode_bytes_sync(
     key: LoadKey,
     bytes: &[u8],

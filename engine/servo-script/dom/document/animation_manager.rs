@@ -8,6 +8,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use cssparser::ToCss;
@@ -52,6 +53,10 @@ use crate::dom::transitionevent::TransitionEvent;
 use crate::dom::types::KeyframeEffect;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::with_script_thread;
+
+/// Animations and transitions that end within this many seconds are over at once while an agent
+/// drives the browser. Longer ones say something, such as how long a message stays.
+const LONGEST_SKIPPED: f64 = 2.0;
 
 /// The set of animations for a document.
 #[derive(Default, JSTraceable, MallocSizeOf)]
@@ -675,12 +680,29 @@ impl AnimationManager {
         now: f64,
         pipeline_id: PipelineId,
     ) {
+        // An agent does not watch, and would only wait for what fades in.
+        let skips_ahead = embedder_traits::IS_AUTOMATED.load(Ordering::Relaxed);
+        let is_short = |end: f64| end - now <= LONGEST_SKIPPED;
         for animation in set.animations.iter_mut() {
+            let is_once = matches!(&animation.iteration_state,
+                KeyframesIterationState::Finite(_, count) if *count <= 1.0);
+            if skips_ahead &&
+                animation.is_new &&
+                animation.state == AnimationState::Pending &&
+                is_once &&
+                is_short(animation.started_at + animation.duration)
+            {
+                animation.started_at = now - animation.duration;
+            }
             animation.is_new = false;
         }
 
         for transition in set.transitions.iter_mut() {
             if transition.is_new {
+                let duration = transition.property_animation.duration;
+                if skips_ahead && is_short(transition.start_time + duration) {
+                    transition.start_time = now - duration;
+                }
                 self.add_transition_event(
                     key,
                     transition,

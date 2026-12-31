@@ -7,6 +7,7 @@ use std::path::Path;
 use profile::mem as profile_mem;
 use servo_base::generic_channel as base_channel;
 use servo_base::generic_channel::GenericSend;
+use net_traits::sites::Sites;
 use servo_base::id::TEST_WEBVIEW_ID;
 use servo_default_resources as _;
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -400,6 +401,44 @@ fn clear_data_for_sites_local() {
 fn clear_data_for_sites_local_in_memory() {
     let test = WebStorageTest::new_in_memory();
     test_clear_data_for_sites(test, WebStorageType::Local);
+}
+
+#[test]
+fn clear_site_data_storage_is_per_origin() {
+    // The Clear-Site-Data "storage" directive (StorageThreads::forget with Sites::Origins) clears
+    // only the responding ORIGIN. A sibling subdomain and an unrelated site must both survive.
+    let test = WebStorageTest::new_in_memory();
+    let threads = test.threads();
+    let storage_type = WebStorageType::Local;
+    let cleared = ServoUrl::parse("https://example.com").unwrap();
+    let sibling = ServoUrl::parse("https://sub.example.com").unwrap();
+    let unrelated = ServoUrl::parse("https://other.example").unwrap();
+
+    for url in [&cleared, &sibling, &unrelated] {
+        let _ = test.set_item(storage_type, &url.origin(), "k", "v");
+        assert_eq!(test.length(storage_type, &url.origin()), 1);
+    }
+
+    // As servo.rs does for a Clear-Site-Data: "storage" response from https://example.com.
+    threads.forget(&Sites::Origins(vec![
+        cleared.origin().ascii_serialization().into_owned(),
+    ]));
+
+    assert_eq!(test.length(storage_type, &cleared.origin()), 0);
+    assert_eq!(
+        test.length(storage_type, &sibling.origin()),
+        1,
+        "a sibling subdomain's storage must survive (per-origin, not per-site)"
+    );
+    assert_eq!(
+        test.length(storage_type, &unrelated.origin()),
+        1,
+        "an unrelated site's storage must survive"
+    );
+    assert_eq!(
+        test.get_item(storage_type, &sibling.origin(), "k"),
+        Some("v".to_owned())
+    );
 }
 
 #[test]

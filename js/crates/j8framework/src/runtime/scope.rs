@@ -99,6 +99,9 @@ pub trait Invoke<'scope> {
         None
     }
 
+    /// Runs what other threads want done between two instructions ([`crate::Termination::interrupt`]), for a native that waits.
+    fn serve_interrupts(&self, _agent: &mut Scope<'scope, '_>) {}
+
     /// Collect the heap at once from inside the running native, keeping `held` and updating it in place, when the native was called straight from running
     /// code at a safe point and nothing else on the stack keeps values the collector cannot see. Returns whether it collected.
     fn collect(&self, _agent: &mut Scope<'scope, '_>, _held: &mut [Value<'scope>]) -> bool {

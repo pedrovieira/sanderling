@@ -288,9 +288,18 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     /// Section 14.2 Block Statement
     pub(crate) fn parse_block(&mut self) -> ArenaBox<'a, BlockStatement<'a>> {
         let start = self.cur_start();
-        let body = self.parse_normal_list(Kind::LCurly, Kind::RCurly, |p| {
-            p.parse_statement_list_item(StatementContext::StatementList)
-        });
+        // Sanderling: bundles have most of their statements in a few `try` blocks, so these may be pieces too
+        let opening_span = self.cur_token().span();
+        self.expect(Kind::LCurly);
+        let mut body = ArenaVec::new_in(self);
+        while !self.at(Kind::RCurly) && !self.has_fatal_error() {
+            if let Some(piece) = self.take_piece() {
+                body.extend(piece);
+            } else {
+                body.push(self.parse_statement_list_item(StatementContext::StatementList));
+            }
+        }
+        self.expect_closing(Kind::RCurly, opening_span);
         BlockStatement::boxed(self.end_span(start), body, self)
     }
 

@@ -6,10 +6,19 @@
   const host = globalThis.__sanderlingHost;
   /** Which frame an `<iframe>` holds, or without one, which frame this is. */
   const frameOf = globalThis.__sanderlingFrame;
+  /** What the page has started: when its next timer is due, how much it has asked for, how much of that is still to come, and how often it went elsewhere. */
+  const busy = () => {
+    const [due, asked, running, departures] = globalThis.__sanderlingBusy().split(" ").map(Number);
+    return { due: due < 0 ? Infinity : due, asked, running, departures };
+  };
+
+  const shown = globalThis.__sanderlingShown;
 
   const LONGEST_LABEL = 160;
   const LONGEST_VALUE = 200;
   const MOST_OPTIONS = 15;
+  /** How much later than it should a timer of the page may run, in milliseconds. */
+  const LATEST_TIMER = 500;
   /** The smallest frame that is worth reading. Smaller ones only measure. */
   const SMALLEST_FRAME = 50;
   /** In front of the name of a frame, where its text belongs. The browser puts it in. No other text has this character. */
@@ -68,6 +77,35 @@
     return parts && { red: parts[0], green: parts[1], blue: parts[2], alpha: parts[3] ?? 1 };
   }
 
+  /** The styles that were asked for, by the texts of `shown`. Most elements look like many others. */
+  const styles = new Map();
+
+  function styleOf(element) {
+    const text = shown(element);
+    let style = styles.get(text);
+    if (!style) {
+      const [display, opacity, visibility, position, overflow, clip, spaces, cursor, size, backgroundClip, color, background, picture] = text.split("\n");
+      style = {
+        display: display || "none",
+        opacity: parseFloat(opacity),
+        isVisible: visibility === "visible",
+        isPlaced: position === "absolute" || position === "fixed",
+        canOverflow: overflow === "visible",
+        isClipped: /^rect\((0|1)px,? (0|1)px,? (0|1)px,? (0|1)px\)$/.test(clip),
+        isPreformatted: spaces === "preserve",
+        isPointer: cursor === "pointer",
+        size: parseFloat(size),
+        isCutToText: backgroundClip === "text",
+        color: parseColor(color),
+        background: parseColor(background),
+        hasPicture: picture === "picture",
+      };
+      if (styles.size > 1000) styles.clear();
+      styles.set(text, style);
+    }
+    return style;
+  }
+
   const isSame = (one, other) =>
     Math.abs(one.red - other.red) + Math.abs(one.green - other.green) + Math.abs(one.blue - other.blue) < 18;
 
@@ -86,8 +124,8 @@
     if (box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth) {
       for (const other of document.elementsFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2)) {
         if (other.contains(element)) continue;
-        const style = getComputedStyle(other);
-        if (style.backgroundImage !== "none" || (parseColor(style.backgroundColor)?.alpha ?? 0) > 0.1) return true;
+        const style = styleOf(other);
+        if (style.hasPicture || (style.background?.alpha ?? 0) > 0.1) return true;
       }
     }
     return false;
@@ -95,12 +133,12 @@
 
   /** Whether an element is there for programs only: a pixel in size, or beside the page. */
   function isTuckedAway(element, style) {
-    const isPlaced = style.position === "absolute" || style.position === "fixed";
-    if (!isPlaced && style.overflowX === "visible") return false;
+    const { isPlaced, canOverflow } = style;
+    if (!isPlaced && canOverflow) return false;
     const box = element.getBoundingClientRect();
-    if (style.overflowX !== "visible" && box.width <= 1 && box.height <= 1 && element.firstChild) return true;
+    if (!canOverflow && box.width <= 1 && box.height <= 1 && element.firstChild) return true;
     if (!isPlaced || (box.width === 0 && box.height === 0)) return false;
-    if (/^rect\((0|1)px,? (0|1)px,? (0|1)px,? (0|1)px\)$/.test(style.clip)) return true;
+    if (style.isClipped) return true;
     return box.right + scrollX <= 0 || box.bottom + scrollY <= 0;
   }
 
@@ -166,6 +204,7 @@
   function read({ links }) {
     const main = [];
     const around = [];
+    const controls = [];
     let lines = main;
     let line = "";
     let prefix = "";
@@ -214,8 +253,8 @@
       if (context.isHidden || context.isLabel) return;
       if (context.isUnseen === undefined) {
         const { style, background, element } = context;
-        const color = parseColor(style.color);
-        context.isUnseen = parseFloat(style.fontSize) < 3 || (color && style.backgroundClip !== "text" &&
+        const { color } = style;
+        context.isUnseen = style.size < 3 || (color && !style.isCutToText &&
           (color.alpha < 0.08 || (background && isSame(color, background) && !hasPictureBehind(element))));
       }
       if (context.isUnseen) {
@@ -237,6 +276,7 @@
     }
 
     function put(description, element) {
+      controls.push([description, element]);
       line += `${line && !/\s$/.test(line) ? " " : ""}[${description}${NUMBER}${number(element)}) `;
     }
 
@@ -248,30 +288,29 @@
         else end();
         return;
       }
-      const style = getComputedStyle(element);
+      const style = styleOf(element);
       if (style.display === "none") return;
       const isInput = tag === "INPUT";
-      if (parseFloat(style.opacity) < 0.05 && !isInput) {
+      if (style.opacity < 0.05 && !isInput) {
         if (element.textContent.trim()) hidden++;
         return;
       }
       if (!isInput && isTuckedAway(element, style)) {
         return;
       }
-      const isHidden = style.visibility !== "visible";
-      const own = parseColor(style.backgroundColor);
-      const isPlaced = style.position === "absolute" || style.position === "fixed";
-      const background = style.backgroundImage !== "none" ? null
+      const isHidden = !style.isVisible;
+      const own = style.background;
+      const background = style.hasPicture ? null
         : own?.alpha > 0.9 ? own
-        : own?.alpha > 0.05 || isPlaced ? null
+        : own?.alpha > 0.05 || style.isPlaced ? null
         : parent.background;
       const context = {
         style, background, element, isHidden,
         inControl: parent.inControl,
         inCell: parent.inCell,
         isLabel: parent.isLabel,
-        isPointer: style.cursor === "pointer",
-        isPreformatted: style.whiteSpace.startsWith("pre") && tag !== "TEXTAREA" && style.whiteSpace !== "pre-line",
+        isPointer: style.isPointer,
+        isPreformatted: style.isPreformatted && tag !== "TEXTAREA",
       };
       const role = roleOf(element);
 
@@ -407,19 +446,18 @@
     }
 
     if (document.body) {
-      const style = getComputedStyle(document.body);
-      const root = parseColor(getComputedStyle(document.documentElement).backgroundColor);
+      const root = styleOf(document.documentElement).background;
       visit(document.body, {
         background: root?.alpha > 0.9 ? root : { red: 255, green: 255, blue: 255, alpha: 1 },
-        isPointer: style.cursor === "pointer",
+        isPointer: styleOf(document.body).isPointer,
       });
       end();
     }
     const open = [...document.querySelectorAll("dialog[open], [role=dialog], [role=alertdialog]")]
-      .filter((dialog) => dialog.getClientRects().length && getComputedStyle(dialog).visibility === "visible").length;
+      .filter((dialog) => dialog.getClientRects().length && styleOf(dialog).isVisible).length;
     return {
       title: shorten(squeeze(document.title), 200), url: location.href,
-      main, around, hidden, open,
+      main, around, hidden, open, controls,
       scrolled: Math.round(scrollY), height: Math.round(document.documentElement?.scrollHeight ?? 0), window: innerHeight,
     };
   }
@@ -435,15 +473,53 @@
     return found;
   }
 
+  /**
+   * The controls with a name, as `read` shows them: those with just that name, and those that have it
+   * in theirs. `isField` is for looking for something to fill in.
+   */
+  function look({ name, isField }) {
+    const simple = (text) => squeeze(text).toLowerCase().replaceAll('"', "'");
+    const wanted = simple(name);
+    const same = [];
+    const similar = [];
+    const known = new Set();
+    for (const [description, element] of read({}).controls) {
+      if (known.has(element)) continue;
+      known.add(element);
+      const role = roleOf(element);
+      const isText = isEditable(element) || TEXT_ROLES.has(role) || element.localName === "textarea" ||
+        (element.localName === "input" && !BUTTON_TYPES.has(element.type) && !/^(checkbox|radio)$/.test(element.type));
+      const canFill = isText || element.localName === "select" || element.localName === "label" ||
+        /^(checkbox|radio)$/.test(element.type) || /^(checkbox|radio|switch|combobox)$/.test(role);
+      if (isField && !canFill) continue;
+      const quoted = /^[a-z -]+ "([^"]*)"/.exec(description)?.[1];
+      const plain = description.replace(/(, (checked|selected|pressed|disabled|required|read only|open|closed|not valid))+$/, "");
+      const names = [description, plain, quoted ?? plain.replace(/^button /, ""), role && plain.replace(`${role} `, "")].map(simple);
+      const found = {
+        ref: number(element),
+        text: `[${shorten(description, LONGEST_LABEL)}](${number(element)})`,
+        // A field and its button often have the same name.
+        rank: !isField && isText ? 1 : 0,
+        leads: element.localName === "a" ? element.href : "",
+      };
+      if (names.includes(wanted)) same.push(found);
+      else if (wanted && simple(quoted ?? plain).includes(wanted)) similar.push(found);
+    }
+    return { same: same.slice(0, 20), similar: similar.slice(0, 20) };
+  }
+
   // Acting
 
   const sleep = (time) => new Promise((resolve) => setTimeout(resolve, time));
 
   /** Waits until a change has been drawn. */
-  const drawn = () => Promise.race([
-    new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-    sleep(150),
-  ]);
+  const drawn = (longest = 500) => new Promise((resolve) => {
+    const limit = setTimeout(resolve, longest);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      clearTimeout(limit);
+      resolve();
+    }));
+  });
 
   function deepest(x, y) {
     let found = document.elementFromPoint(x, y);
@@ -469,6 +545,16 @@
 
   /** Brings an element into view and says where to click on it. */
   async function point({ ref }) {
+    const end = performance.now() + 2000;
+    for (;;) {
+      const found = await tryPoint(ref);
+      // A page that is not drawn yet has nothing anywhere.
+      if (!found.isNowhere || performance.now() > end) return found;
+      await sleep(30);
+    }
+  }
+
+  async function tryPoint(ref) {
     let element = find(ref);
     if (!element) return GONE;
     if (element.disabled) return { error: "This control is disabled." };
@@ -504,7 +590,7 @@
     }
     return cover
       ? { error: "Something else covers this element. Close that first. It is:", about: describe(cover) }
-      : { error: "This element is not in view and cannot be scrolled to." };
+      : { error: "This element is not in view and cannot be scrolled to.", isNowhere: true };
   }
 
   /** Where a frame's page starts in this one. */
@@ -574,18 +660,20 @@
   function selectAll({ ref }) {
     const element = find(ref);
     if (!element) return GONE;
+    let hasMoved = false;
     let focused = document.activeElement;
     while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
     if (!focused || focused === document.body) {
       element.focus();
       focused = element;
+      hasMoved = true;
     }
     if (typeof focused.select === "function" && "value" in focused) {
       focused.select();
-      return { holds: focused.value.length > 0 };
+      return { hasMoved, holds: focused.value.length > 0 };
     }
     getSelection().selectAllChildren(focused);
-    return { holds: squeeze(focused.innerText).length > 0 };
+    return { hasMoved, holds: squeeze(focused.innerText).length > 0 };
   }
 
   function holds({ ref }) {
@@ -613,34 +701,60 @@
     return { moved: Math.round(element.scrollTop - before), at: Math.round(element.scrollTop), height: element.scrollHeight };
   }
 
-  /** Waits until the page has not changed for a while. */
   /** Whether the page has nothing to show yet, as when a script is still to build it. */
   const isEmpty = () =>
-    !squeeze(document.body?.innerText) && !document.querySelector("img, canvas, video, svg, input, button, iframe");
+    !document.querySelector("img, canvas, video, svg, input, button, iframe") &&
+    ![...document.querySelectorAll("h1, p, a, li")].slice(0, 20).some((element) => element.innerText.trim()) &&
+    !squeeze(document.body?.innerText);
 
-  async function quiet({ time, limit }) {
-    const end = performance.now() + limit;
+  /** What `busy` said when somebody last waited for it. */
+  let known = busy();
+
+  /**
+   * Waits until the page is done with what it does. `time` is for a page that has started nothing:
+   * it is done when nothing changes for so long. `timers` is how far ahead one of its timers counts.
+   * Answers at once when it goes elsewhere, and soon when it has asked for something, as the browser
+   * knows more about that.
+   */
+  async function quiet({ time, timers, limit }) {
+    const start = performance.now();
+    const end = start + limit;
     while (document.readyState === "loading") {
-      if (performance.now() > end) return { isQuiet: false };
-      await sleep(10);
+      if (performance.now() > end) return {};
+      await sleep(4);
     }
     let changed = performance.now();
     const observer = new MutationObserver(() => (changed = performance.now()));
     observer.observe(document, { childList: true, subtree: true, characterData: true });
     try {
-      while (performance.now() < end) {
-        const left = changed + time - performance.now();
-        if (left <= 0) return { isQuiet: true, isEmpty: isEmpty() };
-        await sleep(Math.min(left, time));
+      for (;;) {
+        // Short, but a turn for everything that the page has waiting.
+        await sleep(4);
+        const before = known;
+        known = busy();
+        if (known.departures !== before.departures) return { isLeaving: true };
+        const now = performance.now();
+        if (known.asked !== before.asked || known.running !== before.running) changed = now;
+        if (now >= end) return known.running ? {} : { isQuiet: false };
+        if (known.running) continue;
+        // One timer often starts the next one, for as long as the page is open. One that should have
+        // run already is only late, as on a busy machine.
+        const isDue = known.due <= timers && now - start < timers + (known.due > 0 ? time : LATEST_TIMER);
+        if (now - changed < time || isDue) continue;
+        // What a click has changed, such as a style, may show only in the next pictures.
+        await drawn(500);
+        if (changed > now) continue;
+        const { asked, running, departures } = busy();
+        if (asked === known.asked && !running && departures === known.departures) return { isQuiet: true, isEmpty: isEmpty() };
       }
-      return { isQuiet: false };
     } finally {
       observer.disconnect();
     }
   }
 
   const commands = {
-    read, point, frame, set, selectAll, holds, scroll, quiet,
+    read: (options) => ({ ...read(options), controls: undefined }), look,
+    drawn: () => drawn().then(() => ({})), point, frame, set, selectAll, holds, scroll, quiet,
     where: () => ({ name: frameOf(), inside: framesIn(document).map((element) => frameOf(element)).filter(Boolean) }),
     contains: ({ text }) => ({ found: squeeze(document.body?.innerText).toLowerCase().includes(squeeze(text).toLowerCase()) }),
   };

@@ -9,6 +9,7 @@
 //! is probably a better fit for the `servo_constellation_traits` crate.
 
 pub mod blocking_wheel;
+pub mod extension_clipboard;
 pub mod opacities;
 pub mod page_errors;
 pub mod page_filter;
@@ -27,6 +28,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::{Debug, Display, Error, Formatter};
 use std::hash::Hash;
+use std::time::Duration;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -530,6 +532,56 @@ pub enum ClipboardFiles {
     Files,
 }
 
+/// Sanderling: What a page puts into the system clipboard with `navigator.clipboard.write()`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ClipboardContents {
+    pub text: Option<String>,
+    /// Without scripts and the like, see `clean_html.rs` in script.
+    pub html: Option<String>,
+    pub picture: Option<ClipboardPicture>,
+}
+
+/// Sanderling: A picture for the system clipboard. The process of the page has decoded it, so no
+/// other program gets to see the file that the page had.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClipboardPicture {
+    pub width: u32,
+    pub height: u32,
+    /// Red, green, blue and alpha, not multiplied.
+    pub pixels: GenericSharedMemory,
+}
+
+impl ClipboardContents {
+    /// How many bytes the text and the HTML may have together.
+    pub const MOST_TEXT: usize = 64 << 20;
+    /// How many pixels a picture may have. This is a bit more than a screen of 7680 by 4320.
+    pub const MOST_PIXELS: u64 = 36_000_000;
+    /// How long after the start of a write its contents may arrive.
+    pub const TIME: Duration = Duration::from_secs(30);
+
+    /// Whether this is something, not too much, and right in itself.
+    pub fn is_fine(&self) -> bool {
+        let length = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+        let has_any = self.text.is_some() || self.html.is_some() || self.picture.is_some();
+        has_any &&
+            length(&self.text).saturating_add(length(&self.html)) <= Self::MOST_TEXT &&
+            self.picture.as_ref().is_none_or(|picture| {
+                let pixels = u64::from(picture.width) * u64::from(picture.height);
+                (1..=Self::MOST_PIXELS).contains(&pixels) &&
+                    picture.pixels.len() as u64 == pixels * 4
+            })
+    }
+}
+
+/// Sanderling: What came of [`EmbedderMsg::SetClipboard`].
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub enum ClipboardWriteResult {
+    Written,
+    /// The picture is none, or too large.
+    BadPicture,
+    Failed,
+}
+
 /// Messages towards the embedder.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum EmbedderMsg {
@@ -566,6 +618,22 @@ pub enum EmbedderMsg {
     GetClipboardFiles(WebViewId, GenericCallback<ClipboardFiles>),
     /// Sets system clipboard contents
     SetClipboardText(WebViewId, String),
+    /// Sanderling: A page begins to write to the clipboard, but what it writes may still take a
+    /// while. This allows one [`EmbedderMsg::SetClipboard`] later, if the page may write now.
+    BeginClipboardWrite(WebViewId),
+    /// Sanderling: What the page writes to the clipboard.
+    SetClipboard(
+        WebViewId,
+        ClipboardContents,
+        GenericCallback<ClipboardWriteResult>,
+    ),
+    /// Sanderling: What the extension with this id may do with the clipboard now, in this webview.
+    /// Its pages ask.
+    GetClipboardAccess(
+        WebViewId,
+        String,
+        GenericSender<extension_clipboard::ClipboardAccess>,
+    ),
     /// Sanderling: a page wants to make or use a passkey. `ImmutableOrigin` is that of the page.
     Passkey(
         WebViewId,

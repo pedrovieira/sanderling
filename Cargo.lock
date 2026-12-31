@@ -260,8 +260,6 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 [[package]]
 name = "arboard"
 version = "3.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
 dependencies = [
  "clipboard-win",
  "image",
@@ -3515,6 +3513,7 @@ dependencies = [
  "j8framework",
  "j8lockfree",
  "j8taskqueue",
+ "memchr",
  "num-bigint 0.4.8",
  "num-traits",
  "ryu-js",
@@ -6581,6 +6580,7 @@ dependencies = [
  "serde_json",
  "servo",
  "servo-allocator",
+ "servo-base",
  "servo-net",
  "servo-net-traits",
  "servo-pixels",

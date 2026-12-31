@@ -596,6 +596,10 @@ pub(crate) struct Document {
     #[no_trace]
     #[conditional_malloc_size_of]
     policy_container: DomRefCell<StdArc<PolicyContainer>>,
+    /// Whether the document's agent cluster is origin-keyed, requested with the
+    /// `Origin-Agent-Cluster: ?1` response header. When set, `document.domain` must not relax the
+    /// origin. <https://html.spec.whatwg.org/multipage/#origin-keyed-agent-clusters>
+    origin_keyed: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-preloaded-resources>
     #[no_trace]
     preloaded_resources: DomRefCell<PreloadedResources>,
@@ -694,6 +698,9 @@ pub(crate) struct Document {
     fonts: MutNullableDom<FontFaceSet>,
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
     visibility_state: Cell<DocumentVisibilityState>,
+    /// Added for Sanderling: whether the tab of this document is hidden, which is the "system
+    /// visibility state" of the specification.
+    is_tab_hidden: Cell<bool>,
     /// <https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml>
     status_code: Option<u16>,
     /// <https://html.spec.whatwg.org/multipage/#is-initial-about:blank>
@@ -1460,12 +1467,15 @@ impl Document {
                 let window = document.window();
                 // Step 4.6.1
                 if document.page_showing.get() {
+                    // Sanderling: the tab may have changed while the document was not active.
+                    document.follow_tab_visibility(cx);
                     return;
                 }
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
                 // Step 4.6.3 Update the visibility state of document to "visible".
-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
+                // Sanderling: or to that of the tab, which may be in the back.
+                document.follow_tab_visibility(cx);
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 let event = PageTransitionEvent::new(
@@ -2396,6 +2406,11 @@ impl Document {
     pub(crate) fn set_policy_container(&self, policy_container: StdArc<PolicyContainer>) {
         *self.policy_container.borrow_mut() = policy_container;
         self.update_upgrade_insecure_navigations_set();
+    }
+
+    /// Marks the document's agent cluster as origin-keyed (from `Origin-Agent-Cluster: ?1`).
+    pub(crate) fn set_origin_keyed(&self, origin_keyed: bool) {
+        self.origin_keyed.set(origin_keyed);
     }
 
     pub(crate) fn set_csp_list(&self, csp_list: Option<CspList>) {
@@ -4924,6 +4939,7 @@ impl Document {
             referrer,
             target_element: MutNullableDom::new(None),
             policy_container: DomRefCell::new(StdArc::new(PolicyContainer::default())),
+            origin_keyed: Cell::new(false),
             preloaded_resources: Default::default(),
             ignore_destructive_writes_counter: Default::default(),
             ignore_opens_during_unload_counter: Default::default(),
@@ -4956,10 +4972,9 @@ impl Document {
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
             fonts: Default::default(),
-            // TODO: This is intended to workaround the issue where `visibilityState`
-            // is always hidden. This should really be hooked with system visibility
-            // which involves more work.
+            // Changed for Sanderling: see `start_in_hidden_tab` and `set_tab_hidden`.
             visibility_state: Cell::new(DocumentVisibilityState::Visible),
+            is_tab_hidden: Cell::new(false),
             status_code,
             is_initial_about_blank: Cell::new(is_initial_about_blank),
             allow_declarative_shadow_roots: Cell::new(allow_declarative_shadow_roots),
@@ -5687,6 +5702,18 @@ impl Document {
         shadow_roots.remove(&Dom::from_ref(shadow_root));
     }
 
+    /// Whether an element in one of the document's shadow trees may have all the names that `bits`
+    /// stand for. See [`Element::subtree_may_have`].
+    pub(crate) fn shadow_trees_may_have(&self, no_gc: &NoGC, bits: u64) -> bool {
+        self.shadow_roots.borrow().iter().any(|shadow_root| {
+            shadow_root
+                .upcast::<Node>()
+                .children_unrooted(no_gc)
+                .filter_map(UnrootedDom::downcast::<Element>)
+                .any(|element| element.subtree_may_have(bits))
+        })
+    }
+
     pub(crate) fn invalidate_shadow_roots_stylesheets(&self) {
         self.shadow_roots_styles_changed.set(true);
     }
@@ -6105,6 +6132,66 @@ impl Document {
             .fire_bubbling_event(cx, atom!("visibilitychange"));
     }
 
+    /// Added for Sanderling: the document is made in a tab that is hidden. Nobody can have heard of
+    /// another state, so there is no event.
+    ///
+    /// Pages that extensions keep behind the scenes stay visible for themselves.
+    pub(crate) fn start_in_hidden_tab(&self) {
+        if self.url().scheme() == "chrome-extension" {
+            return;
+        }
+        self.is_tab_hidden.set(true);
+        self.visibility_state.set(DocumentVisibilityState::Hidden);
+    }
+
+    pub(crate) fn is_tab_hidden(&self) -> bool {
+        self.is_tab_hidden.get()
+    }
+
+    /// Added for Sanderling: the tab has been hidden or shown.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#system-visibility-state>
+    pub(crate) fn set_tab_hidden(&self, is_hidden: bool) {
+        if self.is_tab_hidden.get() == is_hidden ||
+            (is_hidden && self.window.is_extension_page_never_shown())
+        {
+            return;
+        }
+        self.is_tab_hidden.set(is_hidden);
+        // One that has been left is hidden already, and learns the rest when it is back.
+        if !self.is_fully_active() {
+            return;
+        }
+        let document = Trusted::new(self);
+        self.owner_global()
+            .task_manager()
+            .user_interaction_task_source()
+            .queue(task!(update_visibility_state: move |cx| {
+                let document = document.root();
+                if document.is_fully_active() {
+                    document.follow_tab_visibility(cx);
+                }
+            }));
+    }
+
+    fn follow_tab_visibility(&self, cx: &mut JSContext) {
+        let state = if self.is_tab_hidden.get() {
+            DocumentVisibilityState::Hidden
+        } else {
+            DocumentVisibilityState::Visible
+        };
+        let playing: Vec<DomRoot<HTMLMediaElement>> = self
+            .active_media_elements
+            .borrow()
+            .iter()
+            .map(|element| DomRoot::from_ref(&**element))
+            .collect();
+        for element in &playing {
+            element.follow_tab_visibility();
+        }
+        self.update_visibility_state(cx, state);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#is-initial-about:blank>
     pub(crate) fn is_initial_about_blank(&self) -> bool {
         self.is_initial_about_blank.get()
@@ -6412,6 +6499,14 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     // https://html.spec.whatwg.org/multipage/#globaleventhandlers
     global_event_handlers!();
 
+    // Added for Sanderling.
+    // https://html.spec.whatwg.org/multipage/#handler-onvisibilitychange
+    event_handler!(
+        visibilitychange,
+        GetOnvisibilitychange,
+        SetOnvisibilitychange
+    );
+
     // https://html.spec.whatwg.org/multipage/#handler-onreadystatechange
     event_handler!(
         readystatechange,
@@ -6694,7 +6789,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             };
 
         // Step 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
-        // TODO
+        // The document asked for an origin-keyed agent cluster with `Origin-Agent-Cluster: ?1`, so
+        // document.domain must not relax the origin and a cross-subdomain DOM access stays blocked.
+        if self.origin_keyed.get() {
+            return Ok(());
+        }
 
         // Step 7. Set this's origin's domain to the result of parsing the given value.
         self.origin().set_domain(host);

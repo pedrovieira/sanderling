@@ -1,4 +1,4 @@
-use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+use alloc::alloc::{Layout, alloc_zeroed};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,12 +16,41 @@ use j8lockfree::OnceBox;
 
 use crate::{Error, Termination};
 
-const SHARED_ALIGN: usize = 16;
-
 pub enum Backing {
     Owned(Vec<u8>),
     External(External),
-    Shared(Arc<SharedMemory>),
+    Shared(SharedBytes),
+}
+
+/// The bytes of a `SharedArrayBuffer`.
+#[derive(Clone)]
+pub struct SharedBytes {
+    memory: Arc<SharedMemory>,
+    /// How many of the memory's bytes these are. A WebAssembly memory has a new buffer after it has grown, and the old one keeps its length.
+    len: usize,
+}
+
+impl SharedBytes {
+    /// The bytes that `memory` has now, also after it has grown.
+    pub fn now(memory: Arc<SharedMemory>) -> Self {
+        let len = memory.len();
+        Self { memory, len }
+    }
+
+    /// The length of what gets all bytes that the memory gets.
+    const ALL: usize = usize::MAX;
+
+    fn is_fixed(&self) -> bool {
+        self.len != Self::ALL
+    }
+
+    pub fn len(&self) -> usize {
+        if self.is_fixed() { self.len } else { self.memory.len() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Bytes of at least this many go back to the system when they are freed, which takes the system long for each of them.
@@ -114,7 +143,7 @@ impl Backing {
                 true
             }
             Self::External(e) => e.len == len,
-            Self::Shared(s) => s.grow(len),
+            Self::Shared(s) => if s.is_fixed() { len == s.len() } else { s.memory.grow(len) },
         }
     }
 
@@ -123,7 +152,7 @@ impl Backing {
         match self {
             Self::Owned(v) => len <= v.len() || v.try_reserve_exact(len - v.len()).is_ok(),
             Self::External(e) => e.len == len,
-            Self::Shared(s) => len >= s.len() && len <= s.cap,
+            Self::Shared(s) => if s.is_fixed() { len == s.len() } else { len >= s.len() && len <= s.memory.cap && s.memory.commit(len) },
         }
     }
 
@@ -143,14 +172,15 @@ impl Backing {
 
     pub fn shared(&self) -> Option<&Arc<SharedMemory>> {
         match self {
-            Self::Shared(s) => Some(s),
+            Self::Shared(s) => Some(&s.memory),
             _ => None,
         }
     }
 
     pub fn update(&mut self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
         if let Self::Shared(s) = self {
-            return s.update(at, size, f);
+            assert!(at + size <= s.len(), "atomic access out of bounds");
+            return s.memory.update(at, size, f);
         }
         let cell = &mut self[at..at + size];
         let mut x = [0u8; 8];
@@ -170,7 +200,7 @@ impl Deref for Backing {
         match self {
             Self::Owned(v) => v,
             Self::External(e) => e,
-            Self::Shared(s) => unsafe { core::slice::from_raw_parts(s.ptr.as_ptr(), s.len()) },
+            Self::Shared(s) => unsafe { core::slice::from_raw_parts(s.memory.ptr().as_ptr(), s.len()) },
         }
     }
 }
@@ -180,7 +210,7 @@ impl DerefMut for Backing {
         match self {
             Self::Owned(v) => v,
             Self::External(e) => e,
-            Self::Shared(s) => unsafe { core::slice::from_raw_parts_mut(s.ptr.as_ptr(), s.len()) },
+            Self::Shared(s) => unsafe { core::slice::from_raw_parts_mut(s.memory.ptr().as_ptr(), s.len()) },
         }
     }
 }
@@ -199,6 +229,12 @@ impl From<External> for Backing {
 
 impl From<Arc<SharedMemory>> for Backing {
     fn from(s: Arc<SharedMemory>) -> Self {
+        Self::Shared(SharedBytes { memory: s, len: SharedBytes::ALL })
+    }
+}
+
+impl From<SharedBytes> for Backing {
+    fn from(s: SharedBytes) -> Self {
         Self::Shared(s)
     }
 }
@@ -252,8 +288,11 @@ impl DerefMut for External {
     }
 }
 
+/// Memory that several threads read and write, each through its own `SharedArrayBuffer` or WebAssembly memory. It never moves and never gets shorter, so
+/// whoever has found a place in it can go on using that.
 pub struct SharedMemory {
-    ptr: NonNull<u8>,
+    /// Up to `cap`, of which `len` bytes have memory. None if `cap` is 0.
+    bytes: Option<j8pages::Reserved>,
     len: AtomicUsize,
     cap: usize,
     max: Option<usize>,
@@ -267,13 +306,11 @@ unsafe impl Sync for SharedMemory {}
 impl SharedMemory {
     pub fn new(len: usize, max: Option<usize>) -> Option<Arc<Self>> {
         let cap = max.unwrap_or(len).max(len);
-        let ptr = if cap == 0 {
-            NonNull::<u64>::dangling().cast()
-        } else {
-            let layout = Layout::from_size_align(cap, SHARED_ALIGN).ok()?;
-            NonNull::new(unsafe { alloc_zeroed(layout) })?
-        };
-        Some(Arc::new(Self { ptr, len: AtomicUsize::new(len), cap, max, waiters: OnceBox::new() }))
+        let bytes = if cap == 0 { None } else { Some(j8pages::Reserved::new(cap)?) };
+        if bytes.as_ref().is_some_and(|bytes| !bytes.commit(len)) {
+            return None;
+        }
+        Some(Arc::new(Self { bytes, len: AtomicUsize::new(len), cap, max, waiters: OnceBox::new() }))
     }
 
     pub fn len(&self) -> usize {
@@ -289,11 +326,30 @@ impl SharedMemory {
     }
 
     pub fn grow(&self, len: usize) -> bool {
-        len <= self.cap && self.len.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| (len >= cur).then_some(len)).is_ok()
+        len <= self.cap && self.commit(len) && self.len.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| (len >= cur).then_some(len)).is_ok()
+    }
+
+    /// Grows by `more` bytes, whatever other threads do meanwhile. The length before, or None, and nothing changed, if that is not possible.
+    pub fn grow_by(&self, more: usize) -> Option<usize> {
+        self.len.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| cur.checked_add(more).filter(|&len| len <= self.cap && self.commit(len))).ok()
+    }
+
+    fn commit(&self, len: usize) -> bool {
+        self.bytes.as_ref().is_none_or(|bytes| bytes.commit(len))
+    }
+
+    /// Where the first byte is.
+    pub fn ptr(&self) -> NonNull<u8> {
+        self.bytes.as_ref().map_or(NonNull::<u64>::dangling().cast(), j8pages::Reserved::start)
     }
 
     pub fn wait(&self, at: usize, size: usize, expected: u64, timeout: Option<Duration>, stop: &Termination) -> Result<WaitResult, Error> {
-        self.waiters.get_or_init(Arc::default).wait(waiters::Place { at, size, expected }, |size| self.read(at, size), timeout, stop)
+        self.wait_and_serve(at, size, expected, timeout, stop, &mut || {})
+    }
+
+    /// As [`Self::wait`], calling `serve` for each interrupt meanwhile.
+    pub fn wait_and_serve(&self, at: usize, size: usize, expected: u64, timeout: Option<Duration>, stop: &Termination, serve: &mut dyn FnMut()) -> Result<WaitResult, Error> {
+        self.waiters.get_or_init(Arc::default).wait(waiters::Place { at, size, expected }, |size| self.read(at, size), timeout, stop, serve)
     }
 
     pub fn notify(&self, at: usize, limit: usize) -> usize {
@@ -311,9 +367,9 @@ impl SharedMemory {
         self.update(at, size, |_| None)
     }
 
-    fn update(&self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
+    pub fn update(&self, at: usize, size: usize, f: impl Fn(u64) -> Option<u64>) -> u64 {
         assert!(at + size <= self.len() && at.is_multiple_of(size), "atomic access out of bounds or misaligned");
-        let p = unsafe { self.ptr.as_ptr().add(at) };
+        let p = unsafe { self.ptr().as_ptr().add(at) };
         macro_rules! rmw {
             ($atomic:ty, $int:ty) => {{
                 #[allow(clippy::cast_ptr_alignment, reason = "naturally aligned, checked above")]
@@ -336,14 +392,6 @@ impl SharedMemory {
             4 => rmw!(AtomicU32, u32),
             8 => rmw!(AtomicU64, u64),
             _ => unreachable!("integer elements are 1 / 2 / 4 / 8 bytes"),
-        }
-    }
-}
-
-impl Drop for SharedMemory {
-    fn drop(&mut self) {
-        if self.cap != 0 {
-            unsafe { dealloc(self.ptr.as_ptr(), Layout::from_size_align_unchecked(self.cap, SHARED_ALIGN)) }
         }
     }
 }
