@@ -1,0 +1,72 @@
+name: Speedometer 3.1 - compare the same actions in Chrome and Sanderling on Linux
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-reference-linux.yml, tools/bench_reference_linux.py, tools/bench_references.py]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reference:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [first, second]
+    env:
+      REFERENCE_BLOCK: ${{ matrix.block }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52920664573
+          name: linux-traversal25
+          path: traversal
+      - name: Verify executables and record image versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p results engines/{R,F} release25
+          test "$(cat traversal/revision.txt)" = bcb27c15adc7790ab41f73fdeae8f90d94e0e165
+          echo 'e720c8412f6ebe9915b89c68dcaa8dcdca80706b40e3f6ec49b7aabb2448e455  traversal/sanderling' | sha256sum -c -
+          name=sanderling-0.1.0-preview.25-linux-x64.tar.xz
+          curl -fsSL --retry 2 "https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name" -o "$name"
+          echo "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e  $name" | sha256sum -c -
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          assets=$(dirname "${apps[0]}")
+          install -m 755 "${apps[0]}" engines/R/sanderling
+          install -m 755 traversal/sanderling engines/F/sanderling
+          echo '2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79  engines/R/sanderling' | sha256sum -c -
+          for slot in R F; do
+            cp -a "$assets/lists" "engines/$slot/"
+            if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "engines/$slot/"; fi
+          done
+          sha256sum engines/*/sanderling /opt/google/chrome/chrome "$(command -v chromedriver)" > results/executables.txt
+          lscpu > results/cpu.txt
+          printf '%s\n' "$ImageVersion" > results/image.txt
+          google-chrome --version | tee results/chrome.txt
+          chromedriver --version | tee results/driver.txt
+      - name: Run every suite in a fresh visible browser
+        run: xvfb-run -a -s '-screen 0 1600x1120x24' python3 -u harness/tools/bench_reference_linux.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-chrome-preview25-${{ matrix.block }}
+          path: results/
+          retention-days: 7

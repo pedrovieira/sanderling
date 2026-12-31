@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import statistics
 import subprocess
@@ -52,7 +53,7 @@ def fit_desktop():
 
 
 class Reference(Browser):
-    def __init__(self, base, name):
+    def __init__(self, base, name, desktop):
         self.base = base
         options = {"browserName": name}
         if name == "chrome" and desktop[1] < 900:
@@ -85,16 +86,17 @@ class Reference(Browser):
             return {"data": self.send("GET", "/screenshot")}
         raise ValueError(name)
 
-    def size(self):
+    def size(self, viewport):
+        width, height = viewport
         self.call("open", url="about:blank")
         # The hosted desktop can be 1024 x 728. Ask for a standard popup
         # on this blank page when the full tab strip would obscure content.
         metrics = "[innerWidth,innerHeight,outerWidth,outerHeight,screen.availWidth,screen.availHeight]"
         w,h,ow,oh,sw,sh = self.evaluate(metrics)
-        self.popup = sh < 650 + (oh - h)
+        self.popup = sh < height + (oh - h)
         if self.popup:
             parent = self.send("GET", "/window")
-            self.evaluate("!!window.open('about:blank','_blank','popup,width=850,height=650,left=10,top=0')")
+            self.evaluate(f"!!window.open('about:blank','_blank','popup,width={width},height={height},left=10,top=0')")
             time.sleep(1)
             other, = [h for h in self.send("GET","/window/handles") if h != parent]
             self.send("DELETE", "/window")
@@ -103,21 +105,26 @@ class Reference(Browser):
             time.sleep(.4)
             w,h,ow,oh,sw,sh = self.evaluate(metrics)
             print(self.name,self.version,"popup",self.popup,"dimensions",w,h,ow,oh,sw,sh,flush=True)
-            if (w,h)==(850,650):
+            if (w,h)==viewport:
                 break
-            self.send("POST","/window/rect",{"x":8,"y":0,"width":ow+850-w,"height":oh+650-h})
-        require(self.evaluate("[innerWidth,innerHeight,devicePixelRatio]")==[850,650,1],"Viewport did not settle")
+            self.send("POST","/window/rect",{"x":8,"y":0,"width":ow+width-w,"height":oh+height-h})
+        require(self.evaluate("[innerWidth,innerHeight,devicePixelRatio]")==[width,height,1],"Viewport did not settle")
         w,h,ow,oh,sw,sh = self.evaluate(metrics)
         require(oh <= sh + 12 and ow <= sw, "Reference window too large for the desktop")
-        self.viewport=[850,650,1]
+        self.viewport=[width,height,1]
         self.check_focus()
 
 
 @contextlib.contextmanager
-def session(name, out):
+def session(name, out, desktop, viewport):
     location, binary = {"chrome": ("CHROMEWEBDRIVER","chromedriver.exe"),
                         "firefox": ("GECKOWEBDRIVER","geckodriver.exe")}[name]
-    driver = Path(os.environ[location]) / binary
+    if sys.platform == "win32":
+        driver = Path(os.environ[location]) / binary
+    else:
+        executable = shutil.which(Path(binary).stem)
+        require(executable, f"Image is missing {binary[:-4]}")
+        driver = Path(executable)
     require(driver.is_file(), str(driver))
     with socket.socket() as free:
         free.bind(("127.0.0.1",0))
@@ -137,9 +144,9 @@ def session(name, out):
                 time.sleep(.1)
             else:
                 raise TimeoutError("Driver did not start")
-            browser = Reference(base, name)
+            browser = Reference(base, name, desktop)
             try:
-                browser.size()
+                browser.size(viewport)
                 yield browser
             finally:
                 browser.send("DELETE","")
@@ -149,7 +156,7 @@ def session(name, out):
                 proc.wait(timeout=30)
 
 
-def reference(name,out):
+def reference(name, out, desktop, viewport):
     out.mkdir()
     with tempfile.TemporaryDirectory() as temp:
         root=Path(temp)
@@ -157,9 +164,9 @@ def reference(name,out):
         with Server(("127.0.0.1",0), lambda *args: Page(*args,directory=root)) as server:
             threading.Thread(target=server.serve_forever,daemon=True).start()
             try:
-                with session(name,out) as browser:
+                with session(name, out, desktop, viewport) as browser:
                     try:
-                        rows,info=browser.measure(f"http://127.0.0.1:{server.server_port}/",out,compact=True)
+                        rows,info=browser.measure(f"http://127.0.0.1:{server.server_port}/",out,compact=viewport == (850, 650))
                     except ValueError:
                         print("Failed viewport check", browser.evaluate(
                             "[document.visibilityState,document.hasFocus(),innerWidth,innerHeight,location.hash]"))
@@ -168,6 +175,7 @@ def reference(name,out):
                                 app_window=name=="chrome" and desktop[1]<900)
             finally:
                 server.shutdown()
+    require(info["viewport"] == [*viewport, 1], "Reference viewport changed")
     score=verify(rows,expected)
     require(abs(float(info["display"])-score)<.055,"Display mismatch")
     info.update(revision=REVISION,score=score)
@@ -190,7 +198,7 @@ if __name__=="__main__":
     versions={}
     for name in browsers.values():
         # Fail early if a driver cannot open a visible window of the right size.
-        with session(name,base) as browser:
+        with session(name, base, desktop, (850, 650)) as browser:
             versions[name]=browser.version
         (base/"driver.log").unlink()
     scores={k:[] for k in "PABC"}
@@ -199,7 +207,7 @@ if __name__=="__main__":
             print("Round",i,k,flush=True)
             out=base/f"round-{i}-{k}"
             if k in browsers:
-                reference(browsers[k],out)
+                reference(browsers[k], out, desktop, (850, 650))
             else:
                 subprocess.run([sys.executable,"-u",Path(__file__).with_name("bench_speedometer.py"),
                                 "--compact",paths[k],"benchmark",out],check=True)
