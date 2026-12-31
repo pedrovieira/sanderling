@@ -514,16 +514,6 @@ impl HTMLCollection {
         )
     }
 
-    pub(crate) fn children(
-        cx: &mut js::context::JSContext,
-        _window: &Window,
-        root: &Node,
-    ) -> DomRoot<HTMLCollection> {
-        // Sanderling: always return the per-node cached `CollectionKind::Children` instance so
-        // `Node::children_changed` keeps it up to date.
-        root.children_collection(cx)
-    }
-
     /// Iterate forwards from a node, filtering by a [`CollectionFilter`].
     /// Only usable with filter-based collections for cursor optimization.
     fn filter_iter_after<'b>(

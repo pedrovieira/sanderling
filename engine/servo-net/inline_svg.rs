@@ -53,6 +53,9 @@ const MAX_CACHED_TREES: usize = 256;
 const MAX_CACHED_PIXMAPS: usize = 512;
 const MAX_SINGLE_CACHED_PIXMAP: usize = 256 * 1024;
 const MAX_PIXMAP_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Sanderling: flush queued `DeleteImage` IPCs once this many accumulate so GPU memory stays
+/// bounded when a page removes `<svg>` elements without updating any others.
+const MAX_PENDING_DELETES: usize = 256;
 
 /// WebRender counts the keys that it gives out from 1 up. These start where it never gets, which
 /// saves asking for them. Other processes would start at the same number, so they have to ask, see
@@ -73,6 +76,8 @@ pub(crate) struct InlineSvgs {
     tree_cache: Mutex<TreeCache>,
     /// Sanderling: content-hashed cache of rendered pixmaps shared across `<svg>` elements.
     pixmap_cache: Mutex<PixmapCache>,
+    /// Sanderling: `DeleteImage` updates queued by [`Self::remove`] and flushed in batches.
+    pending_deletes: Mutex<Vec<ImageUpdate>>,
 }
 
 fn hash_xml(xml: &str) -> u64 {
@@ -356,6 +361,7 @@ impl InlineSvgs {
             pictures,
             tree_cache: Default::default(),
             pixmap_cache: Default::default(),
+            pending_deletes: Default::default(),
         }
     }
 
@@ -373,15 +379,23 @@ impl InlineSvgs {
     }
 
     pub(crate) fn update(&self, sources: Vec<InlineSvgSource>) -> Vec<InlineSvgUpdate> {
+        // Sanderling: drain deletions queued before this update so they precede any new image
+        // additions in the batched IPC transaction.
+        let mut image_updates = self.take_pending_deletes();
         let update = |source| self.update_one(source);
         let results: Vec<(InlineSvgUpdate, Option<ImageUpdate>)> = if sources.len() < 2 {
             sources.into_iter().map(update).collect()
         } else {
             sources.into_par_iter().map(update).collect()
         };
-        // Sanderling: batch all image updates from this SVG batch into a single IPC transaction.
+        // Sanderling: batch pending deletions and all image updates from this SVG batch into a
+        // single IPC transaction.
         let mut updates = Vec::with_capacity(results.len());
-        let mut image_updates = SmallVec::<[ImageUpdate; 1]>::new();
+        let new_image_updates = results
+            .iter()
+            .filter(|(_, image_update)| image_update.is_some())
+            .count();
+        image_updates.reserve(new_image_updates);
         for (status, image_update) in results {
             updates.push(status);
             if let Some(image_update) = image_update {
@@ -459,9 +473,18 @@ impl InlineSvgs {
         let (image, image_update) = self.draw(&mut svg, svg_box);
         drop(svg);
         if let Some(image_update) = image_update {
-            self.paint_api
-                .lock()
-                .update_images(self.webview_id.into(), [image_update].into());
+            // Sanderling: queue deletions for batching; piggyback pending deletions onto any
+            // immediate add/update IPC so GPU memory is reclaimed without extra messages.
+            match image_update {
+                ImageUpdate::DeleteImage(_) => self.enqueue_delete(image_update),
+                _ => {
+                    let mut updates = self.take_pending_deletes();
+                    updates.push(image_update);
+                    self.paint_api
+                        .lock()
+                        .update_images(self.webview_id.into(), updates);
+                },
+            }
         }
         image
     }
@@ -504,14 +527,35 @@ impl InlineSvgs {
         ))
     }
 
-    pub(crate) fn remove(&self, id: &Uuid) {
-        let svg = self.svgs.lock().remove(id);
-        if let Some(svg) = svg
-            && let Some(update) = take_delete_image(&mut svg.lock())
-        {
+    fn enqueue_delete(&self, update: ImageUpdate) {
+        let flush = {
+            let mut pending = self.pending_deletes.lock();
+            pending.push(update);
+            (pending.len() >= MAX_PENDING_DELETES).then(|| std::mem::take(&mut *pending))
+        };
+        if let Some(updates) = flush {
             self.paint_api
                 .lock()
-                .update_images(self.webview_id.into(), [update].into());
+                .update_images(self.webview_id.into(), SmallVec::from_vec(updates));
+        }
+    }
+
+    fn take_pending_deletes(&self) -> SmallVec<[ImageUpdate; 1]> {
+        let mut pending = self.pending_deletes.lock();
+        if pending.is_empty() {
+            SmallVec::new()
+        } else {
+            SmallVec::from_vec(std::mem::take(&mut *pending))
+        }
+    }
+
+    pub(crate) fn remove(&self, id: &Uuid) {
+        let svg = self.svgs.lock().remove(id);
+        let delete_update = svg.and_then(|svg| take_delete_image(&mut svg.lock()));
+        if let Some(update) = delete_update {
+            // Sanderling: queue `DeleteImage` for batched flush instead of sending one IPC per
+            // removed `<svg>` element.
+            self.enqueue_delete(update);
         }
     }
 
@@ -519,8 +563,8 @@ impl InlineSvgs {
         let svgs = std::mem::take(&mut *self.svgs.lock());
         self.tree_cache.lock().clear();
         self.pixmap_cache.lock().clear();
-        // Sanderling: batch all image deletions into one IPC transaction.
-        let mut updates = SmallVec::<[ImageUpdate; 1]>::new();
+        // Sanderling: batch queued and remaining image deletions into one IPC transaction.
+        let mut updates = self.take_pending_deletes();
         for svg in svgs.values() {
             if let Some(update) = take_delete_image(&mut svg.lock()) {
                 updates.push(update);
