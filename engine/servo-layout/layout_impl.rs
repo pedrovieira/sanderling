@@ -234,10 +234,6 @@ pub struct LayoutThread {
     /// eagerly calculated.
     need_containing_block_calculation: Cell<bool>,
 
-    /// Allow one border query to leave the containing blocks dirty. On a second
-    /// query, fill them all so that a sequence of reads shares the traversal.
-    tried_single_border_box: Cell<bool>,
-
     /// Whether or not the existing stacking context tree is dirty and needs to be
     /// rebuilt. This happens after a relayout or overflow update. The reason that we
     /// don't simply clear the stacking context tree when it becomes dirty is that we need
@@ -531,21 +527,6 @@ impl Layout for LayoutThread {
             } else {
                 self.movement_of(node, false, &mut stacking_context_tree)?
             };
-            // movement_of may already have built the tree or filled the offsets.
-            if self.need_containing_block_calculation.get() &&
-                !exclude_transform_and_inline &&
-                matches!(area, BoxAreaType::Border) &&
-                let Movement::Scrolled(offset) = &movement &&
-                !self.tried_single_border_box.replace(true) &&
-                let Some(rect) = self.single_border_box(node)
-            {
-                // Keep the same union (including empty boxes) and conversion to and
-                // from floating point as process_box_area_request.
-                return crate::query::transform_au_rectangle(
-                    rect.union(&Rect::zero()),
-                    servo_geometry::FastLayoutTransform::Offset(-*offset),
-                );
-            }
             let inclusion = if exclude_transform_and_inline {
                 BoxAreaInclusion::empty()
             } else {
@@ -1103,7 +1084,6 @@ impl LayoutThread {
             last_display_list_was_empty: Cell::new(true),
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
-            tried_single_border_box: Cell::new(false),
             need_new_display_list: Cell::new(false),
             caret_place: Default::default(),
             fading_names: Default::default(),
@@ -1612,7 +1592,8 @@ impl LayoutThread {
         }
 
         if *self.top_layer.borrow() != reflow_request.new_top_layer {
-            self.invalidate_stacking_context_tree();
+            self.need_new_stacking_context_tree.set(true);
+            self.need_containing_block_calculation.set(true);
             self.need_new_display_list.set(true);
             self.needs_whole_display_list.set(true);
             self.top_layer
@@ -1743,7 +1724,8 @@ impl LayoutThread {
         };
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
-            self.invalidate_stacking_context_tree();
+            self.need_new_stacking_context_tree.set(true);
+            self.need_containing_block_calculation.set(true);
         }
         if damage.contains(LayoutDamage::Repaint) {
             self.need_new_display_list.set(true);
@@ -1852,12 +1834,6 @@ impl LayoutThread {
             std::mem::take(&mut *iframe_sizes),
             stylist_update.changed_web_fonts,
         )
-    }
-
-    fn invalidate_stacking_context_tree(&self) {
-        self.need_new_stacking_context_tree.set(true);
-        self.need_containing_block_calculation.set(true);
-        self.tried_single_border_box.set(false);
     }
 
     /// Sanderling: Whether the latest layout has no [`StackingContextTree`] yet.
@@ -2339,88 +2315,6 @@ impl LayoutThread {
             reflow_phases_run: ReflowPhasesRun::BuiltDisplayList,
             ..Default::default()
         })
-    }
-
-    /// Find the parent origin of one ordinary box without writing offsets into
-    /// the tree. A layout parent is only a hint. Check every edge against the
-    /// actual fragments, including the edge to the current tree's root.
-    fn single_border_box(&self, node: ServoLayoutNode<'_>) -> Option<Rect<Au, CSSPixel>> {
-        use crate::dom::LayoutBox;
-        use crate::fragment_tree::BoxFragment;
-        use crate::layout_box_base::LayoutBoxBase;
-        use style::computed_values::position::T as Position;
-
-        fn single(base: &LayoutBoxBase) -> Option<(Arc<BoxFragment>, Option<LayoutBox>)> {
-            let fragments = base.fragments();
-            let [Fragment::Box(fragment)] = fragments.as_slice() else {
-                return None;
-            };
-            if !matches!(base.style.get_box().position, Position::Static | Position::Relative) ||
-                base.style.in_top_layer() ||
-                base.style.has_transform_or_perspective_style()
-            {
-                return None;
-            }
-            Some((fragment.clone(), base.parent_box()))
-        }
-
-        let tree = self.fragment_tree.borrow();
-        let tree = tree.as_ref()?;
-        let Fragment::Box(root) = tree.root_fragments.first()? else {
-            return None;
-        };
-        if !root.is_root_element() {
-            return None;
-        }
-
-        let (mut child, mut parent) = node.with_layout_box_base(single)??;
-        let border = child.border_rect();
-        // Bound the extra work before falling back on deep or very wide trees.
-        let mut path = smallvec::SmallVec::<[Rect<Au, CSSPixel>; 32]>::new();
-        let mut budget = 512usize;
-        while !Arc::ptr_eq(&child, root) {
-            if path.len() + 2 > path.capacity() {
-                return None;
-            }
-            let (container, next) = parent?.with_base(single)??;
-            let is_child = |item: &Fragment| {
-                matches!(item, Fragment::Box(candidate) if Arc::ptr_eq(candidate, &child))
-            };
-            let mut found = false;
-            for item in &container.children {
-                budget = budget.checked_sub(1)?;
-                if is_child(item) {
-                    found = true;
-                    break;
-                }
-                // A line can sit between an inline box and its layout parent.
-                if let Fragment::Positioning(line) = item &&
-                    line.is_line_box() &&
-                    line.base.is_anonymous()
-                {
-                    budget = budget.checked_sub(line.children.len())?;
-                    if line.children.iter().any(is_child) {
-                        path.push(line.base.rect());
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if !found {
-                return None;
-            }
-            path.push(container.content_rect());
-            child = container;
-            parent = next;
-        }
-
-        // Reproduce Fragment::find from the root down. Addition in app units
-        // can clamp, so reversing the order of translations would be observable.
-        let mut containing = tree.initial_containing_block;
-        for rect in path.iter().rev() {
-            containing = rect.translate(containing.origin.to_vector());
-        }
-        Some(border.translate(containing.origin.to_vector()))
     }
 
     pub(crate) fn ensure_containing_block_calculation(&self) {
