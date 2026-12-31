@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { createServer } from "node:http";
 import { createServer as createSocket } from "node:net";
 import { tmpdir } from "node:os";
@@ -60,6 +61,45 @@ class Inspector {
     }
 }
 
+class PageTools {
+    constructor(proc) {
+        this.proc=proc;
+        this.input=createInterface({input:proc.stdout})[Symbol.asyncIterator]();
+        this.id=0;
+    }
+    async request(method,params,notification=false) {
+        const message={jsonrpc:"2.0",method,params};
+        if(!notification) message.id=++this.id;
+        this.proc.stdin.write(JSON.stringify(message)+"\n");
+        if(notification) return;
+        const line=await this.input.next();
+        assert(!line.done,"Browser tools closed their output");
+        const reply=JSON.parse(line.value);
+        assert.equal(reply.id,message.id);
+        if(reply.error) throw new Error(JSON.stringify(reply.error));
+        return reply.result;
+    }
+    async initialize() {
+        const result=await this.request("initialize",{protocolVersion:"2025-11-25",capabilities:{},
+            clientInfo:{name:"Sanderling business measurements",version:"1"}});
+        await this.request("notifications/initialized",{},true);
+        return result.serverInfo;
+    }
+    async tool(name,args) {
+        const result=await this.request("tools/call",{name,arguments:args});
+        assert(!result.isError,JSON.stringify(result).slice(0,500));
+        return result.content[0].text;
+    }
+    async call(method,params) {
+        assert.equal(method,"Page.navigate");
+        return this.tool("open",params);
+    }
+    async evaluate(script) {
+        const answer=await this.tool("evaluate",{script});
+        return JSON.parse(answer.split("\n")[1]);
+    }
+}
+
 async function openInspector(proc,port) {
     const base="http://127.0.0.1:"+port;
     let tab;
@@ -109,15 +149,20 @@ async function measure(lap,label) {
     const port=reserve.address().port;
     await new Promise(f=>reserve.close(f));
     const flag="--remote-debugging-port="+port;
-    const args=label==="C"?[flag,"--user-data-dir="+join(temp,"chrome"),"--no-first-run","--no-default-browser-check","about:blank"]:[flag,"--show"];
-    const proc=spawn(roots[label],args,{detached:true,stdio:["ignore","ignore","pipe"],
+    const args=label==="C"?[flag,"--user-data-dir="+join(temp,"chrome"),"--no-first-run","--no-default-browser-check","about:blank"]:["--mcp","--show"];
+    const proc=spawn(roots[label],args,{detached:true,stdio:["pipe","pipe","pipe"],
         env:{...process.env,XDG_CONFIG_HOME:join(temp,"config"),XDG_CACHE_HOME:join(temp,"cache")}});
     let error="";
     proc.stderr.on("data",s=>{error=(error+s.toString()).slice(-4000);});
     let session;
     try{
         let version;
-        [session,version]=await openInspector(proc,port);
+        if(label==="C") {
+            [session,version]=await openInspector(proc,port);
+        } else {
+            session=new PageTools(proc);
+            version=JSON.stringify(await session.initialize());
+        }
         if(versions[label]) assert.equal(versions[label],version);
         versions[label]=version;
         const pages=(host+lap)%2?["reports","pricing"]:["pricing","reports"];
@@ -154,7 +199,7 @@ async function measure(lap,label) {
         console.error(label,"browser stderr",error);
         throw e;
     } finally {
-        if(session) session.socket.close();
+        if(session?.socket) session.socket.close();
         try {process.kill(-proc.pid,"SIGTERM");} catch(e){if(e.code!=="ESRCH")throw e;}
     }
 }
