@@ -1,0 +1,47 @@
+name: Speedometer 3.1 - compare allocator checks with and without the direct page index
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-allocator-checks.yml]
+permissions:
+  contents: read
+jobs:
+  memory:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: scheduling
+            revision: 1eb38e59ca34a7b86825eaf6f80773492eac2180
+          - label: direct
+            revision: a24ee80c3b63526f73dd5f914d7d64aa52493330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Build the complete allocator test suite
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = ${{ matrix.revision }}
+          rustc -vV
+          cargo test --release --locked -p sanderling-memory --no-run
+      - name: Verify the size classes and list invariants
+        run: cargo test --release --locked -p sanderling-memory --lib
+      - name: Time each integration suite with one test at a time
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          for suite in held pieces spare safety blocks; do
+            echo "Running $suite"
+            start=$SECONDS
+            timeout -k 15s 300s cargo test --release --locked -p sanderling-memory --test "$suite" -- --test-threads=1 || failed=1
+            echo "$suite finished in $((SECONDS-start)) seconds"
+          done
+          git diff --exit-code -- Cargo.lock memory
+          exit "$failed"
