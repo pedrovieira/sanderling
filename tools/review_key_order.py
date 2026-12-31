@@ -189,7 +189,7 @@ def main():
     for block, path in zip(["behavior", *BLOCKS], args.archives, strict=True):
         files = base.read_zip(path)
         hashes, gate = verify_inputs(files)
-        proof = {n: b for n, b in files.items() if n.startswith("proof/")}
+        proof = {n.removeprefix("proof/"): b for n, b in files.items() if n.startswith("proof/")}
         job = parse(files["job.json"])
         check(job["run"] == gate["run"] and job["harness"] == gate["harness"] and job["block"] == block
               and job["attempt"] > 0 and job["hostname"] and job["image"] and files["graphics.txt"].strip()
