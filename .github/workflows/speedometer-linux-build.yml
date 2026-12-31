@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - build native dispatch with direct layout traversal on Preview 25 Linux
+name: Speedometer 3.1 - build unchanged public PR 9 head on its original browser base Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -12,8 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: combinedcalls25
-            revision: 79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d
+          - label: publicpr9
+            revision: e1de3a4ff8606faebd056083de5b9434bb12655f
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
