@@ -37,10 +37,9 @@ def digest(path):
 def run(exe, label, url, probe, visits):
     suffix = "-" + (probe or "clean")
     log = Path("results") / (label + "-portable37" + suffix + ".log")
-    env = dict(os.environ, J8_TRACE_BACKENDS="1")
-    env.pop("J8_PORTABLE37_PROBE", None)
-    if probe:
-        env["J8_PORTABLE37_PROBE"] = probe
+    page_log = log.with_suffix(".page.log")
+    page_log.write_bytes(b"")
+    env = dict(os.environ, J8_TRACE_BACKENDS="1", SANDERLING_PAGE_ERRORS=str(page_log.resolve()))
     rows = []
     with log.open("wb") as err, subprocess.Popen(
             [str(exe.resolve()), "--mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -78,11 +77,13 @@ def run(exe, label, url, probe, visits):
                 raise
             finally:
                 watchdog.cancel()
-    data = log.read_bytes()
+    page_data = page_log.read_bytes()
+    data = log.read_bytes() + b"\n" + page_data
     require(proc.returncode == 0 and b"panicked at" not in data, f"{label} failed, see {log}")
-    result = dict(binary_sha256=digest(exe), log_sha256=digest(log), visits=rows)
+    result = dict(binary_sha256=digest(exe), log_sha256=digest(log), page_sha256=digest(page_log), visits=rows)
     if probe:
         import portable_probe37
+        require(b"PORTABLE37 install " in page_data, f"No page-process installations in {page_log}")
         result["probe"] = portable_probe37.review(data, probe)
     else:
         require(b"PORTABLE37 " not in data, "Use an uninstrumented browser for the clean gate")
@@ -90,6 +91,20 @@ def run(exe, label, url, probe, visits):
     path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf8")
     print(path, flush=True)
     return rows
+
+
+def fixture(js, mode):
+    # Only this synthetic fixture gets a suffix. Keep each script identical
+    # across its six visits so both compilation and cache reuse are exercised.
+    if mode:
+        import portable_probe37
+        require(mode in portable_probe37.MODES, "Invalid fixture mode")
+        for function in portable_probe37.NAMES:
+            name = function.encode("ascii")
+            require(js.count(b"function " + name + b"(") == 1, f"Missing declaration for {function}")
+            js, count = re.subn(rb"\b" + name + rb"\b", name + b"_" + mode.encode("ascii"), js)
+            require(count >= 2, f"No call sites for {function}")
+    return b"<!doctype html><meta charset=utf-8><title>Loading</title><body><script>" + js + b"</script>"
 
 
 def main():
@@ -116,16 +131,20 @@ def main():
     if args.shapes:
         import bench_shapes
         bench_shapes.verify_apps(builds)
-    page = b"<!doctype html><meta charset=utf-8><title>Loading</title><body><script>" + js + b"</script>"
     visits = 6
+    modes = ("normal", "budget", "null", "mismatch") if args.probe else (None,)
     with HTTPServer(("127.0.0.1", 0), Page) as server:
-        server.pages = {f"/calls{i}": page for i in range(visits)}
+        server.pages = {}
+        for mode in modes:
+            page = fixture(js, mode)
+            for i in range(visits):
+                server.pages[f"/{mode or 'clean'}/calls{i}"] = page
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             reference = None
             for key, exe in builds.items():
-                for mode in (("normal", "budget", "null", "mismatch") if args.probe else (None,)):
-                    result = run(exe, key, f"http://127.0.0.1:{server.server_port}/", mode, visits)
+                for mode in modes:
+                    result = run(exe, key, f"http://127.0.0.1:{server.server_port}/{mode or 'clean'}/", mode, visits)
                     if reference is None:
                         reference = result
                     else:

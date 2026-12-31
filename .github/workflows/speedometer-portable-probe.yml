@@ -43,6 +43,13 @@ jobs:
           git diff -- js | cmp - ../results/probe.patch
           git diff --exit-code -- Cargo.toml Cargo.lock src engine
           install -m 755 target/preview/sanderling ../engines/D/
+      - name: Keep the checked executable for repeat fixture runs
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-portable-debug-executable25
+          path: engines/D/sanderling
+          retention-days: 1
+          if-no-files-found: error
       - name: Install the published resources and hosted graphics libraries
         run: |
           set -euo pipefail

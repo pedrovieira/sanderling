@@ -293,9 +293,11 @@ def check_behavior(files, hashes, study):
             expected.append([f"portable {i}", *[32768*n]*3, 131071, 16384*n, "portable calls ok", "realms ok", 8192*n])
         for k in study.same_base:
             log = files[f"{k}-portable37-clean.log"]
+            page_log = files[f"{k}-portable37-clean.page.log"]
             evidence = parse(files[f"{k}-portable37-clean.json"])
-            check(evidence == dict(binary_sha256=hashes[k], log_sha256=sha256(log).hexdigest(), visits=expected)
-                  and b"PORTABLE37 " not in log, f"Invalid portable call checks for {k}")
+            check(evidence == dict(binary_sha256=hashes[k], log_sha256=sha256(log).hexdigest(),
+                                   page_sha256=sha256(page_log).hexdigest(), visits=expected)
+                  and b"PORTABLE37 " not in log + page_log, f"Invalid portable call checks for {k}")
     subset = study.targeted
     check(parse(files["targeted/builds.json"]) == {k: hashes[k] for k in subset}, "Wrong targeted executables")
     ids = "root panel relative leaf inline atomic turned item sticky scroll last bottom modal popup".split()
