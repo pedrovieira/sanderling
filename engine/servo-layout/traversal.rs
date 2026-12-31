@@ -24,29 +24,48 @@ use crate::layout_root::LayoutRoot;
 
 pub struct RecalcStyle<'a> {
     context: &'a LayoutContext<'a>,
+    /// Sanderling: when true, layout is deferred for this pass, so skip cloning old styles
+    /// and fade tracking.
+    is_style_only: bool,
 }
 
 impl<'a> RecalcStyle<'a> {
-    pub(crate) fn new(context: &'a LayoutContext<'a>) -> Self {
-        RecalcStyle { context }
-    }
-
-    pub(crate) fn context(&self) -> &LayoutContext<'a> {
-        self.context
+    pub(crate) fn new(context: &'a LayoutContext<'a>, is_style_only: bool) -> Self {
+        RecalcStyle {
+            context,
+            is_style_only,
+        }
     }
 }
 
 /// Whether an element of an inline SVG may have to be drawn in another way after a style change.
-fn svg_looks_different(old: &ComputedValues, new: &ComputedValues) -> bool {
+/// Sanderling: for the outer `<svg>` element (`is_root_svg`), layout/WebRender handles its box,
+/// effects, transforms, visibility, display, and sizing; only inherited properties affecting
+/// serialized SVG children require re-serialization. For inner SVG elements, check only `width`
+/// and `height` from `get_position()` instead of all layout-only position properties.
+fn svg_looks_different(old: &ComputedValues, new: &ComputedValues, is_root_svg: bool) -> bool {
     if std::ptr::eq(old, new) {
         return false;
     }
-    let (old_box, new_box) = (old.get_box(), new.get_box());
+    let (old_text, new_text) = (old.get_inherited_text(), new.get_inherited_text());
     let (old_font, new_font) = (old.get_font(), new.get_font());
-    old.get_inherited_svg() != new.get_inherited_svg() ||
-        old.get_svg() != new.get_svg() ||
+    if old.get_inherited_svg() != new.get_inherited_svg() ||
+        old_text.color != new_text.color ||
+        old_text.letter_spacing != new_text.letter_spacing ||
+        old_font.font_size != new_font.font_size ||
+        old_font.font_family != new_font.font_family ||
+        old_font.font_weight != new_font.font_weight ||
+        old_font.font_style != new_font.font_style
+    {
+        return true;
+    }
+    if is_root_svg {
+        return false;
+    }
+    let (old_box, new_box) = (old.get_box(), new.get_box());
+    let (old_pos, new_pos) = (old.get_position(), new.get_position());
+    old.get_svg() != new.get_svg() ||
         old.get_effects() != new.get_effects() ||
-        old.get_inherited_text().color != new.get_inherited_text().color ||
         old.get_inherited_box().visibility != new.get_inherited_box().visibility ||
         old_box.display != new_box.display ||
         old_box.transform != new_box.transform ||
@@ -55,11 +74,8 @@ fn svg_looks_different(old: &ComputedValues, new: &ComputedValues) -> bool {
         old_box.scale != new_box.scale ||
         old_box.transform_origin != new_box.transform_origin ||
         old_box.transform_box != new_box.transform_box ||
-        old_font.font_size != new_font.font_size ||
-        old_font.font_family != new_font.font_family ||
-        old_font.font_weight != new_font.font_weight ||
-        old_font.font_style != new_font.font_style ||
-        old.get_position() != new.get_position()
+        old_pos.width != new_pos.width ||
+        old_pos.height != new_pos.height
 }
 
 /// Whether HTML can be in this element of a drawing, see `foreign_objects`.
@@ -106,6 +122,52 @@ where
             element_data.damage = RestyleDamage::reconstruct();
         }
 
+        // Sanderling: avoid cloning styles and running fade/container/SVG diff checks on
+        // passthrough elements whose own style is not recomputed.
+        let will_restyle = !had_style_data || element_data.restyle_kind(context.shared).is_some();
+        if !will_restyle {
+            recalc_style_at(
+                self,
+                context,
+                dangerous_style_element,
+                &mut element_data,
+                note_child,
+            );
+            if !element_data.damage.is_empty() {
+                self.context
+                    .numbering
+                    .note_element(&element_data.styles, element_data.damage);
+                let is_in_svg = dangerous_style_element.is_svg_element() &&
+                    dangerous_style_element
+                        .traversal_parent()
+                        .is_some_and(|parent| parent.is_svg_element());
+                if is_in_svg {
+                    element_data.damage = RestyleDamage::empty();
+                    drop(element_data);
+                    let mut root = None;
+                    let mut ancestor = Some(dangerous_style_element);
+                    while let Some(element) = ancestor.filter(|element| element.is_svg_element()) {
+                        if **element.local_name() == *"svg" {
+                            root = Some(element);
+                        }
+                        ancestor = element.traversal_parent();
+                    }
+                    if let Some(root) = root {
+                        self.context
+                            .image_resolver
+                            .queue_svg_for_serialization(root.as_node().opaque());
+                        if may_move_foreign_objects(dangerous_style_element) &&
+                            has_foreign_objects(root)
+                        {
+                            dangerous_style_element.mutate_data().unwrap().damage =
+                                RestyleDamage::reconstruct();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         // Sanderling: an inline SVG is drawn from a copy that has its elements' styles in it.
         let is_svg = had_style_data && dangerous_style_element.is_svg_element();
         let is_in_svg = is_svg &&
@@ -117,8 +179,12 @@ where
             .then(|| element_data.styles.get_primary().cloned())
             .flatten();
 
-        // Sanderling: see `fades`.
-        let old_styles = (had_style_data && element_data.damage.is_empty() && !is_in_svg)
+        // Sanderling: see `fades`. Skip cloning old styles on style-only flushes since layout
+        // is deferred and fades are not passed on.
+        let old_styles = (!self.is_style_only &&
+            had_style_data &&
+            element_data.damage.is_empty() &&
+            !is_in_svg)
             .then(|| element_data.styles.clone());
 
         recalc_style_at(
@@ -146,16 +212,18 @@ where
             element_data.styles.get_primary().map(|style| &**style),
         );
 
-        let is_moving = element_data.damage == RestyleDamage::RECALCULATE_OVERFLOW;
-        if let Some(old_styles) = &old_styles &&
-            (is_moving || element_data.damage == RestyleDamage::REPAINT)
-        {
-            self.context.fades.add_if_fading(
-                node.opaque(),
-                old_styles,
-                &element_data.styles,
-                is_moving,
-            );
+        if !self.is_style_only {
+            let is_moving = element_data.damage == RestyleDamage::RECALCULATE_OVERFLOW;
+            if let Some(old_styles) = &old_styles &&
+                (is_moving || element_data.damage == RestyleDamage::REPAINT)
+            {
+                self.context.fades.add_if_fading(
+                    node.opaque(),
+                    old_styles,
+                    &element_data.styles,
+                    is_moving,
+                );
+            }
         }
 
         // Sanderling: whether elements in a drawing have only now come into sight, or are gone.
@@ -171,7 +239,7 @@ where
                 element_data
                     .styles
                     .get_primary()
-                    .is_some_and(|new_style| svg_looks_different(&old_style, new_style))
+                    .is_some_and(|new_style| svg_looks_different(&old_style, new_style, !is_in_svg))
             });
         // These have no boxes. All that a change needs is a new image of the outer element.
         if is_in_svg {
@@ -331,11 +399,17 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         )
     };
 
+    // Sanderling: unconditionally consume `has_dirty_layout_descendants` before `||` so the
+    // deferred layout bit is always cleared even when `has_dirty_descendants()` is also true.
+    let had_dirty_layout_descendants = element
+        .style_data()
+        .is_some_and(|data| data.take_dirty_layout_descendants());
     let has_dirty_descendants;
     #[expect(unsafe_code)]
     unsafe {
         let dangerous_style_element = element.dangerous_style_element();
-        has_dirty_descendants = dangerous_style_element.has_dirty_descendants();
+        has_dirty_descendants =
+            dangerous_style_element.has_dirty_descendants() || had_dirty_layout_descendants;
         dangerous_style_element.unset_dirty_descendants();
     };
 

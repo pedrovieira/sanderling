@@ -3224,7 +3224,12 @@ impl Window {
                 .handle_new_iframe_sizes_after_layout(cx, self, iframe_sizes);
         }
 
-        document.update_animations_post_reflow();
+        // Sanderling: when layout was deferred by a style-only flush, newly styled elements
+        // do not have boxes yet, so skip `!is_shown` animation cancellation until layout runs.
+        let layout_was_deferred = reflow_result
+            .reflow_phases_run
+            .contains(ReflowPhasesRun::DeferredLayout);
+        document.update_animations_post_reflow(layout_was_deferred);
 
         (
             reflow_result.reflow_phases_run,
@@ -3470,11 +3475,14 @@ impl Window {
             return;
         }
         parent_window.flush_ancestor_layouts_if_necessary(cx);
-        if parent_window
+        // Sanderling: also flush ancestor windows that have deferred layout damage from a
+        // style-only flush so descendant iframes observe updated sizes.
+        let parent_needs_flush = parent_window
             .document_unrooted(cx.no_gc())
             .restyle_reason(cx.no_gc())
-            .needs_restyle()
-        {
+            .needs_restyle() ||
+            parent_window.layout().has_pending_layout_damage();
+        if parent_needs_flush {
             parent_window.reflow(
                 cx,
                 ReflowGoal::LayoutQuery(QueryMsg::FlushForUpdateTheRenderingQuery),

@@ -3812,6 +3812,7 @@ impl Document {
             (!self.undrawn_inline_svgs.borrow().is_empty() ||
                 !self.restyle_reason(no_gc).is_empty() ||
                 self.window().layout().needs_new_display_list() ||
+                self.window().layout().has_pending_layout_damage() ||
                 self.window().layout().needs_accessibility_update())
         {
             return true;
@@ -3965,6 +3966,11 @@ impl Document {
             return false;
         }
         if !self.restyle_reason(cx.no_gc()).is_empty() {
+            return false;
+        }
+        // Sanderling: do not fulfill `fonts.ready` while box/fragment tree layout is deferred,
+        // since layout may discover text that triggers web font loads.
+        if self.window().layout().has_pending_layout_damage() {
             return false;
         }
         if !self.rendering_update_reasons.get().is_empty() {
@@ -5902,10 +5908,13 @@ impl Document {
         &self.animation_manager
     }
 
-    pub(crate) fn update_animations_post_reflow(&self) {
+    pub(crate) fn update_animations_post_reflow(&self, layout_was_deferred: bool) {
         let current_timeline_value = self.current_animation_timeline_value();
-        self.animation_manager
-            .do_post_reflow_update(&self.window, current_timeline_value);
+        self.animation_manager.do_post_reflow_update(
+            &self.window,
+            current_timeline_value,
+            layout_was_deferred,
+        );
     }
 
     pub(crate) fn cancel_animations_for_node(&self, node: &Node) {
