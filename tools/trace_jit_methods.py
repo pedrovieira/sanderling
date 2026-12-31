@@ -71,7 +71,8 @@ fn j8_map_text(s: &str) -> std::string::String {
 """
 
 
-INSTALL = r"""                machine.j8_map.get_or_init(|| {
+INSTALL = r"""                if machine.j8_extent.0 != 0 {
+                machine.j8_map.get_or_init(|| {
                     let url = self.referrer(loaded.base);
                     // Retain just the local benchmark path, without query, source text or fragment.
                     let path = url.strip_prefix("http://127.0.0.1:").and_then(|s| s.split_once('/'))
@@ -83,6 +84,7 @@ INSTALL = r"""                machine.j8_map.get_or_init(|| {
                         machine.sites.len(), j8_map_text(loaded.info.name.as_str()), j8_map_text(path)
                     )))
                 });
+                }
 """
 
 
@@ -108,6 +110,9 @@ def instrument():
             "    j8_map: std::sync::OnceLock<J8Lease>,\n    j8_extent: (usize, &'static str),\n")
     replace(machine, "enter: usize, entries: &[u32], sites:", "enter: usize, j8_extent: (usize, &'static str), entries: &[u32], sites:")
     replace(machine, "entries: numbers.into(), sites, memory", "entries: numbers.into(), sites, j8_map: std::sync::OnceLock::new(), j8_extent, memory")
+    # Replaced generations retain site numbers only. Their memory owner and lease drop together.
+    replace(machine, "sites: old.sites.iter().map(Site::again).collect(), memory: Box::new(())",
+            'sites: old.sites.iter().map(Site::again).collect(), j8_map: Default::default(), j8_extent: (0, "retired"), memory: Box::new(())')
     replace(machine, "            Some(Some(machine)) => {\n", "            Some(Some(machine)) => {\n" + INSTALL)
     replace(compiler, "Machine::new(launcher, at[0], &entries", 'Machine::new(launcher, at[0], (size, if job.again { "again" } else { "new" }), &entries')
     replace(shelf, "memory.base() + function.at, &function.entries", 'memory.base() + function.at, (function.size, "cache"), &function.entries')
