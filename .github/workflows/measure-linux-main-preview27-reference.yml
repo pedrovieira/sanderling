@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - measure Preview 27 with frozen release-specific rendering references
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-main-preview27-reference.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-main-preview27-reference
