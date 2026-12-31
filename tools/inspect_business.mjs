@@ -13,8 +13,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 
 const host = Number(process.argv[2]);
-assert(process.env.RUNNER_ENVIRONMENT === "github-hosted" && [0,1,2].includes(host));
-const roots={Y:resolve("engines/Y/sanderling"),M:resolve("engines/M/sanderling"),C:"/opt/google/chrome/chrome"};
+assert(process.env.RUNNER_ENVIRONMENT === "github-hosted" && [0,1,2,3].includes(host));
+const roots={W:resolve("engines/W/sanderling"),Y:resolve("engines/Y/sanderling"),M:resolve("engines/M/sanderling"),C:"/opt/google/chrome/chrome"};
 const out=resolve("profiles");
 await mkdir(out);
 const hashes={};
@@ -24,6 +24,7 @@ for (const [key,exe] of Object.entries(roots)) {
     hashes[key]=hash.digest("hex");
 }
 assert.equal(hashes.Y,"89445ba024e19e334d598265b0f10dfae26e6a68c0885f7120d101c12c0517dd");
+assert.equal(hashes.W,"3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6");
 assert.equal(hashes.M,"1e5f66a2672a4d20c78640e2f82dce31c45e7439089ba93a4fcd71f0980c482d");
 
 class Inspector {
@@ -121,27 +122,32 @@ async function measure(lap,label) {
         versions[label]=version;
         const pages=(host+lap)%2?["reports","pricing"]:["pricing","reports"];
         for(const page of pages){
-            const modes=(host+lap)%2?[true,false]:[false,true];
-            for(const sampled of modes){
-                const key=[host,lap,label,page,Number(sampled)].join("-");
+            const modes=page==="reports"?["ordinary","batch24","clock24","batch96","clock96"]:["ordinary"];
+            if((host+lap)%2) modes.reverse();
+            if(label==="C") modes.push("chromeCPU");
+            for(const mode of modes){
+                const key=[host,lap,label,page,mode].join("-");
                 await navigate(session,site+"/"+page+".html?"+key);
                 const count=page==="pricing"?96:32;
-                if(sampled){
+                const match=/^(clock|batch)(24|96)$/.exec(mode);
+                if(mode==="chromeCPU"){
                     await session.call("Profiler.enable");
                     await session.call("Profiler.start");
                 }
-                const [checked,ms]=JSON.parse(await session.evaluate("runProbe("+count+")"));
+                const expr=match?"runBatches("+count+","+match[2]+","+(match[1]==="clock")+")":"runProbe("+count+")";
+                const [checked,ms,readMs=0,addMs=0]=JSON.parse(await session.evaluate(expr));
                 assert(checked===count && ms>0);
+                assert(mode.startsWith("clock")?(readMs>0 && addMs>0):(readMs===0 && addMs===0));
                 let samples=0;
-                if(sampled){
+                if(mode==="chromeCPU"){
                     const {profile}=await session.call("Profiler.stop");
                     assert(Array.isArray(profile.nodes) && profile.samples.length>0 && profile.samples.length===profile.timeDeltas.length);
                     samples=profile.samples.length;
                     await writeFile(join(out,key+".json.gz"),gzipSync(JSON.stringify(profile)));
                     await session.call("Profiler.disable");
                 }
-                visits.push({host,lap,label,page,sampled,count,ms,samples,key});
-                console.log(key,ms,samples);
+                visits.push({host,lap,label,page,mode,count,ms,readMs,addMs,samples,key});
+                console.log(key,ms,readMs,addMs,samples);
             }
         }
     } catch(e) {
@@ -153,7 +159,7 @@ async function measure(lap,label) {
     }
 }
 try {
-    const order=["YMC","MCY","CYM"][host];
+    const order=["WYMC","YMCW","MCWY","CWYM"][host];
     for(const lap of [0,1]) for(const label of (lap?[...order].reverse():order)) await measure(lap,label);
     await writeFile(join(out,"visits.json"),JSON.stringify({host,hashes,versions,visits},null,2));
 } finally {

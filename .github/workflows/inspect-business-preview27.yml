@@ -1,4 +1,4 @@
-name: Compare native DevTools CPU profiles on Preview 27 and the hosted Chrome browser
+name: Time report validation and aggregation stages across stock browsers and both PR packages
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [0, 1, 2]
+        host: [0, 1, 2, 3]
     steps:
       - &checkout
         uses: actions/checkout@v4
@@ -38,12 +38,12 @@ jobs:
           google-chrome --version
           node -p 'process.version+" "+typeof WebSocket'
           python3 tools/prepare_business_inspector.py
-      - name: Run equivalent document loads with the built-in CPU profiler enabled and disabled
+      - name: Measure the unchanged work and its batched stages at two widths
         run: xvfb-run -a -s '-screen 0 1440x1000x24' node tools/inspect_business.mjs ${{ matrix.host }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: preview27-inspect-business-${{ matrix.host }}
+          name: preview27-business-stages-${{ matrix.host }}
           path: |
             profiles/
             probe/
@@ -57,14 +57,14 @@ jobs:
       - *checkout
       - uses: actions/download-artifact@v4
         with:
-          pattern: preview27-inspect-business-*
+          pattern: preview27-business-stages-*
           path: receipts/
-      - name: Reconstruct the sampling trees and compare the observer controls
+      - name: Verify stage totals and reconstruct the Chrome reference profiles
         run: |
           set -euo pipefail
           python3 tools/review_business_inspector.py receipts/*/profiles | tee summary.json
       - uses: actions/upload-artifact@v4
         with:
-          name: preview27-inspect-business-summary
+          name: preview27-business-stages-summary
           path: summary.json
           retention-days: 14

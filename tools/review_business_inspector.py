@@ -46,51 +46,50 @@ def groups(profile, page):
 
 
 def main(folders):
-    all_rows=[]
-    columns={}
+    rows=[]
     seen=set()
+    binaries={}
     for folder in folders:
         data=json.loads((folder/"visits.json").read_bytes())
         host=data["host"]
-        assert host not in seen and host in (0,1,2)
+        assert host not in seen and host in range(4)
         seen.add(host)
         for label,digest in data["hashes"].items():
-            assert columns.setdefault(label,digest)==digest
-        rows=data["visits"]
-        assert {(r["label"],r["page"],r["sampled"],r["lap"]) for r in rows} == {
-            (k,p,s,b) for k in "YMC" for p in ("pricing","reports") for s in (False,True) for b in (0,1)}
-        assert len(rows)==24
-        for row in rows:
-            assert row["host"]==host and row["ms"]>0 and row["count"]=={"pricing":96,"reports":32}[row["page"]]
-            if row["sampled"]:
-                profile=json.loads(gzip.decompress((folder/(row["key"]+".json.gz")).read_bytes()))
-                groups_,leaves=groups(profile,row["page"])
-                assert sum(groups_.values())==row["samples"]
-                row["groups"]=groups_
-                row["leaves"]=leaves
-            else:
-                assert row["samples"]==0
-            all_rows.append(row)
-    assert seen=={0,1,2}
-    summary={"browser_sha256":columns,"elapsed_effects":{},"reported_samples":{}}
+            assert binaries.setdefault(label,digest)==digest
+        expected={(label,lap,page,mode) for label in "WYMC" for lap in (0,1) for page in ("pricing","reports")
+                  for mode in (["ordinary"]+(["batch24","batch96","clock24","clock96"] if page=="reports" else [])
+                               +(["chromeCPU"] if label=="C" else []))}
+        visits=data["visits"]
+        assert len(visits)==len(expected) and {(r["label"],r["lap"],r["page"],r["mode"]) for r in visits}==expected
+        for r in visits:
+            assert r["host"]==host and r["ms"]>0 and r["count"]=={"pricing":96,"reports":32}[r["page"]]
+            if r["mode"]=="chromeCPU":
+                profile=json.loads(gzip.decompress((folder/(r["key"]+".json.gz")).read_bytes()))
+                r["groups"],r["leaves"]=groups(profile,r["page"])
+                assert sum(r["groups"].values())==r["samples"]
+            if r["mode"].startswith("clock"):
+                assert r["readMs"]>0 and r["addMs"]>0
+            rows.append(r)
+    assert seen==set(range(4))
+    summary={"binaries":binaries,"elapsed_and_stage_effects":{},"chrome_samples":{},"ms_per_repetition":{}}
     for page in ("reports","pricing"):
-        lookup={(r["host"],r["lap"],r["label"],r["sampled"]):r["ms"] for r in all_rows if r["page"]==page}
-        for lhs,rhs in (("M","Y"),("Y","C"),("M","C")):
-            for sampled in (True,False):
-                effects=[mean(log(lookup[h,lap,lhs,sampled]/lookup[h,lap,rhs,sampled]) for lap in (0,1)) for h in range(3)]
-                mid=mean(effects)
-                half=4.30265273*stdev(effects)/sqrt(3)
-                summary["elapsed_effects"][f"{page}/{lhs}/{rhs}/sampled={sampled}"]=[100*expm1(v) for v in (mid,mid-half,mid+half)]
-        for label in "YMC":
-            records=[r for r in all_rows if r["page"]==page and r["label"]==label and r["sampled"]]
-            assert len(records)==6
-            group=Counter()
-            leaves=Counter()
-            for r in records:
-                group.update(r["groups"])
-                leaves.update(r["leaves"])
-            summary["reported_samples"][page+"/"+label]={"total":sum(group.values()),"ancestry":dict(group),
-                "top_leaf_names":leaves.most_common(15),"profile_counts":[r["samples"] for r in records]}
+        values={(r["host"],r["lap"],r["label"],r["mode"]):r for r in rows if r["page"]==page}
+        for mode in (["ordinary","batch24","batch96","clock24","clock96"] if page=="reports" else ["ordinary"]):
+            for metric in (["ms","readMs","addMs"] if mode.startswith("clock") else ["ms"]):
+                for lhs,rhs in (("M","Y"),("M","W"),("Y","W"),("W","C"),("Y","C"),("M","C")):
+                    effects=[mean(log(values[h,lap,lhs,mode][metric]/values[h,lap,rhs,mode][metric]) for lap in range(2)) for h in range(4)]
+                    mid=mean(effects); half=3.182446305*stdev(effects)/2
+                    summary["elapsed_and_stage_effects"][f"{page}/{mode}/{metric}/{lhs}/{rhs}"]=[100*expm1(v) for v in (mid,mid-half,mid+half)]
+                for label in "WYMC":
+                    selected=[r for r in values.values() if r["label"]==label and r["mode"]==mode]
+                    summary["ms_per_repetition"][f"{page}/{mode}/{metric}/{label}"]=mean(r[metric]/r["count"] for r in selected)
+        chrome=[r for r in values.values() if r["mode"]=="chromeCPU"]
+        sums=Counter()
+        leaves=Counter()
+        for r in chrome:
+            sums.update(r["groups"]); leaves.update(r["leaves"])
+        assert len(chrome)==8
+        summary["chrome_samples"][page]={"samples":sum(sums.values()),"ancestry":dict(sums),"top_names":leaves.most_common(12)}
     print(json.dumps(summary,indent=2))
 
 
