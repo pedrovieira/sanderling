@@ -19,7 +19,7 @@ def timeout(*_):
 def compare(mode):
     tiers = mode != '--tags'
     names = {"R": "Preview 25", "J": "PR on Preview 25"}
-    if mode in ("--paths", "--dispatch", "--host", "--arrays", "--geometry", "--runtime"):
+    if mode in ("--paths", "--dispatch", "--host", "--arrays", "--geometry", "--runtime", "--confirm"):
         names["J"] = "Depth and size"
     if tiers:
         extra = {"D": "Stack depth", "S": "Depth and size"} if mode == "--tiers" else {
@@ -37,6 +37,8 @@ def compare(mode):
             extra = {"P": "Origins", "F": "Direct traversal"}
         if mode == "--runtime":
             extra = {"P": "Direct pages", "F": "Object.is"}
+        if mode == "--confirm":
+            extra = {"P": "Inlining", "F": "Direct traversal"}
         names.update(extra)
         # Two balanced rotations. Each binary starts twice in each position.
         trials = ("RJSD", "JDRS", "DSJR", "SRDJ", "RSJD", "SDRJ", "DJSR", "JRDS")
@@ -68,11 +70,14 @@ def compare(mode):
             require(all(set(column) == set(names) for column in zip(*four)), "Unbalanced starting positions")
             require(len({row[i:i+2] for row in four for i in range(3)}) == 12, "Unbalanced adjacencies")
     first = 1
-    if mode in ("--geometry", "--arrays", "--runtime"):
+    if mode in ("--geometry", "--arrays", "--runtime", "--confirm"):
         # Keep each four-round rotation intact on one machine.
         block = os.environ["SPEEDOMETER_BLOCK"]
         require(block in ("first", "second"), "Unknown rotation")
         first = 1 if block == "first" else 5
+        # Give the replication each rotation in reverse chronological order.
+        if mode == "--confirm":
+            orders = orders[::-1]
         orders = orders[first-1:first+3]
     scores = {k: [] for k in names}
     lines = ["## Speedometer 3.1 on Linux x64", "",
@@ -112,5 +117,5 @@ def compare(mode):
 
 
 if __name__ == "__main__":
-    require(sys.argv[1:] in (["--tags"], ["--tiers"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"], ["--geometry"], ["--runtime"]), "Specify --tags, --tiers, --cold, --paths, --dispatch, --host, --arrays, --geometry or --runtime")
+    require(sys.argv[1:] in (["--tags"], ["--tiers"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"], ["--geometry"], ["--runtime"], ["--confirm"]), "Specify --tags, --tiers, --cold, --paths, --dispatch, --host, --arrays, --geometry, --runtime or --confirm")
     compare(sys.argv[1])

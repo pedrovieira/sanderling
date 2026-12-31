@@ -135,8 +135,8 @@ def verify_apps(builds):
 
 
 if __name__ == "__main__":
-    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"], ["--geometry"], ["--runtime"]):
-        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF", "--dispatch": "RJPF", "--host": "RJPF", "--arrays": "RJPF", "--geometry": "RJPF", "--runtime": "RJPF"}[sys.argv[1]]
+    if sys.platform == "linux" and sys.argv[1:] in (["--tiers"], ["--tags"], ["--cold"], ["--paths"], ["--dispatch"], ["--host"], ["--arrays"], ["--geometry"], ["--runtime"], ["--confirm"]):
+        keys = {"--tiers": "RJDS", "--tags": "RJT", "--cold": "RJLH", "--paths": "RJPF", "--dispatch": "RJPF", "--host": "RJPF", "--arrays": "RJPF", "--geometry": "RJPF", "--runtime": "RJPF", "--confirm": "RJPF"}[sys.argv[1]]
         verify_apps({k: Path("engines")/k/"sanderling" for k in keys})
     elif sys.platform == "win32":
         verify_apps(applications())

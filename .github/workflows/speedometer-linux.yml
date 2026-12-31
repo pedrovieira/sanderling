@@ -1,4 +1,4 @@
-name: Speedometer 3.1 - compare direct allocator indexing and guarded Object.is against Preview 25 on Linux
+name: Speedometer 3.1 - compare direct traversal with scheduling and inlining against Preview 25 on Linux
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -44,28 +44,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52922876036
-          name: linux-direct25
-          path: direct
+          run-id: 52901647382
+          name: linux-inline25
+          path: inline
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 52922876036
-          name: linux-same25
-          path: same
+          run-id: 52920664573
+          name: linux-traversal25
+          path: traversal
       - name: Verify sources, matching toolchains and identical release resources
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           mkdir -p results engines/{R,J,P,F}
-          test "$(cat direct/revision.txt)" = a24ee80c3b63526f73dd5f914d7d64aa52493330
-          test "$(cat same/revision.txt)" = 1b27708f3c58c99bbe98f3e857be86f6c587cfd8
-          echo '6c68c68cc6581675905b68aff9b46c01c8c240d0f05cbf960518224bec372312  direct/sanderling' | sha256sum -c -
-          echo '9475ab9bf2d6cc12b70d5965b344e20dcc3038289dc30f688942e2839e3308fa  same/sanderling' | sha256sum -c -
+          test "$(cat inline/revision.txt)" = 4ccb13ad40c4c2ed16f8ba26089b798c4a0cbdf0
+          test "$(cat traversal/revision.txt)" = bcb27c15adc7790ab41f73fdeae8f90d94e0e165
+          echo 'bf6163628a58b7224c827adacc54a3b521080e7b7f38fd86ade361ace2472326  inline/sanderling' | sha256sum -c -
+          echo 'e720c8412f6ebe9915b89c68dcaa8dcdca80706b40e3f6ec49b7aabb2448e455  traversal/sanderling' | sha256sum -c -
           for slot in P F; do
-            source=direct
-            if [[ "$slot" == F ]]; then source=same; fi
+            source=inline
+            if [[ "$slot" == F ]]; then source=traversal; fi
             cmp "$source/rust.txt" archive/rust.txt
             cmp "$source/inputs.sha256" archive/inputs.sha256
             (cd "$source" && head -1 builds.sha256 | sha256sum -c -)
@@ -105,7 +105,7 @@ jobs:
       - name: Check JS, DOM and repeated calls to hot functions on all four builds
         if: matrix.block != 'pages'
         timeout-minutes: 18
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --runtime
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_shapes.py --confirm
       - name: Compare bitmap and inline SVG geometry, hit targets and complete frames
         if: matrix.block != 'pages'
         timeout-minutes: 8
@@ -120,7 +120,7 @@ jobs:
       - name: Run the full benchmark with a fresh visible browser for every session
         if: matrix.block != 'pages'
         timeout-minutes: 146
-        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --runtime
+        run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_linux.py --confirm
       - name: Check cold pricing, warmed calls and reports in fresh processes
         if: matrix.block == 'pages'
         shell: bash
@@ -139,7 +139,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: speedometer-linux-runtime25-${{ matrix.block }}
+          name: speedometer-linux-confirm25-${{ matrix.block }}
           path: results/
           retention-days: 7
           if-no-files-found: warn
