@@ -1,8 +1,8 @@
-name: Speedometer 3.1 - check array edge cases on both Preview 25 controls
+name: Speedometer 3.1 - check SameValue with changing callees and compound values
 on:
   push:
     branches: [bench/speedometer-windows]
-    paths: [.github/workflows/speedometer-host-checks.yml, tests/j8-array-slices.js]
+    paths: [.github/workflows/speedometer-host-checks.yml, tests/j8-same-value.js]
 permissions:
   contents: read
   actions: read
@@ -29,12 +29,36 @@ jobs:
           run-id: 52901647382
           name: linux-size25
           path: archive
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52922876036
+          name: linux-direct25
+          path: direct
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52922876036
+          name: linux-same25
+          path: same
       - name: Verify sources, matching toolchains and identical release resources
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          mkdir -p results engines/{R,J}
+          mkdir -p results engines/{R,J,P,F}
+          test "$(cat direct/revision.txt)" = a24ee80c3b63526f73dd5f914d7d64aa52493330
+          test "$(cat same/revision.txt)" = 1b27708f3c58c99bbe98f3e857be86f6c587cfd8
+          for slot in P F; do
+            source=direct
+            if [[ "$slot" == F ]]; then source=same; fi
+            cmp "$source/rust.txt" archive/rust.txt
+            cmp "$source/inputs.sha256" archive/inputs.sha256
+            (cd "$source" && head -1 builds.sha256 | sha256sum -c -)
+            cp "$source/builds.sha256" "results/$slot.sha256"
+            cp "$source/revision.txt" "results/$slot-revision.txt"
+            install -m 755 "$source/sanderling" "engines/$slot/sanderling"
+          done
           (cd archive && head -1 builds.sha256 | sha256sum -c -)
           echo '127f18ca57c7c64d22a6b8e5bfa1492462fd96fde6e67f22fabd758589e7a62b  archive/sanderling' | sha256sum -c -
           (cd harness && sha256sum -c ../archive/inputs.sha256)
@@ -53,7 +77,7 @@ jobs:
           install -m 755 "${apps[0]}" engines/R/sanderling
           echo '2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79  engines/R/sanderling' | sha256sum -c -
           assets=$(dirname "${apps[0]}")
-          for slot in R J; do
+          for slot in R J P F; do
             cp -a "$assets/lists" "engines/$slot/"
             if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" "engines/$slot/"; fi
           done
@@ -64,7 +88,7 @@ jobs:
             libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
             libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
           dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
-      - name: Check slices, splice results and observable effects on both controls
+      - name: Exercise hot direct and indirect SameValue calls and check shadowing
         run: |
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u - <<'PY'
           from pathlib import Path
@@ -72,9 +96,9 @@ jobs:
           import sys
           sys.path.insert(0, "harness/tools")
           from bench_speedometer import Browser, require
-          case = Path("harness/tests/j8-array-slices.js").read_text(encoding="utf8")
+          case = Path("harness/tests/j8-same-value.js").read_text(encoding="utf8")
           failures = []
-          for label in "RJ":
+          for label in "RJPF":
               log = Path("results") / (label + ".log")
               with log.open("wb") as err, subprocess.Popen(
                   [str(Path("engines", label, "sanderling").resolve()), "--mcp"],
@@ -86,7 +110,7 @@ jobs:
                       browser.call("open", url="about:blank")
                       answer = browser.evaluate(case)
                       print(label, answer)
-                      require(answer == "slice ok", "Array check failed")
+                      require(answer == "same value ok", "Object.is check failed")
                   except Exception as exc:
                       print(label, str(exc)[:320])
                       failures.append(label)
