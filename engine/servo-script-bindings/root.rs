@@ -21,13 +21,18 @@ use crate::inheritance::Castable;
 use crate::reflector::{DomObject, HasPrototype, MutDomObject, PrototypeInitializer};
 use crate::trace::trace_reflector;
 
+mod slots;
+use slots::RootSlots;
+
 /// A rooted value.
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_interior)]
 pub struct Root<T: StableTraceObject> {
     /// The value to root.
     value: T,
-    /// List that ensures correct dynamic root ordering
+    /// The owning thread's collection. The raw pointer keeps Root !Send and !Sync.
     root_list: *const RootCollection,
+    /// Each registration has its own slot, even when several roots share a reflector.
+    slot: usize,
 }
 
 impl<T> Root<T>
@@ -40,16 +45,16 @@ where
     /// # Safety
     /// It must not outlive its associated `RootCollection`.
     pub unsafe fn new(value: T) -> Self {
-        unsafe fn add_to_root_list(object: *const dyn JSTraceable) -> *const RootCollection {
+        unsafe fn add_to_root_list(object: *const dyn JSTraceable) -> (*const RootCollection, usize) {
             assert_in_script();
             STACK_ROOTS.with(|root_list| {
-                unsafe { root_list.root(object) };
-                root_list as *const _
+                let slot = unsafe { root_list.root(object) };
+                (root_list as *const _, slot)
             })
         }
 
-        let root_list = unsafe { add_to_root_list(value.stable_trace_object()) };
-        Root { value, root_list }
+        let (root_list, slot) = unsafe { add_to_root_list(value.stable_trace_object()) };
+        Root { value, root_list, slot }
     }
 }
 
@@ -124,7 +129,7 @@ where
 {
     fn drop(&mut self) {
         unsafe {
-            (*self.root_list).unroot(self.value.stable_trace_object());
+            (*self.root_list).unroot(self.slot, self.value.stable_trace_object());
         }
     }
 }
@@ -307,7 +312,13 @@ impl<T: Castable> DomRoot<T> {
         U: Castable,
         T: DerivedFrom<U>,
     {
-        unsafe { mem::transmute::<DomRoot<T>, DomRoot<U>>(root) }
+        // Transfer the same registration independently of Root's field layout.
+        let root = mem::ManuallyDrop::new(root);
+        Root {
+            value: Dom { ptr: root.value.ptr.cast::<U>() },
+            root_list: root.root_list,
+            slot: root.slot,
+        }
     }
 
     /// Cast a DOM object root downwards to one of the interfaces it might implement.
@@ -316,7 +327,12 @@ impl<T: Castable> DomRoot<T> {
         U: DerivedFrom<T>,
     {
         if root.is::<U>() {
-            Some(unsafe { mem::transmute::<DomRoot<T>, DomRoot<U>>(root) })
+            let root = mem::ManuallyDrop::new(root);
+            Some(Root {
+                value: Dom { ptr: root.value.ptr.cast::<U>() },
+                root_list: root.root_list,
+                slot: root.slot,
+            })
         } else {
             None
         }
@@ -397,7 +413,7 @@ where
 ///
 /// [cstack]: https://developer.mozilla.org/en-US/docs/Mozilla/Projects/SpiderMonkey/Internals/GC/Exact_Stack_Rooting
 pub struct RootCollection {
-    roots: UnsafeCell<Vec<*const dyn JSTraceable>>,
+    roots: UnsafeCell<RootSlots<ptr::NonNull<dyn JSTraceable>>>,
 }
 
 impl RootCollection {
@@ -405,39 +421,24 @@ impl RootCollection {
     #[expect(clippy::new_without_default)]
     pub fn new() -> RootCollection {
         RootCollection {
-            roots: UnsafeCell::new(Vec::with_capacity(256)),
+            roots: UnsafeCell::new(RootSlots::new()),
         }
     }
 
     /// Starts tracking a trace object.
-    unsafe fn root(&self, object: *const dyn JSTraceable) {
+    #[inline]
+    unsafe fn root(&self, object: *const dyn JSTraceable) -> usize {
         assert_in_script();
-        unsafe { (*self.roots.get()).push(object) };
+        let object = ptr::NonNull::new(object.cast_mut()).expect("null trace object");
+        unsafe { (*self.roots.get()).insert(object) }
     }
 
     /// Stops tracking a trace object, asserting if it isn't found.
-    unsafe fn unroot(&self, object: *const dyn JSTraceable) {
+    #[inline]
+    unsafe fn unroot(&self, slot: usize, object: *const dyn JSTraceable) {
         assert_in_script();
-        let roots = unsafe { &mut *self.roots.get() };
-        match roots
-            .iter()
-            .rposition(|r| std::ptr::addr_eq(*r as *const (), object as *const ()))
-        {
-            Some(idx) => {
-                // Partial inlining of `Vec::swap_remove` to avoid having to read and return the value since
-                // we don't care about it, doing less work in our case.
-                // SAFETY: the copy source and destination are derived from valid positions in the vector.
-                unsafe {
-                    let len = roots.len() - 1;
-                    if len != idx {
-                        let base_ptr = roots.as_mut_ptr();
-                        ptr::copy_nonoverlapping(base_ptr.add(len), base_ptr.add(idx), 1);
-                    }
-                    roots.set_len(len);
-                }
-            },
-            None => panic!("Can't remove a root that was never rooted!"),
-        }
+        let registered = unsafe { (*self.roots.get()).remove(slot) };
+        assert!(ptr::addr_eq(registered.as_ptr(), object), "Mismatched stack root");
     }
 }
 
@@ -451,9 +452,9 @@ pub unsafe fn trace_roots(tracer: *mut JSTracer) {
     trace!("tracing stack roots");
     STACK_ROOTS.with(|collection| {
         let collection = unsafe { &*collection.roots.get() };
-        for root in collection {
+        for root in collection.live() {
             unsafe {
-                (**root).trace(tracer);
+                (*root.as_ptr()).trace(tracer);
             }
         }
     });
