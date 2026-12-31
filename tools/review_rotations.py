@@ -92,4 +92,5 @@ LINUX_RUNS = [
     ("linux-repeat25", 52912062640, "S", 0),
     ("linux-host25", 52913706467, "J", 8),
     ("linux-arrays25", 52921605757, "J", 4),
+    ("linux-geometry25", 52923700458, "J", 4),
 ]

@@ -10,12 +10,12 @@ Every scoring VM ran the published browser and the same depth and size executabl
 
 | Depth and size vs release | VMs | Change | Approx. 95% interval | Wins |
 | --- | ---: | ---: | ---: | ---: |
-| Speedometer 3.1 | 4 | +1.60% | -0.18% to +3.42% | 20/24 |
-| Pricing load | 4 | -3.78% | -5.03% to -2.53% | 224/300 |
-| Cold pricing call | 4 | +0.05% | -2.21% to +2.36% | 152/300 |
-| Warmed calls | 4 | -14.71% | -19.64% to -9.47% | 273/300 |
-| Report load | 4 | +0.79% | -2.19% to +3.87% | 87/180 |
-| Aggregation | 4 | +0.35% | -2.60% to +3.39% | 96/180 |
+| Speedometer 3.1 | 6 | +1.70% | +0.76% to +2.64% | 26/32 |
+| Pricing load | 5 | -3.37% | -4.79% to -1.92% | 260/360 |
+| Cold pricing call | 5 | +0.63% | -1.59% to +2.89% | 181/360 |
+| Warmed calls | 5 | -14.19% | -17.85% to -10.38% | 322/360 |
+| Report load | 5 | +0.28% | -2.18% to +2.79% | 111/216 |
+| Aggregation | 5 | +0.75% | -1.54% to +3.09% | 114/216 |
 
 The additional trials all start with the scheduling build. Their score changes below use that build as the control.
 
@@ -23,8 +23,10 @@ The additional trials all start with the scheduling build. Their score changes b
 | --- | ---: | ---: | ---: |
 | [Slice](linux-arrays25.md) | +0.02% | -2.04% to +2.12% | 4/8 |
 | [Slice and splice](linux-arrays25.md) | +0.45% | -2.01% to +2.97% | 5/8 |
+| [Origins](linux-geometry25.md) | +0.57% | -2.89% to +4.16% | 3/8 |
+| [Direct traversal](linux-geometry25.md) | +1.16% | -0.28% to +2.63% | 6/8 |
 
-The [host-call study](linux-host25.md) and these trials share release inputs with the original comparisons. Across Windows and Linux, all 128 sessions supplied 74,240 timed actions. The separate page checks cover 2,304 navigations. The tables below describe the original comparisons unless indicated otherwise.
+The [host-call study](linux-host25.md) and these trials share release inputs with the original comparisons. Across Windows and Linux, all 160 sessions supplied 92,800 timed actions. The separate page checks cover 2,688 navigations. The tables below describe the original comparisons unless indicated otherwise.
 
 ## Initial scored sessions
 
