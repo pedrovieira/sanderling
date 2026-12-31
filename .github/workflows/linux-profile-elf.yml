@@ -1,0 +1,69 @@
+name: Compare the linked sections of the recorded and packaged Linux binaries
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/linux-profile-elf.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download the two pinned shipping executables
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 52969167892 -R "$GITHUB_REPOSITORY" -n linux-native-blended -D initial
+          gh run download 52978640310 -R "$GITHUB_REPOSITORY" -n linux-linux-blended-package25 -D clean
+          echo 'f8e1d68627abce77298d68248d0deecb8e2ed9e8e7477f03eb783fd4882cefac  initial/sanderling' | sha256sum -c -
+          echo '3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6  clean/sanderling' | sha256sum -c -
+          for folder in initial clean; do
+            readelf -W -S "$folder/sanderling" > "$folder/sections.txt"
+            readelf -W -n "$folder/sanderling" > "$folder/notes.txt"
+          done
+      - name: Hash all file-backed sections and inspect bounded equal-length differences
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, re, struct
+          from pathlib import Path
+          def sections(which):
+              raw = Path(which, 'sanderling').read_bytes()
+              assert raw[:6] == b'\x7fELF\x02\x01'
+              base = struct.unpack_from('<Q',raw,40)[0]
+              size, count, strings = struct.unpack_from('<HHH',raw,58)
+              rows = [struct.unpack_from('<IIQQQQIIQQ',raw,base+i*size) for i in range(count)]
+              pos, length = rows[strings][4:6]
+              names = raw[pos:pos+length]
+              return {names[r[0]:names.index(0,r[0])].decode(): (r[3],raw[r[4]:r[4]+r[5]])
+                      for r in rows if r[1] not in (0,8)}
+          a,b = sections('initial'),sections('clean')
+          out = {}
+          for k in sorted(a.keys() | b.keys()):
+              start,x = a.get(k,(None,b''))
+              end,y = b.get(k,(None,b''))
+              item = dict(initial_sha256=hashlib.sha256(x).hexdigest(),clean_sha256=hashlib.sha256(y).hexdigest(),
+                          initial_address=start,clean_address=end,initial_size=len(x),clean_size=len(y),identical=x==y)
+              if x!=y and len(x)==len(y):
+                  at=[i for i,(l,r) in enumerate(zip(x,y)) if l!=r]
+                  item.update(differing_bytes=len(at),first=at[0],last=at[-1])
+                  if k=='.rodata' and len(at)<1000:
+                      for name,data in [('initial',x),('clean',y)]:
+                          lo=max(0,data.rfind(b'\0',max(0,at[0]-96),at[0])+1,at[0]-96)
+                          hi=min(len(data),at[-1]+96,at[0]+450)
+                          item[name+'_sample']=re.sub(r'[^ -~]',' ',data[lo:hi].decode('ascii','replace'))
+              out[k]=item
+              if x!=y or k=='.text': print(k,item,flush=True)
+          Path("sections.json").write_text(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaged-profile-elf
+          path: |
+            sections.json
+            initial/*.txt
+            clean/*.txt
+          retention-days: 14
