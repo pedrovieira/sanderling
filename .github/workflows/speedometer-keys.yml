@@ -1,4 +1,4 @@
-name: Unscored Object.keys allocation census on Preview 25 and combined
+name: Unscored Object.keys cache reuse after classifying digit-leading names
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -14,10 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: R
-            revision: 6889cf77503a0725d4bed18a0093929ae17cbb46
-          - label: C
-            revision: 79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d
+          - label: Q
+            revision: c5959a8627162732a10d40adb28c2d262196180b
     env:
       CARGO_INCREMENTAL: "0"
       J8_TAIL_CALLS: "1"

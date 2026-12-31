@@ -1,6 +1,6 @@
 """Unscored Object.keys result allocation census, hosted Linux only.
 
-In a disposable R or C checkout use python3 ../harness/tools/trace_keys39.py instrument C
+In a disposable pinned checkout use python3 ../harness/tools/trace_keys39.py instrument C
 Build with the normal release recipe. From the parent directory use
 xvfb-run -a -s '-screen 0 1440x1000x24' python3 harness/tools/trace_keys39.py run C engines/C/sanderling
 Review saved evidence with python3 trace_keys39.py review results/keys39-C
@@ -22,7 +22,8 @@ import time
 
 
 BASE = {"R": "6889cf77503a0725d4bed18a0093929ae17cbb46",
-        "C": "79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d"}
+        "C": "79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d",
+        "Q": "c5959a8627162732a10d40adb28c2d262196180b"}
 TIERS = ("interp", "interp_short", "jit_quick", "jit_native", "call_from", "forwarded", "unknown")
 USES = ("direct_overwrite", "length_live", "move_overwrite", "move_live", "other", "other_arity", "opaque")
 SLOW = ("ordinary", "proxy", "other_object", "primitive", "exception")
