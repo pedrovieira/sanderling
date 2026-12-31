@@ -636,7 +636,21 @@ where
     // Note that this is wasted effort if the size of the node has
     // changed, but in may cases it won't have.
     if let Some(ref values) = data.styles.primary {
-        for image in &values.get_background().background_image.0 {
+        // Sanderling: Elements sharing the default Background struct cannot have a
+        // PaintWorklet background-image; skip scanning the background_image list.
+        let background = values.get_background();
+        if std::ptr::eq(
+            background,
+            context
+                .shared
+                .stylist
+                .device()
+                .default_computed_values()
+                .get_background(),
+        ) {
+            return;
+        }
+        for image in &background.background_image.0 {
             let (name, arguments) = match *image {
                 Image::PaintWorklet(ref worklet) => (&worklet.name, &worklet.arguments),
                 _ => continue,

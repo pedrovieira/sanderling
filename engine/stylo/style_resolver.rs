@@ -306,24 +306,33 @@ where
             .implemented_pseudo_element()
             .is_none_or(|p| p.is_element_backed())
         {
-            let layout_parent_style_for_pseudo =
-                layout_parent_style_for_pseudo(&primary_style, layout_parent_style);
-            SelectorImpl::each_eagerly_cascaded_pseudo_element(|pseudo| {
-                let pseudo_style = self.resolve_pseudo_style(
-                    &pseudo,
-                    &primary_style,
-                    layout_parent_style_for_pseudo,
-                );
-
-                if let Some(style) = pseudo_style {
-                    if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
-                        && eager_pseudo_is_definitely_not_generated(&pseudo, &style.0)
-                    {
+            // Sanderling: Query which eager pseudos actually have rules in applicable
+            // stylesheets so we skip RuleCollector entirely for absent eager pseudos
+            // (e.g. ::first-letter, ::first-line).
+            let eager_mask = self.context.shared.stylist.eager_pseudo_mask_for(self.element);
+            if eager_mask != 0 {
+                let layout_parent_style_for_pseudo =
+                    layout_parent_style_for_pseudo(&primary_style, layout_parent_style);
+                SelectorImpl::each_eagerly_cascaded_pseudo_element(|pseudo| {
+                    if eager_mask & (1u8 << pseudo.eager_index()) == 0 {
                         return;
                     }
-                    pseudo_styles.set(&pseudo, style.0);
-                }
-            })
+                    let pseudo_style = self.resolve_pseudo_style(
+                        &pseudo,
+                        &primary_style,
+                        layout_parent_style_for_pseudo,
+                    );
+
+                    if let Some(style) = pseudo_style {
+                        if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
+                            && eager_pseudo_is_definitely_not_generated(&pseudo, &style.0)
+                        {
+                            return;
+                        }
+                        pseudo_styles.set(&pseudo, style.0);
+                    }
+                })
+            }
         }
 
         ResolvedElementStyles {

@@ -95,12 +95,18 @@ impl RuleTree {
         unsafe { self.swap_free_list_and_gc(RuleNode::DANGLING_PTR) }
     }
 
+    /// Sanderling: Returns whether enough freed rule nodes have accumulated to warrant GC.
+    #[inline]
+    pub fn needs_gc(&self) -> bool {
+        self.root.p.approximate_free_count.load(Ordering::Relaxed) >= RULE_TREE_GC_INTERVAL
+    }
+
     /// This can only be called when no other threads is accessing this tree.
     pub fn maybe_gc(&self) {
         #[cfg(debug_assertions)]
         self.maybe_dump_stats();
 
-        if self.root.p.approximate_free_count.load(Ordering::Relaxed) > RULE_TREE_GC_INTERVAL {
+        if self.needs_gc() {
             self.gc();
         }
     }
@@ -207,7 +213,8 @@ impl RuleTree {
 /// The number of RuleNodes added to the free list before we will consider
 /// doing a GC when calling maybe_gc().  (The value is copied from Gecko,
 /// where it likely did not result from a rigorous performance analysis.)
-const RULE_TREE_GC_INTERVAL: usize = 300;
+/// Sanderling: Raised from 300 to 2048 to amortize rule tree GC frequency.
+const RULE_TREE_GC_INTERVAL: usize = 2048;
 
 /// A node in the rule tree.
 struct RuleNode {
