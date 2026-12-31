@@ -96,7 +96,7 @@ use std::{f32, mem, usize};
 use std::cell::Cell;
 use std::collections::vec_deque::VecDeque;
 use std::sync::Arc;
-use crate::util::{VecHelper, MaxRect};
+use crate::util::{fast_au_from_f32_px, MaxRect, VecHelper};
 use crate::filterdata::{SFilterDataComponent, SFilterData, SFilterDataKey};
 use log::Level;
 
@@ -3309,7 +3309,8 @@ impl<'a> SceneBuilder<'a> {
             LineDecoration {
                 style,
                 orientation,
-                wavy_line_thickness: Au::from_f32_px(wavy_line_thickness),
+                // Sanderling: inline SSE2 rounding avoiding MSVCRT `roundf` -> `_fd_int`.
+                wavy_line_thickness: fast_au_from_f32_px(wavy_line_thickness),
                 color: color.into(),
             },
         );

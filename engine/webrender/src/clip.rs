@@ -113,6 +113,58 @@ use crate::util::{extract_inner_rect_safe, project_rect, MatrixHelpers, MaxRect,
 use euclid::approxeq::ApproxEq;
 use std::{iter, ops, u32, mem};
 
+/// Sanderling: compact inline-first child table for `ClipTreeNode`. Most clip-tree nodes are
+/// leaves (0 children) or linear/small-fanout chains (1..=4 children); storing `ClipNodeId`s
+/// inline eliminates per-node `FastHashMap` heap allocations during scene building and per-node
+/// frees in `ClipTree::reset`, while shrinking `ClipTreeNode` from 80 to 72 bytes.
+#[cfg_attr(feature = "capture", derive(Serialize))]
+#[cfg_attr(feature = "replay", derive(Deserialize))]
+#[derive(MallocSizeOf)]
+enum ClipNodeChildren {
+    Empty,
+    One(ClipNodeId),
+    Inline {
+        len: u8,
+        ids: [ClipNodeId; 4],
+    },
+    Map(Box<FastHashMap<ClipEntry, ClipNodeId>>),
+}
+
+impl ClipNodeChildren {
+    /// Clear all children while preserving any already-allocated `FastHashMap` capacity
+    /// (e.g. on the root node `nodes[0]`) across frames.
+    #[inline]
+    fn clear(&mut self) {
+        match self {
+            ClipNodeChildren::Empty => {}
+            ClipNodeChildren::One(_) | ClipNodeChildren::Inline { .. } => {
+                *self = ClipNodeChildren::Empty;
+            }
+            ClipNodeChildren::Map(map) => {
+                map.clear();
+            }
+        }
+    }
+
+    #[allow(unused)]
+    fn for_each<F: FnMut(ClipNodeId)>(&self, mut f: F) {
+        match self {
+            ClipNodeChildren::Empty => {}
+            ClipNodeChildren::One(child_id) => f(*child_id),
+            ClipNodeChildren::Inline { len, ids } => {
+                for &child_id in &ids[..*len as usize] {
+                    f(child_id);
+                }
+            }
+            ClipNodeChildren::Map(map) => {
+                for &child_id in map.values() {
+                    f(child_id);
+                }
+            }
+        }
+    }
+}
+
 /// A (non-leaf) node inside a clip-tree
 #[cfg_attr(feature = "capture", derive(Serialize))]
 #[cfg_attr(feature = "replay", derive(Deserialize))]
@@ -129,10 +181,28 @@ pub struct ClipTreeNode {
     pub snapped_clip_rect: LayoutRect,
     pub parent: ClipNodeId,
 
-    children: FastHashMap<ClipEntry, ClipNodeId>,
+    children: ClipNodeChildren,
 
     // TODO(gw): Consider adding a default leaf for cases when the local_clip_rect is not relevant,
     //           that can be shared among primitives (to reduce amount of clip-chain building).
+}
+
+impl ClipTreeNode {
+    #[inline]
+    fn matches_entry(&self, entry: &ClipEntry) -> bool {
+        self.handle == entry.handle
+            && self.spatial_node_index == entry.spatial_node_index
+            && RectKey::from(self.unsnapped_clip_rect) == entry.clip_rect
+    }
+
+    #[inline]
+    fn clip_entry(&self) -> ClipEntry {
+        ClipEntry {
+            handle: self.handle,
+            spatial_node_index: self.spatial_node_index,
+            clip_rect: self.unsnapped_clip_rect.into(),
+        }
+    }
 }
 
 /// A leaf node in a clip-tree. Any primitive that is clipped will have a handle to
@@ -208,7 +278,7 @@ impl ClipTree {
                     spatial_node_index: SpatialNodeIndex::INVALID,
                     unsnapped_clip_rect: LayoutRect::zero(),
                     snapped_clip_rect: LayoutRect::zero(),
-                    children: FastHashMap::default(),
+                    children: ClipNodeChildren::Empty,
                     parent: ClipNodeId::NONE,
                 }
             ],
@@ -220,15 +290,22 @@ impl ClipTree {
     }
 
     pub fn reset(&mut self) {
-        self.nodes.clear();
-        self.nodes.push(ClipTreeNode {
-            handle: ClipDataHandle::INVALID,
-            spatial_node_index: SpatialNodeIndex::INVALID,
-            unsnapped_clip_rect: LayoutRect::zero(),
-            snapped_clip_rect: LayoutRect::zero(),
-            children: FastHashMap::default(),
-            parent: ClipNodeId::NONE,
-        });
+        // Sanderling: retain root node `nodes[0]` (and its child map capacity, if any) across
+        // frames instead of freeing and reallocating every frame. Handle an empty `nodes` vec
+        // left behind by `ClipTreeBuilder::finalize()` when no tree was recycled.
+        if self.nodes.is_empty() {
+            self.nodes.push(ClipTreeNode {
+                handle: ClipDataHandle::INVALID,
+                spatial_node_index: SpatialNodeIndex::INVALID,
+                unsnapped_clip_rect: LayoutRect::zero(),
+                snapped_clip_rect: LayoutRect::zero(),
+                children: ClipNodeChildren::Empty,
+                parent: ClipNodeId::NONE,
+            });
+        } else {
+            self.nodes.truncate(1);
+            self.nodes[0].children.clear();
+        }
 
         self.leaves.clear();
 
@@ -246,30 +323,114 @@ impl ClipTree {
         if clips.is_empty() {
             return id;
         }
-        
+
+        enum ProbeResult {
+            Found(ClipNodeId),
+            InsertInline,
+            UseMap,
+        }
+
         for clip in clips {
             let key = *clip; // ClipEntry is Copy
+            let parent_idx = id.0 as usize;
 
-            // Sanderling: use `entry` with precomputed next id to avoid double hash lookup on insert.
-            let next_id = ClipNodeId(nodes.len() as u32);
-            let mut inserted = false;
-            let node_index = *nodes[id.0 as usize]
-                .children
-                .entry(key)
-                .or_insert_with(|| {
-                    inserted = true;
+            // Sanderling: probe inline `ClipNodeChildren` for 0..=4 children without heap
+            // allocations; spill to a boxed `FastHashMap` only when a node exceeds 4 children.
+            let probe = match &nodes[parent_idx].children {
+                ClipNodeChildren::Empty => ProbeResult::InsertInline,
+                ClipNodeChildren::One(child_id) => {
+                    if nodes[child_id.0 as usize].matches_entry(&key) {
+                        ProbeResult::Found(*child_id)
+                    } else {
+                        ProbeResult::InsertInline
+                    }
+                }
+                ClipNodeChildren::Inline { len, ids } => {
+                    let mut found = None;
+                    for &child_id in &ids[..*len as usize] {
+                        if nodes[child_id.0 as usize].matches_entry(&key) {
+                            found = Some(child_id);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(child_id) => ProbeResult::Found(child_id),
+                        None => ProbeResult::InsertInline,
+                    }
+                }
+                ClipNodeChildren::Map(_) => ProbeResult::UseMap,
+            };
+
+            let node_index = match probe {
+                ProbeResult::Found(child_id) => child_id,
+                ProbeResult::InsertInline => {
+                    let next_id = ClipNodeId(nodes.len() as u32);
+                    let spill_ids = match &nodes[parent_idx].children {
+                        ClipNodeChildren::Inline { len: 4, ids } => Some(*ids),
+                        _ => None,
+                    };
+                    if let Some(ids) = spill_ids {
+                        let mut map = FastHashMap::default();
+                        map.reserve(8);
+                        for &child_id in &ids {
+                            let entry = nodes[child_id.0 as usize].clip_entry();
+                            map.insert(entry, child_id);
+                        }
+                        map.insert(key, next_id);
+                        nodes[parent_idx].children = ClipNodeChildren::Map(Box::new(map));
+                    } else {
+                        let children = &mut nodes[parent_idx].children;
+                        match children {
+                            ClipNodeChildren::Empty => {
+                                *children = ClipNodeChildren::One(next_id);
+                            }
+                            ClipNodeChildren::One(existing_id) => {
+                                let existing_id = *existing_id;
+                                *children = ClipNodeChildren::Inline {
+                                    len: 2,
+                                    ids: [existing_id, next_id, ClipNodeId::NONE, ClipNodeId::NONE],
+                                };
+                            }
+                            ClipNodeChildren::Inline { len, ids } => {
+                                ids[*len as usize] = next_id;
+                                *len += 1;
+                            }
+                            ClipNodeChildren::Map(_) => unreachable!(),
+                        }
+                    }
+                    nodes.push(ClipTreeNode {
+                        handle: key.handle,
+                        spatial_node_index: key.spatial_node_index,
+                        unsnapped_clip_rect: key.clip_rect.into(),
+                        snapped_clip_rect: LayoutRect::zero(),
+                        children: ClipNodeChildren::Empty,
+                        parent: id,
+                    });
                     next_id
-                });
-            if inserted {
-                nodes.push(ClipTreeNode {
-                    handle: key.handle,
-                    spatial_node_index: key.spatial_node_index,
-                    unsnapped_clip_rect: key.clip_rect.into(),
-                    snapped_clip_rect: LayoutRect::zero(),
-                    children: FastHashMap::default(),
-                    parent: id,
-                });
-            }
+                }
+                ProbeResult::UseMap => {
+                    let next_id = ClipNodeId(nodes.len() as u32);
+                    let mut inserted = false;
+                    let node_index = match &mut nodes[parent_idx].children {
+                        ClipNodeChildren::Map(map) => *map.entry(key).or_insert_with(|| {
+                            inserted = true;
+                            next_id
+                        }),
+                        _ => unreachable!(),
+                    };
+                    if inserted {
+                        nodes.push(ClipTreeNode {
+                            handle: key.handle,
+                            spatial_node_index: key.spatial_node_index,
+                            unsnapped_clip_rect: key.clip_rect.into(),
+                            snapped_clip_rect: LayoutRect::zero(),
+                            children: ClipNodeChildren::Empty,
+                            parent: id,
+                        });
+                    }
+                    node_index
+                }
+            };
             id = node_index;
         }
         id
@@ -365,9 +526,9 @@ impl ClipTree {
             pt.new_level(format!("{:?}", id));
             pt.add_item(format!("{:?}", node.handle));
 
-            for child_id in node.children.values() {
-                print_node(*child_id, nodes, pt);
-            }
+            node.children.for_each(|child_id| {
+                print_node(child_id, nodes, pt);
+            });
 
             pt.end_level();
         }

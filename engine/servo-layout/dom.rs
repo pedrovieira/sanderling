@@ -503,7 +503,26 @@ impl From<ArcRefCell<Option<LayoutBox>>> for BoxSlot<'_> {
 /// A mutable reference to a `LayoutBox` stored in a DOM element.
 impl BoxSlot<'_> {
     pub(crate) fn set(self, layout_box: LayoutBox) {
-        layout_box.attached_to_tree(layout_box.downgrade());
+        // Sanderling: `attached_to_tree` is a no-op for `Text`, `DisplayContents`,
+        // `InlineLevel(StartInlineBox | EndInlineBox | TextRun)`, and
+        // `TableLevelBox(TrackGroup | Track)` — skip calling `downgrade()` + `attached_to_tree`
+        // to avoid unnecessary atomic refcount ops (`Arc::downgrade`/`Weak::drop` or
+        // `Arc::clone`/`Arc::drop`) during box-tree construction.
+        if !matches!(
+            layout_box,
+            LayoutBox::Text(..) |
+                LayoutBox::DisplayContents(..) |
+                LayoutBox::InlineLevel(
+                    InlineItem::StartInlineBox(..) |
+                        InlineItem::EndInlineBox(..) |
+                        InlineItem::TextRun(..)
+                ) |
+                LayoutBox::TableLevelBox(
+                    TableLevelBox::TrackGroup(..) | TableLevelBox::Track(..)
+                )
+        ) {
+            layout_box.attached_to_tree(layout_box.downgrade());
+        }
         *self.slot.borrow_mut() = Some(layout_box);
     }
 
