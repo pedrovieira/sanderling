@@ -4,6 +4,7 @@ on:
     branches: [bench/speedometer-windows]
     paths:
       - .github/workflows/speedometer-pr-resume.yml
+      - tools/pr_resume_study.py
 permissions:
   contents: read
   actions: read

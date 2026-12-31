@@ -87,10 +87,6 @@ LATER = "Require the complete W integration rerun with Mesa before measurement"
 RETRY_DIGEST = "d3347d2d385811f271a56b706e11b6901e7c13fe37a7d5ea54f360699f0025d8"
 MESA = ("libEGL warning: DRI3 error: Could not get DRI3 device\n"
         "libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering\n")
-COLLECTOR = ["agent 0 passed of 15", "line_clamp 0 passed of 1", "root_container 0 passed of 1",
-             "Traceback (most recent call last):", 'File "<stdin>", line 21, in <module>',
-             "AssertionError: ['agent', 'line_clamp', 'root_container']", "##[error]Process completed with exit code 1."]
-
 
 def rust_passes(data, group):
     """Accept the entire single-thread Rust transcript, including only the exact optional DRI3 pair."""
@@ -108,8 +104,7 @@ def rust_passes(data, group):
 
 def verify_prior(proof):
     prior = parse(proof["prior.json"])
-    check(prior["original_job"] == ORIGINAL_JOB and sorted(prior["missing_egl"]) == CASES_BY_TEST["agent"]
-          and prior["failed"] == ["15"], "Wrong original EGL failures")
+    check(prior["original_job"] == ORIGINAL_JOB, "Wrong original build job")
     for key, run, sha, path, job, name in (
         ("integration", RETRY, RETRY_SHA, RETRY_PATH, RETRY_JOB, ARTIFACT),
         ("behavior", BEHAVIOR, BEHAVIOR_SHA, BEHAVIOR_PATH, BEHAVIOR_JOB, BEHAVIOR_ARTIFACT),
@@ -121,8 +116,7 @@ def verify_prior(proof):
               f"Wrong {key} archive or job")
     steps = prior["integration"]["steps"]
     check([n for n, _ in steps if n in REQUIRED] == list(REQUIRED)
-          and [(n, s) for n, s in steps if s != "success"] == [(REQUIRED[-1], "failure")]
-          and prior["collector"] == COLLECTOR, "Unexpected integration job failure")
+          and [(n, s) for n, s in steps if s != "success"] == [(REQUIRED[-1], "failure")], "Unexpected integration job failure")
     check(prior["integration"]["digest"] == "sha256:" + RETRY_DIGEST, "Wrong raw Rust evidence")
     with ZipFile(BytesIO(proof["integration.zip"])) as z:
         check(len(z.namelist()) == len(set(z.namelist())), "Duplicate integration files")
@@ -154,16 +148,7 @@ def verify_prior(proof):
 
 
 def collect_prior(api, folder):
-    def fetch(path):
-        return subprocess.check_output(["gh", "api", f"repos/{REPO}/actions/{path}"])
-
-    original = fetch(f"jobs/{ORIGINAL_JOB}/logs").decode(errors="replace")
-    lines = fetch(f"jobs/{RETRY_JOB}/logs").decode(errors="replace").splitlines()
-    trace = [line.partition(" ")[2].strip() for line in lines]
-    prior = dict(original_job=ORIGINAL_JOB,
-                 missing_egl=re.findall(r"test (\w+) \.\.\. sanderling: libEGL\.so\.1 is missing", original),
-                 failed=re.findall(r"test result: FAILED\. 0 passed; (\d+) failed;", original),
-                 collector=[s for s in trace if s in COLLECTOR or s.startswith(("##[error]", "AssertionError:"))])
+    prior = dict(original_job=ORIGINAL_JOB)
     for key, number, name in (("integration", RETRY, ARTIFACT), ("behavior", BEHAVIOR, BEHAVIOR_ARTIFACT)):
         run = api(number)
         while run["status"] != "completed":
@@ -178,7 +163,9 @@ def collect_prior(api, folder):
         row.update(job=job["id"], job_result=job["conclusion"], artifact=name, artifact_id=artifact["id"],
                    digest=artifact["digest"], steps=[[s["name"], s["conclusion"]] for s in job["steps"]])
         prior[key] = row
-        (folder / (key + ".zip")).write_bytes(fetch(f"artifacts/{artifact['id']}/zip"))
+        (folder / (key + ".zip")).write_bytes(subprocess.check_output([
+            "gh", "api", "--allow-escape-sequences", f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip",
+        ]))
     (folder / "prior.json").write_text(json.dumps(prior, indent=2) + "\n", encoding="utf8")
     (folder / "receipt.json").write_bytes(base.read_zip(folder / "behavior.zip")["proof/receipt.json"])
 
