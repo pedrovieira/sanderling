@@ -1,0 +1,92 @@
+name: Train a new Linux native profile for Preview 27 on independent pages
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/linux-native-training-27.yml]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_PREVIEW_STRIP: none
+  REVISION: 8453966391d52a7aafa4d0ebf46041f6ee1e96cd
+jobs:
+  train:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8453966391d52a7aafa4d0ebf46041f6ee1e96cd
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            pages
+          persist-credentials: false
+      - name: Verify the compiler and build the instrumented recorder
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          echo '4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715  Cargo.lock' | sha256sum -c -
+          echo 'ed21b46de159ffd500b734d714b6660f2c5e20af9c96374f61328e2dfc53327b  packaging/profile/often.profdata.xz' | sha256sum -c -
+          rustc -vV | grep -F '09a4ad6b65feb4e363c5625faf96a1e53db026b5'
+          rustup component add llvm-tools-preview
+          export PROFILE_RECORD="$RUNNER_TEMP/raw"
+          mkdir -p "$PROFILE_RECORD" ../evidence
+          python3 packaging/profile/build.py --profile preview --locked --target x86_64-unknown-linux-gnu --bin sanderling
+          git diff --exit-code
+          echo "profdata=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata" >> "$GITHUB_ENV"
+          rustc -vV > ../evidence/rust.txt
+      - name: Prepare matching resources and software graphics
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          mkdir -p recorder/extensions
+          cp -a source/lists recorder/
+          cp source/packaging/extensions.txt recorder/extensions/README.txt
+          install source/target/x86_64-unknown-linux-gnu/preview/sanderling recorder/sanderling
+          sha256sum recorder/sanderling source/lists/* source/packaging/extensions.txt harness/pages/{article,app}.html harness/tools/record_profile.py harness/tools/training/{rail,journal}.html > evidence/inputs.sha256
+      - name: Record navigation and interaction with verified results
+        run: |
+          set -euo pipefail
+          for group in navigation interaction; do
+            xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/record_profile.py recorder/sanderling "$group" | tee "evidence/$group-training.txt"
+            cp record.log "evidence/$group-browser.log"
+          done
+      - name: Build fresh and blended profiles from the preselected workload groups
+        run: |
+          set -euo pipefail
+          "$profdata" --version | tee evidence/llvm.txt
+          groups=(navigation interaction)
+          for group in "${groups[@]}"; do
+            sha256sum raw/"$group"/*.profraw >> evidence/raw.sha256
+            "$profdata" merge -o "$group.profdata" raw/"$group"/*.profraw
+            "$profdata" show "$group.profdata" | tee "evidence/$group-counts.txt"
+          done
+          xz -dc source/packaging/profile/often.profdata.xz > previous.profdata
+          "$profdata" merge --sparse -o fresh.profdata navigation.profdata interaction.profdata
+          "$profdata" merge --sparse -o blended.profdata previous.profdata navigation.profdata interaction.profdata
+          for profile in previous fresh blended; do
+            "$profdata" show "$profile.profdata" | tee "evidence/$profile-counts.txt"
+          done
+          "$profdata" overlap previous.profdata fresh.profdata | tee evidence/overlap.txt
+          for profile in fresh blended; do
+            xz -c -4 "$profile.profdata" > "evidence/$profile.profdata.xz"
+          done
+          (cd evidence && sha256sum *.profdata.xz > profiles.sha256)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-native-training-27
+          path: |
+            evidence/
+            record.log
+          if-no-files-found: error
+          retention-days: 14
