@@ -1,5 +1,7 @@
 # Preview 27 and the published Linux browser
 
+These measurements use the [initial Preview 27 main](https://github.com/sanderlingbrowser/sanderling/commit/0ec50c8dbf697ed7217f7ac93bbfc2d237360130). The [final Preview 27 integration](../linux-final-preview27/integration.md) includes a later upstream renderer and compiler profile.
+
 The [Preview 27 PR 9 integration](https://github.com/sanderlingbrowser/sanderling/commit/8453966391d52a7aafa4d0ebf46041f6ee1e96cd) lowered report calculation time by **16.21%** against [its stock base](https://github.com/sanderlingbrowser/sanderling/commit/0ec50c8dbf697ed7217f7ac93bbfc2d237360130). Each of the three page workers improved, by 14.97%, 15.36% and 18.27%. The Speedometer score estimate was +1.24%, with a 95% interval from −2.10% to +4.70%. One of the four score workers saw a decline.
 
 ## Matched estimates

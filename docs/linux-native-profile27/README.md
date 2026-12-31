@@ -1,5 +1,7 @@
 # Preview 27 Linux compiler profile
 
+These measurements use the [initial Preview 27 main](https://github.com/sanderlingbrowser/sanderling/commit/0ec50c8dbf697ed7217f7ac93bbfc2d237360130). The [final Preview 27 integration](../linux-final-preview27/integration.md) includes a later upstream renderer and compiler profile.
+
 In the [five-build comparison](https://github.com/sanderlingbrowser/sanderling/actions/runs/53020223864), the refreshed PR build **B beat upstream Y by 2.30%** on Speedometer 3.1. B led on all five hosts and in nine of ten paired rounds. Warm pricing calls took 8.32% less time and report aggregation took 16.43% less.
 
 The incremental effect of refreshing the profile remains uncertain. B differs from its parent M only in the Linux compiler profile. B gained 1.54% on the score, with a 95% interval from −0.48% to +3.61%. It led in six of ten rounds. All five B/M page intervals include zero. M already improved warm pricing and report aggregation over Y.

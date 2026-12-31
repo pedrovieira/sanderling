@@ -1,5 +1,7 @@
 # Script-thread CPU during pricing and report aggregation
 
+These measurements use the [initial Preview 27 main](https://github.com/sanderlingbrowser/sanderling/commit/0ec50c8dbf697ed7217f7ac93bbfc2d237360130). The [final Preview 27 integration](../linux-final-preview27/integration.md) includes a later upstream renderer and compiler profile.
+
 On Preview 27, PR 9 reduced script-thread CPU by **12.85% during report aggregation** and **14.54% during warmed pricing calls** compared with stock. Report aggregation still used 8.25% more script CPU than the existing Preview 25 PR. The first pricing call was too short and variable for this experiment to distinguish the builds. [GitHub VM run and original recordings](https://github.com/sanderlingbrowser/sanderling/actions/runs/53024812410)
 
 | Phase and comparison | Script CPU | Elapsed while sampling | Elapsed with observer disabled |

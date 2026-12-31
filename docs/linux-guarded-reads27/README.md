@@ -1,5 +1,7 @@
 # Guarding own data properties in shared J8 code
 
+These measurements use the [initial Preview 27 main](https://github.com/sanderlingbrowser/sanderling/commit/0ec50c8dbf697ed7217f7ac93bbfc2d237360130). The [final Preview 27 integration](../linux-final-preview27/integration.md) includes a later upstream renderer and compiler profile.
+
 J8 can store one extra fact in a property cache it already maintains. For a direct read from a plain object, the generated code checks the receiver's shape and the full cached slot. Together those checks establish that the field still contains plain data. Other receivers and descriptors take the existing fallback. This change uses the shape-guard approach described in [V8's fast properties](https://v8.dev/blog/fast-properties). [Sanderling implementation and regression fixtures](https://github.com/sanderlingbrowser/sanderling/commit/93504c0422a164781e94bbc0ab24260437c03978)
 
 Against the Preview 27 PR integration that supplied its other code, the candidate gained **0.52%** on Speedometer 3.1 (95% interval −0.13% to +1.18%). It won eight of ten paired rounds. Pricing load took 0.30% longer [−2.25%, +2.92%], warmed calls took 1.28% less time [−7.05%, +4.84%], and report aggregation took 0.26% less [−4.09%, +3.72%]. These data do not establish a gain from shipping the cache change. [Full comparisons](effects.csv)

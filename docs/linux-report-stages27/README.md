@@ -1,5 +1,7 @@
 # Report processing on Preview 27
 
+These measurements use the [initial Preview 27 main](https://github.com/sanderlingbrowser/sanderling/commit/0ec50c8dbf697ed7217f7ac93bbfc2d237360130). The [final Preview 27 integration](../linux-final-preview27/integration.md) includes a later upstream renderer and compiler profile.
+
 The [four-runner diagnostic](https://github.com/sanderlingbrowser/sanderling/actions/runs/53028345068) found **no consistent shift toward validation or aggregation in M relative to W**. M is the Preview 27 PR build, W the earlier Preview 25 PR, and Y upstream Preview 27. Repeated reports took 1.5% longer in M than W, with a 95% interval from −4.4% to +7.8%. Against Y, M took 29.7% less time. Its advantage appeared in the aggregation stage at both batch sizes.
 
 Earlier [fresh navigations](https://github.com/sanderlingbrowser/sanderling/actions/runs/53020223864) with the same M and W executables measured 22.7% longer report computation in M [+16.8%, +28.8%] and 16.3% longer first pricing calls [+11.2%, +21.5%]. Those pages run once during loading via `--measure`. The diagnostic uses visible browser sessions, evaluates after navigation and averages many repetitions together. It cannot isolate the first invocation. A follow-up should retain the original interleaved loop and fresh process, recording the first result separately from subsequent calls under the same launch mode.
