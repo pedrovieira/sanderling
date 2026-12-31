@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Direct comparison of repaired Servo with and without the current J8 and Linux profile
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-servo-pr20-pr9-p25.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-servo-pr20-pr9-p25
