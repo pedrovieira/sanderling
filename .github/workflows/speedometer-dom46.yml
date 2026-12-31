@@ -49,6 +49,9 @@ jobs:
           test "$(git -C harness rev-parse HEAD:tools/review_display39.py)" = 8d78a73fc60b96fdec15e2a12e65716a667526f0
           test "$(git -C harness rev-parse HEAD:tools/review_combined_calls.py)" = fddc4eaef6a3e2d6fd5d0f5bb00375d3dff1608c
           cp harness/tools/{dom46.rs,trace_dom46.py,review_dom46.py,trace_keys39.py,trace_linux.py,bench_speedometer.py,bench_engine.py,bench_jit.py,review_display39.py,review_combined_calls.py} results/tools/
+          install -D -m 644 source/tests/j8-fast-paths.js results/tests/j8-fast-paths.js
+          install -D -m 644 source/metrics/counts.js results/metrics/counts.js
+          (cd results/tools && python3 -B -c 'import bench_engine, review_dom46, trace_keys39, trace_linux')
           cd source
           git rev-parse HEAD > ../results/revision.txt
           rustc -vV > ../results/rust.txt
@@ -68,6 +71,20 @@ jobs:
           git diff | cmp - ../results/instrumentation.patch
           strip --strip-all -o ../engines/V/sanderling target/preview/sanderling
           chmod 755 ../engines/V/sanderling
+          (cd .. && sha256sum engines/V/sanderling > results/executables.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-dom46-V-build
+          path: |
+            engines/V/sanderling
+            results/executables.txt
+            results/revision.txt
+            results/harness.txt
+            results/rust.txt
+            results/inputs.sha256
+            results/instrumentation.patch
+          if-no-files-found: error
+          retention-days: 7
       - name: Install verified Preview 25 resources
         run: |
           set -euo pipefail
@@ -80,7 +97,7 @@ jobs:
           assets=$(dirname "${apps[0]}")
           cp -a "$assets/lists" engines/V/
           if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" engines/V/; fi
-          sha256sum engines/V/sanderling > results/executables.txt
+          sha256sum -c results/executables.txt
           sudo apt-get update -qq
           sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
             libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
@@ -93,7 +110,7 @@ jobs:
           sha256sum -c results/executables.txt
           xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u results/tools/review_dom46.py run engines/V/sanderling results
           sha256sum -c results/executables.txt
-          (cd results && sha256sum *.txt *.patch *.log *.json inputs.sha256 official/* tools/* > evidence.sha256)
+          (cd results && sha256sum *.txt *.patch *.log *.json inputs.sha256 official/* tools/* tests/* metrics/* > evidence.sha256)
           python3 results/tools/review_dom46.py review results results/analysis
       - uses: actions/upload-artifact@v4
         if: always()
