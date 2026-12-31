@@ -11,11 +11,26 @@ import re
 from statistics import mean, median
 from zipfile import ZipFile
 
-from bench_peer45 import BUILD, ORDERS, RELEASE_SHA, SOURCE, W
 from review_linux_reference import (REPO, REVISION, VIEWPORT, check, chrome_window, iteration,
                                     number, read_json, require, screen_size, table)
 
 
+# Pin the inputs here so offline replay needs no hosted browser or page fixtures.
+ORDERS = {"first": ["WC", "CW"], "second": ["CW", "WC"]}
+SOURCE = "5ad306456edb9e5407ea2d3be5456102018d737c"
+W = "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+BUILD = 52978640310
+RELEASE_SHA = "caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e"
+# Hosted Ubuntu images reused a hostname. The two concurrently running jobs
+# recorded distinct Worker IDs and these upload digests in their GitHub logs.
+RUN = "52987010861"
+HARNESS = "ca7e69137d632a82a8bb9ecd76646f457b5ea6e3"
+JOBS = {
+    "first": (164059909868, "53a5c226-232b-4431-be2f-90d38f3c9bfc",
+              "61d3e79f3db3f086414f55104aeef923af57db275f3fbcbdb1e9afe1856b4c19"),
+    "second": (164059909392, "bfd1241e-c8c7-4e3a-a655-c013a7b6b0e2",
+               "51e234f2f1a592a8b570ca110bf76de26c164ab1559e4aadf3efa82f4229cc2c"),
+}
 PHASES = ("sync", "async", "total")
 
 
@@ -66,6 +81,9 @@ def load(paths):
                     driver[1].split(".")[0] == version[1].split(".")[0], "Chrome/driver mismatch")
             job["cpu"] = re.search(r"^Model name:\s*(.+)$", z.read("cpu.txt").decode(), re.M)[1].strip()
             job["archive"] = sha256(path.read_bytes()).hexdigest()
+            job["id"], job["worker"], digest = JOBS[block]
+            require(job["archive"] == digest and job["run"] == RUN and job["harness"] == HARNESS,
+                    "Unexpected hosted receipt")
             require(z.read("graphics.txt").strip(), "Missing graphics record")
             jobs.append(job)
             plan = [(pair, order, label) for pair, order in enumerate(ORDERS[block], 1) for label in order]
@@ -80,8 +98,7 @@ def load(paths):
                 totals.append(dict(block=block, pair=pair, order=order, engine=label, sync_s=values[0],
                                    async_s=values[1], total_s=values[2], harness_s=meta["harness_s"]))
     first, second = jobs
-    require(first["run"] == second["run"] and first["harness"] == second["harness"]
-            and first["host"] != second["host"] and len(seen) == 80, "Host or run mismatch")
+    require(first["worker"] != second["worker"] and len(seen) == 80, "Worker or iteration mismatch")
     return jobs, sessions, totals
 
 
@@ -117,8 +134,11 @@ def report(jobs, totals, rows):
         "These cross-browser durations diagnose where the time goes. They provide no release gain estimate.", "",
     ]
     for job in jobs:
-        lines.append(f"- {job['block'].title()} ran {job['chrome']} and {job['driver'].split()[1]} "
+        lines.append(f"- [{job['block'].title()}]({REPO}/actions/runs/{RUN}/job/{job['id']}) "
+                     f"ran {job['chrome']} and {job['driver'].split()[1]} "
                      f"(driver) on {job['cpu']}, image {job['image']}.")
+    lines.extend(["", "Both VMs used the same hostname. The concurrent GitHub jobs recorded distinct "
+                  "worker IDs in the setup logs. The archive hashes match the upload logs."])
     if first["hashes"] != second["hashes"]:
         lines.extend(["", "**Reference binaries differ across hosts.** Use the host columns in the CSV files "
                       "to inspect each version separately."])
