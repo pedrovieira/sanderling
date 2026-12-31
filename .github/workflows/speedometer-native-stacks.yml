@@ -1,0 +1,164 @@
+name: Speedometer 3.1 - native callers on the combined control (unscored)
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/speedometer-native-stacks.yml, tools/trace_native_stacks.py]
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  linux:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d
+          persist-credentials: false
+      - name: Verify the source revision and Linux toolchain
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = 79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d
+          df -h /
+          rustc -vV
+          command -v xvfb-run
+          command -v llvm-strip || command -v strip
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            packaging/profile
+            metrics
+            pages
+            tests
+          persist-credentials: false
+      - name: Rebuild the locked combined control with native symbols
+        run: |
+          set -euo pipefail
+          mkdir output
+          git rev-parse HEAD > output/revision.txt
+          rustc -vV > output/rust.txt
+          sha256sum Cargo.lock packaging/profile/often.profdata.xz > output/inputs.sha256
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          sha256sum -c output/inputs.sha256
+          git diff --exit-code -- Cargo.lock Cargo.toml src engine js memory
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/often.profdata.xz)
+          # Use the exact same stripping step as the control build.
+          cp target/preview/sanderling output/sanderling.debug
+          if command -v llvm-strip >/dev/null; then
+            llvm-strip --strip-all -o output/sanderling target/preview/sanderling
+          else
+            strip --strip-all -o output/sanderling target/preview/sanderling
+          fi
+          cd output
+          objcopy --dump-section .text=code.debug sanderling.debug ../target/unstripped-copy
+          objcopy --dump-section .text=code.stripped sanderling ../target/stripped-copy
+          cmp code.debug code.stripped
+          sha256sum sanderling sanderling.debug | tee builds.sha256
+          sha256sum code.debug
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52939123228
+          name: linux-combinedcalls25
+          path: archive
+      - name: Verify the combined control against its published artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir -p results engines/J
+          (cd archive && head -1 builds.sha256 | sha256sum -c -)
+          cmp archive/inputs.sha256 output/inputs.sha256
+          cmp archive/rust.txt output/rust.txt
+          cp output/builds.sha256 results/symbol-build.sha256
+          cp harness/tools/trace_native_stacks.py results/
+          test "$(git hash-object harness/tools/trace_linux.py)" = 5617618f0b98556800953a494b031650f6c30828
+          echo '86c6370e3e20c74166551c9c5576dd7df602e8fa5b292c922c25c480f0199e39  archive/sanderling' | sha256sum -c -
+          (cd harness && sha256sum -c ../archive/inputs.sha256)
+          test "$(cat archive/revision.txt)" = 79597cf8dd7ac50d1ebefc7d9dffbdb3da83ee7d
+          cp archive/*.txt archive/*.sha256 results/
+          install -m 755 output/sanderling.debug engines/J/sanderling
+          objcopy --dump-section .text=raw.text output/sanderling.debug symbol-copy
+          objcopy --dump-section .text=release.text archive/sanderling release-copy
+          cmp raw.text release.text
+          readelf -WS engines/J/sanderling > results/sections.txt
+          grep -F .eh_frame results/sections.txt
+          grep -F .symtab results/sections.txt
+          sha256sum raw.text release.text > results/text.sha256
+          name="sanderling-0.1.0-preview.25-linux-x64.tar.xz"
+          url="https://github.com/sanderlingbrowser/sanderling/releases/download/v0.1.0-preview.25/$name"
+          curl -fsSL --retry 2 "$url" -o "$name"
+          sha=caf26c3413da9a7a10f5637a0e47ad2d321b7e9c5ee84053a7aefe9c574f4f7e
+          echo "$sha  $name" | tee results/releases.txt | sha256sum -c -
+          mkdir release25
+          tar -xJf "$name" -C release25
+          mapfile -t apps < <(find release25 -type f -name sanderling)
+          test "${#apps[@]}" = 1
+          assets=$(dirname "${apps[0]}")
+          cp -a "$assets/lists" engines/J/
+          if [[ -d "$assets/extensions" ]]; then cp -a "$assets/extensions" engines/J/; fi
+          sha256sum engines/*/sanderling | tee results/executables.txt
+          command -v xvfb-run
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          dpkg-query -W libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
+      - name: Locate the packaged Linux profiler on the GitHub-hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          find_perf() {
+            for exe in /usr/lib/linux-tools/*/perf /usr/lib/linux-tools-*/perf /usr/lib/linux-azure-tools-*/perf; do
+              if [[ -x "$exe" ]]; then
+                readlink -f "$exe"
+                return
+              fi
+            done
+          }
+          perf_path=$(find_perf || true)
+          echo "Profiler path $perf_path"
+          test -x "$perf_path"
+          "$perf_path" --version | tee results/profiler.txt
+          test "$(stat -c %u "$perf_path")" = 0
+          echo "PERF=$perf_path" >> "$GITHUB_ENV"
+          "$perf_path" version --build-options | tee results/perf-options.txt
+      - name: Collect user CPU call chains from the script process
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The raw recording contains snapshots of the user stack. Keep it on this VM.
+          trap 'rm -f browser.perf' EXIT
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/trace_native_stacks.py capture
+          "$PERF" script -i - --ns --no-inline -G -F comm,tid,time,ip,sym,dso \
+            < browser.perf 2>results/leaves.log | gzip > results/leaves.txt.gz
+          "$PERF" script -i - --ns --no-inline -F comm,tid,time,ip,sym,dso \
+            < browser.perf 2>results/stacks.log | gzip > results/stacks.txt.gz
+          python3 harness/tools/trace_native_stacks.py results
+          if grep -Ei 'lost [1-9][0-9]* (event|sample)|lost [1-9][0-9]* chunks|PERF_RECORD_LOST' results/{stacks,leaves}.log; then
+            echo 'Lost perf records during sampling' >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: speedometer-linux-native-stacks25
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
