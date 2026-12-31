@@ -21,6 +21,10 @@ def review(folder, name, workflow):
     checked = read_zip(folder / f"{name}-checks.zip")
     builds = parse(checked["builds.json"])
     hashes, spec = builds["hashes"], builds["spec"]
+    parity = None
+    if spec.get("preview27_parity"):
+        from review_preview27 import verify
+        parity = verify(checked)
     labels = list(hashes)
     samples = defaultdict(lambda: defaultdict(dict))
     scores = defaultdict(list)
@@ -98,8 +102,15 @@ def review(folder, name, workflow):
                 effects.append(dict(candidate=key, reference=reference, group=group, metric=metric,
                                     pct=100*math.expm1(m), low=100*math.expm1(m-half), high=100*math.expm1(m+half),
                                     wins=wins, pairs=total, hosts=len(means)))
-    return dict(run=list(runs)[0][1], runner_ids=sorted(hosts), sessions=len(seen), actions=580*len(seen), builds=builds,
+    result = dict(run=list(runs)[0][1], runner_ids=sorted(hosts), sessions=len(seen), actions=580*len(seen), builds=builds,
                 medians={k: median(rows) for k,rows in scores.items()}, effects=effects)
+    if parity:
+        result["parity"] = parity
+        for effect in effects:
+            a, b = effect["candidate"], effect["reference"]
+            effect["comparison"] = ("descriptive cross-version" if (a in "YM") != (b in "YM")
+                                    else "within Preview 27" if a in "YM" else "within Preview 25")
+    return result
 
 
 if __name__ == "__main__":
@@ -112,6 +123,8 @@ if __name__ == "__main__":
     data = review(args.folder, args.name, args.workflow)
     args.out.write_text(json.dumps(data, indent=2) + "\n", encoding="utf8")
     print(data["actions"], "verified actions;", data["medians"])
+    if "parity" in data:
+        print(data["parity"])
     for effect in data["effects"]:
         if effect["metric"] not in ("early", "late"):
-            print("{candidate}/{reference} {group} {metric}: {pct:+.2f}% [{low:+.2f}, {high:+.2f}]".format(**effect))
+            print((effect["comparison"] + " " if "comparison" in effect else "") + "{candidate}/{reference} {group} {metric}: {pct:+.2f}% [{low:+.2f}, {high:+.2f}]".format(**effect))
