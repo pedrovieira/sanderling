@@ -10,7 +10,14 @@ from statistics import mean, median, stdev
 from review_combined_calls import check, check_page, parse, read_zip, session
 
 
-def review(folder, name):
+def review(folder, name, workflow):
+    run = parse((workflow / "run.json").read_bytes())
+    jobs = parse((workflow / "jobs.json").read_bytes())["jobs"]
+    check(run["repository"]["full_name"] == "sanderlingbrowser/sanderling" and
+          run["head_branch"] == "bench/speedometer-windows", "Unexpected measurement run")
+    assigned = {j["name"]: j for j in jobs if j["name"].startswith("compare / measure (")}
+    check(len(assigned) == len([j for j in jobs if j["name"].startswith("compare / measure (")]),
+          "Duplicate measurement jobs")
     checked = read_zip(folder / f"{name}-checks.zip")
     builds = parse(checked["builds.json"])
     hashes, spec = builds["hashes"], builds["spec"]
@@ -27,8 +34,13 @@ def review(folder, name):
             job = parse(files["job.json"])
             check(job["block"] == block and job["hashes"] == hashes and job["spec"] == spec,
                   f"Input mismatch {block}")
-            check(job["host"] not in hosts, f"Repeated machine {block}")
-            hosts.add(job["host"])
+            measured = assigned[f"compare / measure ({block})"]
+            check(measured["run_id"] == run["id"] == int(job["run"]) and run["head_sha"] == job["sha"]
+                  and measured["conclusion"] == "success" and "ubuntu-24.04" in measured["labels"],
+                  f"Wrong hosted measurement {block}")
+            runner = measured["runner_id"]
+            check(type(runner) is int and runner > 0 and runner not in hosts, f"Repeated GitHub runner {block}")
+            hosts.add(runner)
             runs.add((job["sha"], job["run"]))
             if group == "speed":
                 orders = parse(files["order.json"])
@@ -57,6 +69,7 @@ def review(folder, name):
                 for key, v in rows.items():
                     for metric in (("load_ms", "calls", "repeated") if group == "pricing" else ("load_ms", "metrics")):
                         samples[group, metric][host][key] = v[metric]
+    check(len(hosts) == len(assigned), "Incomplete runner assignment")
     check(len(runs) == 1, "Archives from different measurement runs")
     check(all(Counter(col) == Counter(labels*2) for col in zip(*positions, strict=True)), "Position imbalance")
     check(edges == Counter({(a,b): 2 for a in labels for b in labels if a != b}), "Carryover imbalance")
@@ -80,7 +93,7 @@ def review(folder, name):
                 effects.append(dict(candidate=key, reference=reference, group=group, metric=metric,
                                     pct=100*math.expm1(m), low=100*math.expm1(m-half), high=100*math.expm1(m+half),
                                     wins=wins, pairs=total, hosts=len(means)))
-    return dict(run=list(runs)[0][1], sessions=len(seen), actions=580*len(seen), builds=builds,
+    return dict(run=list(runs)[0][1], runner_ids=sorted(hosts), sessions=len(seen), actions=580*len(seen), builds=builds,
                 medians={k: median(rows) for k,rows in scores.items()}, effects=effects)
 
 
@@ -89,8 +102,9 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("name")
     parser.add_argument("out", type=Path)
+    parser.add_argument("--workflow", type=Path, default=Path("."), help="Directory containing GitHub run.json and jobs.json")
     args = parser.parse_args()
-    data = review(args.folder, args.name)
+    data = review(args.folder, args.name, args.workflow)
     args.out.write_text(json.dumps(data, indent=2) + "\n", encoding="utf8")
     print(data["actions"], "verified actions;", data["medians"])
     for effect in data["effects"]:

@@ -1,0 +1,84 @@
+name: Replay completed release comparisons using GitHub runner assignments
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/replay-release-variants.yml]
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  review:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - study: linux-reflector25
+            run: "52970739975"
+            sha: ee2419c4ed4c0c68d9035ad178c3c67190ea1d87
+          - study: linux-pgo25
+            run: "52970740023"
+            sha: ee2419c4ed4c0c68d9035ad178c3c67190ea1d87
+          - study: linux-interpreter25
+            run: "52973170463"
+            sha: f3b3adc584885a14ced5502e99e5c110d584a426
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STUDY: ${{ matrix.study }}
+      SOURCE_RUN: ${{ matrix.run }}
+      EXPECT_SHA: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Verify the source run and all of its actual measurement jobs
+        run: |
+          set -euo pipefail
+          base="repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN"
+          gh api "$base" > run.json
+          jq -e --arg sha "$EXPECT_SHA" --arg path ".github/workflows/measure-$STUDY.yml" '.head_sha==$sha and .path==$path and .event=="push" and .run_attempt==1' run.json
+          count=$(jq '.builds | length + 7' "tools/$STUDY.json")
+          for ((i=0; i<130; i++)); do
+            gh api "$base/jobs?per_page=100" > jobs.json
+            got=$(jq '[.jobs[] | select(.name | startswith("compare / measure ("))] | length' jobs.json)
+            failed=$(jq '[.jobs[] | select(.name | startswith("compare / measure (")) | select(.conclusion != null and .conclusion != "success")] | length' jobs.json)
+            donejobs=$(jq '[.jobs[] | select(.name | startswith("compare / measure (")) | select(.conclusion=="success")] | length' jobs.json)
+            test "$failed" = 0
+            if [ "$donejobs" = "$count" ] && [ "$got" = "$count" ]; then break; fi
+            sleep 35
+          done
+          test "$donejobs" = "$count"
+          jq -e '.jobs[] | select(.name=="compare / prepare" and .conclusion=="success") | .id' jobs.json
+      - name: Download the original action timings and replay all paired blocks
+        run: |
+          set -euo pipefail
+          mkdir receipts
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts?per_page=100" > artifacts.json
+          labels=(checks)
+          n=$(jq '.builds | length + 1' "tools/$STUDY.json")
+          for ((i=0; i<n; i++)); do labels+=("speed-$i"); done
+          for page in pricing reports; do for i in 0 1 2; do labels+=("$page-$i"); done; done
+          for label in "${labels[@]}"; do
+            name="$STUDY-$label"
+            id=$(jq -er --arg name "$name" '[.artifacts[] | select(.name==$name and (.expired | not))] | if length==1 then .[0].id else error("ambiguous archive") end' artifacts.json)
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "receipts/$name.zip"
+          done
+          sha256sum receipts/*.zip > receipts.sha256
+          python3 tools/review_release_variants.py receipts "$STUDY" summary.json | tee report.txt
+          { echo "### $STUDY"; echo 'Paired percent changes with intervals across independent GitHub runners.'; cat report.txt; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.study }}-results
+          path: |
+            summary.json
+            report.txt
+            receipts.sha256
+            jobs.json
+            run.json
+            artifacts.json
+          if-no-files-found: error
+          retention-days: 14
