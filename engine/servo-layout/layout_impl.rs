@@ -8,7 +8,7 @@ use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -61,7 +61,8 @@ use servo_config::pref;
 use servo_url::ServoUrl;
 use style::animation::DocumentAnimationSet;
 use style::context::{
-    QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
+    QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters,
+    SequentialStyleScratch, SharedStyleContext,
 };
 use style::device::Device;
 use style::device::servo::{FontMetricsProvider, MediaData};
@@ -76,6 +77,7 @@ use style::properties::{ComputedValues, LonghandId, PropertyId};
 use style::queries::values::{
     PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
 };
+use style::rule_cache::ParallelMpcSlot;
 use style::selector_parser::{PseudoElement, SnapshotMap};
 use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
@@ -119,7 +121,7 @@ use crate::query::{
 };
 use crate::selection::PositionInInlineFormattingContext;
 use crate::style_ext::ComputedValuesExt;
-use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
+use crate::traversal::{RecalcStyle, SingleStyleAttrResult, compute_damage_and_rebuild_box_tree};
 use crate::{BoxTree, FragmentTree, container_queries, has_selector, host_context};
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
@@ -343,6 +345,21 @@ pub struct LayoutThread {
 
     /// A callback to run whenever a web font from a `@font-face` rule finishes loading.
     web_font_finished_loading_callback: StylesheetWebFontLoadFinishedCallback,
+
+    /// Sanderling: Monotonic counter bumped whenever any web font finishes loading, used to
+    /// invalidate persistent cross-reflow style caches that may depend on font metrics.
+    web_font_epoch: Arc<AtomicU64>,
+
+    /// Sanderling: Last observed value of `web_font_epoch` at reflow time.
+    last_web_font_epoch: u64,
+
+    /// Sanderling: Reusable `SnapshotMap` kept across reflows to avoid per-reflow `FxHashMap`
+    /// allocation and deallocation churn.
+    reusable_snapshot_map: SnapshotMap,
+
+    /// Sanderling: Reusable `'static` styling scratch holding persistent cross-reflow
+    /// `RuleCache`, Tier 1 `PersistentMpc`, and `TreeCountingCaches`.
+    style_scratch: Option<SequentialStyleScratch>,
 }
 
 pub struct LayoutFactoryImpl();
@@ -451,6 +468,14 @@ impl Layout for LayoutThread {
         changes: Vec<(TrustedNodeAddress, PendingRestyle)>,
     ) -> bool {
         with_layout_state(|| has_selector::invalidate_before_removal(&self.stylist, node, changes))
+    }
+
+    fn stylist_has_any_relative_selectors(&self) -> bool {
+        self.stylist.has_any_relative_selectors()
+    }
+
+    fn stylist_may_depend_on_attribute(&self, local_name: &style::LocalName) -> bool {
+        self.stylist.may_depend_on_attribute(local_name)
     }
 
     fn node_rendering_type(
@@ -1085,7 +1110,10 @@ impl LayoutThread {
 
         let locked_script_channel = Mutex::new(config.script_chan.clone());
         let pipeline_id = config.id;
+        let web_font_epoch = Arc::new(AtomicU64::new(0));
+        let web_font_epoch_for_cb = web_font_epoch.clone();
         let web_font_finished_loading_callback = Arc::new(move |event| {
+            web_font_epoch_for_cb.fetch_add(1, Ordering::Release);
             let _ = locked_script_channel
                 .lock()
                 .send(ScriptThreadMessage::WebFontLoadFinished(pipeline_id, event));
@@ -1151,6 +1179,10 @@ impl LayoutThread {
             force_accessibility_update_if_active: Cell::new(false),
             pending_accessibility_actions: RefCell::new(vec![]),
             web_font_finished_loading_callback,
+            web_font_epoch,
+            last_web_font_epoch: 0,
+            reusable_snapshot_map: SnapshotMap::new(),
+            style_scratch: Some(SequentialStyleScratch::new()),
         }
     }
 
@@ -1172,6 +1204,7 @@ impl LayoutThread {
             current_time_for_animations: animation_timeline_value,
             traversal_flags,
             snapshot_map,
+            parallel_mpc: ParallelMpcSlot::new(),
         }
     }
 
@@ -1583,7 +1616,7 @@ impl LayoutThread {
         document: ServoDangerousStyleDocument<'_>,
         root_element: ServoLayoutElement<'dom>,
         image_resolver: &Arc<ImageResolver>,
-        mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
+        accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
         let necessary_phases = ReflowPhases::necessary(&reflow_request.reflow_goal);
         let has_restyle = reflow_request.restyle.is_some();
@@ -1594,11 +1627,57 @@ impl LayoutThread {
             return Default::default();
         }
 
-        let mut snapshot_map = SnapshotMap::new();
+        // Sanderling: temporarily move reusable `SnapshotMap` and `SequentialStyleScratch`
+        // out of `self` so `LayoutContext` can borrow `&self` and `&snapshot_map` cleanly
+        // alongside `&mut style_scratch`, and always clear/restore them on every exit path.
+        let mut snapshot_map =
+            std::mem::replace(&mut self.reusable_snapshot_map, SnapshotMap::new());
+        let mut style_scratch = self
+            .style_scratch
+            .take()
+            .unwrap_or_else(SequentialStyleScratch::new);
+        let result = self.restyle_and_build_trees_inner(
+            reflow_request,
+            document,
+            root_element,
+            image_resolver,
+            accessibility_damage,
+            necessary_phases,
+            has_restyle,
+            needs_deferred_layout,
+            &mut snapshot_map,
+            &mut style_scratch,
+        );
+        if !snapshot_map.is_empty() {
+            snapshot_map.clear();
+        }
+        self.reusable_snapshot_map = snapshot_map;
+        self.style_scratch = Some(style_scratch);
+        result
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn restyle_and_build_trees_inner<'dom>(
+        &mut self,
+        reflow_request: &mut ReflowRequest,
+        document: ServoDangerousStyleDocument<'_>,
+        root_element: ServoLayoutElement<'dom>,
+        image_resolver: &Arc<ImageResolver>,
+        mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
+        necessary_phases: ReflowPhases,
+        has_restyle: bool,
+        needs_deferred_layout: bool,
+        snapshot_map: &mut SnapshotMap,
+        style_scratch: &mut SequentialStyleScratch,
+    ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
+        let pending_restyle_count = reflow_request
+            .restyle
+            .as_ref()
+            .map_or(0, |restyle| restyle.pending_restyles.len());
         let snapshot_setter = reflow_request
             .restyle
             .as_mut()
-            .map(|restyle| SnapshotSetter::new(restyle, &mut snapshot_map));
+            .map(|restyle| SnapshotSetter::new(restyle, snapshot_map));
 
         let shared_locks = document.shared_style_locks();
         let guards = StylesheetGuards {
@@ -1617,6 +1696,7 @@ impl LayoutThread {
             let user_agent_stylesheets = get_ua_stylesheets(&shared_locks.ua_or_user);
             device_has_changed = std::mem::replace(&mut self.device_has_changed, false);
             if device_has_changed {
+                self.stylist.bump_style_cache_epoch();
                 let sheet_origins_affected_by_device_change = self
                     .stylist
                     .media_features_change_changed_style(&guards, self.device());
@@ -1635,9 +1715,17 @@ impl LayoutThread {
                 &user_agent_stylesheets,
             );
             changed_web_fonts = stylist_update.changed_web_fonts;
+            let current_web_font_epoch = self.web_font_epoch.load(Ordering::Acquire);
+            if current_web_font_epoch != self.last_web_font_epoch ||
+                !changed_web_fonts.is_empty() ||
+                changed_web_fonts.cascade_index_of_any_rule_changed
+            {
+                self.last_web_font_epoch = current_web_font_epoch;
+                self.stylist.bump_style_cache_epoch();
+            }
             have_stylesheets_affected = stylist_update
                 .invalidation_set
-                .process_style(dangerous_root_element, Some(&snapshot_map));
+                .process_style(dangerous_root_element, Some(snapshot_map));
             has_selectors_affected = {
                 let restyle = reflow_request
                     .restyle
@@ -1654,14 +1742,14 @@ impl LayoutThread {
                     dangerous_root_element,
                     document_has_shadow_roots,
                     &snapshot_setter.elements_with_snapshot,
-                    &snapshot_map,
+                    snapshot_map,
                     restyle,
                 );
                 let host_context_affected = if document_has_shadow_roots {
                     host_context::invalidate_before_restyle(
                         document,
                         &snapshot_setter.elements_with_snapshot,
-                        &snapshot_map,
+                        snapshot_map,
                     )
                 } else {
                     false
@@ -1705,7 +1793,7 @@ impl LayoutThread {
             numbering: CurrentNumbering::new(self.numbering.borrow().clone().unwrap_or_default()),
             style_context: self.build_shared_style_context(
                 guards,
-                &snapshot_map,
+                snapshot_map,
                 reflow_request.animation_timeline_value,
                 &reflow_request.animations,
                 match reflow_request.stylesheets_changed() {
@@ -1729,6 +1817,8 @@ impl LayoutThread {
         if let Some(restyle) = reflow_request.restyle.as_ref() {
             let _span = profile_traits::trace_span!("Styling").entered();
 
+            style_scratch.sync_epoch(self.stylist.style_cache_epoch());
+
             let mut original_dirty_root = unsafe {
                 ServoLayoutNode::new(&restyle.dirty_root.unwrap())
                     .as_element()
@@ -1742,16 +1832,47 @@ impl LayoutThread {
             }
 
             let recalc_style_traversal = RecalcStyle::new(&layout_context, is_style_only);
-            let token = {
-                let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
-                    &recalc_style_traversal,
+
+            // Sanderling: Single-element inline-style fast path. When only one styled element
+            // has `RESTYLE_STYLE_ATTRIBUTE` (zero snapshots, no structural/stylesheet/device
+            // changes, no `:has()` selectors), restyle it directly using persistent MPC/RuleCache
+            // + CoW delta cascade without running `pre_traverse` or `driver::traverse_dom`.
+            let fast_path_done = pending_restyle_count == 1 &&
+                !has_selectors_affected &&
+                !have_stylesheets_affected &&
+                !device_has_changed &&
+                snapshot_map.is_empty() &&
+                restyle.changed_parents.is_empty() &&
+                restyle.moved_nodes.is_empty() &&
+                !self.stylist.has_any_relative_selectors() &&
+                matches!(
+                    recalc_style_traversal
+                        .try_restyle_single_style_attribute(original_dirty_root, style_scratch),
+                    SingleStyleAttrResult::Done
                 );
-                RecalcStyle::pre_traverse(original_dirty_root, shared)
+
+            let traversed_root = if fast_path_done {
+                Some(original_dirty_root)
+            } else {
+                let token = {
+                    let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
+                        &recalc_style_traversal,
+                    );
+                    RecalcStyle::pre_traverse(original_dirty_root, shared)
+                };
+                if token.should_traverse() {
+                    Some(driver::traverse_dom_with_scratch(
+                        &recalc_style_traversal,
+                        token,
+                        rayon_pool,
+                        style_scratch,
+                    ))
+                } else {
+                    None
+                }
             };
 
-            if token.should_traverse() {
-                let traversed_root =
-                    driver::traverse_dom(&recalc_style_traversal, token, rayon_pool);
+            if let Some(traversed_root) = traversed_root {
                 self.has_styled_once.set(true);
                 if layout_context.has_containers.load(Ordering::Relaxed) {
                     self.has_containers.set(true);
@@ -1794,7 +1915,10 @@ impl LayoutThread {
                     self.has_pending_layout_damage.set(true);
                 }
                 if necessary_phases.contains(ReflowPhases::Layout) {
-                    collect_unused_rules(layout_context.style_context.stylist.rule_tree());
+                    collect_unused_rules_and_prune_caches(
+                        layout_context.style_context.stylist.rule_tree(),
+                        style_scratch,
+                    );
                 }
                 return (
                     ReflowPhasesRun::empty(),
@@ -1915,7 +2039,10 @@ impl LayoutThread {
             }
 
             if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
-                collect_unused_rules(layout_context.style_context.stylist.rule_tree());
+                collect_unused_rules_and_prune_caches(
+                    layout_context.style_context.stylist.rule_tree(),
+                    style_scratch,
+                );
                 return (
                     ReflowPhasesRun::empty(),
                     IFrameSizes::default(),
@@ -1999,7 +2126,10 @@ impl LayoutThread {
         }
 
         // GC the rule tree if some heuristics are met.
-        collect_unused_rules(layout_context.style_context.stylist.rule_tree());
+        collect_unused_rules_and_prune_caches(
+            layout_context.style_context.stylist.rule_tree(),
+            style_scratch,
+        );
 
         let mut iframe_sizes = layout_context.iframe_sizes.lock();
         (
@@ -2474,6 +2604,7 @@ impl LayoutThread {
         self.pending_device_damage.set(false);
         self.pending_numbering_box_changes.set(false);
         self.pending_numbering_has_numbers.set(false);
+        self.stylist.bump_style_cache_epoch();
 
         // If the last display list was also empty a new one is not necessary.
         if self.last_display_list_was_empty.get() {
@@ -2662,6 +2793,11 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
             .get(name)
             .map(|painter| painter as &dyn RegisteredSpeculativePainter)
     }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 struct LayoutFontMetricsProvider(Arc<FontContext>);
@@ -2747,14 +2883,15 @@ impl SnapshotSetter<'_> {
         debug!("Draining restyles: {}", restyle.pending_restyles.len());
         let restyles = std::mem::take(&mut restyle.pending_restyles);
 
-        let elements_with_snapshot: Vec<_> = restyles
-            .iter()
-            .filter(|r| r.1.snapshot.is_some())
-            .map(|r| unsafe { ServoLayoutNode::new(&r.0).as_element().unwrap() })
-            .collect();
+        // Sanderling: fuse into a single pass so zero-snapshot restyles (inline `style` and
+        // non-CSS attributes) never allocate `elements_with_snapshot` or convert addresses twice.
+        let mut elements_with_snapshot = Vec::new();
 
         for (element, restyle) in restyles {
             let element = unsafe { ServoLayoutNode::new(&element).as_element().unwrap() };
+            if restyle.snapshot.is_some() {
+                elements_with_snapshot.push(element);
+            }
 
             // If we haven't styled this node yet, we don't need to track a
             // restyle.
@@ -2788,6 +2925,19 @@ impl SnapshotSetter<'_> {
         Self {
             elements_with_snapshot,
         }
+    }
+}
+
+/// Sanderling: Clears persistent cross-reflow style caches right before rule-tree GC runs so
+/// cached `StrongRuleNode`s do not pin dead rule nodes in memory.
+#[inline]
+fn collect_unused_rules_and_prune_caches(
+    rule_tree: &style::rule_tree::RuleTree,
+    style_scratch: &mut SequentialStyleScratch,
+) {
+    if rule_tree.needs_gc() {
+        style_scratch.clear_caches();
+        collect_unused_rules(rule_tree);
     }
 }
 

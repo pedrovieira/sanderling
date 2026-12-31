@@ -7,12 +7,13 @@
 
 #![deny(missing_docs)]
 
-use crate::context::{PerThreadTraversalStatistics, StyleContext};
+use crate::context::{PerThreadTraversalStatistics, SequentialStyleScratch, StyleContext};
 use crate::context::{ThreadLocalStyleContext, TraversalStatistics};
 use crate::dom::{SendNode, TElement, TNode};
 use crate::parallel;
 use crate::scoped_tls::ScopedTLS;
 use crate::traversal::{DomTraversal, PreTraverseToken};
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -94,9 +95,29 @@ where
     E: TElement,
     D: DomTraversal<E>,
 {
+    let mut scratch = SequentialStyleScratch::new();
+    traverse_dom_with_scratch(traversal, token, pool, &mut scratch)
+}
+
+/// Sanderling: Like [`traverse_dom`], but reuses `scratch`'s persistent cross-reflow
+/// `RuleCache`, Tier 1 `PersistentMpc`, and `TreeCountingCaches` across reflows, avoids
+/// allocating a `VecDeque` for single-element traversals, and publishes `scratch.mpc` for
+/// lock-free read-only lookups if execution hands off to the Rayon thread pool.
+pub fn traverse_dom_with_scratch<E, D>(
+    traversal: &D,
+    token: PreTraverseToken<E>,
+    pool: Option<&rayon::ThreadPool>,
+    scratch: &mut SequentialStyleScratch,
+) -> E
+where
+    E: TElement,
+    D: DomTraversal<E>,
+{
     let root = token
         .traversal_root()
         .expect("Should've ensured we needed to traverse");
+
+    scratch.sync_epoch(traversal.shared_context().stylist.style_cache_epoch());
 
     let report_stats = should_report_statistics();
     let dump_stats = traversal.shared_context().options.dump_style_statistics;
@@ -122,45 +143,81 @@ where
     let local_queue_size =
         crate::pref!("layout.css.stylo-local-work-queue.in-main-thread") as usize;
     let can_parallelize = work_unit_max > 0 && pool.is_some();
-    let mut discovered = VecDeque::with_capacity(work_unit_max.max(8) * 2);
+    let mut discovered = VecDeque::new();
     let opaque_root = send_root.opaque();
     let root_depth = send_root.depth();
-    discovered.push_back(send_root);
     let mut deferred_tasks = Vec::new();
 
+    struct ScratchGuard<'a, E: TElement> {
+        tlc: ThreadLocalStyleContext<E>,
+        scratch: &'a mut SequentialStyleScratch,
+    }
+    impl<E: TElement> Drop for ScratchGuard<'_, E> {
+        fn drop(&mut self) {
+            self.tlc.restore_into_scratch(self.scratch);
+        }
+    }
+
     let handoff = {
-        let mut tlc = ThreadLocalStyleContext::<E>::new();
-        tlc.current_dom_depth = root_depth;
+        let tlc = ThreadLocalStyleContext::<E>::with_scratch(scratch);
+        let mut guard = ScratchGuard { tlc, scratch };
+        guard.tlc.current_dom_depth = root_depth;
         let mut context = StyleContext {
             shared: traversal.shared_context(),
-            thread_local: &mut tlc,
+            thread_local: &mut guard.tlc,
         };
 
-        let mut nodes_remaining_at_current_depth = discovered.len();
         let mut handoff_depth = None;
 
-        while let Some(node) = discovered.pop_front() {
-            let mut children_to_process = 0isize;
-            traversal.process_preorder(&mut context, *node, |n| {
-                children_to_process += 1;
-                discovered.push_back(unsafe { SendNode::new(n) });
-            });
+        // Sanderling: Unroll depth 0 (`send_root`) into a stack-allocated `SmallVec` so
+        // single-element traversals never heap-allocate a `VecDeque`.
+        let mut root_children = SmallVec::<[SendNode<E::ConcreteNode>; 8]>::new();
+        let mut root_children_to_process = 0isize;
+        traversal.process_preorder(&mut context, *send_root, |n| {
+            root_children_to_process += 1;
+            root_children.push(unsafe { SendNode::new(n) });
+        });
+        traversal.handle_postorder_traversal(
+            &mut context,
+            opaque_root,
+            *send_root,
+            root_children_to_process,
+        );
 
-            traversal.handle_postorder_traversal(
-                &mut context,
-                opaque_root,
-                *node,
-                children_to_process,
-            );
+        if !root_children.is_empty() {
+            context.thread_local.current_dom_depth += 1;
+            let num_root_children = root_children.len();
+            discovered.reserve(num_root_children.max(16));
+            discovered.extend(root_children);
 
-            nodes_remaining_at_current_depth -= 1;
+            if can_parallelize && discovered.len() >= local_queue_size + work_unit_max {
+                handoff_depth = Some(context.thread_local.current_dom_depth);
+            } else {
+                let mut nodes_remaining_at_current_depth = discovered.len();
+                while let Some(node) = discovered.pop_front() {
+                    let mut children_to_process = 0isize;
+                    traversal.process_preorder(&mut context, *node, |n| {
+                        children_to_process += 1;
+                        discovered.push_back(unsafe { SendNode::new(n) });
+                    });
 
-            if nodes_remaining_at_current_depth == 0 {
-                context.thread_local.current_dom_depth += 1;
-                nodes_remaining_at_current_depth = discovered.len();
-                if can_parallelize && discovered.len() >= local_queue_size + work_unit_max {
-                    handoff_depth = Some(context.thread_local.current_dom_depth);
-                    break;
+                    traversal.handle_postorder_traversal(
+                        &mut context,
+                        opaque_root,
+                        *node,
+                        children_to_process,
+                    );
+
+                    nodes_remaining_at_current_depth -= 1;
+
+                    if nodes_remaining_at_current_depth == 0 {
+                        context.thread_local.current_dom_depth += 1;
+                        nodes_remaining_at_current_depth = discovered.len();
+                        if can_parallelize && discovered.len() >= local_queue_size + work_unit_max {
+                            handoff_depth = Some(context.thread_local.current_dom_depth);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -178,40 +235,49 @@ where
         ran_parallel = true;
         // Declare the worker-thread contexts only when we actually parallelize.
         let mut scoped_tls = ScopedTLS::<ThreadLocalStyleContext<E>>::new(pool);
-        with_pool_in_place_scope(work_unit_max, pool, |maybe_scope| {
-            let mut tlc = scoped_tls.ensure(parallel::create_thread_local_context);
-            tlc.current_dom_depth = handoff_depth;
-            if !deferred_tasks.is_empty() {
-                tlc.tasks.extend(deferred_tasks);
-            }
+        // SAFETY: `with_pool_in_place_scope` uses `pool.in_place_scope_fifo`, which joins all
+        // spawned Rayon tasks before returning, so `&scratch.mpc` outlives all parallel readers.
+        unsafe {
+            traversal
+                .shared_context()
+                .parallel_mpc
+                .with_borrowed(&scratch.mpc, || {
+                    with_pool_in_place_scope(work_unit_max, pool, |maybe_scope| {
+                        let mut tlc = scoped_tls.ensure(parallel::create_thread_local_context);
+                        tlc.current_dom_depth = handoff_depth;
+                        if !deferred_tasks.is_empty() {
+                            tlc.tasks.extend(deferred_tasks);
+                        }
 
-            let mut context = StyleContext {
-                shared: traversal.shared_context(),
-                thread_local: &mut tlc,
-            };
+                        let mut context = StyleContext {
+                            shared: traversal.shared_context(),
+                            thread_local: &mut tlc,
+                        };
 
-            if let Some(scope) = maybe_scope && discovered.len() > local_queue_size {
-                parallel::distribute_work(
-                    discovered.drain(local_queue_size..),
-                    opaque_root,
-                    work_unit_max,
-                    handoff_depth,
-                    scope,
-                    traversal,
-                    &scoped_tls,
-                );
-            }
+                        if let Some(scope) = maybe_scope && discovered.len() > local_queue_size {
+                            parallel::distribute_work(
+                                discovered.drain(local_queue_size..),
+                                opaque_root,
+                                work_unit_max,
+                                handoff_depth,
+                                scope,
+                                traversal,
+                                &scoped_tls,
+                            );
+                        }
 
-            parallel::style_trees(
-                &mut context,
-                discovered,
-                opaque_root,
-                work_unit_max,
-                maybe_scope,
-                traversal,
-                &scoped_tls,
-            );
-        });
+                        parallel::style_trees(
+                            &mut context,
+                            discovered,
+                            opaque_root,
+                            work_unit_max,
+                            maybe_scope,
+                            traversal,
+                            &scoped_tls,
+                        );
+                    });
+                });
+        }
 
         // Collect statistics from thread-locals if requested.
         if dump_stats || report_stats {

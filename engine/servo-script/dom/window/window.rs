@@ -3525,6 +3525,27 @@ impl Window {
         }
     }
 
+    /// Sanderling: returns `true` when no ancestor window has pending restyles or deferred layout
+    /// damage that could resize this iframe's viewport.
+    pub(crate) fn ancestor_layouts_are_clean(&self) -> bool {
+        let mut current = self.parent_info;
+        while let Some(parent_pipeline_id) = current {
+            let Some(parent_window) = ScriptThread::find_window(parent_pipeline_id) else {
+                break;
+            };
+            let parent_doc = parent_window.Document();
+            if parent_doc.is_safe_to_run_script_or_layout() && !parent_doc.is_render_blocked() {
+                if parent_doc.needs_restyle_any() ||
+                    parent_window.layout().has_pending_layout_damage()
+                {
+                    return false;
+                }
+            }
+            current = parent_window.parent_info;
+        }
+        true
+    }
+
     /// Trigger a reflow that is required by certain queries.
     pub(crate) fn layout_reflow(&self, cx: &mut JSContext, query_msg: QueryMsg) {
         self.reflow(cx, ReflowGoal::LayoutQuery(query_msg));
@@ -3732,6 +3753,32 @@ impl Window {
             animations,
             document.current_animation_timeline_value(),
         ))
+    }
+
+    /// Sanderling: element-aware `getComputedStyle` query that skips full-document style reflow
+    /// when `property` does not depend on layout geometry and `element` plus its flat-tree
+    /// ancestors / preceding siblings are already styled and clean.
+    pub(crate) fn resolved_style_query_for_element(
+        &self,
+        element: &Element,
+        pseudo: Option<PseudoElement>,
+        property: PropertyId,
+    ) -> String {
+        let document = self.Document();
+        let can_skip = !resolved_style_property_needs_layout(&property) &&
+            document.can_skip_style_reflow_for_element(element);
+        if !can_skip {
+            self.layout_reflow_deprecated(QueryMsg::ResolvedStyleQuery(property.clone()));
+        }
+
+        let animations = document.animation_manager().sets();
+        self.layout.borrow().query_resolved_style(
+            element.upcast::<Node>().to_trusted_node_address(),
+            pseudo,
+            property,
+            animations,
+            document.current_animation_timeline_value(),
+        )
     }
 
     pub(crate) fn accesskit_node_query(
@@ -5138,56 +5185,63 @@ impl ParseErrorReporter for CSSErrorReporter {
     }
 }
 
+/// Sanderling: returns `true` when `getComputedStyle` for `property` depends on box/fragment
+/// layout geometry, matching `ReflowPhases::necessary` in `servo-layout`.
+fn resolved_style_property_needs_layout(property: &PropertyId) -> bool {
+    match property {
+        PropertyId::Custom(_) => false,
+        PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
+            Err(_) => false,
+            Ok(longhand) => matches!(
+                longhand,
+                LonghandId::Top |
+                    LonghandId::Right |
+                    LonghandId::Bottom |
+                    LonghandId::Left |
+                    LonghandId::InsetBlockStart |
+                    LonghandId::InsetBlockEnd |
+                    LonghandId::InsetInlineStart |
+                    LonghandId::InsetInlineEnd |
+                    LonghandId::Transform |
+                    LonghandId::GridTemplateRows |
+                    LonghandId::GridTemplateColumns |
+                    LonghandId::Width |
+                    LonghandId::Height |
+                    LonghandId::InlineSize |
+                    LonghandId::BlockSize |
+                    LonghandId::MinWidth |
+                    LonghandId::MinHeight |
+                    LonghandId::MinInlineSize |
+                    LonghandId::MinBlockSize |
+                    LonghandId::MarginTop |
+                    LonghandId::MarginRight |
+                    LonghandId::MarginBottom |
+                    LonghandId::MarginLeft |
+                    LonghandId::MarginBlockStart |
+                    LonghandId::MarginBlockEnd |
+                    LonghandId::MarginInlineStart |
+                    LonghandId::MarginInlineEnd |
+                    LonghandId::PaddingTop |
+                    LonghandId::PaddingRight |
+                    LonghandId::PaddingBottom |
+                    LonghandId::PaddingLeft |
+                    LonghandId::PaddingBlockStart |
+                    LonghandId::PaddingBlockEnd |
+                    LonghandId::PaddingInlineStart |
+                    LonghandId::PaddingInlineEnd
+            ),
+        },
+    }
+}
+
 /// Sanderling: returns `false` for style-only queries that do not build box or fragment trees,
 /// matching `ReflowPhases::necessary` in `servo-layout`.
 fn reflow_goal_needs_layout(reflow_goal: &ReflowGoal) -> bool {
     match reflow_goal {
         ReflowGoal::LayoutQuery(query) => match query {
-            QueryMsg::StyleQuery |
-            QueryMsg::ResolvedFontStyleQuery |
-            QueryMsg::ResolvedStyleQuery(PropertyId::Custom(_)) => false,
-            QueryMsg::ResolvedStyleQuery(PropertyId::NonCustom(id)) => {
-                match id.longhand_or_shorthand() {
-                    Err(_) => false,
-                    Ok(longhand) => matches!(
-                        longhand,
-                        LonghandId::Top |
-                            LonghandId::Right |
-                            LonghandId::Bottom |
-                            LonghandId::Left |
-                            LonghandId::InsetBlockStart |
-                            LonghandId::InsetBlockEnd |
-                            LonghandId::InsetInlineStart |
-                            LonghandId::InsetInlineEnd |
-                            LonghandId::Transform |
-                            LonghandId::GridTemplateRows |
-                            LonghandId::GridTemplateColumns |
-                            LonghandId::Width |
-                            LonghandId::Height |
-                            LonghandId::InlineSize |
-                            LonghandId::BlockSize |
-                            LonghandId::MinWidth |
-                            LonghandId::MinHeight |
-                            LonghandId::MinInlineSize |
-                            LonghandId::MinBlockSize |
-                            LonghandId::MarginTop |
-                            LonghandId::MarginRight |
-                            LonghandId::MarginBottom |
-                            LonghandId::MarginLeft |
-                            LonghandId::MarginBlockStart |
-                            LonghandId::MarginBlockEnd |
-                            LonghandId::MarginInlineStart |
-                            LonghandId::MarginInlineEnd |
-                            LonghandId::PaddingTop |
-                            LonghandId::PaddingRight |
-                            LonghandId::PaddingBottom |
-                            LonghandId::PaddingLeft |
-                            LonghandId::PaddingBlockStart |
-                            LonghandId::PaddingBlockEnd |
-                            LonghandId::PaddingInlineStart |
-                            LonghandId::PaddingInlineEnd
-                    ),
-                }
+            QueryMsg::StyleQuery | QueryMsg::ResolvedFontStyleQuery => false,
+            QueryMsg::ResolvedStyleQuery(property) => {
+                resolved_style_property_needs_layout(property)
             },
             _ => true,
         },

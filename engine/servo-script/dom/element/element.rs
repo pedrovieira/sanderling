@@ -1116,6 +1116,15 @@ impl Element {
     }
 
     pub(crate) fn style(&self, cx: &mut JSContext) -> Option<ServoArc<ComputedValues>> {
+        // Sanderling: Blink-style clean-ancestor bypass — skip full-document style reflow when
+        // this element and all its flat-tree ancestors / preceding siblings are already styled and
+        // unaffected by pending mutations.
+        if self
+            .owner_document_unrooted(cx.no_gc())
+            .can_skip_style_reflow_for_element(self)
+        {
+            return self.style_without_reflow();
+        }
         self.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
         self.style_without_reflow()
     }
@@ -1127,6 +1136,14 @@ impl Element {
             .borrow()
             .as_ref()
             .map(|data| data.element_data.borrow().styles.primary().clone())
+    }
+
+    /// Sanderling: returns `true` when this element has already computed primary styles.
+    pub(crate) fn has_computed_style(&self) -> bool {
+        self.style_data
+            .borrow()
+            .as_ref()
+            .is_some_and(|data| data.element_data.borrow().has_styles())
     }
 
     pub(crate) fn is_styled(&self) -> bool {

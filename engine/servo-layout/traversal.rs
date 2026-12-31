@@ -9,12 +9,17 @@ use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
 };
 use script::layout_dom::ServoLayoutNode;
-use style::context::{SharedStyleContext, StyleContext};
+use style::context::{QuirksMode, SequentialStyleScratch, SharedStyleContext, StyleContext};
 use style::data::ElementData;
 use style::dom::{NodeInfo, TElement, TNode};
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::selector_parser::RestyleDamage;
-use style::traversal::{DomTraversal, recalc_style_at};
+use style::traversal::{
+    DomTraversal, SingleElementRestyleResult, recalc_style_at,
+    restyle_single_style_attribute_element,
+};
+use style::traversal_flags::TraversalFlags;
 
 use crate::BoxTree;
 use crate::container_queries::{children_await_layout, has_to_await_layout, note_containers};
@@ -30,11 +35,119 @@ pub struct RecalcStyle<'a> {
     is_style_only: bool,
 }
 
+/// Sanderling: Outcome of [`RecalcStyle::try_restyle_single_style_attribute`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SingleStyleAttrResult {
+    /// Element was not eligible for the single-element inline-style fast path.
+    NotEligible,
+    /// Element was restyled completely and no children require traversal.
+    Done,
+    /// Element was restyled and affected direct children were marked for traversal.
+    NeedsChildTraversal,
+}
+
 impl<'a> RecalcStyle<'a> {
     pub(crate) fn new(context: &'a LayoutContext<'a>, is_style_only: bool) -> Self {
         RecalcStyle {
             context,
             is_style_only,
+        }
+    }
+
+    /// Sanderling: Attempts to restyle a single already-styled non-SVG, non-root element
+    /// whose only pending hint is `RestyleHint::RESTYLE_STYLE_ATTRIBUTE`, bypassing
+    /// `pre_traverse`, `driver::traverse_dom`, `VecDeque`, and O(depth) ancestor walks.
+    pub(crate) fn try_restyle_single_style_attribute<'dom, E>(
+        &self,
+        element: E,
+        scratch: &mut SequentialStyleScratch,
+    ) -> SingleStyleAttrResult
+    where
+        E: DangerousStyleElement<'dom> + TElement,
+        E::ConcreteNode: 'dom + DangerousStyleNode<'dom>,
+    {
+        let shared = &self.context.style_context;
+        if shared.traversal_flags.for_animation_only() ||
+            shared
+                .traversal_flags
+                .contains(TraversalFlags::ForCSSRuleChanges)
+        {
+            return SingleStyleAttrResult::NotEligible;
+        }
+        if element.is_root() ||
+            element.is_svg_element() ||
+            element.has_dirty_descendants() ||
+            element.has_snapshot() ||
+            !element.matches_user_and_content_rules() ||
+            (shared.stylist.quirks_mode() == QuirksMode::Quirks &&
+                element.is_html_document_body_element())
+        {
+            return SingleStyleAttrResult::NotEligible;
+        }
+
+        let layout_element = element.layout_element();
+        if layout_element.style_data().is_none() {
+            return SingleStyleAttrResult::NotEligible;
+        }
+        layout_element.ensure_presentational_hints();
+
+        let Some(mut element_data) = element.mutate_data() else {
+            return SingleStyleAttrResult::NotEligible;
+        };
+        if !element_data.has_styles() ||
+            element_data.hint.bits() != RestyleHint::RESTYLE_STYLE_ATTRIBUTE.bits() ||
+            !element_data.styles.pseudos.is_empty() ||
+            element_data.styles.is_display_none()
+        {
+            return SingleStyleAttrResult::NotEligible;
+        }
+        let primary = element_data.styles.primary();
+        if !primary.used_container_type().is_empty() || !primary.get_container_name().is_none() {
+            return SingleStyleAttrResult::NotEligible;
+        }
+
+        let old_styles = (!self.is_style_only && element_data.damage.is_empty())
+            .then(|| element_data.styles.clone());
+
+        let outcome =
+            restyle_single_style_attribute_element(self, element, &mut element_data, scratch);
+
+        self.context
+            .numbering
+            .note_element(&element_data.styles, element_data.damage);
+
+        if element_data
+            .styles
+            .get_primary()
+            .is_some_and(|style| !style.used_container_type().is_empty())
+        {
+            self.context.has_containers.store(true, Ordering::Relaxed);
+        }
+
+        note_containers(
+            element,
+            element_data.styles.get_primary().map(|style| &**style),
+        );
+
+        if !self.is_style_only {
+            let is_moving = element_data.damage == RestyleDamage::RECALCULATE_OVERFLOW;
+            if let Some(old_styles) = &old_styles &&
+                (is_moving || element_data.damage == RestyleDamage::REPAINT)
+            {
+                self.context.fades.add_if_fading(
+                    element.as_node().opaque(),
+                    old_styles,
+                    &element_data.styles,
+                    is_moving,
+                );
+            }
+        }
+
+        match outcome {
+            SingleElementRestyleResult::Done => SingleStyleAttrResult::Done,
+            SingleElementRestyleResult::NeedsChildTraversal => {
+                SingleStyleAttrResult::NeedsChildTraversal
+            },
         }
     }
 }

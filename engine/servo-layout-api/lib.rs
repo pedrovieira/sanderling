@@ -457,6 +457,13 @@ pub trait Layout {
         changes: Vec<(TrustedNodeAddress, PendingRestyle)>,
     ) -> bool;
 
+    /// Sanderling: Returns whether any document or shadow stylesheet contains `:has()` selectors.
+    fn stylist_has_any_relative_selectors(&self) -> bool;
+
+    /// Sanderling: Returns whether any document or shadow stylesheet may depend on an attribute
+    /// selector, `:host-context([attr])`, or container `attr()` query referencing `local_name`.
+    fn stylist_may_depend_on_attribute(&self, local_name: &style::LocalName) -> bool;
+
     /// Returns the [`NodeRenderingType`] for this node and pseudo. This is used to determine
     /// if a node is being rendered, delegating its rendering, or not being rendered at all.
     fn node_rendering_type(

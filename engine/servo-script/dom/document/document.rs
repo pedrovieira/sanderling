@@ -91,7 +91,7 @@ use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::invalidation::stylesheets::RuleChangeKind;
-use style::selector_parser::Snapshot;
+use style::selector_parser::{SelectorCaches, Snapshot};
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
@@ -132,6 +132,7 @@ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::Permission
 use crate::dom::bindings::codegen::Bindings::SanitizerBinding::{
     SetHTMLOptions, SetHTMLUnsafeOptions,
 };
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use crate::dom::bindings::codegen::Bindings::XPathEvaluatorBinding::XPathEvaluatorMethods;
 use crate::dom::bindings::codegen::Bindings::XPathNSResolverBinding::XPathNSResolver;
@@ -203,6 +204,7 @@ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult, TracedScriptResult};
+use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::html::htmltitleelement::HTMLTitleElement;
 use crate::dom::htmldetailselement::DetailsNameGroups;
 use crate::dom::intersectionobserver::IntersectionObserver;
@@ -661,6 +663,19 @@ pub(crate) struct Document {
     shadow_roots: DomRefCell<FxHashSet<Dom<ShadowRoot>>>,
     /// Whether any of the shadow roots need the stylesheets flushed.
     shadow_roots_styles_changed: Cell<bool>,
+    /// Sanderling: whether any non-UA shadow root or shadow root with author stylesheets has been
+    /// attached or invalidated, so `element_attr_will_change` knows whether the document
+    /// `Stylist`'s attribute dependencies cover all active stylesheets.
+    has_shadow_stylesheets: Cell<bool>,
+    /// Sanderling: monotonically bumped whenever any child list in this document (or any
+    /// detached tree owned by it) mutates, used to invalidate reusable `SelectorCaches`.
+    dom_tree_version: Cell<u64>,
+    /// Sanderling: cross-call reusable `SelectorCaches` (primarily `NthIndexCache`) for
+    /// `querySelector` / `querySelectorAll`, paired with the `dom_tree_version` at which it was
+    /// populated.
+    #[no_trace]
+    #[ignore_malloc_size_of = "defined in selectors"]
+    selector_caches: RefCell<(u64, SelectorCaches)>,
     /// List of registered media controls.
     /// We need to keep this list to allow the media controls to
     /// access the "privileged" document.servoGetMediaControls(id) API,
@@ -1664,6 +1679,177 @@ impl Document {
         }
 
         condition
+    }
+
+    /// Sanderling: like `self.restyle_reason(no_gc).needs_restyle()`, usable without `NoGC`.
+    pub(crate) fn needs_restyle_any(&self) -> bool {
+        !self.needs_restyle.get().is_empty() ||
+            self.stylesheets_changed_since_last_reflow() ||
+            !self.pending_restyles.borrow().is_empty() ||
+            self.GetDocumentElement()
+                .is_some_and(|root| root.has_dirty_descendants())
+    }
+
+    /// Sanderling: Blink-style clean-ancestor bypass check for `StyleQuery` and non-layout
+    /// `ResolvedStyleQuery`. Returns `true` only when `element`'s already-computed styles are
+    /// guaranteed up-to-date without running a full-document style reflow.
+    pub(crate) fn can_skip_style_reflow_for_element(&self, element: &Element) -> bool {
+        if !self.has_browsing_context || !self.is_fully_active() {
+            return false;
+        }
+        let node = element.upcast::<Node>();
+        if !node.is_connected() || !std::ptr::eq(&*node.owner_doc(), self) {
+            return false;
+        }
+        if !element.has_computed_style() {
+            return false;
+        }
+        if self.stylesheets_changed_since_last_reflow() ||
+            self.shadow_roots_styles_changed.get() ||
+            self.fonts_changed.get()
+        {
+            return false;
+        }
+        // Whitelist ONLY localized restyle reasons; any global reason (stylesheets, theme,
+        // viewport, top-layer, highlight, paint worklet, or future flags) forces reflow.
+        const SAFE_REASONS: RestyleReason =
+            RestyleReason::DOMChanged.union(RestyleReason::PendingRestyles);
+        if !self.needs_restyle.get().difference(SAFE_REASONS).is_empty() {
+            return false;
+        }
+        if !self.parents_changed_for_has_selectors.borrow().is_empty() ||
+            !self.nodes_moved_for_has_selectors.borrow().is_empty()
+        {
+            return false;
+        }
+        if !self.window.ancestor_layouts_are_clean() {
+            return false;
+        }
+        if self.window.layout().stylist_has_any_relative_selectors() {
+            return false;
+        }
+
+        let pending = self.pending_restyles.borrow();
+
+        // In Quirks Mode, `<body>` text color can influence descendant styles globally.
+        if self.quirks_mode.get() == QuirksMode::Quirks &&
+            !pending.is_empty() &&
+            let Some(body) = self.GetBody()
+        {
+            let body_el = body.upcast::<Element>();
+            if !body_el.has_computed_style() || pending.contains_key(&Dom::from_ref(body_el)) {
+                return false;
+            }
+        }
+
+        // Walk every inclusive flat-tree ancestor of `element` (starting at `element` itself).
+        // Every inclusive ancestor must already be styled, absent from `pending_restyles`, free of
+        // active animations, and free of dirty `:empty` / `:nth-last-child(... of ...)` parents;
+        // and no preceding element sibling of any inclusive ancestor may be unstyled or pending.
+        let mut current: Option<DomRoot<Node>> = Some(DomRoot::from_ref(node));
+        let mut is_strict_ancestor = false;
+        while let Some(curr) = current {
+            if let Some(anc_el) = curr.downcast::<Element>() {
+                if !anc_el.has_computed_style() {
+                    return false;
+                }
+                if pending.contains_key(&Dom::from_ref(anc_el)) {
+                    return false;
+                }
+                let selector_flags = anc_el.get_selector_flags();
+                if selector_flags.intersects(ElementSelectorFlags::HAS_EMPTY_SELECTOR) &&
+                    anc_el.has_dirty_descendants()
+                {
+                    return false;
+                }
+                if is_strict_ancestor &&
+                    !pending.is_empty() &&
+                    selector_flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF)
+                {
+                    return false;
+                }
+                if curr.get_flag(NodeFlags::HAS_EVER_ANIMATED) &&
+                    !self.animation_manager.sets().sets.read().is_empty()
+                {
+                    return false;
+                }
+                if !pending.is_empty() {
+                    let mut checked = 0usize;
+                    let mut prev = curr.GetPreviousSibling();
+                    while let Some(sib) = prev {
+                        if let Some(sib_el) = sib.downcast::<Element>() {
+                            if checked >= 32 {
+                                return false;
+                            }
+                            checked += 1;
+                            if !sib_el.has_computed_style() ||
+                                pending.contains_key(&Dom::from_ref(sib_el))
+                            {
+                                return false;
+                            }
+                        }
+                        prev = sib.GetPreviousSibling();
+                    }
+                }
+            }
+
+            is_strict_ancestor = true;
+            if let Some(assigned_slot) = curr.assigned_slot() {
+                current = Some(DomRoot::from_ref(assigned_slot.upcast::<Node>()));
+                continue;
+            }
+            let Some(parent) = curr.GetParentNode() else {
+                break;
+            };
+            if let Some(shadow_root) = parent.downcast::<ShadowRoot>() {
+                current = Some(DomRoot::from_ref(shadow_root.Host().upcast::<Node>()));
+                continue;
+            }
+            if parent
+                .downcast::<Element>()
+                .is_some_and(Element::is_shadow_host) ||
+                parent
+                    .downcast::<HTMLSlotElement>()
+                    .is_some_and(HTMLSlotElement::has_assigned_nodes)
+            {
+                return false;
+            }
+            current = Some(parent);
+        }
+
+        true
+    }
+
+    /// Sanderling: bump the child-list tree version, invalidating cached `NthIndexCache` entries.
+    #[inline]
+    pub(crate) fn bump_dom_tree_version(&self) {
+        self.dom_tree_version
+            .set(self.dom_tree_version.get().wrapping_add(1));
+    }
+
+    /// Sanderling: current child-list tree version for `SelectorCaches` invalidation.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn dom_tree_version(&self) -> u64 {
+        self.dom_tree_version.get()
+    }
+
+    /// Sanderling: run `f` with a reusable `SelectorCaches` whose `NthIndexCache` persists across
+    /// back-to-back `querySelector`/`querySelectorAll` calls while `dom_tree_version` is unchanged.
+    pub(crate) fn with_reusable_selector_caches<R>(
+        &self,
+        f: impl FnOnce(&mut SelectorCaches) -> R,
+    ) -> R {
+        if let Ok(mut guard) = self.selector_caches.try_borrow_mut() {
+            let version = self.dom_tree_version.get();
+            if guard.0 != version {
+                guard.1 = SelectorCaches::default();
+                guard.0 = version;
+            }
+            return f(&mut guard.1);
+        }
+        let mut fallback = SelectorCaches::default();
+        f(&mut fallback)
     }
 
     /// Returns the first `base` element in the DOM that has an `href` attribute.
@@ -5027,6 +5213,9 @@ impl Document {
             delayed_tasks: Default::default(),
             shadow_roots: Default::default(),
             shadow_roots_styles_changed: Cell::new(false),
+            has_shadow_stylesheets: Cell::new(false),
+            dom_tree_version: Cell::new(0),
+            selector_caches: RefCell::new((0, SelectorCaches::default())),
             media_controls: DomRefCell::new(HashMap::new()),
             dirty_canvases: DomRefCell::new(Default::default()),
             has_redrawn_inline_svg: Cell::new(false),
@@ -5656,6 +5845,76 @@ impl Document {
             return;
         }
 
+        let is_null_ns = attr.namespace() == &ns!();
+        let local_name = attr.local_name();
+        let style_local_name = style::LocalName::cast(local_name);
+
+        let affects_presentational_hints =
+            vtable_for(el.upcast()).attribute_affects_presentational_hints(attr);
+        if affects_presentational_hints {
+            el.dirty_presentational_hints();
+        }
+        let affects_attr_references = el.check_style_on_self_or_eager_pseudos(|style| {
+            if let Some(ref attribute_references) = style.attribute_references {
+                return attribute_references.contains_key(local_name);
+            }
+            false
+        });
+
+        let stylist_attrs_trustworthy =
+            !self.stylesheets_changed_since_last_reflow() && !self.has_shadow_stylesheets.get();
+
+        // Sanderling: inline `style` mutations almost never match a `[style]` selector. When the
+        // stylist has no attribute dependency on `style`, record only `RESTYLE_STYLE_ATTRIBUTE`
+        // without allocating a `Snapshot` or cloning attributes.
+        if is_null_ns && local_name == &local_name!("style") {
+            let selector_may_depend = !stylist_attrs_trustworthy ||
+                self.window
+                    .layout()
+                    .stylist_may_depend_on_attribute(style_local_name);
+            if !selector_may_depend {
+                let mut entry = self.ensure_pending_restyle(el);
+                entry.hint.insert(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+                if affects_presentational_hints || affects_attr_references {
+                    entry.hint.insert(RestyleHint::RESTYLE_SELF);
+                }
+                return;
+            }
+        }
+
+        let is_id = is_null_ns && local_name == &local_name!("id");
+        let is_class = is_null_ns && local_name == &local_name!("class");
+
+        // Sanderling: non-special null-namespace attributes (`data-*`, `aria-*`, `title`, SVG
+        // geometry attrs, etc.) never need a `Snapshot` when no stylesheet selector depends on
+        // them, and need no `PendingRestyle` at all when they have no presentational hints or
+        // `attr()` references.
+        if is_null_ns &&
+            !is_id &&
+            !is_class &&
+            local_name != &local_name!("style") &&
+            local_name != &local_name!("lang") &&
+            local_name != &local_name!("part") &&
+            local_name != &local_name!("slot") &&
+            local_name != &local_name!("exportparts")
+        {
+            let selector_may_depend = !stylist_attrs_trustworthy ||
+                self.window
+                    .layout()
+                    .stylist_may_depend_on_attribute(style_local_name);
+            if !selector_may_depend {
+                if affects_presentational_hints || affects_attr_references {
+                    self.ensure_pending_restyle(el)
+                        .hint
+                        .insert(RestyleHint::RESTYLE_SELF);
+                    return;
+                }
+                if !may_be_searched_by_has(el) {
+                    return;
+                }
+            }
+        }
+
         // FIXME(emilio): Kind of a shame we have to duplicate this.
         //
         // I'm getting rid of the whole hashtable soon anyway, since all it does
@@ -5665,52 +5924,78 @@ impl Document {
         if entry.snapshot.is_none() {
             entry.snapshot = Some(Snapshot::new());
         }
-        if attr.local_name() == &local_name!("style") {
+        if is_null_ns && local_name == &local_name!("style") {
             entry.hint.insert(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         }
-
-        let affects_presentational_hints =
-            vtable_for(el.upcast()).attribute_affects_presentational_hints(attr);
-        if affects_presentational_hints {
-            el.dirty_presentational_hints();
-        }
-        if affects_presentational_hints ||
-            el.check_style_on_self_or_eager_pseudos(|style| {
-                if let Some(ref attribute_references) = style.attribute_references {
-                    return attribute_references.contains_key(attr.local_name());
-                }
-                false
-            })
-        {
+        if affects_presentational_hints || affects_attr_references {
             entry.hint.insert(RestyleHint::RESTYLE_SELF);
         }
 
         let snapshot = entry.snapshot.as_mut().unwrap();
-        if attr.local_name() == &local_name!("id") {
+        let record_in_changed_attrs = if is_id {
             if snapshot.id_changed {
                 return;
             }
             snapshot.id_changed = true;
-        } else if attr.local_name() == &local_name!("class") {
+            !stylist_attrs_trustworthy ||
+                self.window
+                    .layout()
+                    .stylist_may_depend_on_attribute(style_local_name)
+        } else if is_class {
             if snapshot.class_changed {
                 return;
             }
             snapshot.class_changed = true;
+            !stylist_attrs_trustworthy ||
+                self.window
+                    .layout()
+                    .stylist_may_depend_on_attribute(style_local_name)
         } else {
             snapshot.other_attributes_changed = true;
+            true
+        };
+        if record_in_changed_attrs && !snapshot.changed_attrs.contains(style_local_name) {
+            snapshot.changed_attrs.push(style_local_name.clone());
         }
-        let local_name = style::LocalName::cast(attr.local_name());
-        if !snapshot.changed_attrs.contains(local_name) {
-            snapshot.changed_attrs.push(local_name.clone());
-        }
-        if snapshot.attrs.is_none() {
-            let attrs = el
-                .attrs()
-                .borrow()
-                .iter()
-                .map(|attr| (attr.as_identifier(), attr.value().clone()))
-                .collect();
-            snapshot.attrs = Some(attrs);
+
+        // Sanderling: targeted attribute snapshot — store `id` and `class` in dedicated O(1)
+        // slots and clone only stylesheet-relevant other attributes into `snapshot.attrs`,
+        // avoiding `Vec` allocation and unrelated attribute clones on `class`/`id` mutations.
+        if !snapshot.has_attrs_snapshot {
+            snapshot.has_attrs_snapshot = true;
+            let layout = stylist_attrs_trustworthy.then(|| self.window.layout());
+            let mut other_attrs: Option<Vec<_>> = None;
+            for existing in el.attrs().borrow().iter() {
+                if existing.namespace() == &ns!() {
+                    let existing_name = existing.local_name();
+                    if existing_name == &local_name!("id") {
+                        let val = existing.value();
+                        snapshot.old_id = Some(match &*val {
+                            AttrValue::Atom(atom) => atom.clone(),
+                            other => Atom::from(&**other),
+                        });
+                        continue;
+                    }
+                    if existing_name == &local_name!("class") {
+                        snapshot.old_class = Some(existing.value().clone());
+                        continue;
+                    }
+                    let keep = existing_name == &local_name!("lang") ||
+                        existing_name == &local_name!("part") ||
+                        layout.as_ref().is_none_or(|layout| {
+                            layout.stylist_may_depend_on_attribute(style::LocalName::cast(
+                                existing_name,
+                            ))
+                        });
+                    if !keep {
+                        continue;
+                    }
+                }
+                other_attrs
+                    .get_or_insert_with(Vec::new)
+                    .push((existing.as_identifier(), existing.value().clone()));
+            }
+            snapshot.attrs = other_attrs;
         }
     }
 
@@ -5774,7 +6059,11 @@ impl Document {
         self.shadow_roots
             .borrow_mut()
             .insert(Dom::from_ref(shadow_root));
-        self.invalidate_shadow_roots_stylesheets();
+        // Sanderling: UA widget shadow roots without author stylesheets (e.g. `<input>`) do not
+        // add shadow author styles or dirty shadow stylesheet flushing.
+        if !shadow_root.is_user_agent_widget() || shadow_root.stylesheet_count() > 0 {
+            self.invalidate_shadow_roots_stylesheets();
+        }
     }
 
     pub(crate) fn unregister_shadow_root(&self, shadow_root: &ShadowRoot) {
@@ -5795,6 +6084,7 @@ impl Document {
     }
 
     pub(crate) fn invalidate_shadow_roots_stylesheets(&self) {
+        self.has_shadow_stylesheets.set(true);
         self.shadow_roots_styles_changed.set(true);
     }
 

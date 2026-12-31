@@ -43,16 +43,18 @@ use script_bindings::reflector::{
 };
 use script_bindings::trace::{RootedTraceableBox, TraceableSmallVec};
 use script_traits::{DocumentActivity, MouseButtons};
-use selectors::OpaqueElement;
 use selectors::attr::CaseSensitivity;
 use selectors::matching::ElementSelectorFlags;
+use selectors::parser::{RelativeSelector, Selector};
+use selectors::visitor::{SelectorListKind, SelectorVisitor};
+use selectors::{OpaqueElement, SelectorList};
 use servo_base::id::PipelineId;
 use smallvec::SmallVec;
 use style::Atom;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
-use style::dom_apis::{MayUseInvalidation, QueryAll, QueryFirst, query_selector};
-use style::selector_parser::PseudoElement;
+use style::dom_apis::{MayUseInvalidation, QueryAll, QueryFirst, query_selector_with_caches};
+use style::selector_parser::{PseudoElement, SelectorCaches, SelectorImpl};
 use style::stylesheets::UrlExtraData;
 use style::values::computed::{Inert, Interactivity};
 use style_traits::CSSPixel;
@@ -340,6 +342,7 @@ impl Node {
         new_child.parent_node.set(Some(self));
         note_moved_child(new_child);
         self.children_count.set(self.children_count.get() + 1);
+        self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
 
         let context = BindContext::new(self, IsShadowTree::No);
         vtable_for(new_child).bind_to_tree(cx, &context);
@@ -366,6 +369,7 @@ impl Node {
         new_child.parent_node.set(Some(self));
         note_moved_child(new_child);
         self.children_count.set(self.children_count.get() + 1);
+        self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
         if let Some(parent_elem) = self.downcast::<Element>() &&
             let Some(child_elem) = new_child.downcast::<Element>()
         {
@@ -428,6 +432,7 @@ impl Node {
         new_child.parent_node.set(Some(self));
         note_moved_child(new_child);
         self.children_count.set(self.children_count.get() + 1);
+        self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
         if let Some(parent) = self.downcast::<Element>() &&
             let Some(child) = new_child.downcast::<Element>()
         {
@@ -697,6 +702,7 @@ impl Node {
         child.parent_node.set(None);
         note_moved_child(child);
         self.children_count.set(self.children_count.get() - 1);
+        self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
 
         Self::complete_remove_subtree(cx, child, &context);
     }
@@ -705,6 +711,7 @@ impl Node {
     /// script/layout blocker when no observers, selections, live ranges, node iterators,
     /// shadow host slots, or slot descendants apply.
     fn remove_all_children_bulk(&self, cx: &mut JSContext, document: &Document) {
+        document.bump_dom_tree_version();
         if let Some(element) = self.downcast::<Element>() {
             element.note_dirty_descendants(cx.no_gc());
         }
@@ -761,6 +768,7 @@ impl Node {
         child.parent_node.set(None);
         note_moved_child(child);
         self.children_count.set(self.children_count.get() - 1);
+        self.owner_doc_unrooted(cx.no_gc()).bump_dom_tree_version();
         Self::complete_move_subtree(cx, child)
     }
 
@@ -2177,17 +2185,39 @@ impl Node {
         // SAFETY: traced_node is unrooted, but we have a reference to "self" so it won't be freed.
         let traced_node = Dom::from_ref(self);
 
-        let first_matching_element = with_layout_state(|| {
-            let layout_node: LayoutDom<'_, _> = unsafe { traced_node.to_layout() };
-            let mut result = None;
-            query_selector::<ServoDangerousStyleElement<'_>, QueryFirst>(
-                ServoDangerousStyleNode::from(layout_node),
-                &selector_list,
-                &mut result,
-                MayUseInvalidation::No,
-            );
-            result
-        });
+        // Sanderling: reuse `Document`'s `SelectorCaches` (`NthIndexCache`) across back-to-back
+        // queries when the child-list tree has not mutated and the selector does not populate
+        // attribute- or pointer-dependent caches (`:has()` / `:nth-[last-]child(... of ...)`).
+        let first_matching_element = if selector_list_uses_stateful_cache(&selector_list) {
+            let mut selector_caches = SelectorCaches::default();
+            with_layout_state(|| {
+                let layout_node: LayoutDom<'_, _> = unsafe { traced_node.to_layout() };
+                let mut result = None;
+                query_selector_with_caches::<ServoDangerousStyleElement<'_>, QueryFirst>(
+                    ServoDangerousStyleNode::from(layout_node),
+                    &selector_list,
+                    &mut result,
+                    MayUseInvalidation::No,
+                    &mut selector_caches,
+                );
+                result
+            })
+        } else {
+            document.with_reusable_selector_caches(|selector_caches| {
+                with_layout_state(|| {
+                    let layout_node: LayoutDom<'_, _> = unsafe { traced_node.to_layout() };
+                    let mut result = None;
+                    query_selector_with_caches::<ServoDangerousStyleElement<'_>, QueryFirst>(
+                        ServoDangerousStyleNode::from(layout_node),
+                        &selector_list,
+                        &mut result,
+                        MayUseInvalidation::No,
+                        selector_caches,
+                    );
+                    result
+                })
+            })
+        };
 
         Ok(first_matching_element.map(ServoDangerousStyleElement::rooted))
     }
@@ -2234,20 +2264,40 @@ impl Node {
         }
 
         // Sanderling: collect `Vec<Dom<Node>>` directly under `no_gc` so we avoid rooting and
-        // immediately unrooting every matched element.
+        // immediately unrooting every matched element, and reuse `Document`'s `SelectorCaches`
+        // (`NthIndexCache`) across back-to-back queries when safe.
         let nodes: Vec<Dom<Node>> = {
             let unrooted_node = UnrootedDom::from_ref(self, cx.no_gc());
-            let matching_elements = with_layout_state(|| {
-                let layout_node: LayoutDom<'_, _> = unsafe { unrooted_node.to_layout() };
-                let mut result = Default::default();
-                query_selector::<ServoDangerousStyleElement<'_>, QueryAll>(
-                    ServoDangerousStyleNode::from(layout_node),
-                    &selector_list,
-                    &mut result,
-                    MayUseInvalidation::No,
-                );
-                result
-            });
+            let matching_elements = if selector_list_uses_stateful_cache(&selector_list) {
+                let mut selector_caches = SelectorCaches::default();
+                with_layout_state(|| {
+                    let layout_node: LayoutDom<'_, _> = unsafe { unrooted_node.to_layout() };
+                    let mut result = Default::default();
+                    query_selector_with_caches::<ServoDangerousStyleElement<'_>, QueryAll>(
+                        ServoDangerousStyleNode::from(layout_node),
+                        &selector_list,
+                        &mut result,
+                        MayUseInvalidation::No,
+                        &mut selector_caches,
+                    );
+                    result
+                })
+            } else {
+                document.with_reusable_selector_caches(|selector_caches| {
+                    with_layout_state(|| {
+                        let layout_node: LayoutDom<'_, _> = unsafe { unrooted_node.to_layout() };
+                        let mut result = Default::default();
+                        query_selector_with_caches::<ServoDangerousStyleElement<'_>, QueryAll>(
+                            ServoDangerousStyleNode::from(layout_node),
+                            &selector_list,
+                            &mut result,
+                            MayUseInvalidation::No,
+                            selector_caches,
+                        );
+                        result
+                    })
+                })
+            };
             matching_elements
                 .into_iter()
                 .map(|elem| Dom::from_ref(unsafe { elem.element.as_ref() }.upcast::<Node>()))
@@ -2868,6 +2918,15 @@ impl Node {
     ///
     /// Inertness is propagated using the internal `-moz-inert` property.
     pub(crate) fn is_inert(&self, cx: &mut JSContext) -> bool {
+        // Sanderling: Blink-style clean-ancestor bypass — skip full-document style reflow when
+        // this element and all its flat-tree ancestors / preceding siblings are already styled and
+        // clean.
+        if let Some(el) = self.downcast::<Element>() &&
+            self.owner_doc_unrooted(cx.no_gc())
+                .can_skip_style_reflow_for_element(el)
+        {
+            return self.is_inert_without_reflow();
+        }
         self.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
         self.is_inert_without_reflow()
     }
@@ -3515,6 +3574,7 @@ impl Node {
                 node.first_child.set(None);
                 node.last_child.set(None);
                 node.children_count.set(0);
+                from_document.bump_dom_tree_version();
                 for kid in new_nodes {
                     kid.prev_sibling.set(None);
                     kid.next_sibling.set(None);
@@ -5729,6 +5789,50 @@ enum MoveOrInsert {
 /// Whether there may be an id in `selectors`, as `#id` or `[id="id"]`. What is escaped is not looked into.
 fn may_select_by_id(selectors: &str) -> bool {
     selectors.contains(['#', '[', '\\'])
+}
+
+/// Sanderling: returns `true` if `selector_list` uses `:has(...)` or
+/// `:nth-[last-]child(... of <selector>)`, whose entries in `SelectorCaches` depend on
+/// attributes/states or selector-list pointer addresses and must not be reused across calls.
+fn selector_list_uses_stateful_cache(selector_list: &SelectorList<SelectorImpl>) -> bool {
+    struct Check {
+        has_stateful: bool,
+    }
+    impl SelectorVisitor for Check {
+        type Impl = SelectorImpl;
+
+        fn visit_relative_selector_list(&mut self, _list: &[RelativeSelector<Self::Impl>]) -> bool {
+            self.has_stateful = true;
+            false
+        }
+
+        fn visit_selector_list(
+            &mut self,
+            list_kind: SelectorListKind,
+            list: &[Selector<Self::Impl>],
+        ) -> bool {
+            if list_kind.intersects(SelectorListKind::NTH_OF | SelectorListKind::HAS) {
+                self.has_stateful = true;
+                return false;
+            }
+            for nested in list {
+                if !nested.visit(self) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    let mut check = Check {
+        has_stateful: false,
+    };
+    for selector in selector_list.slice() {
+        if !selector.visit(&mut check) {
+            return true;
+        }
+    }
+    check.has_stateful
 }
 
 /// Sanderling: simple escape-free ASCII selectors handled directly by `query_selector` and

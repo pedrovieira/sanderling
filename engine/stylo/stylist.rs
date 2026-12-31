@@ -697,6 +697,13 @@ pub struct Stylist {
 
     /// The total number of times the stylist has been rebuilt.
     num_rebuilds: usize,
+
+    /// Sanderling: Monotonically increasing epoch bumped whenever stylesheet rules,
+    /// shadow stylesheets, quirks mode, custom property registrations, or device root
+    /// metrics change. Persistent cross-reflow style caches (`PersistentMpc` / `RuleCache`)
+    /// clear themselves whenever their stored epoch differs from this value.
+    #[cfg_attr(feature = "servo", ignore_malloc_size_of = "AtomicU64")]
+    style_cache_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// What cascade levels to include when styling elements.
@@ -925,6 +932,7 @@ impl Stylist {
             initial_values_for_custom_properties: Default::default(),
             initial_values_for_custom_properties_flags: Default::default(),
             num_rebuilds: 0,
+            style_cache_epoch: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -1013,6 +1021,50 @@ impl Stylist {
             || self.cascade_data.user.any_part_rule()
             || self.cascade_data.user_agent.cascade_data.any_part_rule()
             || self.author_data_cache_has_part_rules
+    }
+
+    /// Sanderling: Returns whether any stylesheet in the document or cached shadow roots may
+    /// depend on an attribute selector, `:host-context([attr])`, or container `attr()` query
+    /// referencing `local_name`.
+    #[inline]
+    pub fn may_depend_on_attribute(&self, local_name: &LocalName) -> bool {
+        if self.num_rebuilds == 0 {
+            return true;
+        }
+        let data_depends = |data: &CascadeData| {
+            data.might_have_attribute_dependency(local_name)
+                || data.host_context_dependencies.attributes.contains(local_name)
+        };
+        if data_depends(&self.cascade_data.author)
+            || data_depends(&self.cascade_data.user_agent.cascade_data)
+            || data_depends(&self.cascade_data.user)
+        {
+            return true;
+        }
+        if !self.author_data_cache.entries.is_empty() {
+            for data in self.author_data_cache.entries.values() {
+                if data_depends(data) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Sanderling: Returns the current persistent style cache invalidation epoch.
+    #[inline]
+    pub fn style_cache_epoch(&self) -> u64 {
+        self.style_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sanderling: Bumps the persistent style cache invalidation epoch, invalidating
+    /// cross-reflow `PersistentMpc` and `RuleCache` entries on next lookup/sync.
+    #[inline]
+    pub fn bump_style_cache_epoch(&self) -> u64 {
+        self.style_cache_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1)
     }
 
     /// Sanderling: Returns a bitmask indexed by `PseudoElement::eager_index()` of eager
@@ -1123,6 +1175,7 @@ impl Stylist {
         }
         self.initial_values_for_custom_properties_flags = initial_values_flags;
         self.initial_values_for_custom_properties = initial_values;
+        self.bump_style_cache_epoch();
     }
 
     /// Rebuilds (if needed) the CascadeData given a sheet collection.
@@ -1146,6 +1199,7 @@ impl Stylist {
         );
         if matches!(result, Ok(Some(_))) {
             self.refresh_author_data_cache_flags();
+            self.bump_style_cache_epoch();
         }
         result
     }
@@ -1217,6 +1271,7 @@ impl Stylist {
         }
 
         self.num_rebuilds += 1;
+        self.bump_style_cache_epoch();
 
         let cascade_data = &self.cascade_data;
         let (flusher, mut invalidations) = self.stylesheets.flush(&self.device, guards, |origin| {
@@ -1250,7 +1305,10 @@ impl Stylist {
 
     /// Sets whether author style is enabled or not.
     pub fn set_author_styles_enabled(&mut self, enabled: AuthorStylesEnabled) {
-        self.author_styles_enabled = enabled;
+        if self.author_styles_enabled != enabled {
+            self.author_styles_enabled = enabled;
+            self.bump_style_cache_epoch();
+        }
     }
 
     /// Returns whether we've recorded any stylesheet change so far.
@@ -1807,6 +1865,7 @@ impl Stylist {
     /// into account.
     pub fn set_device(&mut self, device: Device, guards: &StylesheetGuards) -> OriginSet {
         self.device = device;
+        self.bump_style_cache_epoch();
         self.media_features_change_changed_style(guards, &self.device)
     }
 
@@ -1857,6 +1916,7 @@ impl Stylist {
             return;
         }
         self.quirks_mode = quirks_mode;
+        self.bump_style_cache_epoch();
         self.force_stylesheet_origins_dirty(OriginSet::all());
     }
 
