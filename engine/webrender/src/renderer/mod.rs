@@ -2850,7 +2850,20 @@ impl Renderer {
                 );
             }
 
-            self.device.enable_depth_write();
+            // Alpha-only batches disable depth testing. Tile depth is scratch:
+            // this function invalidates it after drawing, and every tile with
+            // opaque batches initializes its own depth before reading it.
+            let alpha_only = matches!(&target.kind, PictureCacheTargetKind::Draw { alpha_batch_container }
+                if alpha_batch_container.opaque_batches.is_empty());
+            let skip_depth = alpha_only && matches!(draw_target, DrawTarget::Texture { .. })
+                && matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
+                && !self.device.get_capabilities().supports_qcom_tiled_rendering
+                && self.debug_flags.is_empty() && self.command_log.is_none();
+            if skip_depth {
+                Self::skip_tile_depth(&self.device);
+            } else {
+                self.device.enable_depth_write();
+            }
             self.set_blend(false, framebuffer_kind);
 
             let clear_color = target.clear_color.map(|c| c.to_array());
@@ -2865,6 +2878,10 @@ impl Renderer {
             match scissor_rect {
                 // If updating only a dirty rect within a picture cache target, the
                 // clear must also be scissored to that dirty region.
+                Some(_) if self.clear_caches_with_quads && skip_depth && clear_color.is_none() => {
+                    // The scissored quad would write neither color nor depth.
+                    Self::skip_empty_tile_clear(&self.device);
+                }
                 Some(r) if self.clear_caches_with_quads => {
                     self.device.enable_depth(DepthFunction::Always);
                     // Save the draw call count so that our reftests don't get confused...
@@ -2903,21 +2920,7 @@ impl Renderer {
                     let scissor_rect = other.map(|rect| {
                         draw_target.build_scissor_rect(Some(rect))
                     });
-                    // Alpha-only batches disable depth testing. Tile depth is scratch:
-                    // this function invalidates it after drawing, and every tile with
-                    // opaque batches initializes its own depth before reading it.
-                    let alpha_only = matches!(&target.kind, PictureCacheTargetKind::Draw { alpha_batch_container }
-                        if alpha_batch_container.opaque_batches.is_empty());
-                    if alpha_only && matches!(draw_target, DrawTarget::Texture { .. })
-                        && matches!(self.current_compositor_kind, CompositorKind::Draw { .. })
-                        && !self.clear_caches_with_quads
-                        && !self.device.get_capabilities().supports_qcom_tiled_rendering
-                        && self.debug_flags.is_empty()
-                    {
-                        Self::clear_alpha_tile(&self.device, clear_color, scissor_rect);
-                    } else {
-                        self.device.clear_target(clear_color, Some(1.0), scissor_rect);
-                    }
+                    self.device.clear_target(clear_color, (!skip_depth).then_some(1.0), scissor_rect);
                 }
             };
             self.device.disable_depth_write();
@@ -2971,8 +2974,15 @@ impl Renderer {
     }
 
     #[inline(never)]
-    fn clear_alpha_tile(device: &Device, color: Option<[f32; 4]>, rect: Option<FramebufferIntRect>) {
-        device.clear_target(color, None, rect);
+    fn skip_tile_depth(device: &Device) {
+        device.disable_depth_write();
+    }
+
+    #[inline(never)]
+    fn skip_empty_tile_clear(device: &Device) {
+        // Same state as the depth-only clear quad leaves after restoring color writes.
+        device.enable_color_write();
+        device.disable_depth();
     }
 
     /// Draw an alpha batch container into a given draw target. This is used
