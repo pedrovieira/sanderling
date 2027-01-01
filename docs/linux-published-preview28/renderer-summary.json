@@ -1,0 +1,82 @@
+{
+  "run": 53082844738,
+  "behavior_files": 22,
+  "changed": {
+    "{}-fragment.json": {
+      "lengths": [
+        2,
+        2
+      ],
+      "different_rows": 1
+    },
+    "{}-fragment.jpg": {
+      "pixels": 2280,
+      "bounds": [
+        32,
+        328,
+        87,
+        375
+      ],
+      "max_channel_delta": [
+        242,
+        243,
+        255
+      ],
+      "sizes": [
+        [
+          1280,
+          900
+        ],
+        [
+          1280,
+          900
+        ]
+      ]
+    },
+    "targeted/{}/1.json": {
+      "different_fields": [
+        "rows"
+      ]
+    },
+    "targeted/{}/2.json": {
+      "different_fields": [
+        "rows"
+      ]
+    }
+  },
+  "cross": {
+    "R-C": [
+      "targeted/{}/0.jpg",
+      "targeted/{}/0.rgb.zlib",
+      "targeted/{}/1.jpg",
+      "targeted/{}/1.rgb.zlib",
+      "targeted/{}/2.jpg",
+      "targeted/{}/2.rgb.zlib"
+    ],
+    "R-8": [
+      "{}-fragment.json",
+      "{}-fragment.jpg",
+      "targeted/{}/0.jpg",
+      "targeted/{}/0.rgb.zlib",
+      "targeted/{}/1.json",
+      "targeted/{}/1.jpg",
+      "targeted/{}/1.rgb.zlib",
+      "targeted/{}/2.json",
+      "targeted/{}/2.jpg",
+      "targeted/{}/2.rgb.zlib"
+    ],
+    "C-8": [
+      "{}-fragment.json",
+      "{}-fragment.jpg",
+      "targeted/{}/1.json",
+      "targeted/{}/2.json"
+    ]
+  },
+  "hashes": {
+    "R": "2d64689924ac3515ffa772636fa3f5c1041e682397dc2bf839565459b049cf79",
+    "W": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6",
+    "C": "06110d72f568674b10eead230aaa4b8e2bbd86a08eb3ceed2af0a52246205a3f",
+    "8": "920a8ac6790b9c375264f71034b5a39055fabf53998620b1186f89468f1c308e"
+  },
+  "archive_sha256": "sha256:71bef137218b15e0ffcde2b6eafc3b8c5c230fab5112e533380c4952e7b9908a"
+}

@@ -1,0 +1,26 @@
+{
+  "archive": "sanderling-0.1.0-preview.28-linux-x64.tar.xz",
+  "hashes": {
+    "sanderling-0.1.0-preview.28-linux-x64/LICENSE.txt": "9ad3f7f556abce4eef3b412441ef8d58f57dddca1a6bb696a945394ffe853508",
+    "sanderling-0.1.0-preview.28-linux-x64/README.txt": "1613daebd1214795ada18c7883f35cd15ca2bc1f669182ea3f5bc346e5bbaa7a",
+    "sanderling-0.1.0-preview.28-linux-x64/SOURCE.txt": "447f57e7794b097bef1e66bb01d5402b2c387422dc8438d4fe4cee0e5bf310ff",
+    "sanderling-0.1.0-preview.28-linux-x64/THIRD-PARTY-LICENSES.txt": "19f34bcd931fd7b51b278e5c54570eaf133d2357a2bcc33b39019921352c04b5",
+    "sanderling-0.1.0-preview.28-linux-x64/extensions/README.txt": "0a41613dbe48be6743218abd7189464657b809bcdf85568eaa8bc79a8393cfc2",
+    "sanderling-0.1.0-preview.28-linux-x64/install.sh": "8ab3a1f435cc530cb75c5c3ba4b553489ecd01558a90282c5a4a9f3b64d4574c",
+    "sanderling-0.1.0-preview.28-linux-x64/lists/README.txt": "49212ab986a2b4add8e0d14086d079a2dced69ca5b49f25efd24fc312fb9c6bb",
+    "sanderling-0.1.0-preview.28-linux-x64/lists/easylist.txt": "5e7ce5b85bbead7c716f55c8ee1f56df58ad1c09c936efbd9ebc399dfa216552",
+    "sanderling-0.1.0-preview.28-linux-x64/lists/easyprivacy.txt": "32dcf24e22c96b641ce7a18702334dd826151389bdc9f473cadc6e123985db58",
+    "sanderling-0.1.0-preview.28-linux-x64/sanderling": "920a8ac6790b9c375264f71034b5a39055fabf53998620b1186f89468f1c308e",
+    "sanderling-0.1.0-preview.28-linux-x64/share/applications/sanderling.desktop": "7eed605839bdb78c727598946787a6e34d2bd74be93047fd406650c5d2469566",
+    "sanderling-0.1.0-preview.28-linux-x64/share/icons/hicolor/128x128/apps/sanderling.png": "40aef23148c557bc54ec88e060f53efe1cb8d09c6764ecfc4951d15d2a5988e1",
+    "sanderling-0.1.0-preview.28-linux-x64/share/icons/hicolor/16x16/apps/sanderling.png": "d45b65c018750c5139069f021288b0cbdcdafede0aa93e4e97ee4e6fedec42d1",
+    "sanderling-0.1.0-preview.28-linux-x64/share/icons/hicolor/24x24/apps/sanderling.png": "9225f98ea3679c462a4e60db5877b61bc49ab12136857884742f5c6cd21f64db",
+    "sanderling-0.1.0-preview.28-linux-x64/share/icons/hicolor/256x256/apps/sanderling.png": "046d1dd6bad9df23a360e169f1001a5590db98a4794c644061ea4d43d7947e12",
+    "sanderling-0.1.0-preview.28-linux-x64/share/icons/hicolor/32x32/apps/sanderling.png": "b35a93a875df156e9a5e441d7b2e5971fc5bcba83e15366f9b95406a0cc36446",
+    "sanderling-0.1.0-preview.28-linux-x64/share/icons/hicolor/48x48/apps/sanderling.png": "82a5a161ad9ff0e3e2ba22e7845e52b09450a6711cb980fae8d232d9e2b3d844",
+    "sanderling-0.1.0-preview.28-linux-x64/share/icons/hicolor/64x64/apps/sanderling.png": "8f75553fcd30740cfc43eaeaf4f5730c087efda253e2e75a0628f3dd47921a7e",
+    "sanderling-0.1.0-preview.28-linux-x64/share/icons/hicolor/scalable/apps/sanderling.svg": "09a321cb1f7197a50c43ead01f1c025b34478d2cd4d9961dae71b18b683de712"
+  },
+  "lock": "55a0aa7e318067394f41f738e4e914f324034e66068656bd397c62eb8076e2e7",
+  "profile": "6f9329f7f2642feee2ecc37947545700a0c054ab062c945addd07052ce57dc59"
+}

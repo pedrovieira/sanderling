@@ -1,0 +1,11 @@
+8bcd70f89a4ac963960200cd66ff1edcb6b63e7798f06bc1ef825914ccd19a67  sanderling-0.1.0-preview.28-linux-x64.tar.xz
+a0d6e4dfcacee53722783a8256c55b862adfc1b91ef93c25f8d9709286b4ac10  sanderling-0.1.0-preview.28-macos-arm64.dmg
+5f63d870bd58138c83259201bf10e50b8ab2973514e7c483972bcc3252d6c0fc  sanderling-0.1.0-preview.28-macos-arm64.tar.zst
+8fbf3df767d479df054d8e385b07e19e445bba1739b3caa96055de7f9fca6ca2  sanderling-0.1.0-preview.28-source.tar.gz
+2c5361bf6f19ebbd1b99939feb92e3d10a8583765ca9259a296924fca2be318a  sanderling-0.1.0-preview.28-windows-x64-setup.exe
+975cab4fe77d30c94eb1db4214ae2f09eeea01146aa852442b68f49e0778dd00  sanderling-0.1.0-preview.28-windows-x64-source.zip
+82687199f02f813a39477410bd8dbb0f93521255fdfc8dce3985c89f3d2055ff  sanderling-0.1.0-preview.28-windows-x64.tar.zst
+81ce9114d25236c8f2f0bc7e4f0bad86ca98f23f8e76a6feae3638c982b4ca6f  sanderling-0.1.0-preview.28-windows-x64.zip
+004e676ba5dae9846fd05e26cdd88284168b92c556e72e12b37d474c206740d9  sanderling-0.1.0-preview.28-x86_64.AppImage
+a97b55c5bd37487e913d46552f492bab01693fa692cb0476ec07a203d324ab56  sanderling-0.1.0-preview.28.x86_64.rpm
+6affe62d3e336e4571887bd6daab5ceba2f43ae2e29151ef5b3ae79e76fbc18f  sanderling_0.1.0-preview.28_amd64.deb
