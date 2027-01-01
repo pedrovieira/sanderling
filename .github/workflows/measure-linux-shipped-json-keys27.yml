@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Literal JSON keys and the published Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-json-keys27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-json-keys27
