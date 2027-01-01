@@ -1,0 +1,16 @@
+name: Build early JIT admission under queue pressure
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-compile-queue-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 8e1277d578c6b3582c175caa596ddd91563a54b8
+      artifact: linux-compile-queue-final28
+      fixture: j8-compile-queue.js
+      expected: compile queue ok
