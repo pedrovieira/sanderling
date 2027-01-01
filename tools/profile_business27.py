@@ -102,14 +102,14 @@ def resources(base):
     return "".join(f"{h}  {name}\n" for name,h in hashes.items())
 
 
-def package(folder, key):
+def package(folder, key, sources=SOURCES, pins=PINS):
     app = Path("engines",key,"sanderling").resolve(strict=True)
     symbols = Path("symbols",key)
     meta = load(symbols/"identity.json")
     binary = digest(app.read_bytes())
-    require((binary,meta["text"]["sha256"],digest((symbols/"nm.txt.xz").read_bytes()))==PINS[key],
+    require((binary,meta["text"]["sha256"],digest((symbols/"nm.txt.xz").read_bytes()))==pins[key],
             key+" package identity")
-    require(meta["revision"]==SOURCES[key]==(app.parent/"revision.txt").read_text().strip(), "source")
+    require(meta["revision"]==sources[key]==(app.parent/"revision.txt").read_text().strip(), "source")
     require(binary==meta["executable_sha256"] and
             (app.parent/"builds.sha256").read_text().split()==[binary,"sanderling"], "binary")
     output = subprocess.check_output(["objdump","-h",app],text=True)
