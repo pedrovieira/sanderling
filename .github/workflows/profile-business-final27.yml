@@ -87,7 +87,7 @@ jobs:
           sudo -n "$profiler" stat -e cpu-clock:u -- true 2> results/cpu-clock-check.txt
           echo "PERF=$profiler" >> "$GITHUB_ENV"
           lscpu > results/cpu.txt
-      - name: Record fresh series and resolve native executable addresses
+      - name: Confirm sampling is enabled before releasing each fresh page
         run: |
           set -euo pipefail
           xvfb-run -a -s '-screen 0 1440x1000x24 -noreset' python3 -B tools/profile_business27.py record results

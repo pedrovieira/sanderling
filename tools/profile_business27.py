@@ -1,6 +1,7 @@
 """Unscored Linux script CPU profiles. Offline replay: python3 profile_business27.py review DATA"""
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 import csv
 import gzip
 import hashlib
@@ -10,6 +11,7 @@ import lzma
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -178,7 +180,7 @@ def launch(app, folder, page, html, perf):
         for name in ("J8_TRACE_JIT","J8_ADAPTIVE_JIT","SANDERLING_SLOW_STEPS","SANDERLING_PROCESSES"):
             env.pop(name,None)
         rec=None
-        with (tmp/"browser.log").open("wb") as log, subprocess.Popen(
+        with ExitStack() as pipes, (tmp/"browser.log").open("wb") as log, subprocess.Popen(
                 [app,"--measure",url],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=log) as proc:
             try:
                 require(request.wait(30),"Missing request")
@@ -188,11 +190,19 @@ def launch(app, folder, page, html, perf):
                     time.sleep(.02)
                 pid,=ids
                 require(Path(f"/proc/{pid}/exe").samefile(app),"Unexpected content process")
+                ctl, ack = tmp/"enable.ctl", tmp/"enabled.ack"
+                os.mkfifo(ctl, 0o600)
+                os.mkfifo(ack, 0o600)
                 args=["sudo","-n",str(perf),"record","--clockid","mono","-e","cpu-clock:u",
-                      "-c",str(PERIOD),"-p",str(pid),"-o","-"]
+                      "-c",str(PERIOD),"-p",str(pid),"-o","-", "--delay=-1", f"--control=fifo:{ctl},{ack}"]
+                control = pipes.enter_context(ctl.open("r+b", buffering=0))
+                response = pipes.enter_context(ack.open("r+b", buffering=0))
                 with (tmp/"data").open("wb") as raw, (folder/"record.log").open("wb") as err:
                     rec=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=raw,stderr=err)
-                time.sleep(.45)
+                control.write(b"enable\n")
+                require(select.select([response], [], [], 15)[0], "No perf acknowledgement")
+                require(response.read(64).rstrip(b"\n\0") == b"ack", "Unexpected perf acknowledgement")
+                enabled = time.monotonic_ns()
                 require(rec.poll() is None,"perf attach")
                 before=mappings(pid)
                 a=clock()
@@ -204,7 +214,7 @@ def launch(app, folder, page, html, perf):
                 after=mappings(pid)
                 out,_=proc.communicate(timeout=45)
                 require(proc.returncode==0 and len(issued)==1,"Browser or HTTP failure")
-                save(folder/"visit.json",dict(pid=pid,args=args,clocks=[a,b],sent=issued[0],
+                save(folder/"visit.json",dict(pid=pid,args=args,enabled=enabled,clocks=[a,b],sent=issued[0],
                      done=time.monotonic_ns(),before=before,after=after,measurement=json.loads(out)))
             finally:
                 release.set()
@@ -239,7 +249,7 @@ def bounds(data):
         a,b=epoch+start*1000,epoch+end*1000
         require((windows[-1][1] if windows else data["sent"])<=a and b<data["done"],"interval")
         windows.append((a,b))
-    require(before[2] <= data["sent"] < after[0] < data["done"],"server times")
+    require(data["enabled"] <= before[0] <= before[2] <= data["sent"] < after[0] < data["done"],"server times")
     return windows, drift
 
 
@@ -247,8 +257,10 @@ def leaves(folder,elf):
     for name in ("record.log","convert.log"):
         require(not LOSS.search((folder/name).read_text()),f"Profiler loss in {folder}")
     meta=load(folder/"visit.json")
-    require(meta["args"][3:]==["record","--clockid","mono","-e","cpu-clock:u","-c",str(PERIOD),
-            "-p",str(meta["pid"]),"-o","-"],"recorder arguments")
+    require(meta["args"][3:-1]==["record","--clockid","mono","-e","cpu-clock:u","-c",str(PERIOD),
+            "-p",str(meta["pid"]),"-o","-","--delay=-1"] and
+            re.fullmatch(r"--control=fifo:(/tmp/[^/ ,]+)/enable\.ctl,\1/enabled\.ack",meta["args"][-1]),
+            "recorder arguments")
     intervals,drift=bounds(meta)
     mapping=[row for row in meta["before"] if row in meta["after"]]
     require(any(row[-1]==elf["exe"] for row in mapping),"No stable executable mapping")
