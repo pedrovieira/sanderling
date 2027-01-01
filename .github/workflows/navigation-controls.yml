@@ -1,0 +1,81 @@
+name: Isolate fresh report navigation with script-free controls
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/navigation-controls.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  record:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0, 1, 2, 3, 4, 5]
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+      - name: Extract three measured packages from the verified release study
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir navigation
+          id=18359767753
+          sha=07945f9df4f3ec64c67eb5c9bf508645a70a67432db610b2c544a7f8f6a87937
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > navigation/artifact.json
+          jq -e --arg sha "sha256:$sha" '.digest==$sha and .workflow_run.id==53032646370 and .workflow_run.head_sha=="f96459fac712c45571b5762792c58529e6a30d0d" and .name=="linux-shipped-preview27-verified" and (.expired|not)' navigation/artifact.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/verified.zip"
+          echo "$sha  $RUNNER_TEMP/verified.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/verified.zip" engines.tar | tar -xf - engines/W engines/C engines/E
+          lscpu > navigation/cpu.txt
+      - name: Install runtime graphics libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Measure both static documents and the original report
+        run: xvfb-run -a -s '-screen 0 1440x1000x24 -noreset' python3 -B tools/navigation_controls.py --host ${{ matrix.host }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: navigation-controls-${{ matrix.host }}
+          path: navigation/
+          retention-days: 14
+          if-no-files-found: error
+  review:
+    needs: record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: navigation-controls-*
+          path: receipts
+      - name: Verify six independent hosts and replay actual page responses
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          jq -e '[.jobs[]|select(.name|startswith("record ("))] | length==6 and all(.[]; .conclusion=="success") and ([.[].runner_id]|unique|length==6)' jobs.json
+          python3 -B tools/navigation_controls.py --review receipts/*/ > summary.json
+          jq '{visits, blank:.effects["EW/blank/load_ms"], padded:.effects["EW/padded/load_ms"], report:.effects["EW/reports/load_ms"], remainder:.effects["EW/reports/outside"], contrasts}' summary.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: navigation-controls-summary
+          path: |
+            jobs.json
+            summary.json
+          retention-days: 14
