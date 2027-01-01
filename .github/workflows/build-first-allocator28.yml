@@ -1,0 +1,30 @@
+name: Build checked first-tier register allocation on Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-first-allocator28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 9d3661168f4a624491c423ccf55fcbd08013d512
+      artifact: linux-first-allocator28
+      fixture: j8-first-allocator.js
+      expected: register allocation ok
+  machine-constraints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9d3661168f4a624491c423ccf55fcbd08013d512
+          persist-credentials: false
+      - name: Exercise the lowered operand preflight and allocator unit suite
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p regalloc2 --lib -- --list > allocator-tests.txt
+          grep -F 'single_pass_checks_machine_constraints: test' allocator-tests.txt
+          cargo test --locked --release -p regalloc2 --lib
