@@ -1,0 +1,25 @@
+browser,mode,process_role,relative_to,visits,possible_visits,fully_before,fully_after,straddles,median_lower_ms,median_upper_ms
+C,observed,--content-process,HTTP handler,288,288,288,0,0,-28.32824325,-18.32794825
+C,observed,--content-process,browser request,288,288,7,64,217,-2.6185089999999995,7.381722000000001
+C,observed,--measure,HTTP handler,288,288,288,0,0,-83.98781575,-73.98722275
+C,observed,--measure,browser request,288,288,288,0,0,-59.136559500000004,-49.1361135
+C,observed,--network-process,HTTP handler,288,288,288,0,0,-31.34354325,-21.34310725
+C,observed,--network-process,browser request,288,288,56,16,216,-6.180854249999999,3.81945275
+C,ordinary,--content-process,HTTP handler,288,288,288,0,0,-29.0857775,-19.085438500000002
+C,ordinary,--measure,HTTP handler,288,288,288,0,0,-84.32130025000001,-74.32079725
+C,ordinary,--network-process,HTTP handler,288,288,288,0,0,-31.865669500000003,-21.8650685
+E,observed,--content-process,HTTP handler,288,288,288,0,0,-29.155766999999997,-19.155457
+E,observed,--content-process,browser request,288,288,9,53,226,-3.00878125,6.99165375
+E,observed,--measure,HTTP handler,288,288,288,0,0,-84.243162,-74.242887
+E,observed,--measure,browser request,288,288,288,0,0,-59.53695725,-49.536492249999995
+E,observed,--network-process,HTTP handler,288,288,288,0,0,-31.32256,-21.32221
+E,observed,--network-process,browser request,288,288,42,11,235,-5.6666152499999995,4.33368675
+E,ordinary,--content-process,HTTP handler,288,288,288,0,0,-28.9567535,-18.9564715
+E,ordinary,--measure,HTTP handler,288,288,288,0,0,-83.60429575,-73.60367074999999
+E,ordinary,--network-process,HTTP handler,288,288,288,0,0,-32.09177525,-22.09152725
+W,observed,--content-process,HTTP handler,288,288,286,0,2,-27.389778,-17.389529
+W,observed,--content-process,browser request,288,288,1,69,218,-2.5868839999999995,7.413605
+W,observed,--measure,HTTP handler,288,288,288,0,0,-81.2229725,-71.2223935
+W,observed,--measure,browser request,288,288,288,0,0,-57.39666025,-47.396223250000006
+W,ordinary,--content-process,HTTP handler,288,288,288,0,0,-27.33156575,-17.33124675
+W,ordinary,--measure,HTTP handler,288,288,288,0,0,-80.44580625,-70.44541625
