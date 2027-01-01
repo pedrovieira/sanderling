@@ -44,6 +44,7 @@ use crate::fragment_tree::{
 };
 use crate::geom::{
     AuOrAuto, LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2, PhysicalPoint, PhysicalRect,
+    starts_at_same_side,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
 use crate::layout_root::{InFlowBlockSizePolicy, InFlowLayoutRootInputs, LayoutRootInputs};
@@ -1804,6 +1805,9 @@ impl IndependentFormattingContext {
                 )
             } else {
                 ConstraintSpace::new(cache.tentative_block_size, style, preferred_aspect_ratio)
+                    .with_available_block_size(
+                        containing_block.available_block_size(pbm_sums.block),
+                    )
             };
             self.inline_content_sizes(layout_context, &constraint_space)
                 .sizes
@@ -2197,6 +2201,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
             ConstraintSpace::new_quirky(block_size_for_children, style, preferred_aspect_ratio)
         } else {
             ConstraintSpace::new(block_size_for_children, style, preferred_aspect_ratio)
+                .with_available_block_size(containing_block.available_block_size(pbm_sums.block))
         })
     };
     let justify_self = resolve_justify_self(style, containing_block.style, has_inline_parent);
@@ -2314,16 +2319,19 @@ fn resolve_justify_self(
         alignment => alignment,
     };
     let is_ltr = |style: &ComputedValues| style.writing_mode.line_left_is_inline_start();
+    let starts_at_same_side = starts_at_same_side(
+        style.writing_mode,
+        containing_block_style.writing_mode,
+        LogicalAxis::Inline,
+    );
     let alignment_value = match alignment.value() {
         AlignFlags::LEFT if is_ltr(containing_block_style) => AlignFlags::START,
         AlignFlags::LEFT => AlignFlags::END,
         AlignFlags::RIGHT if is_ltr(containing_block_style) => AlignFlags::END,
         AlignFlags::RIGHT => AlignFlags::START,
-        AlignFlags::SELF_START if is_ltr(containing_block_style) == is_ltr(style) => {
-            AlignFlags::START
-        },
+        AlignFlags::SELF_START if starts_at_same_side => AlignFlags::START,
         AlignFlags::SELF_START => AlignFlags::END,
-        AlignFlags::SELF_END if is_ltr(containing_block_style) == is_ltr(style) => AlignFlags::END,
+        AlignFlags::SELF_END if starts_at_same_side => AlignFlags::END,
         AlignFlags::SELF_END => AlignFlags::START,
         alignment_value => alignment_value,
     };
@@ -2351,7 +2359,9 @@ fn automatic_inline_size(
                 .base_fragment_info
                 .flags
                 .intersects(FragmentFlags::IS_REPLACED | FragmentFlags::IS_WIDGET) ||
-                context.is_table()
+                context.is_table() ||
+                // Sanderling: its width is the height of its lines together.
+                context.is_orthogonal_to_parent()
         })
     };
     match justify_self {
@@ -2839,6 +2849,9 @@ impl IndependentFormattingContext {
                 ConstraintSpace::new_quirky(tentative_block_size, style, preferred_aspect_ratio)
             } else {
                 ConstraintSpace::new(tentative_block_size, style, preferred_aspect_ratio)
+                    .with_available_block_size(
+                        containing_block.available_block_size(pbm_sums.block_sum()),
+                    )
             };
             self.inline_content_sizes(layout_context, &constraint_space)
                 .sizes

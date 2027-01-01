@@ -563,6 +563,10 @@ impl ServoInner {
             NetToEmbedderMsg::OutsideLink(webview_id, link) => {
                 self.request_outside_link(webview_id, link);
             },
+            NetToEmbedderMsg::ForgetCompiledScripts(url) => {
+                let origin = url.origin().ascii_serialization().into_owned();
+                servo_constellation::forget_machine_code_at_request_of(&origin);
+            },
             NetToEmbedderMsg::ClearStorageForOrigin(url, is_private) => {
                 // The origin is derived here from the net-authenticated response URL, never from a
                 // value the page supplied. Clear-Site-Data "storage" is scoped per origin, so a
@@ -1113,11 +1117,12 @@ impl ServoInner {
             },
             ConstellationToEmbedderMsg::HistoryChanged(
                 webview_id,
+                pipeline_id,
                 new_back_forward_list,
                 current_list_index,
             ) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.set_history(new_back_forward_list, current_list_index);
+                    webview.set_history(pipeline_id, new_back_forward_list, current_list_index);
                 }
             },
             ConstellationToEmbedderMsg::LeftPagesGone(webview_id) => {

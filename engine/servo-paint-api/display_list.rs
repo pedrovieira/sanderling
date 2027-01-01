@@ -224,6 +224,13 @@ pub struct ReferenceFrameNodeInfo {
     pub kind: ReferenceFrameKind,
 }
 
+/// Sanderling: an offset of a [`ScrollableNodeInfo`], with the adjustments that are in it.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ScrollPosition {
+    pub offset: LayoutVector2D,
+    pub adjusted: f32,
+}
+
 /// Data stored for nodes in the [ScrollTree] that actually scroll,
 /// as opposed to reference frames and sticky nodes which do not.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -253,6 +260,11 @@ pub struct ScrollableNodeInfo {
 
     /// The current offset of this scroll node.
     pub offset: LayoutVector2D,
+
+    /// Sanderling: how far layout has moved the offset along y in all, to keep what is shown in
+    /// its place when something above it changed its size (`overflow-anchor`). The painter and
+    /// layout can know of different layouts. With this, each can read an offset of the other.
+    pub adjusted: f32,
 
     /// Whether or not the scroll offset of this node has changed and it needs it's
     /// cached transformations invalidated.
@@ -685,20 +697,47 @@ impl ScrollTree {
         result
     }
 
+    /// Sanderling: Makes the nodes of this new tree go on from those of the old one, with the
+    /// adjustments that the new layout asks for. This does not set their offsets yet.
+    pub fn set_adjustments(
+        &mut self,
+        old_positions: &FxHashMap<ExternalScrollId, ScrollPosition>,
+        adjustments: &[(ExternalScrollId, f32)],
+    ) {
+        for node in &mut self.nodes {
+            let SpatialTreeNodeInfo::Scroll(info) = &mut node.info else {
+                continue;
+            };
+            let adjustment = adjustments
+                .iter()
+                .find(|(id, _)| *id == info.external_id)
+                .map_or(0., |(_, adjustment)| *adjustment);
+            let before = old_positions
+                .get(&info.external_id)
+                .map_or(0., |position| position.adjusted);
+            info.adjusted = before + adjustment;
+        }
+    }
+
     /// Given a set of all scroll offsets coming from the Servo renderer, update all of the offsets
     /// for nodes that actually exist in this tree.
+    ///
+    /// Changed for Sanderling: the offsets can be from before or after another adjustment.
     ///
     /// Returns a map of all scroll offsets which were actually set.
     pub fn set_all_scroll_offsets(
         &mut self,
-        offsets: &FxHashMap<ExternalScrollId, LayoutVector2D>,
+        offsets: &FxHashMap<ExternalScrollId, ScrollPosition>,
     ) -> FxHashMap<ExternalScrollId, LayoutVector2D> {
         let mut result = FxHashMap::default();
         for node in self.nodes.iter_mut() {
             if let SpatialTreeNodeInfo::Scroll(ref mut scroll_info) = node.info &&
-                let Some(offset) = offsets.get(&scroll_info.external_id) &&
-                let Some(result_offset) =
-                    scroll_info.scroll_to_offset(*offset, ScrollType::Script)
+                let Some(position) = offsets.get(&scroll_info.external_id) &&
+                let Some(result_offset) = scroll_info.scroll_to_offset(
+                    position.offset +
+                        LayoutVector2D::new(0., scroll_info.adjusted - position.adjusted),
+                    ScrollType::Script,
+                )
             {
                 result.insert(scroll_info.external_id, result_offset);
             }
@@ -729,6 +768,20 @@ impl ScrollTree {
             SpatialTreeNodeInfo::Scroll(ref scroll_info) => {
                 Some((scroll_info.external_id, scroll_info.offset))
             },
+            _ => None,
+        }))
+    }
+
+    /// Sanderling: The same as [`Self::scroll_offsets`], for another tree of the same page.
+    pub fn scroll_positions(&self) -> FxHashMap<ExternalScrollId, ScrollPosition> {
+        HashMap::from_iter(self.nodes.iter().filter_map(|node| match node.info {
+            SpatialTreeNodeInfo::Scroll(ref info) => Some((
+                info.external_id,
+                ScrollPosition {
+                    offset: info.offset,
+                    adjusted: info.adjusted,
+                },
+            )),
             _ => None,
         }))
     }
@@ -1168,6 +1221,7 @@ impl PaintDisplayListInfo {
                 touch_action: TouchAction::Auto,
                 keeps_scrolling: (false, false),
                 offset: LayoutVector2D::zero(),
+                adjusted: 0.,
                 offset_changed: Cell::new(false),
             }),
         );

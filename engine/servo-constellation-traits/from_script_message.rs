@@ -444,14 +444,37 @@ pub enum ConstellationInterest {
     StorageEvent,
 }
 
+/// Sanderling: machine code that a process made, see `ScriptToConstellationMessage::StoreMachineCode`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NewMachineCode {
+    /// For processes while the browser runs.
+    pub all: GenericSharedMemory,
+    /// For the next runs of the browser too, if it keeps any.
+    pub lasting: Option<GenericSharedMemory>,
+    /// How many microseconds it took to compile what is in `lasting`, says the process.
+    pub cost: u64,
+}
+
+/// Sanderling: the answer to `ScriptToConstellationMessage::GetMachineCode`.
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct StoredMachineCode {
+    pub code: Option<GenericSharedMemory>,
+    /// Whether the browser keeps some of this process on the disk.
+    pub lasts: bool,
+    /// Whether that is only to be what is worth its room.
+    pub is_choosy: bool,
+    /// Whether the process is to write its counts to its error output, for measurements.
+    pub counts: bool,
+}
+
 /// Messages from the script to the constellation.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptToConstellationMessage {
     /// Sanderling: the machine code of the scripts that this process has loaded, for the next
     /// process of the same site. The browser knows which site that is.
-    StoreMachineCode(GenericSharedMemory),
+    StoreMachineCode(NewMachineCode),
     /// Sanderling: asks for what an earlier process of the same site has stored.
-    GetMachineCode(GenericSender<Option<GenericSharedMemory>>),
+    GetMachineCode(GenericSender<StoredMachineCode>),
     /// Sanderling: with the origin and the place of the page or worker.
     ServiceWorker(ImmutableOrigin, FramePlace, Box<ServiceWorkerMessage>),
     /// Request to complete the transfer of a set of ports to a router.

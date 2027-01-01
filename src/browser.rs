@@ -42,7 +42,7 @@ mod windows;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -95,6 +95,7 @@ use self::saving::{From as SavedFrom, Saving};
 use self::tab_menu::TabDrag;
 use self::updating::OpenTabs;
 use self::window_frame::FramePress;
+pub use self::windows::Windows;
 use self::windows::{Changes, Shared, Start, Wish as WindowWish};
 use accessible::Accessible;
 use crate::address;
@@ -121,6 +122,7 @@ use crate::notice::Notice;
 use crate::notices::Notices;
 use crate::on_screen;
 use crate::capture_sign::CaptureSign;
+use crate::page_control::Control;
 use crate::overlay::{Outcome, Overlay, Room};
 use crate::page_note::{self, PageNote};
 use crate::picture;
@@ -128,7 +130,7 @@ use crate::popup::Popup;
 use crate::private::{self, PrivateWindows};
 use crate::running;
 use crate::session::Session;
-use crate::settings::Settings;
+use crate::settings::{OnDisk, Settings};
 use crate::settings_page::{self as page, SettingsPage};
 use crate::side::Side;
 use crate::side_panel::{Part, SidePanel};
@@ -614,7 +616,8 @@ impl Browser {
             use winit::platform::x11::WindowAttributesExtX11;
 
             // The name of the desktop entry, also on Wayland. Desktops find the icon with it.
-            attributes = attributes.with_name(APP_ID, APP_ID);
+            let name = sanderling::flatpak::id().unwrap_or_else(|| APP_ID.into());
+            attributes = attributes.with_name(name.clone(), name);
             // So that the desktop knows which start this window is from.
             if is_first && let Some(token) = event_loop.read_token_from_env() {
                 attributes = attributes.with_activation_token(token);
@@ -762,6 +765,8 @@ impl Browser {
             let runner = Runner::new(&servo, area.clone());
             shared.proxy_script.replace(Some(runner));
             extensions.start(&servo, area, content.clone(), shared.windows.clone());
+            let control = Control::new(servo.clone(), shared.windows.clone(), waker.clone_box());
+            extensions.set_page_control(Rc::new(control));
         }
 
         let context_of_note = context.clone();
@@ -1436,6 +1441,18 @@ impl Browser {
             self.overlays.extend(overlay);
             self.window.request_redraw();
         }
+        for (page, accepts, text) in self.tabs.dialog_answers.take() {
+            let is_it = |overlay: &&mut Overlay| overlay.page == Some(page) && overlay.is_dialog();
+            if let Some(overlay) = self.overlays.iter_mut().find(is_it) {
+                overlay.answer_dialog(accepts, text.as_deref());
+                if accepts {
+                    let text = text.unwrap_or_default();
+                    self.tabs.accepted_dialogs.borrow_mut().insert(page, text);
+                }
+            }
+            self.overlays.retain(|overlay| !overlay.is_closed());
+            self.window.request_redraw();
+        }
         for id in self.tabs.hidden_controls.take() {
             if self.page_input == Some(id) {
                 self.page_input = None;
@@ -1449,6 +1466,11 @@ impl Browser {
                 Some(page) => self.tabs.has(page) || Some(page) == panel,
                 None => self.tabs.page().is_none(),
             });
+        let has_dialog = |page: &servo::WebViewId| {
+            let mut overlays = self.overlays.iter();
+            overlays.any(|overlay| overlay.page == Some(*page) && overlay.is_dialog())
+        };
+        self.tabs.dialogs.borrow_mut().retain(|page, _| has_dialog(page));
         self.update_ime();
     }
 
@@ -3054,6 +3076,14 @@ impl App {
         let restart = (self.shared.as_ref()).and_then(|shared| shared.restart.take());
         // Saves the cookies, which the next one reads.
         self.close();
+        // Page processes have given theirs by now, or are gone.
+        servo::save_machine_code();
+        // Page processes say theirs themselves.
+        if !has_sandbox() && std::env::var_os("SANDERLING_MACHINE_CODE_COUNTS").is_some() {
+            let counts = js::report_machine_code();
+            let id = std::process::id();
+            eprintln!("machine code counts: {{\"pid\":{id},\"counts\":{counts}}}");
+        }
         // The next one would hand its tabs to this one otherwise.
         self.only = None;
         updates::finish();
@@ -3666,6 +3696,13 @@ fn start_engine(
         servo::turn_off_stored_machine_code();
     }
     crate::appearance::read_reduced_motion();
+    // Not for measurements of a single page and agents: their profile goes with them.
+    if let Some(profile) = profile.as_ref().filter(|_| !private::is_private()) {
+        keep_machine_code(profile, &settings);
+    }
+    if std::env::var_os("SANDERLING_MACHINE_CODE_COUNTS").is_some() {
+        servo::count_machine_code();
+    }
     let preferences = Preferences {
         network_http_disk_cache: disk_cache.unwrap_or_default().to_owned(),
         network_http_disk_cache_size: DISK_CACHE_SIZE,
@@ -3795,6 +3832,38 @@ pub fn proxies(
         &preferences.network_http_no_proxy,
     );
     Proxies::new(variables, follows_system, allow)
+}
+
+/// Keeps machine code of sites on the disk, and deletes what there is if the user does not want that.
+fn keep_machine_code(profile: &Path, settings: &Settings) {
+    let folder = profile.join("machine-code");
+    let kept = settings.machine_code_on_disk.unwrap_or(OnDisk::All);
+    if kept == OnDisk::Nothing || !settings.machine_code.unwrap_or(true) || !has_sandbox() {
+        let _ = std::fs::remove_dir_all(folder);
+        return;
+    }
+    // An update can replace the program while it runs: then this is that of the new one, and the code
+    // of this one is thrown away at the next start.
+    let program = std::env::current_exe().and_then(std::fs::metadata);
+    let Some(target) = js::machine_code_target() else {
+        let _ = std::fs::remove_dir_all(folder);
+        return;
+    };
+    let build = format!(
+        "{} {} {:?} {target}",
+        env!("SANDERLING_SOURCE_MARK"),
+        env!("CARGO_PKG_VERSION"),
+        program.ok().map(|file| (file.len(), file.modified().ok())),
+    );
+    let options = servo::MachineCodeOnDisk {
+        folder,
+        build: build.into_bytes(),
+        budget: settings.machine_code_megabytes.unwrap_or(128) << 20,
+        is_choosy: kept == OnDisk::Choosy,
+    };
+    if let Err(error) = servo::keep_machine_code_on_disk(options) {
+        eprintln!("sanderling: could not keep machine code: {error}");
+    }
 }
 
 /// Whether pages run in processes of their own, away from everything else. `SANDERLING_PROCESSES`

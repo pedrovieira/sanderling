@@ -94,6 +94,11 @@ pub struct Settings {
     /// Whether a site gets the machine code of its scripts that an earlier visit made, while the
     /// browser runs. None is yes. For the day when that code turns out to be wrong.
     pub machine_code: Option<bool>,
+    /// Whether that code is also there after the browser was closed. None is yes. See
+    /// docs/persistent-machine-code.md.
+    pub machine_code_on_disk: Option<OnDisk>,
+    /// How many MiB it may take there. None is 128.
+    pub machine_code_megabytes: Option<u64>,
     /// Whether the pages that the user goes to are kept. None is yes.
     pub keep_history: Option<bool>,
     /// Whether new versions are looked for and installed. None is yes.
@@ -110,6 +115,17 @@ pub struct Settings {
     pub paper: Option<Paper>,
     /// Whether the backgrounds of pages are printed.
     pub print_backgrounds: bool,
+}
+
+/// Which machine code is kept on the disk.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnDisk {
+    /// All that is made of scripts that are loaded again. What was used last stays.
+    All,
+    /// What saves enough for its room.
+    Choosy,
+    Nothing,
 }
 
 impl Settings {

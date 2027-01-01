@@ -13,6 +13,7 @@ use itertools::Either;
 use servo_base::text::Utf32CodeUnits;
 use style::Zero;
 use style::computed_values::position::T as Position;
+use style::properties::ComputedValues;
 use style::values::computed::BaselineShift;
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::specified::align::AlignFlags;
@@ -37,6 +38,18 @@ use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
     relative_adjustement,
 };
+
+/// Sanderling: on a line, everything is measured from the side that the tops of the letters point to.
+fn relative_offset_on_line(
+    style: &ComputedValues,
+    containing_block: &ContainingBlock<'_>,
+) -> LogicalVec2<Au> {
+    let mut offset = relative_adjustement(style, containing_block);
+    if containing_block.style.writing_mode.is_line_inverted() {
+        offset.block = -offset.block;
+    }
+    offset
+}
 
 pub(super) struct LineMetrics {
     /// The block offset of the line start in the containing
@@ -316,6 +329,18 @@ impl LineItemLayout<'_, '_> {
             levels.push(last_level);
             indices.push(index);
         }
+        // Sanderling: a positioned box without a given place goes between the two pieces around it, in
+        // the direction that both have in common. The end of the line has that of the container.
+        let mut next_level = match is_left_to_right {
+            true => Level::ltr(),
+            false => Level::rtl(),
+        };
+        for (place, index) in indices.iter().enumerate().rev() {
+            if matches!(line_items[*index], LineItem::AbsolutelyPositioned(..)) {
+                levels[place] = levels[place].min(next_level);
+            }
+            next_level = levels[place];
+        }
 
         // `BidiInfo::reorder_visual` puts the contents of the line in the correct order as if one
         // was looking at the line from left-to-right. During this layout we do not lay out from
@@ -460,7 +485,7 @@ impl LineItemLayout<'_, '_> {
         let containing_block = self.layout.containing_block();
         let style = &inline_box.base.style;
         let relative_offset = if style.get_box().position == Position::Relative {
-            relative_adjustement(style, containing_block)
+            relative_offset_on_line(style, containing_block)
         } else {
             LogicalVec2::zero()
         };
@@ -557,7 +582,7 @@ impl LineItemLayout<'_, '_> {
             content_rect.as_physical_deprecated(containing_block),
             PhysicalBoxSides::from_logical(padding, border, margin, containing_block_writing_mode),
             None, /* specific_layout_info */
-            containing_block_writing_mode,
+            containing_block_writing_mode.of_line_contents(),
         );
         if self.for_block_level {
             fragment.base.flags.insert(FragmentFlags::DO_NOT_PAINT);
@@ -612,7 +637,7 @@ impl LineItemLayout<'_, '_> {
                     .layout_collected_children(self.layout.layout_context, &mut fragment);
                 positioning_context.adjust_static_position_of_hoisted_fragments(
                     &content_rect,
-                    containing_block_writing_mode,
+                    containing_block_writing_mode.of_line_contents(),
                     PositioningContextLength::zero(),
                 );
                 self.current_positioning_context_mut()
@@ -622,7 +647,7 @@ impl LineItemLayout<'_, '_> {
                 self.current_positioning_context_mut()
                     .adjust_static_position_of_hoisted_fragments(
                         &content_rect,
-                        containing_block_writing_mode,
+                        containing_block_writing_mode.of_line_contents(),
                         start_offset,
                     );
             },
@@ -730,6 +755,7 @@ impl LineItemLayout<'_, '_> {
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
                     emphasis: text_item.emphasis,
+                    is_upright: text_item.info.font_info.upright,
                     is_east_asian: matches!(
                         text_item.info.script,
                         Script::Han |
@@ -756,7 +782,7 @@ impl LineItemLayout<'_, '_> {
             let block_start = atomic.calculate_block_start(&self.line_metrics);
             let padding_border_margin_sides = LogicalSides::from_physical(
                 &atomic_fragment.padding_border_margin(),
-                ifc_writing_mode,
+                ifc_writing_mode.of_line_contents(),
             );
 
             let mut atomic_offset = LogicalVec2 {
@@ -768,7 +794,7 @@ impl LineItemLayout<'_, '_> {
 
             let style = atomic_fragment.style();
             if style.get_box().position == Position::Relative {
-                atomic_offset += relative_adjustement(&style, containing_block);
+                atomic_offset += relative_offset_on_line(&style, containing_block);
             }
 
             // Reconstruct a logical rectangle relative to the inline box container that will be used
@@ -785,7 +811,7 @@ impl LineItemLayout<'_, '_> {
         let mut positioning_context = atomic.positioning_context;
         positioning_context.adjust_static_position_of_hoisted_fragments(
             &content_rect,
-            containing_block.style.writing_mode,
+            containing_block.style.writing_mode.of_line_contents(),
             PositioningContextLength::zero(),
         );
         self.current_positioning_context_mut()
@@ -819,12 +845,29 @@ impl LineItemLayout<'_, '_> {
         // block position after the linebox established by this line.
         let block_position = self.layout.placement_state.current_margin.solve() -
             self.current_state.parent_offset.block;
+        // Sanderling: here, everything is measured from the side that the tops of the letters point to.
+        // If that is not where the line starts, its start and end change places.
+        let containing_block_writing_mode = self.containing_block().style.writing_mode;
+        let is_inverted = containing_block_writing_mode.is_line_inverted();
+        let (line_start, line_end) = match is_inverted {
+            true => (
+                self.line_metrics.block_size -
+                    self.current_state.parent_offset.block -
+                    self.layout.placement_state.current_margin.solve(),
+                -self.current_state.parent_offset.block -
+                    self.layout.placement_state.current_margin.solve(),
+            ),
+            false => (
+                block_position,
+                block_position + self.line_metrics.block_size,
+            ),
+        };
         let initial_start_corner =
             if style.get_box().original_display.outside() == DisplayOutside::Inline {
                 // Top of the line at the current inline position.
                 LogicalVec2 {
                     inline: self.current_state.inline_advance,
-                    block: block_position,
+                    block: line_start,
                 }
             } else {
                 // After the bottom of the line at the start of the inline formatting context.
@@ -833,17 +876,15 @@ impl LineItemLayout<'_, '_> {
                 LogicalVec2 {
                     inline: -self.current_state.parent_offset.inline,
                     block: if absolute.preceding_line_content_would_produce_phantom_line {
-                        block_position
+                        line_start
                     } else {
-                        block_position + self.line_metrics.block_size
+                        line_end
                     },
                 }
             };
 
         // Since alignment of absolutes in inlines is currently always `start`, the size of
         // of the static position rectangle does not matter.
-        let containing_block = self.containing_block();
-        let containing_block_writing_mode = containing_block.style.writing_mode;
         let static_position_rect = LogicalRect {
             start_corner: initial_start_corner,
             size: LogicalVec2::zero(),
@@ -851,7 +892,10 @@ impl LineItemLayout<'_, '_> {
 
         let hoisted_box = AbsolutelyPositionedBox::to_hoisted(
             absolute.absolutely_positioned_box.clone(),
-            StaticPositionRect::new(static_position_rect, containing_block_writing_mode),
+            StaticPositionRect::new(
+                static_position_rect,
+                containing_block_writing_mode.of_line_contents(),
+            ),
             LogicalVec2 {
                 inline: AlignFlags::START,
                 block: AlignFlags::START,
@@ -880,6 +924,18 @@ impl LineItemLayout<'_, '_> {
             block: -self.line_metrics.block_offset,
         } - self.current_state.parent_offset -
             self.cumulative_relative_offset;
+        // Sanderling: here, everything is measured from the side that the tops of the letters point to.
+        if self
+            .containing_block()
+            .style
+            .writing_mode
+            .is_line_inverted()
+        {
+            let rect = &mut float.fragment.logical_rect;
+            rect.start_corner.block = self.line_metrics.block_size + self.line_metrics.block_offset * 2 -
+                rect.start_corner.block -
+                rect.size.block;
+        }
         float.fragment.logical_rect.start_corner += offset;
 
         self.current_state

@@ -28,7 +28,7 @@ use servo_base::id::PipelineId;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use style::animation::{
     Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
-    KeyframeForScript, KeyframesIterationState, ScriptAccess, Transition,
+    KeyframeForScript, KeyframesIterationState, ProgressStyle, ScriptAccess, Transition,
 };
 use style::dom::OpaqueNode;
 use style::selector_parser::PseudoElement;
@@ -50,6 +50,8 @@ use crate::dom::bindings::trace::NoTrace;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+use crate::dom::progress::{ProgressResolver, ProgressSource};
+use crate::dom::scrolltimeline::ScrollTimeline;
 use crate::dom::svg::drawing_animations::DrawingAnimations;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::transitionevent::TransitionEvent;
@@ -366,11 +368,11 @@ impl AnimationManager {
                     add(transition.id, name, true, timing, keyframes);
                 }
                 for animation in &mut set.animations {
-                    if animation.script.timing.is_some() ||
-                        animation.state == AnimationState::Canceled
+                    if animation.script.is_known || animation.state == AnimationState::Canceled
                     {
                         continue;
                     }
+                    animation.script.is_known = true;
                     let name = DOMString::from(&*animation.name);
                     let timing = animation.share_timing();
                     let keyframes = animation.keyframes_for_script();
@@ -430,6 +432,247 @@ impl AnimationManager {
             }
         }
         false
+    }
+
+    /// What the styles say about an animation that follows scrolling.
+    pub(crate) fn progress_style(&self, id: u64) -> Option<Box<ProgressStyle>> {
+        self.sets
+            .sets
+            .read()
+            .values()
+            .flat_map(|set| &set.animations)
+            .find(|animation| animation.id == id)
+            .and_then(|animation| animation.progress.clone())
+    }
+
+    /// From now on, the styles don't decide about the timeline of an animation any more.
+    pub(crate) fn note_other_timeline(&self, animation: &ScriptedAnimation) {
+        self.change_in_style(animation, |_, script| script.has_other_timeline = true);
+    }
+
+    /// The object for a timeline of the stylesheets. Animations that follow one with the same name
+    /// have the same.
+    pub(crate) fn timeline_of_style(
+        &self,
+        cx: &mut js::context::JSContext,
+        window: &Window,
+        source: &ProgressSource,
+        animation: &ScriptedAnimation,
+        is_named: bool,
+    ) -> DomRoot<ScrollTimeline> {
+        let known = {
+            let resolver = ProgressResolver::new(window, cx.no_gc());
+            self.of_stylesheets
+                .borrow()
+                .iter()
+                .filter(|other| is_named || std::ptr::eq(&***other, animation))
+                .filter_map(|animation| animation.last_timeline())
+                .find(|timeline| timeline.follows(&resolver).as_ref() == Some(source))
+        };
+        known.unwrap_or_else(|| ScrollTimeline::of_style(cx, window, source))
+    }
+
+    /// Looks how far the page and its boxes are scrolled, at the last layout, and moves the
+    /// animations that follow that. Returns whether there is something to lay out again.
+    ///
+    /// <https://drafts.csswg.org/scroll-animations-1/#html-processing-model>
+    pub(crate) fn update_progress_timelines(
+        &self,
+        no_gc: &NoGC,
+        window: &Window,
+        now: f64,
+    ) -> bool {
+        let has_any = self
+            .sets
+            .sets
+            .read()
+            .values()
+            .any(|set| set.animations.iter().any(|animation| animation.progress.is_some())) ||
+            self.scripted
+                .borrow()
+                .iter()
+                .any(|animation| animation.timing().read().follows_progress());
+        if !has_any {
+            return false;
+        }
+
+        let mut resolver = ProgressResolver::new(window, no_gc);
+        let mut is_changed = false;
+        let mut started = Vec::new();
+        {
+            let rooted_nodes = self.rooted_animation_nodes.borrow();
+            let of_stylesheets = self.of_stylesheets.borrow();
+            let mut sets = self.sets.sets.write();
+            for (key, set) in sets.iter_mut() {
+                for animation in &mut set.animations {
+                    let (Some(progress), Some(timing)) =
+                        (&animation.progress, &animation.script.timing)
+                    else {
+                        continue;
+                    };
+                    if animation.state == AnimationState::Canceled ||
+                        animation.script.has_other_timeline ||
+                        !timing.read().follows_progress()
+                    {
+                        continue;
+                    }
+                    let Some(node) = rooted_nodes.get(&NoTrace(key.node)) else {
+                        continue;
+                    };
+                    let Some(element) = node.downcast::<Element>() else {
+                        continue;
+                    };
+                    let geometry = resolver
+                        .resolve(&progress.timeline, element, key.pseudo_element.is_some())
+                        .and_then(|source| resolver.measure(&source));
+                    let object = of_stylesheets
+                        .iter()
+                        .find(|object| object.id_in_style() == Some(animation.id));
+                    let (time, times) = match &geometry {
+                        Some(geometry) => {
+                            let times = match object.map(|object| object.range(Some(progress))) {
+                                Some((start, end)) => geometry.times(&start, &end),
+                                None => geometry.times(&progress.range_start, &progress.range_end),
+                            };
+                            (Some(geometry.time()), times)
+                        },
+                        None => (None, timing.read().range),
+                    };
+                    let is_at_edge = geometry.as_ref().is_some_and(|geometry| geometry.is_at_edge());
+                    let (mut has_moved, has_started) =
+                        timing.write().follow(time, times, is_at_edge);
+                    if has_started {
+                        started.push(animation.id);
+                    }
+                    if let Some(geometry) = geometry &&
+                        !progress.keyframes.is_empty()
+                    {
+                        let offsets: Vec<_> = progress
+                            .keyframes
+                            .iter()
+                            .map(|keyframe| geometry.keyframe_offset(keyframe, times))
+                            .collect();
+                        if offsets != animation.keyframe_offsets {
+                            animation.keyframe_offsets = offsets;
+                            set.style_attribute_changed = true;
+                            has_moved = true;
+                        }
+                    }
+                    if has_moved {
+                        is_changed = true;
+                        set.dirty = true;
+                        node.dirty(no_gc, NodeDamage::Style);
+                    }
+                }
+            }
+        }
+
+        let scripted: Vec<_> = self
+            .scripted
+            .borrow()
+            .iter()
+            .filter(|animation| animation.timing().read().follows_progress())
+            .map(|animation| animation.as_rooted())
+            .collect();
+        for animation in scripted {
+            let mut has_started = animation
+                .id_in_style()
+                .is_some_and(|id| started.contains(&id));
+            if let Some(timeline) = animation.scroll_timeline() {
+                let geometry = timeline.sample(&resolver, now);
+                let (time, times) = match &geometry {
+                    Some(geometry) => {
+                        let (start, end) = animation.range(None);
+                        (Some(geometry.time()), geometry.times(&start, &end))
+                    },
+                    None => (None, animation.timing().read().range),
+                };
+                if let Some(effect) = animation.keyframe_effect() &&
+                    animation.place_keyframes(&effect, geometry.as_ref())
+                {
+                    is_changed = true;
+                    self.add_scripted_animation(no_gc, window, &animation, true);
+                }
+                let is_at_edge = geometry.is_some_and(|geometry| geometry.is_at_edge());
+                let has_moved;
+                (has_moved, has_started) =
+                    animation.timing().write().follow(time, times, is_at_edge);
+                if has_moved {
+                    is_changed = true;
+                    if let Some(effect) = animation.keyframe_effect() &&
+                        let (Some(key), Some(target)) = (effect.key(), effect.target())
+                    {
+                        if let Some(set) = self.sets.sets.write().get_mut(&key) {
+                            set.dirty = true;
+                        }
+                        target.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+                    }
+                }
+            }
+            if has_started {
+                self.started
+                    .borrow_mut()
+                    .push(Dom::from_ref(&*animation));
+            }
+            animation.forget_end_if_moved_back(now);
+        }
+        is_changed
+    }
+
+    /// Notes what scrolling has done to the animations of an element, and what scripts are told
+    /// about it. Unlike with time, they can begin and end again and again.
+    ///
+    /// <https://drafts.csswg.org/css-animations-2/#event-dispatch>
+    fn update_phases_of_progress(
+        &self,
+        key: &AnimationSetKey,
+        set: &mut ElementAnimationSet,
+        now: f64,
+        pipeline_id: PipelineId,
+    ) {
+        for animation in &mut set.animations {
+            let Some(timing) = animation.script.timing.clone() else {
+                continue;
+            };
+            let timing = timing.read();
+            if !timing.follows_progress() || animation.state == AnimationState::Canceled {
+                continue;
+            }
+            let state = if timing.is_play_pending || timing.current_time(now).is_none() {
+                AnimationState::Pending
+            } else if timing.is_over(now) {
+                AnimationState::Finished
+            } else if timing.has_started(now) {
+                AnimationState::Running
+            } else {
+                AnimationState::Pending
+            };
+            let has_begun = state != AnimationState::Pending;
+            drop(timing);
+            let old = std::mem::replace(&mut animation.state, state.clone());
+            if old == state {
+                continue;
+            }
+            let was_running = old == AnimationState::Running;
+            if !was_running && (has_begun || old == AnimationState::Finished) {
+                self.add_animation_event(
+                    key,
+                    animation,
+                    TransitionOrAnimationEventType::AnimationStart,
+                    now,
+                    pipeline_id,
+                );
+            }
+            if state != AnimationState::Running {
+                self.add_animation_event(
+                    key,
+                    animation,
+                    TransitionOrAnimationEventType::AnimationEnd,
+                    now,
+                    pipeline_id,
+                );
+            }
+        }
     }
 
     /// Tells scripts that style changes have ended animations of stylesheets early.
@@ -559,6 +802,10 @@ impl AnimationManager {
             if animation.has_newly_ended(now) {
                 self.ended.borrow_mut().push(animation.clone());
             }
+            // One can scroll back.
+            if animation.timing().read().follows_progress() {
+                return true;
+            }
             let set = animation
                 .keyframe_effect()
                 .and_then(|effect| sets.get_mut(&effect.key()?));
@@ -585,6 +832,10 @@ impl AnimationManager {
             }
             false
         });
+    }
+
+    pub(crate) fn has_events(&self) -> bool {
+        !self.pending_events.borrow().is_empty() || self.has_news_for_scripts()
     }
 
     fn has_news_for_scripts(&self) -> bool {
@@ -630,8 +881,9 @@ impl AnimationManager {
         let sets = self.sets.sets.read();
         let rooted_nodes = self.rooted_animation_nodes.borrow();
         for node in sets
-            .keys()
-            .filter_map(|key| rooted_nodes.get(&NoTrace(key.node)))
+            .iter()
+            .filter(|(_, set)| set.follows_time())
+            .filter_map(|(key, _)| rooted_nodes.get(&NoTrace(key.node)))
         {
             node.dirty(no_gc, NodeDamage::Style);
         }
@@ -644,6 +896,7 @@ impl AnimationManager {
         let mut sets = self.sets.sets.write();
 
         for (key, set) in sets.iter_mut() {
+            self.update_phases_of_progress(key, set, now, pipeline_id);
             self.start_pending_animations(key, set, now, pipeline_id);
 
             // When necessary, iterate our running animations to the next iteration.
@@ -702,7 +955,10 @@ impl AnimationManager {
                 set.cancel_all_animations();
                 // Those that end go on, because scripts may wait for it.
                 set.scripted.retain(|animation| {
-                    let is_endless = animation.timing.read().end_time().is_infinite();
+                    let timing = animation.timing.read();
+                    let is_endless =
+                        timing.end_time().is_infinite() || timing.follows_progress();
+                    drop(timing);
                     if is_endless {
                         self.scripted
                             .borrow_mut()
@@ -933,6 +1189,7 @@ impl AnimationManager {
         // A script can start one again that was over.
         for animation in set.animations.iter_mut() {
             if animation.state == AnimationState::Finished &&
+                !animation.follows_progress() &&
                 animation.script.timing.is_some() &&
                 !animation.has_ended(now)
             {
@@ -951,7 +1208,10 @@ impl AnimationManager {
         }
 
         for animation in set.animations.iter_mut() {
-            if animation.state == AnimationState::Pending && animation.has_started(now) {
+            if animation.state == AnimationState::Pending &&
+                !animation.follows_progress() &&
+                animation.has_started(now)
+            {
                 animation.state = AnimationState::Running;
                 self.add_animation_event(
                     key,
@@ -987,7 +1247,10 @@ impl AnimationManager {
         pipeline_id: PipelineId,
     ) {
         for animation in set.animations.iter_mut() {
-            if animation.state == AnimationState::Running && animation.has_ended(now) {
+            if animation.state == AnimationState::Running &&
+                !animation.follows_progress() &&
+                animation.has_ended(now)
+            {
                 animation.state = AnimationState::Finished;
                 self.add_animation_event(
                     key,
@@ -1041,7 +1304,7 @@ impl AnimationManager {
 
         for animation in &set.animations {
             if animation.state == AnimationState::Canceled {
-                if animation.script.timing.is_some() {
+                if animation.script.is_known {
                     known_to_scripts.push(animation.id);
                 }
                 self.add_animation_event(
@@ -1072,6 +1335,7 @@ impl AnimationManager {
                 KeyframesIterationState::Finite(_, count) if *count <= 1.0);
             if skips_ahead &&
                 animation.is_new &&
+                animation.progress.is_none() &&
                 animation.state == AnimationState::Pending &&
                 is_once &&
                 is_short(animation.started_at + animation.duration)

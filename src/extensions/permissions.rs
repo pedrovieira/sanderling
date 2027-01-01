@@ -204,6 +204,7 @@ pub fn wishes(access: &Access) -> Vec<String> {
             "clipboardWrite" => "change what you have copied".into(),
             "cookies" => "read and change cookies of the websites that it may use".into(),
             "declarativeNetRequest" => "block content on any page".into(),
+            "debugger" => "control any page you open, as if it were you".into(),
             "desktopCapture" => "record your screen, asking you each time".into(),
             "downloads" => "manage your downloads".into(),
             "favicon" => READ_ICONS.into(),

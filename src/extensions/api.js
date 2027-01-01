@@ -774,13 +774,11 @@
     }
     const capitals = (names) => Object.fromEntries(names.map((name) => [name.toUpperCase(), name]));
     const missing = {
-      debugger: [["attach", "detach", "sendCommand", "getTargets"], ["onEvent", "onDetach"]],
       gcm: [["register", "unregister", "send"], ["onMessage", "onMessagesDeleted", "onSendError"]],
       mdns: [["forceDiscovery"], ["onServiceList"]],
       printerProvider: [[], ["onGetPrintersRequested", "onGetUsbPrinterInfoRequested", "onGetCapabilityRequested", "onPrintRequested"]],
       identity: [["getAuthToken"], ["onSignInChanged"]],
       sessions: [["getRecentlyClosed", "getDevices", "restore"], ["onChanged"]],
-      tabGroups: [["get", "update", "move"], ["onCreated", "onUpdated", "onRemoved", "onMoved"]],
       webAuthenticationProxy: [["attach", "detach", "completeCreateRequest", "completeGetRequest", "completeIsUvpaaRequest"], ["onCreateRequest", "onGetRequest", "onIsUvpaaRequest", "onRequestCanceled", "onRemoteSessionStateChange"]],
       tts: [["speak", "stop", "pause", "resume", "isSpeaking", "getVoices"]],
     };
@@ -800,8 +798,21 @@
         AccountStatus: { SYNC: "SYNC", ANY: "ANY" },
       });
     }
-    if (chrome.tabGroups && !chrome.tabGroups.Color) {
-      Object.assign(chrome.tabGroups, { TAB_GROUP_ID_NONE: -1, query: (...args) => answer(Promise.resolve([]), splitCallback(args)[1]), Color: capitals(["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]) });
+    if (needs("debugger")) {
+      chrome.debugger = {
+        ...remote("debugger", ["attach", "detach", "sendCommand", "getTargets"]),
+        ...eventsOf("debugger", ["onEvent", "onDetach"]),
+        DetachReason: { TARGET_CLOSED: "target_closed", CANCELED_BY_USER: "canceled_by_user" },
+        TargetInfoType: { PAGE: "page", BACKGROUND_PAGE: "background_page", WORKER: "worker", OTHER: "other" },
+      };
+    }
+    if (needs("tabGroups")) {
+      chrome.tabGroups = {
+        TAB_GROUP_ID_NONE: -1,
+        ...remote("tabGroups", ["get", "query", "update", "move"]),
+        ...eventsOf("tabGroups", ["onCreated", "onUpdated", "onRemoved", "onMoved"]),
+        Color: capitals(["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]),
+      };
     }
     if (needs("tabCapture")) {
       const capture = remote("tabCapture", ["getCapturedTabs", "getMediaStreamId"]);
@@ -1075,11 +1086,10 @@
       WindowType,
       ZoomSettingsMode: { AUTOMATIC: "automatic", MANUAL: "manual", DISABLED: "disabled" },
       ZoomSettingsScope: { PER_ORIGIN: "per-origin", PER_TAB: "per-tab" },
-      // Tabs stay where they are.
-      ...stubs("tabs", ["move", "group", "ungroup", "discard"]),
+      ...stubs("tabs", ["discard"]),
       setZoomSettings: (...all) => answer(Promise.resolve(), splitCallback(all)[1]),
       getZoomSettings: (...all) => answer(Promise.resolve({ mode: "automatic", scope: "per-tab", defaultZoomFactor: 1 }), splitCallback(all)[1]),
-      ...remote("tabs", ["query", "get", "getCurrent", "create", "update", "remove", "reload", "highlight", "detectLanguage", "goBack", "goForward", "duplicate", "getZoom", "setZoom", "captureVisibleTab"]),
+      ...remote("tabs", ["query", "get", "getCurrent", "create", "update", "remove", "move", "group", "ungroup", "reload", "highlight", "detectLanguage", "goBack", "goForward", "duplicate", "getZoom", "setZoom", "captureVisibleTab"]),
       ...eventsOf("tabs", ["onCreated", "onUpdated", "onActivated", "onRemoved", "onReplaced", "onMoved", "onAttached", "onDetached", "onHighlighted", "onZoomChange"]),
       sendMessage(tab, message, ...rest) {
         const [[options], callback] = splitCallback(rest);

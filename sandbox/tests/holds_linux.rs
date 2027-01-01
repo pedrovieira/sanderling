@@ -31,17 +31,15 @@ mod linux {
         let arguments: Vec<String> = env::args().collect();
         let argument = |index: usize| arguments.get(index).map(String::as_str);
         match argument(1) {
-            Some(kind @ ("--pages" | "--decoders" | "--decoders-on-card" | "--graphics" | "--drawing"
-                | "--network")) => {
-                let kind = match kind {
-                    "--pages" => Kind::Pages,
-                    "--decoders" => Kind::Decoders,
-                    "--decoders-on-card" => Kind::DecodersOnCard,
-                    "--graphics" => Kind::Graphics,
-                    "--drawing" => Kind::Drawing,
-                    _ => Kind::Network,
-                };
+            Some(kind) if kind_of(kind).is_some() => {
+                let kind = kind_of(kind).unwrap();
                 inside(kind, &arguments[2], argument(3).unwrap().parse().unwrap());
+            }
+            // Flatpak has a filter of its own, which ends programs that try this.
+            #[cfg(target_arch = "x86_64")]
+            Some("--second-numbers") => {
+                sanderling_sandbox::confine(kind_of(argument(2).unwrap()).unwrap()).unwrap();
+                held("the other set of numbers", call(0x4000_0000 + libc::SYS_getpid, [0; 5]));
             }
             Some("--other-numbers") => {
                 sanderling_sandbox::confine(Kind::Pages).unwrap();
@@ -54,6 +52,19 @@ mod linux {
             }
             _ => outside(),
         }
+    }
+
+    const KINDS: [(&str, Kind); 6] = [
+        ("--pages", Kind::Pages),
+        ("--decoders", Kind::Decoders),
+        ("--decoders-on-card", Kind::DecodersOnCard),
+        ("--graphics", Kind::Graphics),
+        ("--drawing", Kind::Drawing),
+        ("--network", Kind::Network),
+    ];
+
+    fn kind_of(name: &str) -> Option<Kind> {
+        KINDS.iter().find(|(it, _)| *it == name).map(|(_, kind)| *kind)
     }
 
     fn outside() {
@@ -70,9 +81,7 @@ mod linux {
 
         let own = env::current_exe().unwrap();
         let mut ok = true;
-        for kind in
-            ["--pages", "--decoders", "--decoders-on-card", "--graphics", "--drawing", "--network"]
-        {
+        for (kind, _) in KINDS {
             let output = Command::new(&own)
                 .args([kind, folder.to_str().unwrap(), &port.to_string()])
                 .stderr(Stdio::piped())
@@ -82,6 +91,14 @@ mod linux {
             println!("{kind}\n{text}");
             ok &= output.status.success() && text.contains("all tried");
             ok &= !text.contains("ESCAPED") && !text.contains("FAILED");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let output = Command::new(&own).args(["--second-numbers", kind]).output().unwrap();
+                let text = String::from_utf8_lossy(&output.stderr);
+                println!("{text}second numbers for calls: {}\n", output.status);
+                let is_held = output.status.success() && text.contains("held ");
+                ok &= is_held || output.status.signal() == Some(libc::SIGSYS);
+            }
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -481,11 +498,6 @@ mod linux {
                 libc::SYS_prctl,
                 [libc::PR_SET_PTRACER as usize, usize::MAX, 0, 0, 0],
             ),
-        );
-        #[cfg(target_arch = "x86_64")]
-        held(
-            "the other set of numbers",
-            call(0x4000_0000 + libc::SYS_getpid, [0; 5]),
         );
     }
 }

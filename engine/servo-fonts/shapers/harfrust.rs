@@ -35,6 +35,7 @@ pub(crate) struct HarfrustGlyphShapingResult {
     // Sanderling: Stored in `Option` so `Drop` can clear and recycle the buffer back into
     // `HARFRUST_BUFFER` once glyph extraction finishes.
     data: Option<Buffer>,
+    is_upright: bool,
 }
 
 impl HarfrustGlyphShapingResult {
@@ -88,6 +89,16 @@ impl<'a> Iterator for ShapedGlyphIterator<'a> {
         let y_offset = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.y_offset));
         let x_advance = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.x_advance));
         let y_advance = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.y_advance));
+
+        // Sanderling: the pen goes down the page here, and layout takes the height for the advance.
+        if self.shaped_glyph_data.is_upright {
+            return Some(ShapedGlyph {
+                glyph_id: glyph_info_i.glyph_id,
+                string_byte_offset: glyph_info_i.cluster as usize,
+                advance: -y_advance,
+                offset: Some(Point2D::new(x_offset, -y_offset)),
+            });
+        }
 
         let offset = if x_offset.is_zero() && y_offset.is_zero() && y_advance.is_zero() {
             None
@@ -159,7 +170,10 @@ impl Shaper {
         options: &crate::ShapingOptions,
         font_features: &[(Tag, u32)],
     ) -> HarfrustGlyphShapingResult {
-        let direction = if options.flags.contains(ShapingFlags::RTL_FLAG) {
+        let is_upright = options.flags.contains(ShapingFlags::UPRIGHT_FLAG);
+        let direction = if is_upright {
+            harfrust::Direction::TopToBottom
+        } else if options.flags.contains(ShapingFlags::RTL_FLAG) {
             harfrust::Direction::RightToLeft
         } else {
             harfrust::Direction::LeftToRight
@@ -213,7 +227,10 @@ impl Shaper {
         )
         .expect("Error shaping text with HarfRust");
 
-        HarfrustGlyphShapingResult { data: Some(buffer) }
+        HarfrustGlyphShapingResult {
+            data: Some(buffer),
+            is_upright,
+        }
     }
 
     #[allow(dead_code)]
@@ -244,6 +261,23 @@ struct FontFuncs<'a> {
     font: &'a Font,
 }
 
+impl FontFuncs<'_> {
+    fn em(&self) -> f64 {
+        self.font.descriptor.pt_size.to_f64_px()
+    }
+
+    /// Sanderling: in some fonts, the vertical metrics make no sense, such as no height at all or a
+    /// top far above the letter (WenQuanYi Zen Hei, common on Linux). The letters would be drawn on
+    /// top of each other.
+    fn has_wrong_vertical_metrics(&self, font: &ShaperFont, glyph: GlyphId) -> bool {
+        use harfrust::FontFuncs;
+        let has_height = font.default_glyph_v_advance(glyph) != 0;
+        let highest_top = Shaper::float_to_fixed(1.25 * self.em());
+        !has_height && self.glyph_h_advance(font, glyph) != 0 ||
+            has_height && font.default_glyph_v_origin(glyph).1 > highest_top
+    }
+}
+
 impl harfrust::FontFuncs for FontFuncs<'_> {
     /// Nominal character-to-glyph mapping callback.
     fn nominal_glyph(&self, _font: &ShaperFont, c: u32) -> Option<GlyphId> {
@@ -256,5 +290,24 @@ impl harfrust::FontFuncs for FontFuncs<'_> {
     /// on what value this method should return.
     fn glyph_h_advance(&self, _font: &ShaperFont, glyph: GlyphId) -> i32 {
         Shaper::float_to_fixed(self.font.glyph_h_advance(glyph.to_u32()))
+    }
+
+    fn glyph_v_advance(&self, font: &ShaperFont, glyph: GlyphId) -> i32 {
+        if self.has_wrong_vertical_metrics(font, glyph) {
+            return Shaper::float_to_fixed(-self.em());
+        }
+        font.default_glyph_v_advance(glyph)
+    }
+
+    fn glyph_v_origin(&self, font: &ShaperFont, glyph: GlyphId) -> (i32, i32) {
+        let origin = font.default_glyph_v_origin(glyph);
+        if !self.has_wrong_vertical_metrics(font, glyph) {
+            return origin;
+        }
+        // Put the space between ascent and descent into the middle of the square.
+        let ascent = self.font.metrics().ascent.to_f64_px();
+        let descent = self.font.metrics().descent.to_f64_px();
+        let top = ascent - (ascent + descent - self.em()) / 2.0;
+        (origin.0, Shaper::float_to_fixed(top))
     }
 }

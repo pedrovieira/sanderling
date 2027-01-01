@@ -11,6 +11,8 @@ pub mod crashes;
 pub mod downloads;
 pub mod engine;
 pub mod extensions;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod flatpak;
 pub mod identity;
 pub mod local_network;
 pub mod measure;

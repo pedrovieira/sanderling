@@ -467,6 +467,21 @@ impl Overlay {
         matches!(self.content, Some(Content::Dialog { .. })) || self.is_of_browser()
     }
 
+    /// What a program says to a message of a page.
+    pub fn answer_dialog(&mut self, accepts: bool, text: Option<&str>) {
+        // Not what the browser asks.
+        let taken = self.content.take_if(|content| matches!(content, Content::Dialog { .. }));
+        if let Some(Content::Dialog { mut dialog, .. }) = taken {
+            if let (SimpleDialog::Prompt(prompt), Some(text)) = (&mut dialog, text) {
+                prompt.set_current_value(text);
+            }
+            match accepts {
+                true => dialog.confirm(),
+                false => dialog.dismiss(),
+            }
+        }
+    }
+
     pub fn is_select(&self) -> bool {
         matches!(self.content, Some(Content::Select(_)))
     }

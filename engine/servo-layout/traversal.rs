@@ -9,6 +9,7 @@ use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
 };
 use script::layout_dom::ServoLayoutNode;
+use style::computed_value_flags::ComputedValueFlags;
 use style::context::{SharedStyleContext, StyleContext};
 use style::data::ElementData;
 use style::dom::{NodeInfo, TElement, TNode};
@@ -398,10 +399,19 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
 
     let (mut element_damage, is_display_none) = {
         let mut element_data = element.element_data_mut();
-        (
-            LayoutDamage::from(std::mem::take(&mut element_data.damage)),
-            element_data.styles.is_display_none(),
-        )
+        let mut damage = LayoutDamage::from(std::mem::take(&mut element_data.damage));
+        // Sanderling: the lines of a box that is perpendicular to its container can be as long as
+        // the window.
+        if layout_context.has_device_changed &&
+            element_data.styles.get_primary().is_some_and(|style| {
+                style
+                    .flags
+                    .contains(ComputedValueFlags::IS_ORTHOGONAL_TO_PARENT)
+            })
+        {
+            damage |= LayoutDamage::Relayout | LayoutDamage::RecomputeInlineContentSizes;
+        }
+        (damage, element_data.styles.is_display_none())
     };
 
     // Sanderling: unconditionally consume `has_dirty_layout_descendants` before `||` so the

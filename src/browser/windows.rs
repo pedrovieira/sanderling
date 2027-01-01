@@ -308,6 +308,17 @@ impl extensions::Tabs for Windows {
         extensions::Tabs::set_pinned(&*tabs, tab, is_pinned)
     }
 
+    fn move_to(&self, tab: WebViewId, index: usize) -> Result<(), String> {
+        let (_, tabs) = self.with_tab(tab).ok_or("There is no such tab.")?;
+        extensions::Tabs::move_to(&*tabs, tab, index)
+    }
+
+    fn groups_changed(&self) {
+        for (_, tabs) in self.list() {
+            tabs.groups_changed();
+        }
+    }
+
     /// In its window, which stays where it is.
     fn activate(&self, tab: WebViewId) -> Result<(), String> {
         let (_, tabs) = self.with_tab(tab).ok_or("There is no such tab.")?;

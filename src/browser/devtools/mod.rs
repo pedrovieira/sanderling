@@ -620,7 +620,9 @@ impl Browser {
         if width < 1. || height < 1. {
             return log.answer(false, "Viewport too small");
         }
-        let Some(image) = self.context.read_to_image(area) else {
+        // Another window may have drawn last.
+        let is_current = self.context.make_current().is_ok();
+        let Some(image) = self.context.read_to_image(area).filter(|_| is_current) else {
             return log.answer(false, "Cannot capture this viewport");
         };
         let (send, saved) = mpsc::channel();

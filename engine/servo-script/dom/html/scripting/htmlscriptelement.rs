@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use dom_struct::dom_struct;
 use encoding_rs::Encoding;
 use html5ever::{LocalName, Prefix, local_name};
@@ -68,6 +68,7 @@ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::event_loop::recording::{self, Kind};
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::machine_code;
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::import_map::{ImportMap, parse_an_import_map_string, register_import_map};
@@ -362,7 +363,9 @@ struct ClassicContext {
     /// script" algorithm.
     character_encoding: &'static Encoding,
     /// The response body received to date.
-    data: BytesMut,
+    /// Sanderling: stored as `Vec<u8>` so valid UTF-8 external scripts convert to `String`
+    /// in-place via `String::from_utf8` with zero copy.
+    data: Vec<u8>,
     /// The response metadata received to date.
     metadata: Option<Metadata>,
     /// The initial URL requested.
@@ -423,7 +426,9 @@ impl FetchResponseListener for ClassicContext {
 
         match (response.as_ref(), self.status.as_ref()) {
             (Err(error), _) | (_, Err(error)) => {
-                error!(
+                // Sanderling: ad-blocked/aborted classic scripts are normal; avoid noisy stderr
+                // pipe writes on `Script#1`.
+                debug!(
                     "Fetching classic script failed {:?} ({:?})",
                     error, self.url
                 );
@@ -437,6 +442,7 @@ impl FetchResponseListener for ClassicContext {
 
         let metadata = self.metadata.take().unwrap();
         let final_url = metadata.final_url;
+        machine_code::note_headers(&final_url, metadata.headers.as_deref());
 
         // Step 5.3. Let potentialMIMETypeForEncoding be the result of extracting a MIME type given response's header list.
         // Step 5.4. Set encoding to the result of legacy extracting an encoding given potentialMIMETypeForEncoding and encoding.
@@ -446,7 +452,22 @@ impl FetchResponseListener for ClassicContext {
             .unwrap_or(self.character_encoding);
 
         // Step 5.5. Let sourceText be the result of decoding bodyBytes to Unicode, using encoding as the fallback encoding.
-        let (mut source_text, _, _) = encoding.decode(&self.data);
+        // Sanderling: fast-path valid BOM-less UTF-8 (99.9% of JS bundles) by moving the owned
+        // `Vec<u8>` directly into `String` via `String::from_utf8` instead of decoding into a
+        // borrowed `Cow` and copying the whole multi-MB bundle again in `into_owned()`.
+        let mut source_text: Cow<'_, str> = if encoding == encoding_rs::UTF_8 &&
+            !self.data.starts_with(&[0xEF, 0xBB, 0xBF])
+        {
+            match String::from_utf8(std::mem::take(&mut self.data)) {
+                Ok(text) => Cow::Owned(text),
+                Err(err) => {
+                    self.data = err.into_bytes();
+                    encoding.decode(&self.data).0
+                },
+            }
+        } else {
+            encoding.decode(&self.data).0
+        };
 
         let global = elem.global();
 
@@ -474,7 +495,7 @@ impl FetchResponseListener for ClassicContext {
                 1,
             );
 
-            let src = Arc::new(source_text.to_string());
+            let src = Arc::new(source_text.into_owned());
 
             let task_source = global
                 .task_manager()
@@ -621,7 +642,7 @@ fn fetch_a_classic_script(
         elem: Trusted::new(script),
         kind,
         character_encoding,
-        data: BytesMut::new(),
+        data: Vec::new(),
         metadata: None,
         url,
         status: Ok(()),
@@ -981,10 +1002,16 @@ impl HTMLScriptElement {
                 ScriptType::Classic => {
                     // Changed for Sanderling: a long script compiles on another thread. The parser
                     // waits for it, as for a script from the network, and other things go on.
+                    // Sanderling: for parser-blocking inline scripts, `Script#1` immediately
+                    // suspends the HTML parser while waiting for `ModuleCompiler`, so keep scripts
+                    // `<= 64 KiB` synchronous on `Script#1` to avoid thread-handoff/wake latency
+                    // while external/async/defer scripts stay at `LONG_SCRIPT = 16 KiB`.
+                    const LONG_INLINE_PARSER_BLOCKING_SCRIPT: usize = 64 * 1024;
                     if was_parser_inserted &&
                         doc.get_current_parser()
                             .is_some_and(|parser| parser.script_nesting_level() <= 1) &&
                         !doc.has_pending_parsing_blocking_script() &&
+                        text.len() > LONG_INLINE_PARSER_BLOCKING_SCRIPT &&
                         global.is_long_script(&text)
                     {
                         doc.set_pending_parsing_blocking_script(self, None);

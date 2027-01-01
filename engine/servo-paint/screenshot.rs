@@ -21,6 +21,8 @@ use crate::painter::Painter;
 
 /// Added for Sanderling: how long a picture for an agent waits for a page to stop moving.
 const LIMIT_FOR_REST: Duration = Duration::from_millis(300);
+/// The same for a picture that an extension takes in the person's own browser.
+const EXTENSION_LIMIT_FOR_REST: Duration = Duration::from_secs(1);
 
 pub(crate) struct ScreenshotRequest {
     webview_id: WebViewId,
@@ -38,8 +40,11 @@ impl ScreenshotRequest {
         let ScreenshotRequestPhase::WaitingOnFrame(pipelines) = &self.phase else {
             return false;
         };
-        IS_AUTOMATED.load(Ordering::Relaxed) &&
-            self.requested_at.elapsed() > LIMIT_FOR_REST &&
+        let limit = match IS_AUTOMATED.load(Ordering::Relaxed) {
+            true => LIMIT_FOR_REST,
+            false => EXTENSION_LIMIT_FOR_REST,
+        };
+        self.requested_at.elapsed() > limit &&
             pipelines
                 .iter()
                 .all(|(pipeline_id, epoch)| renderer.has_drawn(*pipeline_id, *epoch))

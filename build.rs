@@ -37,7 +37,34 @@ const NOT_FOR_PAGES: [&str; 31] = [
     "winspool.drv",
 ];
 
+/// Tells this build from others, for what one build leaves on the disk and no other may run: machine
+/// code. The same sources and options give the same number, so that builds can be repeated.
+fn source_mark() -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    fn add(path: &std::path::Path, to: &mut DefaultHasher) {
+        if path.is_dir() {
+            let files = std::fs::read_dir(path).expect("could not list the sources");
+            let mut files: Vec<_> = files.map(|file| file.expect("a source").path()).collect();
+            files.sort();
+            files.iter().for_each(|file| add(file, to));
+        } else if let Ok(bytes) = std::fs::read(path) {
+            (path.to_string_lossy().replace('\\', "/"), bytes).hash(to);
+        }
+    }
+    let mut hash = DefaultHasher::new();
+    for source in ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "engine", "js", "src", "vendor", "memory"] {
+        println!("cargo:rerun-if-changed={source}");
+        add(source.as_ref(), &mut hash);
+    }
+    for option in ["TARGET", "PROFILE", "OPT_LEVEL", "DEBUG", "CARGO_ENCODED_RUSTFLAGS", "SANDERLING_RELEASE"] {
+        println!("cargo:rerun-if-env-changed={option}");
+        (option, std::env::var(option).ok()).hash(&mut hash);
+    }
+    format!("{:016x}", hash.finish())
+}
+
 fn main() {
+    println!("cargo:rustc-env=SANDERLING_SOURCE_MARK={}", source_mark());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=packaging/sanderling.ico");
     if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {

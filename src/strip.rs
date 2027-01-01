@@ -173,11 +173,20 @@ pub enum Target {
     CloseWindow,
 }
 
+/// What tabs have in common that an extension has put together.
+#[derive(Clone, PartialEq)]
+pub struct TabGroup {
+    pub title: String,
+    /// None for grey.
+    pub color: Option<TabColor>,
+}
+
 #[derive(Clone)]
 pub struct TabView {
     pub title: String,
     pub icon: Option<Arc<Pixmap>>,
     pub color: Option<TabColor>,
+    pub group: Option<TabGroup>,
     pub is_loading: bool,
     /// Whether the button for loading it again stops that instead.
     pub can_stop: bool,
@@ -201,6 +210,7 @@ impl PartialEq for TabView {
         };
         is_same_icon
             && self.color == other.color
+            && self.group == other.group
             && self.is_loading == other.is_loading
             && self.title == other.title
             && self.is_pinned == other.is_pinned
@@ -1151,6 +1161,12 @@ pub fn draw_tab(
 ) {
     let is_active = look.is_active;
     let is_colored = tab.color.is_some();
+    if let Some(group) = &tab.group {
+        // Not at the edges, where the tab is round.
+        let line = Rect::new(place.x0 + 8.0, place.y1 - 3.0, place.x1 - 8.0, place.y1 - 1.0);
+        let color = group.color.map_or(colors.faint, |color| color.of(colors.tabs));
+        canvas.fill(&rounded(line, 1.0, scale), color);
+    }
     let middle = place.center().y;
     // In the middle if there is only room for the icon.
     let icon_left = match (place.width() - ICON) / 2.0 {

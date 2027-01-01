@@ -880,6 +880,8 @@ trait PrivateMatchMethods: TElement {
         // (animation-fill-mode: forwards / both). Otherwise they can be dropped.
         animation_set.animations.retain(|animation| {
             animation.state != AnimationState::Finished ||
+            // Changed for Sanderling: one can scroll back.
+            animation.follows_progress() ||
             matches!(
                 animation.fill_mode,
                 AnimationFillMode::Forwards | AnimationFillMode::Both

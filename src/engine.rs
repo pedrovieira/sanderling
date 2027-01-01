@@ -7,6 +7,10 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     // Parts of the style engine that Servo has no preferences for.
     stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.zoom.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.scroll-driven-animations.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.writing-mode.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.writing-mode.sideways.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.writing-mode.text-orientation.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.basic-shape-shape.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
     // `content: "x" / "what it means"`. Without it, newer icon fonts show no icons.
@@ -65,6 +69,7 @@ pub fn preferences(has_webgl: bool) -> Preferences {
         webgl_testing_context_creation_error: !has_webgl,
         layout_css_aspect_ratio_enabled: true,
         layout_css_columns_enabled: true,
+        layout_css_writing_mode_enabled: true,
         // Include the script thread in Stylo's pool. Keep Servo's three participants
         // on smaller machines and leave room for painting and script compilation.
         layout_threads: std::thread::available_parallelism()

@@ -302,7 +302,7 @@ impl SiteDataManager {
     pub fn forget(&self, sites: &Sites) -> bool {
         self.public_resource_threads.forget(sites);
         self.private_resource_threads.forget(sites);
-        self.forget_machine_code();
+        servo_constellation::forget_machine_code_of(sites);
         self.forget_service_workers(sites);
         let is_forgotten = self.public_storage_threads.forget(sites);
         self.private_storage_threads.forget(sites) && is_forgotten

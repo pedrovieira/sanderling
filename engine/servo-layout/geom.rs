@@ -12,7 +12,7 @@ use euclid::{Point2D, Size2D};
 use layout_api::WritingModeExt;
 use malloc_size_of_derive::MallocSizeOf;
 use style::Zero;
-use style::logical_geometry::{BlockFlowDirection, InlineBaseDirection, WritingMode};
+use style::logical_geometry::{BlockFlowDirection, InlineBaseDirection, LogicalAxis, WritingMode};
 use style::values::computed::{CSSPixelLength, LengthPercentage};
 use style::values::generics::length::GenericLengthPercentageOrAuto as AutoOr;
 use style_traits::CSSPixel;
@@ -899,4 +899,24 @@ fn test_rectangle_logical_physical_conversion() {
         make_physical_rect(140, 10, 40, 30),
         WritingMode::WRITING_MODE_VERTICAL_RL | WritingMode::UPRIGHT,
     );
+}
+
+/// Sanderling: whether a box with the first writing mode starts at the same side as one with the second mode,
+/// in the inline or block axis of the second one.
+pub(crate) fn starts_at_same_side(
+    mode: WritingMode,
+    container_mode: WritingMode,
+    axis: LogicalAxis,
+) -> bool {
+    let is_parallel = mode.is_vertical() == container_mode.is_vertical();
+    let is_flipped = if (axis == LogicalAxis::Inline) == is_parallel {
+        mode.is_inline_flipped()
+    } else {
+        mode.is_block_flipped()
+    };
+    let is_container_flipped = match axis {
+        LogicalAxis::Inline => container_mode.is_inline_flipped(),
+        LogicalAxis::Block => container_mode.is_block_flipped(),
+    };
+    is_flipped == is_container_flipped
 }

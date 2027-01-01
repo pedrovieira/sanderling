@@ -159,7 +159,9 @@ mod tests {
                     y: ScrollType::InputEvents,
                 },
                 touch_action: TouchAction::Auto,
+                keeps_scrolling: (false, false),
                 offset: LayoutVector2D::new(offset, 0.),
+                adjusted: 0.,
                 offset_changed: Default::default(),
             }),
         );

@@ -1,5 +1,6 @@
 //! From a key to an installed update, and everything that must not be installed.
 
+use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::path::Path;
@@ -8,7 +9,7 @@ use std::path::PathBuf;
 use minisign::{KeyAlgorithm, KeyPair, SecretKey};
 use mzstd::Compressor;
 use sanderling_release::{Urgency, announce, make_key, pack, sign};
-use sanderling_updater::announcement::{Announcement, SYSTEM, Source};
+use sanderling_updater::announcement::{Announcement, Package, SYSTEM, Source};
 use sanderling_updater::install::{Installation, unpack};
 use sanderling_updater::{LAUNCHER, PROGRAM, PublicKey};
 use semver::Version;
@@ -149,6 +150,33 @@ fn only_our_signature_counts() {
         )
         .is_err()
     );
+}
+
+/// The version for x64 takes the package for ARM on a computer with such a processor, and its own if there is none.
+#[test]
+fn moves_to_arm() {
+    let folder = Folder::new("arm");
+    let installation = Installation::new(folder.join("installed"));
+    let package = |name: &str| Package {
+        url: format!("https://example.com/{name}"),
+        size: 1,
+        sha256: "0".repeat(64),
+    };
+    let mut packages: BTreeMap<_, _> = ["windows-arm64", SYSTEM]
+        .map(|name| (name.to_owned(), package(name)))
+        .into();
+    let own = package(SYSTEM);
+    assert_eq!(installation.package_on(&packages, false), Some(&own));
+    assert_eq!(
+        installation.package_on(&packages, true),
+        Some(&package("windows-arm64"))
+    );
+    if SYSTEM != "windows-arm64" {
+        packages.remove("windows-arm64");
+        assert_eq!(installation.package_on(&packages, true), Some(&own));
+    }
+    packages.clear();
+    assert_eq!(installation.package_on(&packages, true), None);
 }
 
 #[test]

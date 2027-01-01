@@ -52,7 +52,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use net_traits::image_cache::{ImageCache, ImageCacheFactory, PendingImageId};
 use net_traits::request::InternalRequest;
 use paint_api::CrossProcessPaintApi;
-use paint_api::display_list::PaintTimingInfo;
+use paint_api::display_list::{PaintTimingInfo, ScrollPosition};
 use parking_lot::RwLock;
 use pixels::{RasterImage, Repeat};
 use profile_traits::mem::Report;
@@ -429,7 +429,7 @@ pub trait Layout {
     /// Set the scroll states of this layout after a `Paint` scroll.
     fn set_scroll_offsets_from_renderer(
         &mut self,
-        scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
+        scroll_states: &FxHashMap<ExternalScrollId, ScrollPosition>,
     );
 
     /// Get the scroll offset of the given scroll node with id of [`ExternalScrollId`] or `None` if it does
@@ -481,6 +481,13 @@ pub trait Layout {
         node: TrustedNodeAddress,
         area: BoxAreaType,
         exclude_transform_and_inline: bool,
+    ) -> Option<Rect<Au, CSSPixel>>;
+    /// Added for Sanderling: where the border box of a node, or its padding box, is in the page when
+    /// nothing is scrolled and without transforms. It is only approximate for what sticks.
+    fn query_box_area_at_rest(
+        &self,
+        node: TrustedNodeAddress,
+        area: BoxAreaType,
     ) -> Option<Rect<Au, CSSPixel>>;
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
@@ -830,6 +837,8 @@ pub struct ReflowResult {
     pub pending_accessibility_actions: Vec<AccessibilityActionRequest>,
     /// The containers whose painted area grew during this layout pass, if any.
     pub container_timing_records: Vec<ContainerTimingRecord>,
+    /// Sanderling: what layout has scrolled to keep what is shown in its place.
+    pub adjusted_scrolls: Vec<ExternalScrollId>,
 }
 
 bitflags! {

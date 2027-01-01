@@ -14,6 +14,7 @@ use layout_api::LayoutDamage;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
 use style::Zero;
+use style::computed_value_flags::ComputedValueFlags;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
@@ -70,6 +71,10 @@ pub(crate) struct LayoutBoxBase {
 
     pub fragments: AtomicRefCell<Vec<Fragment>>,
     pub parent_box: Option<WeakLayoutBox>,
+
+    /// Sanderling: whether the lines of the container of this positioned box are perpendicular to
+    /// those of its parent.
+    pub is_container_turned: AtomicBool,
 }
 
 impl LayoutBoxBase {
@@ -87,6 +92,27 @@ impl LayoutBoxBase {
             subtree_size: AtomicUsize::default(),
             fragments: AtomicRefCell::default(),
             parent_box: None,
+            is_container_turned: AtomicBool::default(),
+        }
+    }
+
+    /// Sanderling: whether the lines in this box are perpendicular to those of its container.
+    pub(crate) fn is_orthogonal(&self) -> bool {
+        self.style
+            .flags
+            .contains(ComputedValueFlags::IS_ORTHOGONAL_TO_PARENT) !=
+            self.is_container_turned.load(Ordering::Relaxed)
+    }
+
+    /// Sanderling: a writing mode with the axes of the container, in which a box gets its sizes. It
+    /// says nothing about where these axes start.
+    pub(crate) fn writing_mode_of_sizes(&self) -> WritingMode {
+        if !self.is_orthogonal() {
+            self.style.writing_mode
+        } else if self.style.writing_mode.is_vertical() {
+            WritingMode::horizontal_tb()
+        } else {
+            WritingMode::WRITING_MODE_VERTICAL_RL
         }
     }
 
@@ -145,7 +171,7 @@ impl LayoutBoxBase {
     /// Added for Sanderling: the content sizes of a box with a preferred aspect ratio follow from its
     /// block size, if it has one. Like in other browsers, the box still has room for what is in it,
     /// unless `min-width` or `overflow` say otherwise.
-    fn transfer_block_size(
+    pub(crate) fn transfer_block_size(
         &self,
         constraint_space: &ConstraintSpace,
         result: &mut InlineContentSizesResult,

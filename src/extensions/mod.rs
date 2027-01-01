@@ -11,6 +11,7 @@ mod bookmarks;
 mod calls;
 mod companions;
 mod cookies;
+mod debugger;
 mod desktop_capture;
 mod downloads;
 mod files;
@@ -36,6 +37,7 @@ mod session;
 mod side_panel;
 mod storage;
 mod tab_capture;
+mod tab_groups;
 mod updating;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -71,6 +73,7 @@ pub use self::bookmarks::{BookmarkChange, BookmarkItem};
 use self::companions::Companions;
 use self::cookies::CookieChanges;
 use self::identity::SignIn;
+pub use self::debugger::{Allows, Answer as ControlAnswer, ControlEvent, PageControl};
 pub use self::desktop_capture::CaptureChoice;
 pub use self::library::{Candidate, InstallQuestion, Opener};
 use self::library::{Library, short_name};
@@ -93,6 +96,7 @@ use self::scripting::{Content, Origin, Registered};
 use self::session::{Audience, CONNECT, Place, ScriptId, Session, USER_CONNECT};
 pub use self::side_panel::{PanelId, SidePanel};
 use self::storage::{Changes, Items, Limits, StorageArea};
+pub use self::tab_groups::{COLORS as GROUP_COLORS, GroupLook};
 pub use self::updating::{Get, Mark, Staged, Update, Updater, fetch_from_store, store_id};
 
 /// How long the first page has to load before extensions that want to run at startup do.
@@ -140,6 +144,12 @@ pub trait Tabs {
     fn set_pinned(&self, _tab: WebViewId, _is_pinned: bool) -> Result<(), String> {
         Err("Tabs cannot be pinned here.".into())
     }
+    /// Puts a tab in another place among those of its window, or as close to it as it can be.
+    fn move_to(&self, _tab: WebViewId, _index: usize) -> Result<(), String> {
+        Err("Tabs cannot be moved here.".into())
+    }
+    /// [`Extensions::group_look`] may be another one for any tab.
+    fn groups_changed(&self) {}
     /// The same number for a tab whatever page it shows. None if there is none.
     fn key(&self, _tab: WebViewId) -> Option<u64> {
         None
@@ -264,6 +274,10 @@ pub struct Extensions {
     history_waits: RefCell<Vec<history::Wait>>,
     /// The ids of tabs by [`Tabs::key`].
     kept_ids: RefCell<HashMap<u64, u64>>,
+    groups: RefCell<tab_groups::Groups>,
+    /// The pages that extensions control, and what they do it with.
+    controlled: RefCell<Vec<debugger::Controlled>>,
+    page_control: RefCell<Option<Rc<dyn PageControl>>>,
     last_question: Cell<u64>,
     /// The extensions that may not read the clipboard, as the user has said. They are not asked for
     /// again until the browser starts anew.
@@ -598,6 +612,9 @@ impl Extensions {
             history: RefCell::default(),
             history_waits: RefCell::default(),
             kept_ids: RefCell::default(),
+            groups: RefCell::default(),
+            controlled: RefCell::default(),
+            page_control: RefCell::default(),
         }
     }
 
@@ -623,6 +640,7 @@ impl Extensions {
             set_request_filter(Some(self.rules.clone()));
         }
         self.served.add(extension.clone(), installed.nonce.clone());
+        servo::note_extension_version(&extension.id, &extension.source());
         self.use_permissions(&extension);
         installed.update_request_events(&self.rules);
         let all = self.all();
@@ -646,6 +664,7 @@ impl Extensions {
         }
         installed.close_offscreen(self);
         self.end_sign_ins_of(id);
+        self.end_control_of(id);
         self.forget_panels_of(id);
         installed.companions.borrow_mut().stop();
         installed.session.borrow_mut().sleep();
@@ -656,6 +675,7 @@ impl Extensions {
         let web_requests = &self.rules.web_requests;
         web_requests.set_listeners(&installed.extension, &BTreeSet::new());
         self.served.remove(id);
+        servo::forget_extension_version(id);
         let mut left = self.all().to_vec();
         left.retain(|it| it.extension.id != id);
         self.set_loaded(left);
@@ -810,6 +830,8 @@ impl Extensions {
     /// Closes the background pages. Call this before Servo is dropped.
     pub fn stop(&self) {
         self.end_all_sign_ins();
+        self.end_control(|_| true, None);
+        self.page_control.take();
         for installed in self.all().iter() {
             installed.close_offscreen(self);
             installed.companions.borrow_mut().stop();
@@ -829,6 +851,7 @@ impl Extensions {
         self.pass_on_tabs();
         self.pass_on_history();
         self.pass_on_captures();
+        let control_at = self.pass_on_control();
         self.update_idle();
         let now = Instant::now();
         let startup_at = self.startup_at.get().filter(|startup_at| {
@@ -866,6 +889,7 @@ impl Extensions {
             .chain(self.look_at_sign_ins(now))
             .chain(startup_at)
             .chain(release_at)
+            .chain(control_at)
             .min()
     }
 
@@ -1160,7 +1184,30 @@ impl Extensions {
         if let Some(id) = id {
             self.kept_ids.borrow_mut().retain(|_, kept| *kept != id);
             self.forget_panels_in(id);
+            self.leave_group(id);
+            self.control_lost(tab);
             let details = json!([id, { "windowId": window, "isWindowClosing": false }]);
+            self.fire("tabs.onRemoved", &details.to_string());
+            for installed in self.all().iter() {
+                let mut popups = installed.popup_tabs.borrow_mut();
+                let count = popups.len();
+                popups.retain(|(popup, _)| *popup != tab);
+                let was_popup = popups.len() < count;
+                drop(popups);
+                if was_popup {
+                    let args = json!([calls::POPUP_WINDOWS + id]).to_string();
+                    installed.fire(self, "windows.onRemoved", &args);
+                }
+            }
+        }
+    }
+
+    /// The same for a tab without a page, by its [`Tabs::key`].
+    pub fn empty_closed(&self, key: u64) {
+        let id = self.kept_ids.borrow_mut().remove(&key);
+        if let Some(id) = id {
+            self.leave_group(id);
+            let details = json!([id, { "windowId": self.current_window(), "isWindowClosing": false }]);
             self.fire("tabs.onRemoved", &details.to_string());
         }
     }
@@ -1174,6 +1221,9 @@ impl Extensions {
         self.fire("tabs.onDetached", &details.to_string());
         let details = json!([id, { "newWindowId": to.0, "newPosition": to.1 }]);
         self.fire("tabs.onAttached", &details.to_string());
+        // The others of its group stay where they are.
+        self.set_group(id, None);
+        self.control_lost(tab);
     }
 
     /// Forgets the scripts of a closed tab or popup.
@@ -1506,6 +1556,9 @@ impl Extensions {
         }
         if !extension.may_call("identity") {
             self.end_sign_ins_of(&extension.id);
+        }
+        if !extension.may_call("debugger") {
+            self.end_control_of(&extension.id);
         }
         if !extension.may_call("sidePanel") {
             self.forget_panels_of(&extension.id);
@@ -2143,6 +2196,9 @@ impl Installed {
                         Ok(value) => request.success(json!({ "value": value }).to_string()),
                         Err(error) => request.failure(error),
                     };
+                }
+                if api == "debugger.sendCommand" {
+                    return extensions.send_command(&self.extension, &args, request);
                 }
                 if api == "tabs.captureVisibleTab" {
                     return extensions.capture(&self.extension, &args, request);

@@ -22,6 +22,15 @@ pub(crate) struct CompileOptions {
 }
 
 impl CompileOptions {
+    /// Whether this is a script that the page names by an address, and nothing that is part of the
+    /// page or made by scripts.
+    pub fn is_from_a_file(&self) -> bool {
+        let kind = self.base._base.introductionType;
+        // SAFETY: whoever set it gave a text that lasts.
+        !kind.is_null()
+            && matches!(unsafe { CStr::from_ptr(kind) }.to_bytes(), b"srcScript" | b"importedModule")
+    }
+
     pub unsafe fn from_raw<'a>(options: *const root::JS::ReadOnlyCompileOptions) -> &'a Self {
         &*options.cast()
     }
@@ -179,6 +188,11 @@ pub(crate) unsafe fn utf16_text(source: *mut root::JS::SourceText<u16>) -> Strin
     String::from_utf16_lossy(units)
 }
 
+/// Calls `load`, which loads a script that is from a file of its own or not.
+pub(crate) fn load_from<R>(is_from_a_file: bool, load: impl FnOnce() -> R) -> R {
+    if is_from_a_file { j8::cranelift::from_a_file(load) } else { load() }
+}
+
 unsafe fn compile(
     cx: &Cx,
     options: *const root::JS::ReadOnlyCompileOptions,
@@ -188,7 +202,8 @@ unsafe fn compile(
     let file = options.filename.to_string_lossy();
     let made = options.cache.script(options.base.lineno, text, &file);
     let made = cx.compiled(made, &file, options.base.lineno)?;
-    let main = (*cx.executor).load_script(cx.scope().mc, made.unit(), &file, made.text);
+    let load = || (*cx.executor).load_script(cx.scope().mc, made.unit(), &file, made.text);
+    let main = load_from(options.is_from_a_file(), load);
     if options.base._base.mutedErrors_ {
         cx.mute(main);
     }

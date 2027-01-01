@@ -489,6 +489,187 @@
             seen.push(rect("along"), rect("menu"), get("menu").offsetParent);
             return [seen, CSS.supports("anchor-name: --a"), CSS.supports("width: anchor-size(width)"), CSS.supports("position-try-fallbacks: flip-block")];
         }, [["110 15 40 30", "160 45 40 30", "100 70 60 30", "290 240 100 30", "110 73 40 60", "10 100 40 30", "10 110 40 30", "30 220 10 10", "100px", "span-left top", "160 50 40 30", "--under", true, "110 78 40 60", "30 205 10 10", "200 120 80 30", null], true, true, true]);
+        await once("vertical lines, from right to left and from left to right", async () => {
+            const box = make(`<div style="position:fixed;left:0;top:0;width:400px;height:300px;transform:translate(0,0);font:10px/20px monospace">
+                <style>#v *{margin:0;padding:0;box-sizing:border-box} #v i{display:inline-block;width:30px;height:40px} .r{writing-mode:vertical-rl} .l{writing-mode:vertical-lr} .s{writing-mode:sideways-lr} .h{writing-mode:horizontal-tb}</style>
+                <div id=v>
+                <div class=r style="position:absolute;left:0;top:0;width:100px;height:100px"><i id=a></i><i id=b></i><i id=c></i></div>
+                <div class=l style="position:absolute;left:100px;top:0;width:100px;height:100px"><i id=d></i><i id=e></i><i id=f></i></div>
+                <div class=s style="position:absolute;left:200px;top:0;width:100px;height:100px"><i id=g></i><i id=h></i><i id=i></i></div>
+                <div class=r style="position:absolute;left:300px;top:0;width:100px;height:100px"><p id=j style="block-size:20px;margin-block-start:5px"></p><p id=k style="block-size:20px;margin-inline-start:10px"></p></div>
+                <div style="position:absolute;left:0;top:100px;width:200px"><div id=l class=r style="padding:5px"><i></i><i></i></div><div id=m style="height:10px"></div></div>
+                <div class=r style="position:absolute;left:200px;top:100px;height:80px;display:grid;grid-template-columns:30px 1fr;grid-auto-rows:25px"><b id=n></b><b id=o></b><b id=p></b></div>
+                <div class=r style="position:absolute;left:300px;top:100px;width:100px;height:80px;display:flex;justify-content:space-between;align-items:end"><b id=q style="width:20px;height:20px"></b><b id=r style="width:30px;height:20px"></b></div>
+                <table class=r style="position:absolute;left:0;top:200px;border-spacing:0"><tr><td id=s><i></i><td id=t><i></i><tr><td id=u><i></i></table>
+                <div class=r style="position:absolute;left:100px;top:200px;width:100px;height:100px"><b class=h id=x style="position:absolute;width:20px;height:10px"></b><b id=w style="position:absolute;inset-block-start:10px;inset-inline-end:10px;width:20px;height:10px"></b></div>
+                <div id=y class=r style="position:absolute;left:200px;top:200px;width:50px;height:50px;overflow:auto;scrollbar-width:none"><div style="block-size:200px"></div></div>
+                </div></div>`);
+            const get = id => box.querySelector("#" + id);
+            const rect = id => { const r = get(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(" "); };
+            get("y").scrollLeft = -500;
+            return ["abcdefghi", "jklm", "nopqr", "stu", "xw"].map(ids => [...ids].map(rect)).concat([get("y").scrollLeft, getComputedStyle(get("j")).marginRight, CSS.supports("writing-mode", "sideways-lr")]);
+        }, [["70 0 30 40", "70 40 30 40", "40 0 30 40", "100 0 30 40", "100 40 30 40", "130 0 30 40", "200 60 30 40", "200 20 30 40", "237 60 30 40"], ["375 0 20 100", "355 10 20 90", "0 100 40 90", "0 190 200 10"], ["225 100 25 30", "225 130 25 50", "200 100 25 30", "300 100 20 20", "300 160 30 20"], ["30 200 30 40", "30 240 30 40", "0 200 30 40"], ["180 200 20 10", "170 280 20 10"], -150, "5px", true]);
+        await once("a list that starts at the bottom scrolls upwards", async () => {
+            const box = make(`<div style="position:fixed;left:0;top:0;width:100px;height:100px;overflow:auto;scrollbar-width:none;display:flex;flex-direction:column-reverse">
+                <b style="flex:none;height:20px;position:sticky;bottom:0"></b><i style="flex:none;height:400px"></i></div>`);
+            const list = box.querySelector("div") || box, top = tag => list.querySelector(tag).getBoundingClientRect().y;
+            const before = [list.scrollTop, list.scrollHeight, top("i"), top("b")];
+            list.scrollTop = -1000;
+            const above = [list.scrollTop, top("i"), top("b")];
+            list.scrollTop = 1000;
+            return [before, above, list.scrollTop];
+        }, [[0, 420, -320, 80], [-320, 0, 80], 0]);
+        await once("what is shown stays in its place when something above it changes", async () => {
+            const frames = async number => { while (number--) await new Promise(requestAnimationFrame); };
+            const list = (style = "", inner = "") => {
+                const box = make(`<div style="height:200px;width:200px;overflow-y:auto;${style}"><section style="${inner}">${"<p style='height:50px;margin:0'>x</p>".repeat(30)}</section></div>`);
+                return [box, box.firstChild];
+            };
+            const add = (section, number) => {
+                for (; number; number--) section.insertAdjacentHTML("afterbegin", "<p style='height:50px;margin:0'>new</p>");
+            };
+            const found = {};
+            {
+                const [box, section] = list();
+                let events = 0;
+                box.scrollTop = 100;
+                await frames(3);
+                box.onscroll = () => events++;
+                add(section, 4);
+                const at = box.scrollTop, top = section.children[6].getBoundingClientRect().y - box.getBoundingClientRect().y;
+                await frames(3);
+                found.above = [at, top, box.scrollTop, events];
+                add(section, 1); box.scrollHeight; add(section, 2);
+                found.twice = box.scrollTop;
+                const before = box.scrollHeight;
+                add(section, 1);
+                box.scrollTop = 450 + box.scrollHeight - before;
+                await frames(2);
+                found.byScript = box.scrollTop;
+                for (let number = 0; number < 4; number++) section.firstChild.remove();
+                await frames(2);
+                found.removed = box.scrollTop;
+                add(section, 2);
+                // The first one that shows goes away at the same time.
+                section.children[8].remove();
+                await frames(2);
+                found.firstRemoved = box.scrollTop;
+                section.style.paddingTop = "70px";
+                await frames(2);
+                found.movedByPage = box.scrollTop;
+                box.scrollTop = 0;
+                add(section, 2);
+                await frames(2);
+                found.atTheTop = box.scrollTop;
+            }
+            for (const [name, ...styles] of [["none", "overflow-anchor:none"], ["noneInside", "", "overflow-anchor:none"]]) {
+                const [box, section] = list(...styles);
+                box.scrollTop = 100;
+                await frames(2);
+                add(section, 4);
+                await frames(2);
+                found[name] = box.scrollTop;
+            }
+            {
+                const [box, section] = list("display:flex;flex-direction:column-reverse", "flex:none");
+                box.scrollTop = -300;
+                await frames(2);
+                add(section, 4);
+                await frames(2);
+                const above = box.scrollTop;
+                section.insertAdjacentHTML("beforeend", "<p style='height:50px;margin:0'>new</p>");
+                await frames(2);
+                found.reversed = [above, box.scrollTop];
+            }
+            {
+                // A conversation that loads what is older once its start is near.
+                const [box, section] = list();
+                let loads = 0;
+                box.scrollTop = 1e6;
+                await frames(3);
+                const mark = document.createElement("div");
+                mark.style.height = "1px";
+                box.prepend(mark);
+                const observer = new IntersectionObserver(entries => {
+                    if (!entries.at(-1).isIntersecting || loads == 20) return;
+                    loads++;
+                    add(section, 20);
+                    observer.unobserve(mark);
+                    observer.observe(mark);
+                }, { root: box, rootMargin: "100px 0px 0px" });
+                observer.observe(mark);
+                await frames(5);
+                const before = loads;
+                box.scrollTop = 50;
+                await frames(20);
+                observer.disconnect();
+                found.conversation = [before, loads, box.scrollTop];
+            }
+            place.innerHTML = "";
+            {
+                const first = make("<div style='height:10px'></div>");
+                scrollTo(0, 1000);
+                await frames(3);
+                let events = 0;
+                const count = () => events++;
+                addEventListener("scroll", count);
+                first.style.height = "310px";
+                const at = scrollY;
+                await frames(3);
+                removeEventListener("scroll", count);
+                found.page = [at, scrollY, events];
+                scrollTo(0, 0);
+                place.innerHTML = "";
+                await frames(2);
+            }
+            {
+                // A bar at the top that gets lower once one scrolls. Chromium goes back to 0 from 60.
+                make(`<div><header style="position:sticky;top:0;height:200px"></header>${"<p style='height:60px;margin:0'>x</p>".repeat(20)}</div>`);
+                const bar = place.querySelector("header");
+                const at = [];
+                const shrink = () => { at.push(scrollY); bar.style.height = scrollY > 50 ? "60px" : "200px"; };
+                for (const y of [60, 300]) {
+                    scrollTo(0, 0);
+                    bar.style.height = "200px";
+                    await frames(3);
+                    addEventListener("scroll", shrink);
+                    scrollTo(0, y);
+                    await frames(6);
+                    removeEventListener("scroll", shrink);
+                    at.push(scrollY);
+                }
+                found.bar = at;
+                scrollTo(0, 0);
+                place.innerHTML = "";
+                await frames(2);
+            }
+            return found;
+        }, { above: [300, 0, 300, 1], twice: 450, byScript: 500, removed: 300, firstRemoved: 350, movedByPage: 350, atTheTop: 0, none: 100, noneInside: 100, reversed: [-300, -350], conversation: [0, 1, 1050], page: [1300, 1300, 1], bar: [60, 60, 300, 160, 160] });
+        await once("animations that follow scrolling", async () => {
+            const box = make(`<div style="position:fixed;left:0;top:0;width:200px;height:200px">
+                <style>@keyframes sf-show{from{opacity:0}to{opacity:1}} @keyframes sf-grow{from{width:0}to{width:100px}} @keyframes sf-both{entry 0%{opacity:0}entry 100%{opacity:1}exit 0%{opacity:1}exit 100%{opacity:0}}
+                .s{position:absolute;width:100px;height:100px;overflow:auto;scrollbar-width:none} .e{height:20px}</style>
+                <div style="timeline-scope:--sf">
+                <div class=s id=s style="scroll-timeline:--sf"><div style="height:180px"></div><div class=e id=in style="animation:sf-show linear both;animation-timeline:view();animation-range:entry"></div>
+                    <div class=e id=both style="animation:sf-both linear both;animation-timeline:view()"></div><div style="height:280px"></div></div>
+                <div id=bar style="height:5px;animation:sf-grow auto linear;animation-timeline:--sf"></div></div>
+                <div class=s id=short style="left:100px"><div class=e id=near style="animation:sf-show linear both;animation-timeline:view();animation-range:entry"></div></div>
+                <div id=lost style="animation:sf-show linear both;animation-timeline:--nothing"></div></div>`);
+            const get = id => box.querySelector("#" + id);
+            const frames = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 0))));
+            const see = (id, name = "opacity") => Math.round(parseFloat(getComputedStyle(get(id))[name]) * 100) / 100;
+            const events = [];
+            get("bar").onanimationstart = get("bar").onanimationend = event => events.push(event.type);
+            const followed = get("lost").animate({ marginLeft: ["0px", "50px"] }, { timeline: new ScrollTimeline({ source: get("s") }), rangeStart: "50%" });
+            const seen = [];
+            for (const place of [0, 90, 100, 110, 200, 210, 400, 200]) {
+                get("s").scrollTop = place;
+                await frames();
+                seen.push([see("in"), see("both"), see("bar", "width"), see("lost", "marginLeft")].join(" "));
+            }
+            const timeline = get("bar").getAnimations()[0].timeline;
+            return [seen, events[0], see("near"), see("lost"), timeline.source === get("s"), timeline.currentTime.toString(), followed.playState];
+        }, [["0 0 0 0", "0.5 0 22.5 0", "1 0 25 0", "1 0.5 27.5 0", "1 1 50 0", "1 0.5 52.5 2.5", "1 0 100 50", "1 1 50 0"], "animationstart", 1, 1, true, "50%", "running"]);
         window.answer = wrong.join("\n") || "ok";
     };
     window.onload = run;

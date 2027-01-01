@@ -1570,14 +1570,14 @@ macro_rules! tail {
 }
 
 /// Declares a function that is called as handlers are. With tail calls all arguments of these are in registers, and none
-/// saves registers for its caller: each would pay for what only its slow paths need.
-#[cfg(tail_calls)]
+/// saves registers for its caller: each would pay for what only its slow paths need. For Windows on ARM see `build.rs`.
+#[cfg(preserve_none)]
 macro_rules! threaded {
     ($(#[$meta:meta])* $vis:vis fn $name:ident [$($generics:tt)*] ($($args:tt)*) -> $ret:ty $body:block) => {
         $(#[$meta])* $vis extern "rust-preserve-none" fn $name<$($generics)*>($($args)*) -> $ret $body
     };
 }
-#[cfg(not(tail_calls))]
+#[cfg(not(preserve_none))]
 macro_rules! threaded {
     ($(#[$meta:meta])* $vis:vis fn $name:ident [$($generics:tt)*] ($($args:tt)*) -> $ret:ty $body:block) => {
         $(#[$meta])* $vis fn $name<$($generics)*>($($args)*) -> $ret $body
@@ -1659,7 +1659,7 @@ impl<'scope> State<'scope> {
 
 /// One instruction's handler, chosen when the function is prepared (direct threading): `step_op` for its operation and
 /// tier, or [`unsupported`]. It gets the running frame and its registers, see [`State::place`], and the code.
-#[cfg(tail_calls)]
+#[cfg(preserve_none)]
 pub(crate) type Handler = for<'c, 'p, 'scope, 'x, 'b> extern "rust-preserve-none" fn(
     &mut Core<'c, 'p, 'scope, 'x, 'b>,
     &mut State<'scope>,
@@ -1669,7 +1669,7 @@ pub(crate) type Handler = for<'c, 'p, 'scope, 'x, 'b> extern "rust-preserve-none
     Window<'scope>,
     &[Insn],
 ) -> Result<Flow<'scope>, Error>;
-#[cfg(not(tail_calls))]
+#[cfg(not(preserve_none))]
 pub(crate) type Handler =
     for<'c, 'p, 'scope, 'x, 'b> fn(&mut Core<'c, 'p, 'scope, 'x, 'b>, &mut State<'scope>, &ExecutionData, Insn, core::ptr::NonNull<Frame>, Window<'scope>, &[Insn]) -> Result<Flow<'scope>, Error>;
 
@@ -1799,6 +1799,12 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
                     window.set(w.b(), callee.unwrap_or_default());
                     tail!(quick_call::<OP>(core, st, prepared, w, f, window, insns));
                 }
+                if native.forward == j8framework::Forward::No && native.twin.is_none() {
+                    if const { OP == Op::CallNamed.code() } {
+                        window.set(w.b(), callee.unwrap_or_default());
+                    }
+                    tail!(native_call::<OP>(core, st, prepared, w, f, window, insns));
+                }
             } else {
                 let done = match const { Executor::op_of(OP) } {
                     Op::Call => callee.is_some_and(|callee| core.exe.call_short::<false>(core.a, st, prepared, w, frame, &window, callee, core.budget)),
@@ -1916,6 +1922,42 @@ fn quick_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
         }
         next_in!(core, st, prepared, f, window, insns);
         return Ok(Flow::Next);
+    }
+    tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
+}
+}
+
+/// Calls an ordinary native with the callee already in the window. Keep the full call
+/// out of `short` so that calls of script functions still need no registers saved there.
+#[cfg(tail_calls)]
+threaded! {
+#[inline(never)]
+fn native_call['c, 'p, 'scope, 'x, 'b, const OP: u16](
+    core: &mut Core<'c, 'p, 'scope, 'x, 'b>,
+    st: &mut State<'scope>,
+    prepared: &ExecutionData,
+    w: Insn,
+    f: core::ptr::NonNull<Frame>,
+    window: Window<'scope>,
+    insns: &[Insn],
+) -> Result<Flow<'scope>, Error> {
+    let (callee, this) = (window.get(w.b()), window.get(w.b() + 1));
+    if let Some(o) = callee.as_object().filter(|&o| !core.a.is_elsewhere(o))
+        && let Some(n) = o.native()
+    {
+        // Nothing ran since `short` checked these on this same object.
+        debug_assert!(n.quick.is_none() && n.forward == j8framework::Forward::No && n.twin.is_none());
+        let frame = st.f();
+        let first = frame.base + usize::from(w.b()) + 2;
+        let ret = frame.base + usize::from(if const { OP == Op::Call.code() } { w.d() } else { w.b() });
+        Executor::record_call(core.a.mc.owner(), prepared, frame.insn, callee, this);
+        let level = Executor::within(core.a, st.level() + 1)?;
+        let args = &st.regs[first..first + usize::from(w.a())];
+        let answer = core.exe.native_at(core.a, level, Value::Undefined, |a| a.at_home_of(o, |a| (n.f)(a, this, args)))?;
+        st.regs[ret] = answer;
+        let flow = Executor::served(core.budget, Ok(Flow::Next))?;
+        go_on!({ false }, { false }, flow, core, st, prepared, insns);
+        return Ok(flow);
     }
     tail!(handler::<OP, false>(core, st, prepared, w, f, window, insns))
 }

@@ -1,5 +1,6 @@
 # Builds the Windows zip that people download. It publishes nothing: the zip is
-# attached to the run, and a person puts it in a release.
+# attached to the run, and a person puts it in a release. That for ARM is built on an x64 machine
+# too, as GitHub's ARM machines are small, and then tried on one of those.
 name: Package
 
 on:
@@ -18,6 +19,18 @@ concurrency:
 
 jobs:
   package:
+    name: package ${{ matrix.system }}
+    strategy: &systems
+      fail-fast: false
+      matrix:
+        include:
+          - system: x64
+            artifact: package
+            cache: package
+          - system: arm64
+            artifact: package-arm64
+            cache: package-arm64
+            target: aarch64-pc-windows-msvc
     permissions:
       contents: read
       # For signing: lets Microsoft know which repository and branch asks.
@@ -25,6 +38,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 240
     env:
+      TARGET: ${{ matrix.target }}
       CARGO_INCREMENTAL: 0
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
@@ -34,9 +48,9 @@ jobs:
           path: &cached |
             ~/.cargo/registry
             target
-          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          key: ${{ matrix.cache }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
           restore-keys: |
-            package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+            ${{ matrix.cache }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
       - uses: actions/cache@v4
         id: about
         with:
@@ -45,6 +59,8 @@ jobs:
       - if: steps.about.outputs.cache-hit != 'true'
         run: cargo install cargo-about --version 0.9.3 --locked --features cli --root about
       - run: echo "$PWD/about/bin" >> $env:GITHUB_PATH
+      - if: matrix.target
+        run: rustup target add ${{ matrix.target }}
       - name: Build
         shell: bash
         env:
@@ -52,12 +68,12 @@ jobs:
         run: |
           # Only a version for people to download counts its users, see src/usage.rs.
           [ "$GITHUB_REF_TYPE" != tag ] || VERSION="${VERSION:-${GITHUB_REF_NAME#v}}"
-          SANDERLING_RELEASE="$VERSION" python packaging/profile/build.py --profile preview --locked --bin sanderling
+          SANDERLING_RELEASE="$VERSION" python packaging/profile/build.py --profile preview --locked ${TARGET:+--target "$TARGET"} --bin sanderling
       # Kept even if a later step fails, so that the next run does not have to build Servo again.
       - uses: actions/cache/save@v4
         with:
           path: *cached
-          key: package-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
+          key: ${{ matrix.cache }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ github.run_id }}
       # Only what people download. A copy of this repository elsewhere may not sign as us.
       - name: Get ready to sign the programs
         if: inputs.version && github.event.repository.private
@@ -70,11 +86,11 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           [ "$GITHUB_REF_TYPE" = tag ] || version="0.0.0-test.g$(git rev-parse --short HEAD)"
           [ -z "$VERSION" ] || version="$VERSION"
-          python packaging/package.py "$version"
+          python packaging/package.py "$version" $TARGET
       # Before the test, so that a package that fails it can be looked at.
       - uses: actions/upload-artifact@v4
         with:
-          name: package
+          name: ${{ matrix.artifact }}
           path: |
             target/package/*.zip
             target/package/*.exe
@@ -83,6 +99,7 @@ jobs:
           retention-days: 7
       # These machines have no graphics card. Mesa draws without one. It is not in the zip.
       - name: Get Mesa, for drawing without a graphics card
+        if: matrix.system == 'x64'
         shell: bash
         env:
           VERSION: 25.3.1
@@ -92,6 +109,7 @@ jobs:
           echo "$SHA256 *$RUNNER_TEMP/mesa.7z" | sha256sum --check
           7z x -y "-o$RUNNER_TEMP/mesa" "$RUNNER_TEMP/mesa.7z" 'x64/*' > /dev/null
       - name: Try the zip without the build tools
+        if: matrix.system == 'x64'
         shell: pwsh
         env:
           GALLIUM_DRIVER: llvmpipe
@@ -115,6 +133,7 @@ jobs:
             if ($title -ne "$name ready") { throw "the page has the title '$title'" }
           }
       - name: Try the setup program
+        if: matrix.system == 'x64'
         shell: pwsh
         env:
           GALLIUM_DRIVER: llvmpipe

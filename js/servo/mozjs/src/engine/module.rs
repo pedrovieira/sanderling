@@ -120,7 +120,7 @@ pub(crate) unsafe fn CompileModule1(
     let file = options.filename.to_string_lossy();
     let made = options.cache.module(options.base.lineno, &utf8_text(srcBuf), &file);
     let Some(made) = cx.compiled(made, &file, options.base.lineno) else { return ptr::null_mut() };
-    made_module(cx, &file, made)
+    load_from(options.is_from_a_file(), || made_module(cx, &file, made))
 }
 
 /// The record of a new module of the current realm.

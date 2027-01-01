@@ -766,6 +766,13 @@ impl LineBlockSizes {
         }
     }
 
+    /// Sanderling: above and below the baseline, with the space that `line-height` adds.
+    fn size_with_leading(&self) -> &BaselineRelativeSize {
+        self.baseline_relative_size_for_line_height
+            .as_ref()
+            .unwrap_or(&self.size_for_baseline_positioning)
+    }
+
     fn resolve(&self) -> Au {
         let height_from_ascent_and_descent = self
             .baseline_relative_size_for_line_height
@@ -1511,6 +1518,21 @@ impl InlineFormattingContextLayout<'_> {
         }
 
         if !is_phantom_line {
+            // Sanderling: vertical lines hand on the one through the middle of their letters.
+            let baseline_offset = match uses_central_baseline(&self.root_nesting_level.style) {
+                true => baseline_offset - self.root_nesting_level.middle_of_letters(),
+                false => baseline_offset,
+            };
+            // Sanderling: the baseline is measured from the tops of the letters.
+            let is_inverted = self
+                .containing_block()
+                .style
+                .writing_mode
+                .is_line_inverted();
+            let baseline_offset = match is_inverted {
+                true => effective_block_advance.resolve() - baseline_offset,
+                false => baseline_offset,
+            };
             let baseline = baseline_offset + block_start_position;
             self.placement_state
                 .inflow_baselines
@@ -1552,12 +1574,15 @@ impl InlineFormattingContextLayout<'_> {
                 start_positioning_context_length,
             );
 
-        let fragment = Fragment::Positioning(PositioningFragment::new_anonymous(
-            self.root_nesting_level.style.clone(),
-            physical_line_rect,
-            FragmentChildren::Logical(fragments),
-            true, /* is_line_box */
-        ));
+        let fragment = Fragment::Positioning(
+            PositioningFragment::new_anonymous_with_writing_mode_override(
+                self.root_nesting_level.style.clone(),
+                physical_line_rect,
+                FragmentChildren::Logical(fragments),
+                true, /* is_line_box */
+                containing_block_writing_mode.of_line_contents(),
+            ),
+        );
         self.fragments
             .push(WithLogicalRect::new(fragment, logical_line_rect));
     }
@@ -3121,6 +3146,11 @@ impl InlineContainerState {
         )
     }
 
+    /// Sanderling: how far the middle of the letters is above their baseline.
+    fn middle_of_letters(&self) -> Au {
+        (self.font_metrics.ascent - self.font_metrics.descent).scale_by(0.5)
+    }
+
     fn resolve_alignment_baseline_for_child(
         &self,
         child_alignment_baseline: AlignmentBaseline,
@@ -3130,13 +3160,10 @@ impl InlineContainerState {
             AlignmentBaseline::Baseline => {
                 // The `baseline` keyword uses the dominant baseline choice of the parent.
                 let baseline = match self.style.get_dominant_baseline() {
-                    DominantBaseline::Auto
-                        if self.style.writing_mode.is_horizontal() ||
-                            self.style.writing_mode.is_sideways() =>
-                    {
-                        AlignmentBaseline::Alphabetic
+                    DominantBaseline::Auto if uses_central_baseline(&self.style) => {
+                        AlignmentBaseline::Central
                     },
-                    DominantBaseline::Auto => AlignmentBaseline::Central,
+                    DominantBaseline::Auto => AlignmentBaseline::Alphabetic,
                     DominantBaseline::Alphabetic => AlignmentBaseline::Alphabetic,
                     DominantBaseline::TextTop => AlignmentBaseline::TextTop,
                     DominantBaseline::Middle => AlignmentBaseline::Middle,
@@ -3154,18 +3181,22 @@ impl InlineContainerState {
                 Au::zero()
             },
             AlignmentBaseline::TextTop => {
-                child_block_size.size_for_baseline_positioning.ascent - self.font_metrics.ascent
+                child_block_size.size_with_leading().ascent - self.font_metrics.ascent
             },
             AlignmentBaseline::Middle => {
                 // "Align the vertical midpoint of the box with the baseline of the parent
                 // box plus half the x-height of the parent."
-                (child_block_size.size_for_baseline_positioning.ascent -
+                let to_midpoint = (child_block_size.size_for_baseline_positioning.ascent -
                     child_block_size.size_for_baseline_positioning.descent -
                     self.font_metrics.x_height)
-                    .scale_by(0.5)
+                    .scale_by(0.5);
+                match uses_central_baseline(&self.style) {
+                    true => to_midpoint - self.middle_of_letters(),
+                    false => to_midpoint,
+                }
             },
             AlignmentBaseline::TextBottom => {
-                self.font_metrics.descent - child_block_size.size_for_baseline_positioning.descent
+                self.font_metrics.descent - child_block_size.size_with_leading().descent
             },
             AlignmentBaseline::Central => {
                 // FIXME: This is just a heuristic, halfway between text-top and text-bottom.
@@ -3218,6 +3249,13 @@ impl InlineContainerState {
                 },
             }
     }
+}
+
+/// Sanderling: in vertical lines, the middles of the letters are on one line, not their feet.
+fn uses_central_baseline(style: &ComputedValues) -> bool {
+    *style.get_dominant_baseline() == DominantBaseline::Auto &&
+        !style.writing_mode.is_horizontal() &&
+        !style.writing_mode.is_sideways()
 }
 
 impl IndependentFormattingContext {
@@ -3304,10 +3342,14 @@ impl IndependentFormattingContext {
             return;
         }
 
+        let is_central = uses_central_baseline(&layout.current_inline_container_state().style);
         let baseline_offset = self
             .pick_baseline(&fragment.baselines(container_writing_mode))
             .map(|baseline| pbm_sums.block_start + baseline)
             .unwrap_or_else(|| {
+                if is_central {
+                    return size.block / 2;
+                }
                 // Sanderling: checkboxes and radio buttons stand on the line, as in other browsers,
                 // and not on their margin.
                 let is_native = widgets::is_drawn_by_layout(&self.style());
@@ -3315,6 +3357,22 @@ impl IndependentFormattingContext {
                     .then(|| LogicalSides::from_physical(&fragment.margin(), container_writing_mode));
                 size.block - margin.map_or(Au::zero(), |margin| margin.block_end)
             });
+
+        // Sanderling: on a line, everything is measured from the tops of the letters.
+        let baseline_offset = match container_writing_mode.is_line_inverted() {
+            true => size.block - baseline_offset,
+            false => baseline_offset,
+        };
+        // Sanderling: the middle of the letters in it meets the middle of those around it.
+        let baseline_offset = match is_central {
+            true => {
+                baseline_offset +
+                    layout
+                        .current_inline_container_state()
+                        .middle_of_letters()
+            },
+            false => baseline_offset,
+        };
 
         let (block_sizes, baseline_offset_in_parent) =
             self.get_block_sizes_and_baseline_offset(layout, size.block, baseline_offset);
@@ -3390,10 +3448,19 @@ impl IndependentFormattingContext {
         };
 
         let style = self.style();
+        // Sanderling: the baseline that comes in is already the one to put on that of the line.
+        let alignment_baseline = match *style.get_alignment_baseline() {
+            AlignmentBaseline::Baseline
+                if uses_central_baseline(&ifc.current_inline_container_state().style) =>
+            {
+                AlignmentBaseline::Alphabetic
+            },
+            alignment_baseline => alignment_baseline,
+        };
         let baseline_offset = ifc
             .current_inline_container_state()
             .get_cumulative_baseline_offset_for_child(
-                *style.get_alignment_baseline(),
+                alignment_baseline,
                 style.get_baseline_shift(),
                 &contribution,
             );

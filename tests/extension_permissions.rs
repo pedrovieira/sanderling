@@ -134,7 +134,21 @@ fn serve() -> String {
             let mut stream = stream.unwrap();
             thread::spawn(move || {
                 let mut request = [0; 4096];
-                let length = stream.read(&mut request).unwrap_or(0);
+                let mut length = 0;
+                // What a request sends can come after its head. If that is not read, the system
+                // resets the connection when it closes, and the answer can get lost.
+                loop {
+                    let more = stream.read(&mut request[length..]).unwrap_or(0);
+                    length += more;
+                    let is_whole = if request.starts_with(b"POST") {
+                        b"\r\n\r\n{}".as_slice()
+                    } else {
+                        b"\r\n\r\n"
+                    };
+                    if more == 0 || request[..length].ends_with(is_whole) {
+                        break;
+                    }
+                }
                 let request = String::from_utf8_lossy(&request[..length]).into_owned();
                 let path = request.split(' ').nth(1).unwrap_or("/");
                 let first = match path {

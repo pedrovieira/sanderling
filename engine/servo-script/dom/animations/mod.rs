@@ -9,3 +9,6 @@ pub(crate) mod cssanimation;
 pub(crate) mod csstransition;
 pub(crate) mod documenttimeline;
 pub(crate) mod keyframeeffect;
+pub(crate) mod progress;
+pub(crate) mod scrolltimeline;
+pub(crate) mod viewtimeline;

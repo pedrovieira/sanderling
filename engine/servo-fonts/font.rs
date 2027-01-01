@@ -664,6 +664,8 @@ bitflags! {
         const RTL_FLAG = 1 << 4;
         /// Set if word-break is set to keep-all.
         const KEEP_ALL_FLAG = 1 << 5;
+        /// Sanderling: the letters stand upright below each other. The advances are heights.
+        const UPRIGHT_FLAG = 1 << 6;
     }
 }
 

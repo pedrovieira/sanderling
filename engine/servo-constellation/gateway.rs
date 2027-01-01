@@ -90,7 +90,7 @@ use servo_base::generic_channel::{
 use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::{
-    IFrameLoadInfoWithData, LoadData, LoadOrigin, ScriptToConstellationMessage,
+    IFrameLoadInfoWithData, LoadData, LoadOrigin, ScriptToConstellationMessage, StoredMachineCode,
 };
 use servo_url::origin::{BROWSER_SCHEME, EXTENSION_SCHEME};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
@@ -100,7 +100,8 @@ use storage_traits::client_storage::ClientStorageThreadMessage;
 use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
 use storage_traits::webstorage_thread::WebStorageThreadMsg;
 
-use crate::code_store;
+use crate::code_files::{self, Day, Owner};
+use crate::code_store::{self, Place};
 
 /// How long after a key or a click a page may read the clipboard.
 const PASTE_TIME: Duration = Duration::from_secs(2);
@@ -188,6 +189,15 @@ struct Code {
     is_given: bool,
     /// When it stored some last.
     stored: Option<Instant>,
+    /// Whether it had a page that must leave nothing on the disk ([`crate::code_files`]), which asks
+    /// for more than the above: one without encryption, or in a frame of another site, where it could
+    /// tell from how fast its scripts are what the user did there.
+    is_fleeting: bool,
+    /// [`code_files::epoch`] when the process began.
+    epoch: u64,
+    began: Option<Instant>,
+    /// The line that all its code belongs to: that of the code it got, or its own.
+    line: Option<Day>,
 }
 
 #[derive(Clone)]
@@ -297,7 +307,14 @@ impl Rights {
         };
         Self {
             kind,
-            known: Default::default(),
+            known: Arc::new(RwLock::new(Known {
+                code: Code {
+                    epoch: code_files::epoch(),
+                    began: Some(Instant::now()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
             webviews: WebViews::default(),
         }
     }
@@ -414,6 +431,10 @@ impl Rights {
         // An empty page that nobody made runs no scripts.
         let is_empty = is_blank && script_origin(load).is_none();
         known.code.is_barred |= is_sandboxed || !is_empty && !is_untouched(&origin);
+        let is_encrypted = matches!(&origin, ImmutableOrigin::Tuple(scheme, ..) if matches!(&**scheme, "https" | EXTENSION_SCHEME));
+        let is_foreign = (load.parent_place.as_ref())
+            .is_some_and(|parent| FramePlace::of_page(&origin, Some(parent)).is_foreign);
+        known.code.is_fleeting |= is_sandboxed || is_foreign || !is_empty && !is_encrypted;
         // The kind of the process says all about extensions and files.
         if let Some(site) = web_site(&origin) {
             if is_sandboxed {
@@ -452,24 +473,75 @@ impl Rights {
         (self.kind == Kind::Web && !is_barred).then(|| site.clone())
     }
 
-    fn store_code(&self, code: &[u8]) {
-        let Some(site) = self.code_site() else {
+    /// Where its code is in memory.
+    fn code_place(&self) -> Option<Place> {
+        let site = self.code_site()?;
+        Some(Place { site, is_fleeting: self.known.read().code.is_fleeting })
+    }
+
+    /// Whose code on the disk the process may have and leave. All its pages were from this site, and
+    /// so were the tabs they were in.
+    fn owner_of_lasting_code(&self) -> Option<Owner> {
+        if !code_files::is_on() {
+            return None;
+        }
+        let site = self.code_site()?;
+        let known = self.known.read();
+        let is_allowed = !known.code.is_fleeting &&
+            known.code.epoch == code_files::epoch() &&
+            !code_store::is_distrusted(&site);
+        is_allowed.then(|| Owner::Site(site.to_string()))
+    }
+
+    fn store_code(&self, code: &[u8], lasting: Option<&[u8]>, cost: u64) {
+        let place = self.code_place();
+        let owner = lasting.and_then(|_| self.owner_of_lasting_code());
+        if place.is_none() && owner.is_none() {
             return;
-        };
-        let stored = &mut self.known.write().code.stored;
+        }
+        let known = &mut self.known.write().code;
+        let (stored, epoch) = (&mut known.stored, known.epoch);
+        let line = *known.line.get_or_insert_with(Day::today);
+        // What a process says is believed only so far: the cost decides what stays when there is no room.
+        let most = known.began.map_or(0, |began| began.elapsed().as_micros() as u64);
+        let cost = cost.min(most);
         if stored.is_none_or(|stored| stored.elapsed() >= CODE_TIME) {
-            code_store::put(site, code);
+            if let (Some(owner), Some(lasting)) = (owner, lasting) {
+                code_files::put(&owner, lasting, line, cost, epoch);
+            }
+            if let Some(place) = place {
+                code_store::put(place, code, line, epoch);
+            }
             *stored = Some(Instant::now());
         }
     }
 
-    fn stored_code(&self) -> Option<GenericSharedMemory> {
-        if std::mem::replace(&mut self.known.write().code.has_asked, true) {
-            return None;
+    /// Whether the process asks for code for the first time. It gets none after that.
+    fn may_ask_for_code(&self) -> bool {
+        !std::mem::replace(&mut self.known.write().code.has_asked, true)
+    }
+
+    /// Reads files, so call it where nothing else waits, and once: see [`Self::may_ask_for_code`].
+    fn stored_code(&self) -> StoredMachineCode {
+        let mut answer = StoredMachineCode {
+            counts: code_files::counts(),
+            ..Default::default()
+        };
+        let owner = self.owner_of_lasting_code();
+        answer.lasts = owner.is_some();
+        answer.is_choosy = code_files::is_choosy();
+        let place = self.code_place();
+        let code = (place.as_ref().and_then(code_store::get))
+            .or_else(|| code_files::get(owner.as_ref()?));
+        // There may have been a page of another site while the file was read.
+        if self.code_place() == place && self.owner_of_lasting_code() == owner && let Some((code, line)) = code {
+            let known = &mut self.known.write().code;
+            known.is_given = true;
+            // Also if it has stored some of its own before.
+            known.line = Some(line);
+            answer.code = Some(GenericSharedMemory::from_bytes(&code));
         }
-        let code = code_store::get(&self.code_site()?)?;
-        self.known.write().code.is_given = true;
-        Some(GenericSharedMemory::from_bytes(&code))
+        answer
     }
 
     /// The process has crashed.
@@ -477,6 +549,9 @@ impl Rights {
         let known = self.known.read();
         if known.code.is_given {
             known.sites.iter().cloned().for_each(code_store::distrust);
+            if let Kind::Extension(id) = &self.kind {
+                code_files::distrust(&Owner::Extension(id.clone()));
+            }
         }
     }
 
@@ -1191,10 +1266,23 @@ pub(crate) fn constellation(
         move |message: Result<(_, _, ScriptToConstellationMessage), SendError>| {
             match &message {
                 Ok((_, _, ScriptToConstellationMessage::StoreMachineCode(code))) => {
-                    return rights.store_code(code);
+                    return rights.store_code(&code.all, code.lasting.as_deref(), code.cost);
                 },
                 Ok((_, _, ScriptToConstellationMessage::GetMachineCode(answer))) => {
-                    _ = answer.send(rights.stored_code());
+                    // Before there is a thread for it: a process could have us start any number.
+                    if !rights.may_ask_for_code() {
+                        _ = answer.send(Default::default());
+                        return;
+                    }
+                    let (rights, answer) = (rights.clone(), answer.clone());
+                    let give = move || _ = answer.send(rights.stored_code());
+                    // Other messages of page processes come over the same thread. Without this one
+                    // the process gets no answer, which it takes for nothing.
+                    if code_files::is_on() {
+                        _ = std::thread::Builder::new().name("Kept machine code".into()).spawn(give);
+                    } else {
+                        give();
+                    }
                     return;
                 },
                 Ok((webview, _, message @ ScriptToConstellationMessage::InputEventsHandled(_)))
@@ -1560,22 +1648,60 @@ mod tests {
             "https://two.test/",
         ]
         .map(process_at);
-        assert!(first.stored_code().is_none());
-        first.store_code(&[1, 2]);
+        assert!(first.stored_code().code.is_none());
+        first.store_code(&[1, 2], None, 0);
         // Too soon.
-        first.store_code(&[3]);
-        assert_eq!(*second.stored_code().unwrap(), [1, 2]);
-        assert!(second.stored_code().is_none(), "it can ask once");
-        assert!(other.stored_code().is_none());
+        first.store_code(&[3], None, 0);
+        assert_eq!(*second.stored_code().code.unwrap(), [1, 2]);
+        assert!(second.may_ask_for_code());
+        assert!(!second.may_ask_for_code(), "it can ask once");
+        assert!(other.stored_code().code.is_none());
         let third = || process_at("https://one.test/");
         // The first process got nothing from here, so that this cannot be why it crashed.
         first.note_crash();
-        assert!(third().stored_code().is_some());
+        assert!(third().stored_code().code.is_some());
         second.note_crash();
-        assert!(third().stored_code().is_none());
+        assert!(third().stored_code().code.is_none());
         first.known.write().code.stored = None;
-        first.store_code(&[1, 2]);
-        assert!(third().stored_code().is_none());
+        first.store_code(&[1, 2], None, 0);
+        assert!(third().stored_code().code.is_none());
+    }
+
+    #[test]
+    fn code_that_was_given_keeps_its_day() {
+        PipelineNamespace::install(TEST_NAMESPACE);
+        let process = || process_at("https://line.test/");
+        let place = process().code_place().unwrap();
+        let day = || code_store::get(&place).map(|(_, day)| day);
+        code_store::put(place.clone(), &[1], Day::ago(13), code_files::epoch());
+        let given = process();
+        assert!(given.stored_code().code.is_some());
+        given.store_code(&[1, 2], None, 0);
+        assert_eq!(day(), Some(Day::ago(13)));
+        // Two days later there is nothing, and what the process stores is not taken either.
+        given.known.write().code.line = Some(Day::ago(15));
+        given.known.write().code.stored = None;
+        given.store_code(&[1, 2, 3], None, 0);
+        assert_eq!(*process().stored_code().code.unwrap(), [1, 2]);
+        let new = process_at("https://new-line.test/");
+        assert!(new.stored_code().code.is_none());
+        new.store_code(&[1], None, 0);
+        let place = new.code_place().unwrap();
+        assert_eq!(code_store::get(&place).unwrap().1, Day::today());
+    }
+
+    #[test]
+    fn a_frame_elsewhere_leaves_nothing_for_the_tabs_of_its_site() {
+        PipelineNamespace::install(TEST_NAMESPACE);
+        let process = || process_at("https://framed.test/");
+        let in_frame = || {
+            let rights = process();
+            rights.known.write().code.is_fleeting = true;
+            rights
+        };
+        in_frame().store_code(&[1], None, 0);
+        assert!(process().stored_code().code.is_none());
+        assert_eq!(*in_frame().stored_code().code.unwrap(), [1]);
     }
 
     #[test]

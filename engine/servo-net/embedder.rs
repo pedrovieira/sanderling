@@ -47,6 +47,9 @@ pub enum NetToEmbedderMsg {
     /// The bool is whether the response belongs to a private (incognito) window, so only that
     /// window's store is cleared and a private sign-out never wipes normal-window data.
     ClearStorageForOrigin(ServoUrl, bool),
+    /// Sanderling: a response asked, via `Clear-Site-Data` with `"cache"` or `"storage"`, to keep no compiled
+    /// scripts of its site. Not sent for private windows, which keep none.
+    ForgetCompiledScripts(ServoUrl),
     /// Sanderling: the address of a page has led to one that is for another app, or a frame is to
     /// go to one. What was there before stays.
     OutsideLink(WebViewId, OutsideLink),

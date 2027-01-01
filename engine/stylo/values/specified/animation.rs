@@ -581,6 +581,11 @@ impl TimelineIdent {
     pub fn is_none(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Added for Sanderling: the name with its dashes.
+    pub fn name(&self) -> &Atom {
+        &self.0.0
+    }
 }
 
 impl IsTreeScoped for TimelineIdent {
@@ -897,7 +902,8 @@ impl TimelineRangeName {
 /// The internal value for `animation-range-start` and `animation-range-end`.
 pub type AnimationRangeValue = generics::GenericAnimationRangeValue<LengthPercentage>;
 
-fn parse_animation_range(
+/// One end of the part of a timeline in which an animation runs.
+pub fn parse_animation_range(
     context: &ParserContext,
     input: &mut Parser,
     default: LengthPercentage,

@@ -7167,6 +7167,7 @@ where
         self.constellation_to_embedder_proxy
             .send(ConstellationToEmbedderMsg::HistoryChanged(
                 webview_id,
+                browsing_context.pipeline_id,
                 entries,
                 current_index,
             ));

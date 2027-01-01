@@ -28,15 +28,38 @@ pub const LONGEST: usize = 64 << 10;
 const LARGEST_PACKAGE: u64 = 512 << 20;
 const SIGNATURE_LINES: usize = 4;
 
+pub const WINDOWS_ARM64: &str = "windows-arm64";
+
+/// Whether this is the version for x64, and Windows translates it for an ARM processor.
+pub fn is_translated() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use windows::Win32::System::SystemInformation::{
+            IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+        let (mut own, mut native) = (IMAGE_FILE_MACHINE(0), IMAGE_FILE_MACHINE(0));
+        // SAFETY: both are written before it returns.
+        let answer = unsafe { IsWow64Process2(GetCurrentProcess(), &mut own, Some(&mut native)) };
+        answer.is_ok() && native == IMAGE_FILE_MACHINE_ARM64
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    false
+}
+
 /// The system this is built for, as packages call it.
 pub const SYSTEM: &str = if cfg!(all(windows, target_arch = "x86_64")) {
     "windows-x64"
+} else if cfg!(all(windows, target_arch = "aarch64")) {
+    WINDOWS_ARM64
 } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     "macos-arm64"
 } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
     "macos-x64"
 } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     "linux-x64"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "linux-arm64"
 } else {
     "other"
 };

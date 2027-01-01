@@ -174,14 +174,6 @@ pub fn box_sizing(input: stylo::BoxSizing) -> taffy::BoxSizing {
 }
 
 #[inline]
-pub fn direction(input: stylo::Direction) -> taffy::Direction {
-    match input {
-        stylo::Direction::Ltr => taffy::Direction::Ltr,
-        stylo::Direction::Rtl => taffy::Direction::Rtl,
-    }
-}
-
-#[inline]
 pub fn position(input: stylo::Position) -> taffy::Position {
     match input {
         stylo::Position::Static => taffy::Position::Static,
@@ -246,11 +238,6 @@ pub fn content_alignment(input: stylo::ContentDistribution) -> taffy::AlignConte
         keyword,
         safety: alignment_safety(input.primary().flags()),
     }
-}
-
-#[inline]
-pub fn items_alignment(input: stylo::AlignFlags) -> taffy::AlignItems {
-    self_alignment(input).unwrap_or(taffy::AlignItems::NORMAL)
 }
 
 #[inline]

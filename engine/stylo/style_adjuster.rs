@@ -387,9 +387,55 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     ///
     /// <https://lists.w3.org/Archives/Public/www-style/2017Mar/0045.html>
     /// <https://github.com/servo/servo/issues/15754>
-    fn adjust_for_writing_mode(&mut self, layout_parent_style: &ComputedValues) {
+    fn adjust_for_writing_mode<E>(
+        &mut self,
+        layout_parent_style: &ComputedValues,
+        element: Option<E>,
+    ) where
+        E: TElement,
+    {
         let our_writing_mode = *self.style.get_inherited_box().get_writing_mode();
         let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
+
+        // Added for Sanderling: the initial containing block and the root element take the writing
+        // mode of the <body>, or else that of the root element, unless these are containers.
+        // <https://drafts.csswg.org/css-writing-modes/#principal-flow>
+        let shares_its_writing_mode = self.style.pseudo.is_none()
+            && element.is_some_and(|element| {
+                element.is_root()
+                    || element.is_html_document_body_element()
+                        && [self.style.get_box(), layout_parent_style.get_box()]
+                            .iter()
+                            .all(|style| style.container_type.is_empty())
+            });
+        // The rows of a table have the writing mode of the table, whatever their style says. So a cell
+        // is to be compared with the table.
+        let parent_is_row = matches!(
+            layout_parent_style.get_box().slow_clone_display(),
+            Display::TableRow
+                | Display::TableRowGroup
+                | Display::TableHeaderGroup
+                | Display::TableFooterGroup
+        );
+        let parent_flags = match parent_is_row {
+            true => layout_parent_style.flags,
+            false => ComputedValueFlags::empty(),
+        };
+        if !shares_its_writing_mode {
+            if our_writing_mode != parent_writing_mode
+                || parent_flags.contains(ComputedValueFlags::HAS_OTHER_WRITING_MODE_THAN_PARENT)
+            {
+                self.style
+                    .add_flags(ComputedValueFlags::HAS_OTHER_WRITING_MODE_THAN_PARENT);
+            }
+            if (self.style.writing_mode.is_vertical()
+                != layout_parent_style.writing_mode.is_vertical())
+                != parent_flags.contains(ComputedValueFlags::IS_ORTHOGONAL_TO_PARENT)
+            {
+                self.style
+                    .add_flags(ComputedValueFlags::IS_ORTHOGONAL_TO_PARENT);
+            }
+        }
 
         if our_writing_mode != parent_writing_mode
             && *self.style.get_box().get_display() == Display::Inline
@@ -1169,7 +1215,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
         self.adjust_for_justify_items();
         self.adjust_for_table_text_align();
-        self.adjust_for_writing_mode(layout_parent_style);
+        self.adjust_for_writing_mode(layout_parent_style, element);
         #[cfg(feature = "gecko")]
         self.adjust_for_ruby(element);
         self.adjust_for_appearance(element);

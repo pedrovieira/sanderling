@@ -22,6 +22,7 @@ mod kept;
 mod objects;
 mod script;
 mod simd;
+mod stats;
 mod sink;
 mod tidy;
 mod translate;
@@ -29,7 +30,8 @@ mod whole;
 mod window;
 
 use executable::Executable;
-pub use kept::{give, keep, save, take_later};
+pub use kept::{Gift, Lasting, from_a_file, give, keep, never_keep, save, take_later, target};
+pub use stats::report;
 use kept::Kept;
 use translate::{Kind, Translator};
 
@@ -45,6 +47,7 @@ pub struct Cranelift {
 
 impl Default for Cranelift {
     fn default() -> Self {
+        stats::begin();
         // A page whose scripts run for a moment only is done before the compiler helps, and while it works the scripts are slower. With 30, pages that make
         // thousands of elements in one go took a tenth longer. A page as large as YouTube's has some thousand functions that are hot once and never again: with a
         // patience of 1000, its threads made machine code for as long as its scripts ran, and it took longer to show its videos than without any.
@@ -95,7 +98,7 @@ impl Tier for Cranelift {
         let Some(isa) = isa(false) else { return Compiled::Never };
         if !self.waits {
             let f = f.owned();
-            let job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match c.compile(isa, &f) {
+            let job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match timed(&stats::WASM_CPU_NS, || c.compile(isa, &f)).0 {
                 Some(codes) => batch.add(codes, move |at, memory| f.install(Some(wasm_machine(at, memory)))),
                 None => f.install(None),
             });
@@ -129,19 +132,36 @@ impl Tier for Cranelift {
         let key = job.key();
         let insns = job.source.code.insns.len() + job.callees.iter().map(|c| c.source.code.insns.len()).sum::<usize>();
         let work = insns * if self.behind { LATER } else { 1 } * if job.again { LATER } else { 1 };
-        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| match job.is_wanted().then(|| c.script(isa, &job)).flatten() {
+        let better = job.again;
+        let job: Job = Box::new(move |c: &mut Compiler, batch: &mut Batch| {
+            let wanted = job.is_wanted();
+            let started = Instant::now();
+            let (made, time) = if wanted { timed(&stats::COMPILE_CPU_NS, || c.script(isa, &job)) } else { (None, Duration::ZERO) };
+            if wanted {
+                stats::time(&stats::COMPILE_WALL_NS, started);
+                stats::add(if made.is_some() { &stats::COMPILED } else { &stats::COMPILE_FAILED }, 1);
+                if job.shelf.is_some() {
+                    stats::add(&stats::COMPILED_TO_KEEP, 1);
+                    stats::add(&stats::COMPILE_KEEP_CPU_NS, stats::nanos(time));
+                }
+            }
+            let cost = u32::try_from(time.as_micros()).unwrap_or(u32::MAX);
+            match made {
             Some((code, entries)) => {
                 let size = code.len();
+                stats::add(&stats::COMPILED_BYTES, size as u64);
                 batch.add([code, Vec::new()], move |at, memory| {
                     if let Some(shelf) = job.shelf.clone().and_then(|s| s.as_any().downcast::<Kept>().ok()) {
-                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size);
+                        shelf.keep(&job.source, &entries, job.sites, &script::merged(&job), &memory, at[0] - memory.base(), size, cost, better);
                     }
                     let sites = script::merged(&job).iter().map(|m| Site::new(m.called.pc, Arc::clone(&m.called.source.code), m.up)).collect();
                     // SAFETY: the code is a function of that kind, and `Script` keeps to the rules.
-                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }));
+                    job.install(launcher().and_then(|launcher| unsafe { Machine::new(launcher, at[0], &entries, sites, Box::new(memory)) }).map(|machine| machine.into_better(better)));
+                    stats::first(&stats::FIRST_MADE_NS);
                 });
             }
             None => job.install(None),
+            }
         });
         if self.waits {
             let mut batch = Batch::default();
@@ -180,6 +200,15 @@ fn wasm_machine(at: [usize; 2], memory: Arc<Executable>) -> (WasmMachine, WasmMe
 /// Where two pieces of code of one function are, when the first is at `base`; that of an empty second one is the first's.
 fn places(base: usize, sizes: [usize; 2]) -> [usize; 2] {
     [base, if sizes[1] == 0 { base } else { base + sizes[0].next_multiple_of(Executable::ALIGN) }]
+}
+
+/// Also gives the processor time that it took, and adds that to `to`.
+fn timed<R>(to: &core::sync::atomic::AtomicU64, make: impl FnOnce() -> R) -> (R, Duration) {
+    let started = stats::thread_time();
+    let made = make();
+    let time = stats::thread_time().saturating_sub(started);
+    stats::add(to, stats::nanos(time));
+    (made, time)
 }
 
 type Job = Box<dyn FnOnce(&mut Compiler, &mut Batch) + Send>;
@@ -283,6 +312,7 @@ impl Workers {
     fn take(job: Waiting) -> bool {
         let mut workers = Self::get();
         workers.jobs.push(job);
+        stats::most(&stats::QUEUE_MOST, workers.jobs.len() as u64);
         if workers.jobs.len() <= workers.idle {
             MORE.notify_one();
             return true;
@@ -300,7 +330,9 @@ impl Workers {
     fn first(&mut self) -> Option<Job> {
         let now = Instant::now();
         let (i, _) = self.jobs.iter().enumerate().min_by_key(|(_, job)| job.rank(now))?;
-        Some(self.jobs.remove(i).job)
+        let job = self.jobs.remove(i);
+        stats::time(&stats::QUEUE_WAIT_NS, job.since);
+        Some(job.job)
     }
 
     /// The next job, if one comes soon. Without, the thread is no longer counted.
@@ -399,7 +431,8 @@ fn launcher_code() -> Option<&'static (Launcher, Executable)> {
 
 /// The calling convention of the executor's callbacks and entries.
 fn convention(isa: &OwnedTargetIsa) -> CallConv {
-    if cfg!(target_arch = "x86_64") { CallConv::SystemV } else { isa.default_call_conv() }
+    // On Windows for ARM that of the system is the usual one of the processor, but Cranelift would take the name of the one for x64.
+    if cfg!(any(target_arch = "x86_64", windows)) { CallConv::SystemV } else { isa.default_call_conv() }
 }
 
 #[derive(Default)]

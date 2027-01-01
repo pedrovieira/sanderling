@@ -316,6 +316,9 @@ impl Inspector {
         if let Some(later) = self.later.take() {
             self.content.remove_script(later);
         }
+        if let Some((_, script)) = self.preparation.take() {
+            self.content.remove_script(script);
+        }
         self.forget(|_, _| true);
     }
 
@@ -345,6 +348,12 @@ impl Inspector {
             events.push_back(Event { tab, method: method.into(), params: params.clone() });
         }
         self.is_changed.set(true);
+    }
+
+    /// Tells one client alone.
+    pub fn emit_to(&self, client: &Client, method: &str, params: Value) {
+        let event = Event { tab: client.tab, method: method.into(), params };
+        client.feed.events.borrow_mut().push_back(event);
     }
 
     /// Passes on what the network has said. Call this after its waker has woken the event loop. It
@@ -520,6 +529,38 @@ impl Inspector {
         self.documents.borrow().get(&id)?.frame.clone()
     }
 
+    /// The addresses of a frame and of all around it. None if there is no such frame.
+    pub fn addresses_around(&self, tab: WebViewId, frame: &str) -> Option<Vec<String>> {
+        let documents = self.documents.borrow();
+        let (mut found, mut names) = (Vec::new(), vec![frame.to_owned()]);
+        let mut next = 0;
+        // Two documents for the same frame are there while one takes the place of the other.
+        while let Some(name) = names.get(next).cloned() {
+            next += 1;
+            for it in documents.values().filter(|it| it.tab == tab) {
+                if it.frame.as_ref() == Some(&name) {
+                    found.push(it.url.clone());
+                    let around = it.parent.clone().filter(|parent| !names.contains(parent));
+                    names.extend(around);
+                }
+            }
+        }
+        (!found.is_empty()).then_some(found)
+    }
+
+    /// The same for the document that [`Self::call`] would ask, or that an event is about.
+    pub fn addresses_for(&self, tab: WebViewId, params: &Value) -> Option<Vec<String>> {
+        let id = self.document_for(tab, params).ok()??;
+        let (url, frame) = {
+            let documents = self.documents.borrow();
+            let document = documents.get(&id)?;
+            (document.url.clone(), document.frame.clone())
+        };
+        let mut found = vec![url];
+        found.extend(frame.and_then(|frame| self.addresses_around(tab, &frame)).unwrap_or_default());
+        Some(found)
+    }
+
     /// The frame that a document is in.
     pub fn frame_of(&self, document: PipelineId) -> Option<String> {
         self.documents.borrow().get(&WorldDocumentId(document))?.frame.clone()
@@ -538,12 +579,6 @@ impl Inspector {
         let documents = self.documents.borrow();
         let page = documents.values().find(|it| it.tab == tab && it.is_top_level)?;
         page.contexts.first()?["id"].as_u64()
-    }
-
-    /// The request that the page came with.
-    pub fn loader(&self, tab: WebViewId) -> Option<String> {
-        let documents = self.documents.borrow();
-        Some(documents.values().find(|it| it.tab == tab && it.is_top_level)?.loader.clone())
     }
 
     /// What `Page.lifecycleEvent` has said of the documents that are there.

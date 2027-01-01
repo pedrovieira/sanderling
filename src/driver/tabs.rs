@@ -23,7 +23,7 @@ use net::request_filter::{set_request_filter, set_watched_stages};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use servo::{
-    BrowsingContextId, Code, ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint,
+    Servo, BrowsingContextId, Code, ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint,
     DeviceIntRect, DeviceIntSize, EmbedderControl, Epoch, EventLoopWaker, GenericReceiver, ImeEvent, InputEvent,
     InputEventId, InputEventResult, Key, KeyState, KeyboardEvent, Location, Modifiers,
     MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NavigationRequest,
@@ -241,10 +241,61 @@ struct Input {
     drawing: Option<Drawing>,
 }
 
-struct Drawing {
+/// Waits until what a page has laid out is drawn.
+pub(crate) struct Drawing {
     until: Instant,
     step: Step,
     first: Option<Epoch>,
+}
+
+impl Default for Drawing {
+    fn default() -> Self {
+        Self {
+            until: Instant::now() + DRAWING_LIMIT,
+            step: Step::Start,
+            first: None,
+        }
+    }
+}
+
+impl Drawing {
+    /// Whether what the page has laid out can be hit.
+    pub fn is_done(&mut self, servo: &Servo, page: WebViewId) -> bool {
+        if Instant::now() > self.until {
+            return true;
+        }
+        loop {
+            match &self.step {
+                Step::Start => {
+                    let Some((sender, receiver)) = servo::generic_channel::channel() else {
+                        return true;
+                    };
+                    let command = WebDriverScriptCommand::GetDrawing(sender);
+                    let frame = BrowsingContextId::from(page);
+                    servo.execute_webdriver_command(WebDriverCommandMsg::ScriptCommand(frame, command));
+                    self.step = Step::Asked(receiver);
+                    return false;
+                }
+                Step::Asked(receiver) => {
+                    let Ok((is_settled, pipeline, epoch)) = receiver.try_recv() else {
+                        return false;
+                    };
+                    // On a page that keeps moving, one that comes after this is enough.
+                    self.step = if is_settled || epoch > *self.first.get_or_insert(epoch) {
+                        Step::Known(pipeline, epoch)
+                    } else {
+                        Step::Start
+                    };
+                }
+                Step::Known(pipeline, epoch) => {
+                    let (sender, receiver) = crossbeam_channel::bounded(1);
+                    let command = WebDriverCommandMsg::IsDrawn(page, *pipeline, *epoch, sender);
+                    servo.execute_webdriver_command(command);
+                    return receiver.try_recv() != Ok(false);
+                }
+            }
+        }
+    }
 }
 
 enum Step {
@@ -707,7 +758,8 @@ impl Tabs {
             return true;
         };
         if let Some(drawing) = &mut input.drawing
-            && !self.is_drawn(&tab, drawing)
+            && tab.dialog.borrow().is_none()
+            && !drawing.is_done(&self.machine.servo, tab.page.id())
         {
             self.waiting.borrow_mut().push_front(input);
             return false;
@@ -725,47 +777,6 @@ impl Tabs {
             None => self.answer(&input.asker, nothing()),
         }
         true
-    }
-
-    /// Whether what the page has laid out can be hit.
-    fn is_drawn(&self, tab: &Tab, drawing: &mut Drawing) -> bool {
-        if tab.dialog.borrow().is_some() || Instant::now() > drawing.until {
-            return true;
-        }
-        let page = tab.page.id();
-        loop {
-            match &drawing.step {
-                Step::Start => {
-                    let Some((sender, receiver)) = servo::generic_channel::channel() else {
-                        return true;
-                    };
-                    let command = WebDriverScriptCommand::GetDrawing(sender);
-                    let frame = BrowsingContextId::from(page);
-                    self.machine
-                        .servo
-                        .execute_webdriver_command(WebDriverCommandMsg::ScriptCommand(frame, command));
-                    drawing.step = Step::Asked(receiver);
-                    return false;
-                }
-                Step::Asked(receiver) => {
-                    let Ok((is_settled, pipeline, epoch)) = receiver.try_recv() else {
-                        return false;
-                    };
-                    // On a page that keeps moving, one that comes after this is enough.
-                    drawing.step = if is_settled || epoch > *drawing.first.get_or_insert(epoch) {
-                        Step::Known(pipeline, epoch)
-                    } else {
-                        Step::Start
-                    };
-                }
-                Step::Known(pipeline, epoch) => {
-                    let (sender, receiver) = crossbeam_channel::bounded(1);
-                    let command = WebDriverCommandMsg::IsDrawn(page, *pipeline, *epoch, sender);
-                    self.machine.servo.execute_webdriver_command(command);
-                    return receiver.try_recv() != Ok(false);
-                }
-            }
-        }
     }
 
     /// Lets go of those who wait for a page that does not go on.
@@ -1447,102 +1458,17 @@ impl Tabs {
         name: &str,
         params: &Value,
     ) -> Option<Answer> {
-        let kind = text(params, "type").unwrap_or_default();
-        let bits = params["modifiers"].as_u64().unwrap_or_default();
-        let mut modifiers = Modifiers::empty();
-        for (bit, modifier) in [
-            (1, Modifiers::ALT),
-            (2, Modifiers::CONTROL),
-            (4, Modifiers::META),
-            (8, Modifiers::SHIFT),
-        ] {
-            modifiers.set(modifier, bits & bit != 0);
-        }
-        let point = |params: &Value| {
-            Point2D::<f32, servo::CSSPixel>::new(number(params, "x") as f32, number(params, "y") as f32)
+        let given = match GivenInput::new(name, params, &self.fingers) {
+            Ok(Some(given)) => given,
+            Ok(None) => return Some(nothing()),
+            Err(failure) => return Some(Err(failure)),
         };
-        let mut needs_place = true;
-        let events = match name {
-            "dispatchMouseEvent" => {
-                let button = match text(params, "button").unwrap_or_default() {
-                    "middle" => MouseButton::Auxiliary,
-                    "right" => MouseButton::Secondary,
-                    "back" => MouseButton::Back,
-                    "forward" => MouseButton::Forward,
-                    _ => MouseButton::Primary,
-                };
-                let point = servo::WebViewPoint::Page(point(params));
-                let press = |action| InputEvent::MouseButton(MouseButtonEvent::new(action, button, point));
-                match kind {
-                    "mouseMoved" => vec![InputEvent::MouseMove(MouseMoveEvent::new(point))],
-                    "mousePressed" => vec![press(MouseButtonAction::Down)],
-                    "mouseReleased" => {
-                        needs_place = false;
-                        vec![press(MouseButtonAction::Up)]
-                    }
-                    "mouseWheel" => {
-                        let delta = WheelDelta {
-                            x: -number(params, "deltaX"),
-                            y: -number(params, "deltaY"),
-                            z: 0.,
-                            mode: WheelMode::DeltaPixel,
-                        };
-                        vec![InputEvent::Wheel(WheelEvent::new(delta, point, modifiers))]
-                    }
-                    _ => return Some(Err(Failure::new("Unexpected event type"))),
-                }
-            }
-            "dispatchTouchEvent" => {
-                let mut points: Vec<_> = params["touchPoints"].as_array().cloned().unwrap_or_default();
-                let kind = match kind {
-                    "touchStart" => TouchEventType::Down,
-                    "touchMove" => TouchEventType::Move,
-                    "touchEnd" => TouchEventType::Up,
-                    "touchCancel" => TouchEventType::Cancel,
-                    _ => return Some(Err(Failure::new("Unexpected event type"))),
-                };
-                // An end does not say where. It is where the finger was.
-                if points.is_empty() {
-                    points = self.fingers.take();
-                } else {
-                    self.fingers.replace(points.clone());
-                }
-                let touch = |(index, place): (usize, &Value)| {
-                    let id = place["id"].as_f64().map_or(index as i32, |id| id as i32);
-                    let point = servo::WebViewPoint::Page(point(place));
-                    InputEvent::Touch(TouchEvent::new(kind, TouchId(id), point, TouchPointerType::Touch))
-                };
-                points.iter().enumerate().map(touch).collect()
-            }
-            "dispatchKeyEvent" => {
-                needs_place = false;
-                match key_event(kind, params, modifiers) {
-                    Ok(events) => events,
-                    Err(failure) => return Some(Err(failure)),
-                }
-            }
-            "insertText" => {
-                needs_place = false;
-                let given = text(params, "text").unwrap_or_default().to_owned();
-                vec![InputEvent::Ime(ImeEvent::Commit(given))]
-            }
-            "setIgnoreInputEvents" | "setInterceptDrags" => {
-                let is_on = is_set(params, "ignore") || is_set(params, "enabled");
-                return Some(if is_on { Err(not_yet("taking over drags")) } else { nothing() });
-            }
-            _ => return Some(Err(Failure::unknown_method(&format!("Input.{name}")))),
-        };
-        let drawing = needs_place.then(|| Drawing {
-            until: Instant::now() + DRAWING_LIMIT,
-            step: Step::Start,
-            first: None,
-        });
         self.waiting.borrow_mut().push_back(Input {
             asker: asker.clone(),
             tab: tab.page.id(),
-            events,
-            modifiers,
-            drawing,
+            events: given.events,
+            modifiers: given.modifiers,
+            drawing: given.drawing,
         });
         None
     }
@@ -1648,7 +1574,109 @@ impl Tabs {
     }
 }
 
-fn encode(picture: image::RgbaImage, params: &Value) -> Answer {
+/// What a method of `Input` stands for.
+pub(crate) struct GivenInput {
+    pub events: Vec<InputEvent>,
+    pub modifiers: Modifiers,
+    /// None if it does not matter where things are.
+    pub drawing: Option<Drawing>,
+}
+
+impl GivenInput {
+    /// None if there is nothing to do. `fingers` is where they touch the page.
+    pub fn new(
+        name: &str,
+        params: &Value,
+        fingers: &RefCell<Vec<Value>>,
+    ) -> Result<Option<Self>, Failure> {
+        let kind = text(params, "type").unwrap_or_default();
+        let bits = params["modifiers"].as_u64().unwrap_or_default();
+        let mut modifiers = Modifiers::empty();
+        for (bit, modifier) in [
+            (1, Modifiers::ALT),
+            (2, Modifiers::CONTROL),
+            (4, Modifiers::META),
+            (8, Modifiers::SHIFT),
+        ] {
+            modifiers.set(modifier, bits & bit != 0);
+        }
+        let point = |params: &Value| {
+            Point2D::<f32, servo::CSSPixel>::new(number(params, "x") as f32, number(params, "y") as f32)
+        };
+        let mut needs_place = true;
+        let events = match name {
+            "dispatchMouseEvent" => {
+                let button = match text(params, "button").unwrap_or_default() {
+                    "middle" => MouseButton::Auxiliary,
+                    "right" => MouseButton::Secondary,
+                    "back" => MouseButton::Back,
+                    "forward" => MouseButton::Forward,
+                    _ => MouseButton::Primary,
+                };
+                let point = servo::WebViewPoint::Page(point(params));
+                let press = |action| InputEvent::MouseButton(MouseButtonEvent::new(action, button, point));
+                match kind {
+                    "mouseMoved" => vec![InputEvent::MouseMove(MouseMoveEvent::new(point))],
+                    "mousePressed" => vec![press(MouseButtonAction::Down)],
+                    "mouseReleased" => {
+                        needs_place = false;
+                        vec![press(MouseButtonAction::Up)]
+                    }
+                    "mouseWheel" => {
+                        let delta = WheelDelta {
+                            x: -number(params, "deltaX"),
+                            y: -number(params, "deltaY"),
+                            z: 0.,
+                            mode: WheelMode::DeltaPixel,
+                        };
+                        vec![InputEvent::Wheel(WheelEvent::new(delta, point, modifiers))]
+                    }
+                    _ => return Err(Failure::new("Unexpected event type")),
+                }
+            }
+            "dispatchTouchEvent" => {
+                let mut points: Vec<_> = params["touchPoints"].as_array().cloned().unwrap_or_default();
+                let kind = match kind {
+                    "touchStart" => TouchEventType::Down,
+                    "touchMove" => TouchEventType::Move,
+                    "touchEnd" => TouchEventType::Up,
+                    "touchCancel" => TouchEventType::Cancel,
+                    _ => return Err(Failure::new("Unexpected event type")),
+                };
+                // An end does not say where. It is where the finger was.
+                if points.is_empty() {
+                    points = fingers.take();
+                } else {
+                    fingers.replace(points.clone());
+                }
+                let touch = |(index, place): (usize, &Value)| {
+                    let id = place["id"].as_f64().map_or(index as i32, |id| id as i32);
+                    let point = servo::WebViewPoint::Page(point(place));
+                    InputEvent::Touch(TouchEvent::new(kind, TouchId(id), point, TouchPointerType::Touch))
+                };
+                points.iter().enumerate().map(touch).collect()
+            }
+            "dispatchKeyEvent" => {
+                needs_place = false;
+                key_event(kind, params, modifiers)?
+            }
+            "insertText" => {
+                needs_place = false;
+                let given = text(params, "text").unwrap_or_default().to_owned();
+                vec![InputEvent::Ime(ImeEvent::Commit(given))]
+            }
+            "setIgnoreInputEvents" | "setInterceptDrags" => {
+                let is_on = is_set(params, "ignore") || is_set(params, "enabled");
+                return if is_on { Err(not_yet("taking over drags")) } else { Ok(None) };
+            }
+            _ => return Err(Failure::unknown_method(&format!("Input.{name}"))),
+        };
+        let drawing = needs_place.then(Drawing::default);
+        Ok(Some(Self { events, modifiers, drawing }))
+    }
+}
+
+pub(crate) fn encode(picture: image::RgbaImage, params: &Value) -> Answer {
     let mut bytes = Cursor::new(Vec::new());
     let quality = params["quality"].as_u64().unwrap_or(80).clamp(1, 100) as u8;
     let result = match text(params, "format") {
@@ -1800,19 +1828,7 @@ impl WebViewDelegate for Delegate {
                 if !is_seen {
                     return dialog.dismiss();
                 }
-                let (kind, default) = match &dialog {
-                    SimpleDialog::Alert(_) => ("alert", ""),
-                    SimpleDialog::Confirm(_) => ("confirm", ""),
-                    SimpleDialog::Prompt(prompt) => ("prompt", prompt.current_value()),
-                };
-                let params = json!({
-                    "url": page.url().map(|url| url.to_string()).unwrap_or_default(),
-                    "frameId": tab.target,
-                    "message": dialog.message(),
-                    "type": kind,
-                    "hasBrowserHandler": false,
-                    "defaultPrompt": default,
-                });
+                let params = dialog_event(&page, &dialog, &tab.target);
                 tab.dialog.replace(Some(dialog));
                 self.0.pass_on();
                 self.0.emit(&tab, "Page.javascriptDialogOpening", &params);
@@ -1867,32 +1883,59 @@ impl WebViewDelegate for Delegate {
         let Some(tab) = self.0.find(page.id()) else { return };
         let context = tab.inspector.main_context(page.id()).unwrap_or_default();
         self.0.pass_on();
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0., |time| time.as_secs_f64() * 1000.);
-        if let (ConsoleLogLevel::Error, Some(error)) = (level, thrown(&message, context)) {
-            let params = json!({ "timestamp": time, "exceptionDetails": error });
-            return self.0.emit(&tab, "Runtime.exceptionThrown", &params);
-        }
-        let kind = match level {
-            ConsoleLogLevel::Log => "log",
-            ConsoleLogLevel::Debug => "debug",
-            ConsoleLogLevel::Info => "info",
-            ConsoleLogLevel::Warn => "warning",
-            ConsoleLogLevel::Error => "error",
-            ConsoleLogLevel::Trace => "trace",
-            ConsoleLogLevel::Dir => "dir",
-            ConsoleLogLevel::Table => "table",
-        };
-        // The engine has made one text of it all.
-        let params = json!({
-            "type": kind,
-            "args": [{ "type": "string", "value": message }],
-            "executionContextId": context,
-            "timestamp": time,
-        });
-        self.0.emit(&tab, "Runtime.consoleAPICalled", &params);
+        let (method, params) = console_event(level, &message, context);
+        self.0.emit(&tab, method, &params);
     }
+}
+
+/// The parameters of `Page.javascriptDialogOpening`.
+pub(crate) fn dialog_event(page: &WebView, dialog: &SimpleDialog, frame: &str) -> Value {
+    let (kind, default) = match dialog {
+        SimpleDialog::Alert(_) => ("alert", ""),
+        SimpleDialog::Confirm(_) => ("confirm", ""),
+        SimpleDialog::Prompt(prompt) => ("prompt", prompt.current_value()),
+    };
+    json!({
+        "url": page.url().map(|url| url.to_string()).unwrap_or_default(),
+        "frameId": frame,
+        "message": dialog.message(),
+        "type": kind,
+        "hasBrowserHandler": false,
+        "defaultPrompt": default,
+    })
+}
+
+/// What `Runtime` says of a line on the console.
+pub(crate) fn console_event(
+    level: ConsoleLogLevel,
+    message: &str,
+    context: u64,
+) -> (&'static str, Value) {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0., |time| time.as_secs_f64() * 1000.);
+    if let (ConsoleLogLevel::Error, Some(error)) = (level, thrown(message, context)) {
+        let params = json!({ "timestamp": time, "exceptionDetails": error });
+        return ("Runtime.exceptionThrown", params);
+    }
+    let kind = match level {
+        ConsoleLogLevel::Log => "log",
+        ConsoleLogLevel::Debug => "debug",
+        ConsoleLogLevel::Info => "info",
+        ConsoleLogLevel::Warn => "warning",
+        ConsoleLogLevel::Error => "error",
+        ConsoleLogLevel::Trace => "trace",
+        ConsoleLogLevel::Dir => "dir",
+        ConsoleLogLevel::Table => "table",
+    };
+    // The engine has made one text of it all.
+    let params = json!({
+        "type": kind,
+        "args": [{ "type": "string", "value": message }],
+        "executionContextId": context,
+        "timestamp": time,
+    });
+    ("Runtime.consoleAPICalled", params)
 }
 
 /// The engine says of an error that nobody has caught: "Error at ADDRESS:LINE:COLUMN MESSAGE".

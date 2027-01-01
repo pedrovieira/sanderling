@@ -14,8 +14,10 @@ use crate::css::css::parser_context_for_anonymous_content;
 use crate::dom::bindings::codegen::Bindings::CSSBinding::CSSMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::cssunitvalue::CSSUnitValue;
 use crate::dom::window::Window;
 use crate::dom::worklet::Worklet;
 
@@ -67,6 +69,16 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
     /// <https://drafts.css-houdini.org/css-paint-api-1/#paint-worklet>
     fn PaintWorklet(cx: &mut JSContext, win: &Window) -> DomRoot<Worklet> {
         win.paint_worklet(cx)
+    }
+
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-css-percent>
+    fn Percent(cx: &mut JSContext, window: &Window, value: Finite<f64>) -> DomRoot<CSSUnitValue> {
+        CSSUnitValue::new(cx, window, None, *value, "percent")
+    }
+
+    /// <https://drafts.css-houdini.org/css-typed-om-1/#dom-css-px>
+    fn Px(cx: &mut JSContext, window: &Window, value: Finite<f64>) -> DomRoot<CSSUnitValue> {
+        CSSUnitValue::new(cx, window, None, *value, "px")
     }
 
     /// <https://drafts.css-houdini.org/css-properties-values-api/#the-registerproperty-function>

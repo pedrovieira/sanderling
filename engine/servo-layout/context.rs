@@ -83,6 +83,9 @@ pub(crate) struct LayoutContext<'a> {
     /// Sanderling: whether some style makes an element a container for size queries.
     pub has_containers: AtomicBool,
 
+    /// Sanderling: whether the size of the window has changed (or the screen).
+    pub has_device_changed: bool,
+
     /// Sanderling: the texts of counters, list items and quotes.
     pub numbering: CurrentNumbering,
 

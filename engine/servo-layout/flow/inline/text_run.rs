@@ -13,7 +13,8 @@ use font_types::Tag;
 use fonts::font_feature_values::ResolvedFontVariantAlternates;
 use fonts::{FontContext, FontRef, ShapedText, ShapedTextSlice, ShapingFlags, ShapingOptions};
 use icu_locale_core::LanguageIdentifier;
-use icu_properties::props::{EnumeratedProperty, LineBreak};
+use icu_properties::CodePointMapData;
+use icu_properties::props::{EnumeratedProperty, GeneralCategory, LineBreak, VerticalOrientation};
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
@@ -27,6 +28,7 @@ use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
 use style::font_face::FontLanguageOverride;
+use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::computed::{
     FontFeatureSettings, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
@@ -153,6 +155,8 @@ pub(crate) struct FontInfo {
     ///
     /// Any alternate names are already resolved at this point.
     pub alternates: ResolvedFontVariantAlternates,
+    /// Sanderling: whether the letters stand upright below each other, in vertical text.
+    pub upright: bool,
 }
 
 impl FontInfo {
@@ -172,8 +176,26 @@ impl FontInfo {
             feature_settings: FontFeatureSettings::normal(),
             position: FontVariantPosition::Normal,
             alternates: Default::default(),
+            upright: false,
         }
     }
+}
+
+/// Sanderling: how tall this letter is on the line when it stands upright below others.
+pub(crate) fn height_of_upright_letter(font: FontRef, letter: char) -> Au {
+    let info = FontAndScriptInfo {
+        font_info: Arc::new(FontInfo {
+            upright: true,
+            ..FontInfo::simple_for_font(font)
+        }),
+        script: Script::from(letter),
+    };
+    info.font_info
+        .font
+        .shape_text(letter.encode_utf8(&mut [0; 4]), &(&info).into())
+        .glyphs()
+        .map(|glyph| glyph.advance())
+        .sum()
 }
 
 impl From<&FontAndScriptInfo> for ShapingOptions {
@@ -182,6 +204,9 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
         let mut flags = ShapingFlags::empty();
         if info.font_info.bidi_level.is_rtl() {
             flags.insert(ShapingFlags::RTL_FLAG);
+        }
+        if info.font_info.upright {
+            flags.insert(ShapingFlags::UPRIGHT_FLAG);
         }
 
         // From https://www.w3.org/TR/css-text-3/#cursive-script:
@@ -221,6 +246,25 @@ impl From<&FontAndScriptInfo> for ShapingOptions {
             alternates: info.font_info.alternates.clone(),
         }
     }
+}
+
+/// Sanderling: whether a letter of vertical text stands upright or lies on its side.
+/// <https://drafts.csswg.org/css-writing-modes/#text-orientation>
+fn is_upright(character: char, writing_mode: WritingMode, previous_is_upright: bool) -> bool {
+    if writing_mode.is_sideways() {
+        return false;
+    }
+    if writing_mode.is_upright() {
+        return true;
+    }
+    // Accents and the like go with their letter.
+    if matches!(
+        CodePointMapData::<GeneralCategory>::new().get(character),
+        GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark | GeneralCategory::Format
+    ) {
+        return previous_is_upright;
+    }
+    CodePointMapData::<VerticalOrientation>::new().get(character) != VerticalOrientation::Rotated
 }
 
 #[derive(Clone, Debug, MallocSizeOf)]
@@ -272,7 +316,11 @@ impl TextRunSegment {
         new_font: &Option<FontRef>,
         new_script: Script,
         new_bidi_level: Level,
+        upright: bool,
     ) -> bool {
+        if self.info.font_info.upright != upright {
+            return false;
+        }
         if self.info.font_info.bidi_level != new_bidi_level {
             return false;
         }
@@ -636,6 +684,8 @@ impl TextRun {
         };
         let text_rendering = inherited_text_style.text_rendering;
 
+        let writing_mode = parent_style.writing_mode;
+        let mut upright = false;
         let mut current: Option<TextRunSegment> = None;
         let mut results = Vec::new();
         let finish_current_segment =
@@ -712,9 +762,13 @@ impl TextRun {
                 )
             };
 
+            if writing_mode.is_vertical() {
+                upright = is_upright(character, writing_mode, current.is_some() && upright);
+            }
+
             // If the existing segment is compatible with the character, just merge the character into it.
             if let Some(current) = current.as_mut() &&
-                current.is_compatible(&font, script, bidi_level)
+                current.is_compatible(&font, script, bidi_level, upright)
             {
                 current.update(
                     next_byte_index,
@@ -752,6 +806,7 @@ impl TextRun {
                     feature_settings: feature_settings.clone(),
                     alternates,
                     position,
+                    upright,
                 }),
             };
 

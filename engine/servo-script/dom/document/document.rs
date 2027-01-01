@@ -451,6 +451,8 @@ bitflags! {
         /// one more rendering update possibility after this happens, so that any potential screenshot
         /// reflects the up-to-date contents.
         const FontReadyPromiseFulfilled = 1 << 2;
+        /// Added for Sanderling: scripts have changed animations, or have to hear of them.
+        const AnimationsChanged = 1 << 3;
     }
 }
 
@@ -4133,6 +4135,24 @@ impl Document {
         let (reflow_phases, statistics) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
         drop(step);
         let mut phases = phases.union(reflow_phases);
+
+        // Added for Sanderling: what follows scrolling can only be told where it is now. This
+        // happens once, as the values may move things again.
+        // <https://drafts.csswg.org/scroll-animations-1/#html-processing-model>
+        let now = self.current_animation_timeline_value();
+        if self
+            .animation_manager
+            .update_progress_timelines(cx.no_gc(), &self.window, now)
+        {
+            self.animation_manager
+                .update_for_new_timeline_value(&self.window, now);
+            let (reflow_phases, _) = self.window().reflow(cx, ReflowGoal::UpdateTheRendering);
+            phases = phases.union(reflow_phases);
+            if self.animation_manager.has_events() {
+                self.add_rendering_update_reason(RenderingUpdateReason::AnimationsChanged);
+            }
+        }
+
         if self.has_redrawn_inline_svg.take() {
             phases.insert(ReflowPhasesRun::UpdatedImageData);
         }
@@ -6244,6 +6264,11 @@ impl Document {
         // We still want to update the animations, because our timeline
         // value might have been advanced previously via the TestBinding.
         let current_timeline_value = self.current_animation_timeline_value();
+        self.animation_manager.update_progress_timelines(
+            cx.no_gc(),
+            &self.window,
+            current_timeline_value,
+        );
         self.animation_manager
             .update_for_new_timeline_value(&self.window, current_timeline_value);
         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());

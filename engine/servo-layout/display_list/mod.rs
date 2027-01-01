@@ -31,6 +31,7 @@ use style::computed_values::text_decoration_style::T as ComputedTextDecorationSt
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
 use style::computed_values::text_decoration_skip_ink::T as TextDecorationSkipInk;
 use style::dom::OpaqueNode;
+use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::style_structs::Border;
@@ -69,6 +70,7 @@ use crate::fragment_tree::{
     BackgroundMode, BaseFragment, BoxFragment, BoxFragmentWithStyle, BoxStyleFlags,
     CumulativeContentRectCalculation, Fragment, FragmentFlags, FragmentStatus, FragmentTree,
     IFrameFragment, ImageFragment, PositioningFragment, SpecificLayoutInfo, Tag, TextFragment,
+    goes_upwards,
 };
 use crate::moves::MovingNodes;
 use crate::geom::{
@@ -129,6 +131,10 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// `background-attachment: fixed` need to not scroll while the rest of the fragment
     /// does.
     current_reference_frame_scroll_node_id: ScrollTreeNodeId,
+
+    /// Sanderling: the space in which vertical text is painted as if it were horizontal, while
+    /// that happens.
+    turned_space: Option<SpatialId>,
 
     /// The [`wr::DisplayListBuilder`] for this Servo [`DisplayListBuilder`].
     pub webrender_display_list_builder: &'a mut wr::DisplayListBuilder,
@@ -349,6 +355,7 @@ impl DisplayListBuilder<'_> {
         let mut builder = DisplayListBuilder {
             fragment_tree,
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
+            turned_space: None,
             webrender_display_list_builder,
             paint_info,
             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
@@ -846,7 +853,9 @@ impl DisplayListBuilder<'_> {
         // for fragments that paint their entire border rectangle.
         wr::CommonItemProperties {
             clip_rect,
-            spatial_id: self.spatial_id(state.spatial_id),
+            spatial_id: self
+                .turned_space
+                .unwrap_or_else(|| self.spatial_id(state.spatial_id)),
             clip_chain_id: self.clip_chain_id(state.clip_id),
             flags: style.webrender_primitive_flags(),
         }
@@ -1641,20 +1650,63 @@ impl Fragment {
     ) {
         // NB: The order of painting text components (CSS Text Decoration Module Level 3) is:
         // shadows, underline, overline, text, text-emphasis, and then line-through.
-        let rect = fragment.base.rect().translate(state.origin.to_vector());
+        let area = fragment.base.rect().translate(state.origin.to_vector());
+
+        // Sanderling: vertical text is painted like horizontal text, in a space that is turned.
+        // Only letters that stand upright are not.
+        let turn = parent_style
+            .writing_mode
+            .is_vertical()
+            .then(|| TurnedText::new(area, parent_style.writing_mode));
+        let is_upright = turn.is_some() && fragment.is_upright;
+        let rect = turn.as_ref().map_or(area, TurnedText::rect);
+        let line_box_rect = &turn
+            .as_ref()
+            .map_or(*line_box_rect, |turn| turn.turn_rect(line_box_rect));
+
         let mut baseline_origin = rect.origin;
         baseline_origin.y += fragment.font_metrics.ascent;
 
-        let (largest_advance, entirely_white_space) = collect_glyphs(
-            builder.glyph_buffer,
-            &fragment.glyphs,
-            baseline_origin,
-            fragment.justification_adjustment,
-        );
+        let (largest_advance, entirely_white_space) = if is_upright {
+            let metrics = &fragment.font_metrics;
+            let center = area.max_x() - (metrics.ascent + metrics.descent).scale_by(0.5);
+            collect_upright_glyphs(
+                builder.glyph_buffer,
+                &fragment.glyphs,
+                PhysicalPoint::new(center, area.min_y()),
+                fragment.justification_adjustment,
+            )
+        } else {
+            collect_glyphs(
+                builder.glyph_buffer,
+                &fragment.glyphs,
+                baseline_origin,
+                fragment.justification_adjustment,
+            )
+        };
 
         if builder.glyph_buffer.is_empty() && !fragment.is_empty_for_text_cursor {
             return;
         }
+
+        let turned_space = turn.as_ref().map(|turn| {
+            let parent = builder.spatial_id(state.spatial_id);
+            let spatial_id = builder.wr().push_reference_frame(
+                turn.origin.to_webrender(),
+                parent,
+                wr::TransformStyle::Flat,
+                PropertyBinding::Value(turn.transform()),
+                wr::ReferenceFrameKind::Transform {
+                    is_2d_scale_translation: false,
+                    should_snap: true,
+                    paired_with_perspective: false,
+                },
+            );
+            builder.wr().pop_reference_frame();
+            spatial_id
+        });
+        let space_of_letters = turned_space.filter(|_| !is_upright);
+        builder.turned_space = space_of_letters;
 
         // Gecko gets the text bounding box based on the ink overflow bounds. Since
         // we don't need to calculate this yet (as we do not implement `contain:
@@ -1662,7 +1714,12 @@ impl Fragment {
         // contain the inked portion of the glyphs. We assume that the descent and
         // ascent are big enough and then just expand the advance-based boundaries by
         // twice the size of the biggest advance in the advance dimention.
-        let glyph_bounds = rect.inflate(largest_advance * 2, Au::zero()).to_webrender();
+        let glyph_bounds = if is_upright {
+            area.inflate(largest_advance, largest_advance * 2)
+                .to_webrender()
+        } else {
+            rect.inflate(largest_advance * 2, Au::zero()).to_webrender()
+        };
         let common = builder.common_properties(state, glyph_bounds, parent_style);
 
         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
@@ -1675,7 +1732,14 @@ impl Fragment {
                     clip_chain_id: common.clip_chain_id,
                 },
                 wr::Shadow {
-                    offset: LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px()),
+                    offset: {
+                        let offset =
+                            LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px());
+                        match &turn {
+                            Some(turn) if !is_upright => turn.turn_vector(offset),
+                            _ => offset,
+                        }
+                    },
                     color: rgba(parent_style.resolve_color(&shadow.color)),
                     blur_radius: shadow.blur.px(),
                 },
@@ -1683,12 +1747,14 @@ impl Fragment {
             );
         }
 
+        builder.turned_space = turned_space;
         Self::build_display_list_for_text_selection(
             fragment,
             parent_style,
             builder,
             state,
             line_box_rect,
+            rect,
         );
 
         if let Some(text_decorations) = state.text_decorations.as_deref() {
@@ -1709,6 +1775,8 @@ impl Fragment {
                 );
             }
         }
+
+        builder.turned_space = space_of_letters;
 
         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
         // See <https://compat.spec.whatwg.org/#the-webkit-text-fill-color>.
@@ -1745,6 +1813,7 @@ impl Fragment {
             );
         }
 
+        builder.turned_space = turned_space;
         if let Some(emphasis) = &fragment.emphasis {
             builder.glyph_buffer.clear();
             emphasis.for_each_glyph(fragment, baseline_origin, |index, point| {
@@ -1798,7 +1867,7 @@ impl Fragment {
                         .cumulative_node_to_root_transform(state.spatial_id);
                     builder.paint_timing_handler.accumulate_text_rect(
                         tag,
-                        rect.to_webrender(),
+                        area.to_webrender(),
                         transform,
                         parent_style,
                     );
@@ -1821,6 +1890,7 @@ impl Fragment {
         if !shadows.0.is_empty() {
             builder.wr().pop_all_shadows();
         }
+        builder.turned_space = None;
     }
 
     fn build_display_list_for_text_decoration_line(
@@ -2010,14 +2080,15 @@ impl Fragment {
         );
     }
 
-    // TODO: This caret/text selection implementation currently does not account for vertical text
-    // and RTL text properly.
+    // TODO: This caret/text selection implementation currently does not account for RTL text
+    // properly.
     fn build_display_list_for_text_selection(
         fragment: &TextFragment,
         parent_style: &ServoArc<ComputedValues>,
         builder: &mut DisplayListBuilder<'_>,
         state: &TraversalState,
         line_box_rect: &PhysicalRect<Au>,
+        fragment_rect: PhysicalRect<Au>,
     ) {
         let run_data = &fragment.run_data;
         let Some(selection) = run_data.selection() else {
@@ -2087,9 +2158,7 @@ impl Fragment {
         let start_x = start_advance.unwrap_or(current_advance);
         let end_x = end_advance.unwrap_or(current_advance);
 
-        let fragment_rect = fragment.base.rect();
-        let fragment_origin =
-            (state.origin + fragment_rect.origin.to_vector()) + Vector2D::new(start_x, Au::zero());
+        let fragment_origin = fragment_rect.origin + Vector2D::new(start_x, Au::zero());
 
         if !selection_character_range.is_empty() {
             let selection_rect = Rect::new(
@@ -3054,6 +3123,91 @@ fn rgba(color: AbsoluteColor) -> wr::ColorF {
         rgba.components.2.clamp(0.0, 1.0),
         rgba.alpha.clamp(0.0, 1.0),
     )
+}
+
+/// Sanderling: a piece of vertical text and the space around it in which it is horizontal. That
+/// space starts at the corner where the text starts and its letters have their tops.
+struct TurnedText {
+    origin: PhysicalPoint<Au>,
+    advance: Au,
+    height: Au,
+    /// Whether the text goes from bottom to top, as with `writing-mode: sideways-lr`.
+    is_upwards: bool,
+}
+
+impl TurnedText {
+    fn new(area: PhysicalRect<Au>, writing_mode: WritingMode) -> Self {
+        let is_upwards = goes_upwards(writing_mode);
+        Self {
+            origin: match is_upwards {
+                true => PhysicalPoint::new(area.min_x(), area.max_y()),
+                false => PhysicalPoint::new(area.max_x(), area.min_y()),
+            },
+            advance: area.height(),
+            height: area.width(),
+            is_upwards,
+        }
+    }
+
+    fn rect(&self) -> PhysicalRect<Au> {
+        PhysicalRect::new(
+            PhysicalPoint::zero(),
+            PhysicalSize::new(self.advance, self.height),
+        )
+    }
+
+    fn turn_rect(&self, rect: &PhysicalRect<Au>) -> PhysicalRect<Au> {
+        let origin = match self.is_upwards {
+            true => PhysicalPoint::new(self.origin.y - rect.max_y(), rect.min_x() - self.origin.x),
+            false => PhysicalPoint::new(rect.min_y() - self.origin.y, self.origin.x - rect.max_x()),
+        };
+        PhysicalRect::new(origin, PhysicalSize::new(rect.height(), rect.width()))
+    }
+
+    fn turn_vector(&self, vector: LayoutVector2D) -> LayoutVector2D {
+        match self.is_upwards {
+            true => LayoutVector2D::new(-vector.y, vector.x),
+            false => LayoutVector2D::new(vector.y, -vector.x),
+        }
+    }
+
+    /// A quarter turn. It is written down, as a sine and cosine would not be exactly 0 and 1.
+    fn transform(&self) -> units::LayoutTransform {
+        let sine = if self.is_upwards { -1. } else { 1. };
+        units::LayoutTransform::new_2d(0., sine, -sine, 0., 0., 0.)
+    }
+}
+
+/// Sanderling: like [`collect_glyphs`], for letters that stand upright below each other.
+fn collect_upright_glyphs(
+    glyphs: &mut Vec<GlyphInstance>,
+    shaped_text_slices: &[Arc<ShapedTextSlice>],
+    origin: PhysicalPoint<Au>,
+    justification_adjustment: Au,
+) -> (Au, bool) {
+    glyphs.clear();
+    let mut largest_advance = Au::zero();
+    let mut entirely_white_space = true;
+    let mut pen = origin;
+    for slice in shaped_text_slices {
+        entirely_white_space &= slice.all_white_space();
+        for glyph in slice.glyphs() {
+            let offset = glyph.offset().unwrap_or_default();
+            glyphs.push(GlyphInstance {
+                index: glyph.id(),
+                point: LayoutPoint::new(
+                    (pen.x + offset.x).to_f32_px(),
+                    (pen.y + offset.y).to_f32_px(),
+                ),
+            });
+            if glyph.char_is_word_separator() {
+                pen.y += justification_adjustment;
+            }
+            pen.y += glyph.advance();
+            largest_advance.max_assign(glyph.advance());
+        }
+    }
+    (largest_advance, entirely_white_space)
 }
 
 /// Clear `glyphs` and fill it with a [`GlyphInstance`] for every glyph in the given

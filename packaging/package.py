@@ -1,10 +1,11 @@
 """Makes the Windows zip, the setup program and the package for updates from a finished build with
 the profile `preview`.
 
-    python packaging/package.py VERSION
+    python packaging/package.py VERSION [TARGET]
 
 Needs cargo-about, and LLVM for llvm-readobj. Writes to target/package. The programs are signed if
-signing.py was run before.
+signing.py was run before. TARGET is one of TARGETS below, for x64 if there is none. That for ARM is
+built on x64 too, with `--target`.
 """
 
 import glob
@@ -24,6 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "target" / "package"
 UPDATER = ROOT / "target" / "updater"
 REPOSITORY = "https://github.com/sanderlingbrowser/sanderling"
+# What the files are called, and Microsoft's name for the processor.
+TARGETS = {"x86_64-pc-windows-msvc": ("windows-x64", "x64"), "aarch64-pc-windows-msvc": ("windows-arm64", "arm64")}
 TARGET = "x86_64-pc-windows-msvc"
 
 # What the README says about the zip, and what it says once it is installed.
@@ -35,6 +38,8 @@ SHA-256 of the zip with the one on the download page before you continue.
 """
 # Signed programs are asked about too, until enough people have them.
 NOT_SIGNED, SIGNED = "because it is not signed.", "because it is new."
+NEEDS = "It needs 64-bit Windows 10 or 11 and a graphics driver with OpenGL."
+NEEDS_ON_ARM = "It needs Windows 11 on an ARM processor and a graphics driver with OpenGL."
 INSTALLED = """It updates itself. A right click on the address bar shows the version, and lets
 you turn that off.
 """
@@ -56,9 +61,9 @@ def imports(binary):
     return {name.lower() for name in re.findall(r"^\s*Name: (\S+\.dll)\s*$", output, re.M | re.I)}
 
 
-def runtime_dlls(program):
+def runtime_dlls(program, processor):
     """Microsoft's C++ runtime files that the program needs and Windows does not come with."""
-    pattern = r"C:\Program Files*\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\*.dll"
+    pattern = rf"C:\Program Files*\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\{processor}\Microsoft.VC*.CRT\*.dll"
     # Sorted, so that the newest version wins.
     available = {Path(path).name.lower(): Path(path) for path in sorted(glob.glob(pattern))}
     system = Path(os.environ["SystemRoot"], "System32")
@@ -74,7 +79,7 @@ def runtime_dlls(program):
     return list(found.values())
 
 
-def native_licenses(target=TARGET):
+def native_licenses(target):
     """What cargo-about does not look for: license files in the packages for C and C++ code, notices, and
     the license of our data."""
     metadata = json.loads(
@@ -158,16 +163,18 @@ def build_updater(*arguments, **environment):
     )
 
 
-def check_stands_alone(program):
-    if missing := runtime_dlls(program):
+def check_stands_alone(program, processor):
+    if missing := runtime_dlls(program, processor):
         names = ", ".join(path.name for path in missing)
         sys.exit(f"{program.name} needs {names}, which Windows does not come with")
 
 
-def updates(version, folder, name):
+def updates(version, folder, name, target):
     """Makes the setup program and the package for updates from the files of the zip."""
-    built = UPDATER / "preview"
-    build_updater("-p", "sanderling-updater", "-p", "sanderling-release")
+    # The program that packs and signs runs here, the others where they are installed.
+    built, tools = UPDATER / target / "preview", UPDATER / "preview"
+    build_updater("-p", "sanderling-updater", "--target", target)
+    build_updater("-p", "sanderling-release")
     files = OUT / "installed"
     shutil.copytree(folder, files)
     shutil.copy2(built / "sanderling-launcher.exe", files / "launcher.exe")
@@ -181,9 +188,9 @@ def updates(version, folder, name):
     # Before their checksums are taken: a signature changes the file.
     signing.sign(files / "launcher.exe", files / "uninstall.exe")
     package = OUT / f"{name}.tar.zst"
-    run(str(built / "sanderling-release.exe"), "pack", str(files), str(package))
+    run(str(tools / "sanderling-release.exe"), "pack", str(files), str(package))
     build_updater(
-        "-p", "sanderling-updater", "--bin", "sanderling-setup",
+        "-p", "sanderling-updater", "--bin", "sanderling-setup", "--target", target,
         SANDERLING_PACKAGE=str(package),
         SANDERLING_PACKAGE_VERSION=version,
     )
@@ -191,40 +198,48 @@ def updates(version, folder, name):
     shutil.copy2(built / "sanderling-setup.exe", setup)
     signing.sign(setup)
     for program in ("launcher", "uninstall", "setup"):
-        check_stands_alone(built / f"sanderling-{program}.exe")
+        check_stands_alone(built / f"sanderling-{program}.exe", TARGETS[target][1])
     # For signing the announcement of the release.
-    shutil.copy2(built / "sanderling-release.exe", OUT / "sanderling-release.exe")
+    shutil.copy2(tools / "sanderling-release.exe", OUT / "sanderling-release.exe")
     return setup, package
 
 
-def main(version):
+def main(version, target=None):
     if not is_a_version(version):
         sys.exit(f"{version} is not a version like 0.1.0-preview.1")
-    name = f"sanderling-{version}-windows-x64"
+    # Cargo puts what was built with `--target` into a folder of its own.
+    built = ROOT / "target" / (target or "") / "preview"
+    target = target or TARGET
+    system, processor = TARGETS[target]
+    name = f"sanderling-{version}-{system}"
     folder = OUT / name
     shutil.rmtree(OUT, ignore_errors=True)
     folder.mkdir(parents=True)
 
     program = folder / "sanderling.exe"
-    shutil.copy2(ROOT / "target" / "preview" / "sanderling.exe", program)
+    shutil.copy2(built / "sanderling.exe", program)
     if b"SANDERLING_TEST_UPDATES" in program.read_bytes():
         sys.exit("this build takes updates from anywhere, for tests only")
-    check_stands_alone(program)
+    check_stands_alone(program, processor)
     check_release(program, version)
     signing.sign(program)
 
     readme = (ROOT / "packaging" / "README.txt").read_text(encoding="utf-8")
     readme = about_signature(readme.replace("VERSION", version, 1))
+    if system == "windows-arm64":
+        readme = readme.replace(NEEDS, NEEDS_ON_ARM)
+        if NEEDS_ON_ARM not in readme:
+            sys.exit("README.txt no longer says what the program needs")
     (folder / "README.txt").write_text(readme, encoding="utf-8")
     shutil.copy2(ROOT / "LICENSE", folder / "LICENSE.txt")
     # With the credit for their authors.
     shutil.copytree(ROOT / "lists", folder / "lists")
     (folder / "extensions").mkdir()
     shutil.copy2(ROOT / "packaging" / "extensions.txt", folder / "extensions" / "README.txt")
-    licenses = run("cargo", "about", "generate", "--fail", "-c", "packaging/about.toml", "packaging/about.hbs")
+    licenses = run("cargo", "about", "generate", "--fail", "--target", target, "-c", "packaging/about.toml", "packaging/about.hbs")
     (folder / "THIRD-PARTY-LICENSES.txt").write_text(
         f"The filter lists are not part of the program. See lists/README.txt for theirs.\n\n"
-        f"{licenses}\n{native_licenses()}",
+        f"{licenses}\n{native_licenses(target)}",
         encoding="utf-8",
     )
     (folder / "SOURCE.txt").write_text(
@@ -235,7 +250,7 @@ def main(version):
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         for path in sorted(path for path in folder.rglob("*") if path.is_file()):
             output.write(path, f"{name}/{path.relative_to(folder).as_posix()}")
-    setup, package = updates(version, folder, name)
+    setup, package = updates(version, folder, name, target)
     source_archive = OUT / f"{name}-source.zip"
     run("git", "archive", "--format=zip", f"--prefix={name}-source/", "-o", str(source_archive), "HEAD")
     sums = "".join(
@@ -248,6 +263,6 @@ def main(version):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3) or sys.argv[2:] and sys.argv[2] not in TARGETS:
         sys.exit(__doc__)
-    main(sys.argv[1])
+    main(*sys.argv[1:])

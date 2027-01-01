@@ -774,18 +774,40 @@ impl Handler {
         if self.session()?.page_loading_strategy() == PageLoadStrategy::None {
             return Ok(());
         }
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        self.top_level_script_command(
-            WebDriverScriptCommand::ExecuteScriptWithCallback(QUESTION.into(), sender),
-            VerifyBrowsingContextIsOpen::No,
-        )?;
-        let answer = receiver.try_recv_timeout(Duration::from_secs(5));
-        match answer {
-            Ok(Ok(JSValue::String(reason))) => Err(WebDriverError::new(
-                ErrorStatus::UnknownError,
-                format!("the page could not be loaded: {reason}"),
-            )),
-            _ => Ok(()),
+        let webview_id = self.webview_id()?;
+        let timeout = self.session()?.session_timeouts().page_load;
+        let deadline = timeout.map(|timeout| Instant::now() + Duration::from_millis(timeout));
+        loop {
+            // A page that has closed itself did come. One that asks the person something answers
+            // nothing before it has its own answer.
+            if self
+                .verify_top_level_browsing_context_is_open(webview_id)
+                .is_err()
+                || self.current_user_prompt(webview_id)?.is_some()
+            {
+                return Ok(());
+            }
+            let (sender, receiver) = generic_channel::channel().unwrap();
+            self.top_level_script_command(
+                WebDriverScriptCommand::ExecuteScriptWithCallback(QUESTION.into(), sender),
+                VerifyBrowsingContextIsOpen::No,
+            )?;
+            match receiver.try_recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(JSValue::String(reason))) => {
+                    return Err(WebDriverError::new(
+                        ErrorStatus::UnknownError,
+                        format!("the page could not be loaded: {reason}"),
+                    ));
+                },
+                Ok(Ok(JSValue::Boolean(false))) => return Ok(()),
+                // No answer says nothing about the page: it is busy, or has just made room for
+                // another one.
+                _ => {},
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(WebDriverError::new(ErrorStatus::Timeout, "Load timed out"));
+            }
+            sleep(Duration::from_millis(10));
         }
     }
 
@@ -909,7 +931,17 @@ impl Handler {
         let deadline = timeout.map(|timeout| Instant::now() + Duration::from_millis(timeout));
         loop {
             let message = self.receive_load_status(deadline)?;
+            let is_blocked = message.status == WebDriverLoadStatus::Blocked;
             self.handle_load_status(message);
+            if self.navigating_webviews.contains(&webview_id) {
+                continue;
+            }
+            // Changed for Sanderling: the message can be late, and be about the page or the prompt
+            // before, as messages take another way than answers.
+            if is_blocked && self.current_user_prompt(webview_id)?.is_some() {
+                return Ok(WebDriverResponse::Void);
+            }
+            self.synchronize_navigation_state(webview_id)?;
             if !self.navigating_webviews.contains(&webview_id) {
                 return Ok(WebDriverResponse::Void);
             }

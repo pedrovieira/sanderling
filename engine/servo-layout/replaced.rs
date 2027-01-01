@@ -790,7 +790,7 @@ impl ReplacedContents {
         base: &LayoutBoxBase,
         lazy_block_size: &LazySize,
     ) -> IndependentFormattingContextLayoutResult {
-        let writing_mode = base.style.writing_mode;
+        let writing_mode = base.writing_mode_of_sizes();
         let inline_size = containing_block_for_children.inline_size();
         let content_block_size = self.content_size(
             LogicalAxis::Block,
@@ -841,7 +841,14 @@ impl ComputeInlineContentSizes for ReplacedContents {
             LogicalAxis::Inline,
             constraint_space.preferred_aspect_ratio,
             &|| constraint_space.maybe_quirky_block_size,
-            &|| self.fallback_inline_size(constraint_space.style.writing_mode),
+            &|| {
+                let writing_mode = constraint_space.style.writing_mode_of_sizes();
+                // Sanderling
+                match writing_mode.is_horizontal() != constraint_space.is_container_turned {
+                    true => self.fallback_inline_size(WritingMode::horizontal_tb()),
+                    false => self.fallback_inline_size(WritingMode::WRITING_MODE_VERTICAL_RL),
+                }
+            },
         );
         InlineContentSizesResult {
             sizes: inline_content_size.into(),

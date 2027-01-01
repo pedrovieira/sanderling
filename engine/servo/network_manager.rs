@@ -336,6 +336,8 @@ impl NetworkManager {
     pub fn clear_cache(&self) {
         self.public_resource_threads.clear_cache();
         self.private_resource_threads.clear_cache();
+        // Sanderling: compiled scripts are copies of files too.
+        servo_constellation::forget_machine_code();
     }
 
     /// Set the network online state. This controls the value of [`navigator.onLine`]

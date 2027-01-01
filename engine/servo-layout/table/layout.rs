@@ -328,7 +328,7 @@ impl<'a> TableLayout<'a> {
                     }
                 } else {
                     let constraint_space = ConstraintSpace::new(
-                        SizeConstraint::default(),
+                        cell.length_of_orthogonal_lines(writing_mode, &padding_border_sums),
                         &cell.context.base.style,
                         cell.context.preferred_aspect_ratio(&padding_border_sums),
                     );
@@ -1114,8 +1114,12 @@ impl<'a> TableLayout<'a> {
             let preferred_aspect_ratio = cell.context.preferred_aspect_ratio(&padding_border_sums);
             let containing_block_for_children = ContainingBlock {
                 size: ContainingBlockSize::new(
-                    total_cell_width,          /* inline_size */
-                    SizeConstraint::default(), /* block_size */
+                    total_cell_width, /* inline_size */
+                    /* block_size */
+                    cell.length_of_orthogonal_lines(
+                        containing_block_for_table.style.writing_mode,
+                        &padding_border_sums,
+                    ),
                 ),
                 style: &cell.context.base.style,
             };
@@ -1229,7 +1233,9 @@ impl<'a> TableLayout<'a> {
                     continue;
                 };
                 let cell = cell.borrow();
-                if !table_has_height &&
+                // Sanderling: perpendicular lines are as long as the row is high.
+                if !cell.context.is_orthogonal_to_parent() &&
+                    !table_has_height &&
                     !has_height(cell.context.style()) &&
                     !has_height(&self.table.rows[row_index].borrow().base.style)
                 {
@@ -2024,10 +2030,22 @@ impl<'a> TableLayout<'a> {
                 }
             }
             let writing_mode = self.table.style.writing_mode;
-            if !writing_mode.is_bidi_ltr() {
+            let is_inline_reversed = match writing_mode.is_vertical() {
+                true => !writing_mode.is_inline_tb(),
+                false => !writing_mode.is_bidi_ltr(),
+            };
+            if is_inline_reversed {
                 track_sizes.inline.reverse();
                 collapsed_borders.inline.reverse();
                 for border_line in &mut collapsed_borders.block {
+                    border_line.reverse();
+                }
+            }
+            // Sanderling: the first row can be on the right.
+            if writing_mode.is_vertical() && !writing_mode.is_vertical_lr() {
+                track_sizes.block.reverse();
+                collapsed_borders.block.reverse();
+                for border_line in &mut collapsed_borders.inline {
                     border_line.reverse();
                 }
             }
@@ -2984,6 +3002,31 @@ impl TableLayoutStyle<'_> {
 }
 
 impl TableSlotCell {
+    /// Sanderling: if the lines in this cell are perpendicular to those of the table, they are as long
+    /// as the cell is high.
+    fn length_of_orthogonal_lines(
+        &self,
+        writing_mode: WritingMode,
+        padding_border_sums: &LogicalVec2<Au>,
+    ) -> SizeConstraint {
+        if !self.context.is_orthogonal_to_parent() {
+            return SizeConstraint::default();
+        }
+        let sizes = CellOrColumnOuterSizes::new(
+            &self.context.base.style,
+            writing_mode,
+            padding_border_sums,
+            false, /* is_in_fixed_mode */
+        );
+        let content_size = |size: Au| Au::zero().max(size - padding_border_sums.block);
+        let preferred = content_size(sizes.preferred.block);
+        SizeConstraint::new(
+            (preferred > Au::zero()).then_some(preferred),
+            content_size(sizes.min.block),
+            sizes.max.block.map(content_size),
+        )
+    }
+
     #[inline]
     fn content_alignment(&self) -> ContentAlignment {
         self.context

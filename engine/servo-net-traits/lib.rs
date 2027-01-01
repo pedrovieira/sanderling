@@ -6,6 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::fmt::{self, Debug, Display};
+use std::ops::Deref;
 use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 
@@ -33,7 +34,7 @@ use serde_with::{FromInto, serde_as};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
-    SendResult,
+    GenericSharedMemory, SendResult,
 };
 use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId, WebViewId};
 use servo_url::ServoUrl;
@@ -237,6 +238,68 @@ impl From<ReferrerPolicy> for ReferrerPolicyHeader {
     }
 }
 
+/// Sanderling: a part of a response. A long one goes to a page's process in shared memory of its own, so
+/// that it is not written into the channel and read from it again.
+#[derive(Clone, Deserialize, Serialize)]
+pub enum ResponseChunk {
+    Inline(Bytes),
+    Shared(GenericSharedMemory),
+}
+
+const SHARED_RESPONSE_CHUNK_THRESHOLD: usize = 16 * 1024;
+
+impl ResponseChunk {
+    pub fn from_bytes(bytes: Bytes) -> Self {
+        if bytes.len() >= SHARED_RESPONSE_CHUNK_THRESHOLD && generic_channel::use_ipc() {
+            Self::Shared(GenericSharedMemory::from_bytes(&bytes))
+        } else {
+            Self::Inline(bytes)
+        }
+    }
+
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() >= SHARED_RESPONSE_CHUNK_THRESHOLD && generic_channel::use_ipc() {
+            Self::Shared(GenericSharedMemory::from_bytes(bytes))
+        } else {
+            Self::Inline(Bytes::copy_from_slice(bytes))
+        }
+    }
+
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Shared(memory) => Bytes::from_owner(memory),
+        }
+    }
+}
+
+impl Debug for ResponseChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inline(bytes) => f.debug_tuple("Inline").field(&bytes.len()).finish(),
+            Self::Shared(memory) => f.debug_tuple("Shared").field(&memory.len()).finish(),
+        }
+    }
+}
+
+impl Deref for ResponseChunk {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Shared(memory) => memory,
+        }
+    }
+}
+
+impl From<Bytes> for ResponseChunk {
+    fn from(bytes: Bytes) -> Self {
+        Self::from_bytes(bytes)
+    }
+}
+
 // FIXME: https://github.com/servo/servo/issues/34591
 #[expect(clippy::large_enum_variant)]
 #[derive(Debug, Deserialize, Serialize)]
@@ -245,7 +308,7 @@ pub enum FetchResponseMsg {
     ProcessRequestBody(RequestId),
     // todo: send more info about the response (or perhaps the entire Response)
     ProcessResponse(RequestId, Result<FetchMetadata, NetworkError>),
-    ProcessResponseChunk(RequestId, Bytes),
+    ProcessResponseChunk(RequestId, ResponseChunk),
     ProcessResponseEOF(RequestId, Result<(), NetworkError>, ResourceFetchTiming),
     ProcessCspViolations(RequestId, Vec<csp::Violation>),
     ProcessContentLength(RequestId, usize),
@@ -277,6 +340,11 @@ pub trait FetchTaskTarget {
 
     /// Fired when a chunk of response content is received
     fn process_response_chunk(&mut self, request: &Request, chunk: bytes::Bytes);
+
+    /// Sanderling: the same without another copy, for a response that is there already.
+    fn process_response_chunk_slice(&mut self, request: &Request, chunk: &[u8]) {
+        self.process_response_chunk(request, Bytes::copy_from_slice(chunk));
+    }
 
     /// <https://fetch.spec.whatwg.org/#process-response-end-of-file>
     ///
@@ -434,7 +502,20 @@ impl FetchTaskTarget for GenericCallback<FetchResponseMsg> {
         if request.response_tainting == ResponseTainting::Opaque && is_from_script(request) {
             return service_workers::note_held_growth();
         }
-        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(request.id, chunk));
+        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(
+            request.id,
+            ResponseChunk::from_bytes(chunk),
+        ));
+    }
+
+    fn process_response_chunk_slice(&mut self, request: &Request, chunk: &[u8]) {
+        if request.response_tainting == ResponseTainting::Opaque && is_from_script(request) {
+            return service_workers::note_held_growth();
+        }
+        let _ = self.send(FetchResponseMsg::ProcessResponseChunk(
+            request.id,
+            ResponseChunk::from_slice(chunk),
+        ));
     }
 
     fn process_response_eof(&mut self, request: &Request, response: &Response) {

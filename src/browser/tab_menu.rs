@@ -29,6 +29,7 @@ pub enum TabAction {
     Pin(bool),
     /// Gives it the next colour, as a double click does.
     Color,
+    LeaveGroup,
     Close,
     CloseOthers,
     CloseRight,
@@ -143,14 +144,17 @@ impl Browser {
 
     /// The button of the mouse is up.
     pub(super) fn release_tab(&mut self) {
-        if let Some(drag) = self.tab_drag.take()
-            && drag.is_out
-        {
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        if drag.is_out {
             self.shared.wish(Wish::MoveTab {
                 tab: drag.tab,
                 from: self.id,
                 to: None,
             });
+        } else if let Some(page) = self.tabs.webview_of(drag.tab) {
+            self.shared.extensions.tab_dropped(page, drag.from);
         }
     }
 
@@ -180,6 +184,13 @@ impl Browser {
                 action("Pin", TabAction::Pin(true), has_url)
             });
             rows.push(action("Change color", TabAction::Color, true));
+            if let Some(group) = self.tabs.group_at(index) {
+                let label = match short(&group.title) {
+                    title if title.is_empty() => "Remove from group".to_owned(),
+                    title => format!("Remove from group “{title}”"),
+                };
+                rows.push(Row::new(&label, Choice::Tab(TabAction::LeaveGroup, tab)));
+            }
             rows.push(Row::separator());
             rows.push(action("Move to new window", TabAction::MoveTo(None), count > 1));
             let others = self.shared.windows.list().into_iter();
@@ -265,6 +276,7 @@ impl Browser {
             }
             TabAction::Pin(is_pinned) => self.tabs.set_pinned(index, is_pinned),
             TabAction::Color => self.tabs.change_color(index),
+            TabAction::LeaveGroup => self.tabs.leave_group(index),
             TabAction::Close => self.tabs.close(index),
             TabAction::CloseOthers => {
                 self.tabs.activate(index);

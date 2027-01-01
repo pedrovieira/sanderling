@@ -143,7 +143,7 @@ impl PipelineDetails {
         iframes: FxHashMap<WebRenderPipelineId, (ScrollTreeNodeId, LayoutRect)>,
         early_scroll: Option<(ExternalScrollId, LayoutVector2D)>,
     ) {
-        let old_scroll_offsets = self.scroll_tree.scroll_offsets();
+        let old_scroll_offsets = self.scroll_tree.scroll_positions();
         self.scroll_tree = new_scroll_tree;
         self.scroll_tree.set_all_scroll_offsets(&old_scroll_offsets);
         // Sanderling: together with the display list. A frame between the two would show an empty

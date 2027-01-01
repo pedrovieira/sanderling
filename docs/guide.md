@@ -292,6 +292,8 @@ An extension that uses the same keys gets them first.
 
 Sanderling describes pages and its own window to assistive programs, through UI Automation on Windows, the accessibility interface of macOS and AT-SPI on Linux. There is nothing to switch on: it starts once such a program asks, and costs nothing before. The programs can also act for you, such as press a button, move a slider or put the caret somewhere.
 
+They also get the address of the page in the tab, so that a password manager outside of the browser knows which site it is. The address comes from the browser and not from the page, and has no user name or password in it. Frames, side panels, windows of extensions and private windows give none.
+
 This is new. It was tried on Linux through AT-SPI, but not yet with NVDA, Narrator, JAWS, VoiceOver or Orca themselves. Known gaps: the caret and the selection in rich text boxes, text that stylesheets add with `::before` and `::after`, and the parts of date fields are not told. If something is not read, or read wrongly, please report it.
 
 To see what a screen reader gets from a page, press F12 and enter `:a11y` in the console. It lists the roles, names, values and states of what is on the page.
@@ -366,9 +368,15 @@ For makers of such programs: Sanderling reads the same files as Chrome, and firs
 - macOS: `Sanderling/NativeMessagingHosts` in `~/Library/Application Support` or `/Library/Application Support`
 - Linux: `~/.config/sanderling/NativeMessagingHosts` or `/etc/sanderling/native-messaging-hosts`
 
+### Groups of tabs, and extensions that control pages
+
+Extensions can put tabs into groups (`chrome.tabGroups`). A line in the color of the group runs below its tabs, and a right-click on a tab takes it out. Groups end with the browser, and a group that an extension folds up keeps showing its tabs.
+
+An extension with the permission `debugger` can control pages: see them, click, type and run scripts there, as AI assistants for the browser do. While it does, a bar in the window names it, with a button to stop it. It cannot control Sanderling's own pages, the Chrome Web Store, files on your computer or other extensions, and it gets no cookies of sites other than the page's. While a page has a frame of another extension, such as a password manager's box, it can do nothing there, as in Chrome. Sanderling brings a tab to the front when an extension clicks there or takes a picture of it, which Chrome does not. Not there yet: changing requests (`Fetch`), films of a page and files for upload.
+
 ### What is missing
 
-Extensions cannot use the debugger (`chrome.debugger`), add their own developer tools, take a word in the address bar (`omnibox`), read text aloud (`chrome.tts`) or change groups of tabs. Some of these functions are there, so that extensions start, but give an error. Sanderling names the parts of an extension that it does not support when you add it. [sanderlingbrowser.com/extensions](https://sanderlingbrowser.com/extensions) lists which functions are there and which are missing, and how the 200 most used extensions did in tests on Linux.
+Extensions cannot add their own developer tools, take a word in the address bar (`omnibox`) or read text aloud (`chrome.tts`). Some of these functions are there, so that extensions start, but give an error. Sanderling names the parts of an extension that it does not support when you add it. [sanderlingbrowser.com/extensions](https://sanderlingbrowser.com/extensions) lists which functions are there and which are missing, and how the 200 most used extensions did in tests on Linux.
 
 An extension's data is kept in the folder `extensions` of the data folder.
 

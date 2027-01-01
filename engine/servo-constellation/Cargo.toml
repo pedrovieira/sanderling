@@ -54,8 +54,24 @@ name = "servo_constellation"
 path = "lib.rs"
 
 [dependencies.accesskit]
-version = "0.24.0"
+version = "0.25.2"
 features = ["serde"]
+
+# Added for Sanderling: code_files.rs.
+[dependencies.aes-gcm]
+version = "0.11"
+
+[dependencies.getrandom]
+version = "0.4"
+
+[dependencies.hmac]
+version = "0.13"
+
+[dependencies.sanderling-vault]
+path = "../../vault"
+
+[dependencies.sha2]
+version = "0.11"
 
 [dependencies.backtrace]
 version = "0.3"

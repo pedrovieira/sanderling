@@ -366,10 +366,12 @@ impl Browser {
                 (view.is_loading, "loading"),
                 (view.has_news, "has news"),
             ];
+            let group = (view.group.as_ref()).map(|group| format!("in group {}", group.title));
             let states: Vec<_> = states
                 .into_iter()
                 .filter(|(is_so, _)| *is_so)
                 .map(|(_, state)| state)
+                .chain(group.as_deref())
                 .collect();
             if !states.is_empty() {
                 node.set_state_description(states.join(", "));

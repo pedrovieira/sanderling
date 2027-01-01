@@ -26,6 +26,8 @@ pub struct User {
     pub camera: bool,
     pub microphone: bool,
     pub screen: bool,
+    /// Whether it is an extension that controls a page.
+    pub control: bool,
 }
 
 struct Colors {
@@ -131,6 +133,15 @@ pub fn shortened(site: &str) -> String {
 
 /// What the sign says.
 fn sentence(users: &[User]) -> String {
+    let is_idle = |user: &&User| !(user.camera || user.microphone || user.screen);
+    if let Some(user) = users.iter().find(|user| user.control) {
+        // This matters more than the rest.
+        let more = match users.len() - 1 {
+            0 if is_idle(&user) => "",
+            _ => ", and your devices are in use",
+        };
+        return format!("{} controls a page in this window{more}", shortened(&user.name));
+    }
     let is_any = |uses: fn(&User) -> bool| users.iter().any(uses);
     let (who, is_one) = match users {
         [user] => (shortened(&user.name), true),
@@ -209,6 +220,7 @@ mod tests {
     #[test]
     fn it_says_who_uses_what() {
         let user = |name: &str, camera, microphone, screen| User {
+            control: false,
             name: name.into(),
             camera,
             microphone,

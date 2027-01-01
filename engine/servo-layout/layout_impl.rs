@@ -38,7 +38,8 @@ use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use net_traits::image_cache::ImageCache;
 use paint_api::CrossProcessPaintApi;
 use paint_api::display_list::{
-    AxesScrollSensitivity, PaintDisplayListInfo, ScrollTree, ScrollType, ScrollableNodeInfo,
+    AxesScrollSensitivity, PaintDisplayListInfo, ScrollPosition, ScrollTree, ScrollType,
+    ScrollableNodeInfo,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
@@ -105,6 +106,7 @@ use crate::display_list::{
 use crate::disposal::{collect_unused_rules, dispose};
 use crate::dom::NodeExt;
 use crate::fades::{Fades, FadingFragment, Names};
+use crate::flow::inline::text_run::height_of_upright_letter;
 use crate::fragment_tree::Fragment;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::moves::{self, Move, MovingNodes};
@@ -119,6 +121,7 @@ use crate::query::{
     process_resolved_font_style_query, process_resolved_style_request,
     process_scroll_container_query, process_text_areas_request, scroll_offset_around,
 };
+use crate::scroll_anchoring::{ScrollAnchors, Scroller};
 use crate::selection::PositionInInlineFormattingContext;
 use crate::style_ext::ComputedValuesExt;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
@@ -294,6 +297,12 @@ pub struct LayoutThread {
 
     /// Sanderling: The result of [`Self::has_scrolled`], until something may have been scrolled.
     has_scrolled: Cell<Option<bool>>,
+
+    /// Sanderling: What keeps its place when the next layout moves it, the elements that scroll,
+    /// and those that were scrolled for it since the last reflow.
+    scroll_anchors: RefCell<ScrollAnchors>,
+    scrollers: RefCell<Vec<Scroller>>,
+    adjusted_scrolls: RefCell<Vec<ExternalScrollId>>,
 
     /// Sanderling: The top-level fragments that [`Self::stacking_context_tree`] was made from, if
     /// they are not part of [`Self::fragment_tree`] anymore. See [`Self::replace_fragment_tree`].
@@ -594,6 +603,20 @@ impl Layout for LayoutThread {
             };
 
             process_box_area_request(self, &movement, node, area, inclusion)
+        })
+    }
+
+    /// Added for Sanderling.
+    fn query_box_area_at_rest(
+        &self,
+        node: TrustedNodeAddress,
+        area: BoxAreaType,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        with_layout_state(|| {
+            self.fragment_tree.borrow().as_ref()?;
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let movement = Movement::Scrolled(LayoutVector2D::zero());
+            process_box_area_request(self, &movement, node, area, BoxAreaInclusion::Inlines)
         })
     }
 
@@ -977,7 +1000,7 @@ impl Layout for LayoutThread {
 
     fn set_scroll_offsets_from_renderer(
         &mut self,
-        scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
+        scroll_states: &FxHashMap<ExternalScrollId, ScrollPosition>,
     ) {
         self.has_scrolled.set(None);
         if self.has_old_looks_out_of_sight.get() {
@@ -1207,6 +1230,9 @@ impl LayoutThread {
             numbering: Default::default(),
             has_counter_styles: Cell::new(false),
             has_scrolled: Cell::new(None),
+            scroll_anchors: Default::default(),
+            scrollers: Default::default(),
+            adjusted_scrolls: Default::default(),
             old_fragments: Default::default(),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
@@ -1637,6 +1663,7 @@ impl LayoutThread {
             container_timing_records: std::mem::take(
                 &mut *self.pending_container_timing_records.borrow_mut(),
             ),
+            adjusted_scrolls: self.take_adjusted_scrolls(),
         })
     }
 
@@ -1844,6 +1871,7 @@ impl LayoutThread {
             anchoring: self.anchor_context(),
             fades: Fades::default(),
             has_containers: AtomicBool::new(false),
+            has_device_changed: device_has_changed || self.pending_device_damage.get(),
             numbering: CurrentNumbering::new(self.numbering.borrow().clone().unwrap_or_default()),
             style_context: self.build_shared_style_context(
                 guards,
@@ -2035,6 +2063,8 @@ impl LayoutThread {
         } else {
             LayoutDamage::empty()
         };
+
+        self.pick_scroll_anchors();
 
         let mut box_tree = self.box_tree.borrow_mut();
         let mut layout_roots = Vec::new();
@@ -2282,6 +2312,9 @@ impl LayoutThread {
             if offset == LayoutVector2D::zero() {
                 return Some(offset);
             }
+            if self.scroll_anchors.borrow().movement_in(id, &fragment) != 0. {
+                return None;
+            }
             let in_page = |rect| fragment.offset_by_cumulative_content_offset(rect, self.into());
             (
                 offset,
@@ -2296,6 +2329,10 @@ impl LayoutThread {
             }
             let fragment_tree = self.fragment_tree.borrow();
             let fragment_tree = fragment_tree.as_ref()?;
+            let anchors = self.scroll_anchors.borrow();
+            if anchors.movement_in_viewport(id, fragment_tree) != 0. {
+                return None;
+            }
             let sensitivity = &fragment_tree.viewport_scroll_sensitivity;
             if !sensitivity.x.contains(ScrollType::Script) ||
                 !sensitivity.y.contains(ScrollType::Script)
@@ -2334,6 +2371,50 @@ impl LayoutThread {
             });
         self.has_scrolled.set(Some(has_scrolled));
         has_scrolled
+    }
+
+    /// Sanderling: Call this before a layout. If there was another one since the last
+    /// [`StackingContextTree`], the anchors from before that are still the right ones.
+    fn pick_scroll_anchors(&self) {
+        if self.needs_stacking_context_tree() || !self.has_scrolled() {
+            return;
+        }
+        let fragment_tree = self.fragment_tree.borrow();
+        let stacking_context_tree = self.stacking_context_tree.borrow();
+        let (Some(fragment_tree), Some(stacking_context_tree)) =
+            (fragment_tree.as_ref(), stacking_context_tree.as_ref())
+        else {
+            return;
+        };
+        let offsets = stacking_context_tree
+            .paint_info
+            .scroll_tree
+            .scroll_offsets()
+            .into_iter()
+            .filter(|(_, offset)| offset.y != 0.)
+            .map(|(id, offset)| (id, offset.y))
+            .collect();
+        self.scroll_anchors.borrow_mut().pick(
+            fragment_tree,
+            self.layout_generation.get(),
+            self.id.root_scroll_id(),
+            &self.scrollers.borrow(),
+            offsets,
+        );
+    }
+
+    /// Sanderling: What a script has to hear of. Only what is in the latest layout, as the others
+    /// may not exist any more.
+    fn take_adjusted_scrolls(&self) -> Vec<ExternalScrollId> {
+        if self.needs_stacking_context_tree() {
+            return Vec::new();
+        }
+        let scrollers = self.scrollers.borrow();
+        let mut adjusted = self.adjusted_scrolls.take();
+        adjusted.retain(|id| {
+            *id == self.id.root_scroll_id() || scrollers.iter().any(|(scroller, _)| scroller == id)
+        });
+        adjusted
     }
 
     /// Sanderling: Replace the [`FragmentTree`] and free the old one on another thread.
@@ -2377,7 +2458,7 @@ impl LayoutThread {
         let (old_scroll_offsets, prev_scroll_nodes_cap, prev_clips_cap) =
             match stacking_context_tree.as_ref() {
                 Some(tree) => (
-                    Some(tree.paint_info.scroll_tree.scroll_offsets()),
+                    Some(tree.paint_info.scroll_tree.scroll_positions()),
                     tree.paint_info.scroll_tree.nodes.len(),
                     tree.clip_store.clips.len(),
                 ),
@@ -2405,7 +2486,26 @@ impl LayoutThread {
         // When a new StackingContextTree is built, it contains a freshly built
         // ScrollTree. We want to preserve any existing scroll offsets in that tree,
         // adjusted by any new scroll constraints.
+        *self.scrollers.borrow_mut() = std::mem::take(&mut new_stacking_context_tree.scrollers);
         if let Some(old_scroll_offsets) = old_scroll_offsets {
+            let adjustments = self.scroll_anchors.borrow().adjustments(
+                fragment_tree,
+                self.id.root_scroll_id(),
+                &self.scrollers.borrow(),
+            );
+            if !adjustments.is_empty() {
+                self.needs_whole_display_list.set(true);
+                let mut adjusted = self.adjusted_scrolls.borrow_mut();
+                for (id, _) in &adjustments {
+                    if !adjusted.contains(id) {
+                        adjusted.push(*id);
+                    }
+                }
+            }
+            new_stacking_context_tree
+                .paint_info
+                .scroll_tree
+                .set_adjustments(&old_scroll_offsets, &adjustments);
             new_stacking_context_tree
                 .paint_info
                 .scroll_tree
@@ -2419,13 +2519,16 @@ impl LayoutThread {
                 let has_changes = old_scroll_offsets.iter().any(|(id, offset)| {
                     new_scroll_offsets
                         .get(id)
-                        .is_some_and(|new_offset| new_offset != offset)
+                        .is_some_and(|new_offset| *new_offset != offset.offset)
                 });
                 if has_changes {
                     self.has_moved_anchors.set(true);
                 }
             }
         }
+
+        self.scroll_anchors.borrow_mut().clear();
+        self.has_scrolled.set(None);
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
             new_stacking_context_tree
@@ -3004,7 +3107,7 @@ struct LayoutFontMetricsProvider(Arc<FontContext>);
 impl FontMetricsProvider for LayoutFontMetricsProvider {
     fn query_font_metrics(
         &self,
-        _vertical: bool,
+        vertical: bool,
         font: &Font,
         base_size: CSSPixelLength,
         _flags: QueryFontMetricsFlags,
@@ -3033,6 +3136,10 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
                     .metrics()
                     .zero_horizontal_advance
             })
+            .map(|width| match vertical {
+                true => height_of_upright_letter(first_font.clone(), '0'),
+                false => width,
+            })
             .map(CSSPixelLength::from);
 
         let ic_width = first_font_metrics
@@ -3042,6 +3149,10 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
                     .find_by_codepoint(font_context, '\u{6C34}', None, Language::UNKNOWN)?
                     .metrics()
                     .ic_horizontal_advance
+            })
+            .map(|width| match vertical {
+                true => height_of_upright_letter(first_font.clone(), '\u{6C34}'),
+                false => width,
             })
             .map(CSSPixelLength::from);
 

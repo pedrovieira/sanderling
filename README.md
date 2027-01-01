@@ -176,13 +176,14 @@ Get it from [Releases](../../releases) and compare its SHA-256 with the one in `
 |---|---|---|
 | Windows 10 and 11, 64-bit | `setup.exe` | Installs it for you alone, without an administrator, and will keep itself up to date |
 | | `.zip` | Unpack the whole folder and open `sanderling.exe`. Does not update itself |
+| Windows 11 on ARM | `windows-arm64-setup.exe`, `.zip` | The same two, for computers with an ARM processor |
 | macOS 12 or later, Apple silicon | `.dmg` | Drag Sanderling to Applications. It keeps itself up to date there |
 | Ubuntu 22.04, Debian 12, Mint and later | `.deb` | `sudo apt install ./FILE.deb` |
 | Fedora 36 and later | `.rpm` | `sudo dnf install ./FILE.rpm` |
 | Other Linux, glibc 2.35 or later | `.AppImage` | One file that runs without installing: `chmod +x FILE.AppImage`, then open it. Keeps itself up to date |
 | | `.tar.xz` | Unpack it and run `./install.sh`, which adds it to the menu |
 
-The Windows program is signed by James Merket. It is new, so Windows may still say that it does not recognise it. Linux needs a 64-bit Intel or AMD processor, and uses your system's FFmpeg for most videos. The AppImage needs FUSE, which most desktops have. Without it, take the `.tar.xz`.
+The Windows program is signed by James Merket. It is new, so Windows may still say that it does not recognise it. For Linux on 64-bit ARM, take the files with `arm64` or `aarch64` in their names. Linux uses your system's FFmpeg for most videos. The AppImage needs FUSE, which most desktops have. Without it, take the `.tar.xz`.
 
 ## What does not work yet
 

@@ -16,6 +16,7 @@
 //! starts its pages from the app, and those of another version would not understand it. So there
 //! the new one takes its place when nothing runs any more.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use semver::Version;
 
-use crate::announcement::{SYSTEM, sha256};
+use crate::announcement::{Package, SYSTEM, WINDOWS_ARM64, is_translated, sha256};
 use crate::install::{
     IN_USE, Installation, MOST_TRIES, State, make_executable, open_lock, remove, unpack,
 };
@@ -32,8 +33,9 @@ use crate::install::{
 /// Prints the version and ends. A new one has to do this before it takes the place of the old
 /// one, so it can never be left out.
 pub const VERSION_OPTION: &str = "--version";
-/// What the AppImage is called in announcements.
-pub const APPIMAGE: &str = "linux-x64-appimage";
+/// What the AppImages are called in announcements, each only for its kind of processor.
+pub const APPIMAGE_X64: &str = "linux-x64-appimage";
+pub const APPIMAGE_ARM64: &str = "linux-arm64-appimage";
 
 const PLACE: &str = "place";
 const PREVIOUS: &str = "previous";
@@ -128,9 +130,30 @@ impl Installation {
     /// What announcements call the package for it.
     pub fn system(&self) -> &'static str {
         match &self.whole {
-            Some(whole) if whole.kind == Kind::AppImage && SYSTEM == "linux-x64" => APPIMAGE,
+            Some(whole) if whole.kind == Kind::AppImage => match SYSTEM {
+                "linux-x64" => APPIMAGE_X64,
+                "linux-arm64" => APPIMAGE_ARM64,
+                _ => SYSTEM,
+            },
             _ => SYSTEM,
         }
+    }
+
+    /// The one of an announcement's packages that is for it. On an ARM computer the version for x64
+    /// takes the one for ARM, if there is one: Windows can translate it, but its pages do not start
+    /// in the sandbox then.
+    pub fn package<'a>(&self, packages: &'a BTreeMap<String, Package>) -> Option<&'a Package> {
+        self.package_on(packages, is_translated())
+    }
+
+    /// As [`Self::package`], `is_translated` or not.
+    pub fn package_on<'a>(
+        &self,
+        packages: &'a BTreeMap<String, Package>,
+        is_translated: bool,
+    ) -> Option<&'a Package> {
+        let better = is_translated.then(|| packages.get(WINDOWS_ARM64)).flatten();
+        better.or_else(|| packages.get(self.system()))
     }
 
     /// The program of the version that is in place.

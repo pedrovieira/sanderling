@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use app_units::Au;
 use malloc_size_of_derive::MallocSizeOf;
@@ -36,7 +37,7 @@ use crate::fragment_tree::{
 };
 use crate::geom::{
     AuOrAuto, LengthPercentageOrAuto, LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2,
-    PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec,
+    PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec, starts_at_same_side,
 };
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
 use crate::layout_root::LayoutRootInputs;
@@ -952,6 +953,12 @@ impl IndependentFormattingContext {
         } = layout_style.content_box_sizes_and_padding_border_margin(&containing_block.into());
         let is_table = layout_style.is_table();
         let is_table_or_replaced = is_table || self.is_replaced();
+        // Sanderling: the parent can have other axes than the containing block.
+        let parent_axes_are_parallel =
+            original_parent_writing_mode.is_vertical() == containing_block_writing_mode.is_vertical();
+        self.base
+            .is_container_turned
+            .store(!parent_axes_are_parallel, Ordering::Relaxed);
         let preferred_aspect_ratio = self.preferred_aspect_ratio(&pbm.padding_border_sums);
 
         let box_offset = style.box_offsets(containing_block.style.writing_mode);
@@ -1005,10 +1012,38 @@ impl IndependentFormattingContext {
 
         // When the "static-position rect" doesn't come into play, we do not do any alignment
         // in the inline axis.
+        // Sanderling: the parent that the static position comes from can have other axes, which also
+        // can start at other sides.
+        let (static_alignment, static_axes) = match parent_axes_are_parallel {
+            true => (
+                resolved_alignment,
+                LogicalVec2 {
+                    inline: LogicalAxis::Inline,
+                    block: LogicalAxis::Block,
+                },
+            ),
+            false => (
+                LogicalVec2 {
+                    inline: resolved_alignment.block,
+                    block: resolved_alignment.inline,
+                },
+                LogicalVec2 {
+                    inline: LogicalAxis::Block,
+                    block: LogicalAxis::Inline,
+                },
+            ),
+        };
+        let flip_anchor = |axis| {
+            !starts_at_same_side(
+                original_parent_writing_mode,
+                containing_block_writing_mode,
+                axis,
+            )
+        };
         let inline_box_offsets = box_offset.inline_sides().percentages_relative_to(cbis);
         let inline_alignment = match inline_box_offsets.either_specified() {
             true => style.get_justify_self().0,
-            false => resolved_alignment.inline,
+            false => static_alignment.inline,
         };
 
         let inline_axis_solver = AbsoluteAxisSolver {
@@ -1022,8 +1057,8 @@ impl IndependentFormattingContext {
             box_offsets: inline_box_offsets,
             static_position_rect_axis: static_position_rect.get_axis(LogicalAxis::Inline),
             alignment: inline_alignment,
-            flip_anchor: original_parent_writing_mode.is_bidi_ltr() !=
-                containing_block_writing_mode.is_bidi_ltr(),
+            static_axis: static_axes.inline,
+            flip_anchor: flip_anchor(LogicalAxis::Inline),
             is_table_or_replaced,
             anchoring: anchoring.as_ref().map(|anchoring| anchoring.inline),
         };
@@ -1033,7 +1068,7 @@ impl IndependentFormattingContext {
         let block_box_offsets = box_offset.block_sides().percentages_relative_to(cbbs);
         let block_alignment = match block_box_offsets.either_specified() {
             true => style.get_align_self().0,
-            false => resolved_alignment.block,
+            false => static_alignment.block,
         };
         let block_axis_solver = AbsoluteAxisSolver {
             axis: LogicalAxis::Block,
@@ -1046,7 +1081,8 @@ impl IndependentFormattingContext {
             box_offsets: block_box_offsets,
             static_position_rect_axis: static_position_rect.get_axis(LogicalAxis::Block),
             alignment: block_alignment,
-            flip_anchor: false,
+            static_axis: static_axes.block,
+            flip_anchor: flip_anchor(LogicalAxis::Block),
             is_table_or_replaced,
             anchoring: anchoring.as_ref().map(|anchoring| anchoring.block),
         };
@@ -1113,7 +1149,8 @@ impl IndependentFormattingContext {
         // extrinsic block size.
         let get_inline_content_size = || {
             let constraint_space =
-                ConstraintSpace::new(tentative_block_size, &style, preferred_aspect_ratio);
+                ConstraintSpace::new(tentative_block_size, &style, preferred_aspect_ratio)
+                    .with_available_block_size(block_stretch_size.into());
             self.inline_content_sizes(layout_context, &constraint_space)
                 .sizes
         };
@@ -1161,7 +1198,16 @@ impl IndependentFormattingContext {
             ratio_dependent_block_size,
         );
 
-        let containing_block = &containing_block.into();
+        let mut containing_block = ContainingBlock::from(containing_block);
+        // Sanderling: lines that are perpendicular to the container are as long as the space between
+        // the offsets.
+        if self.is_orthogonal_to_parent() {
+            let edges = pbm.padding_border_sums.block +
+                pbm.margin.map(|margin| margin.auto_is(Au::zero)).block_sum();
+            containing_block.size.maybe_quirky_block_size =
+                SizeConstraint::Definite(block_axis_solver.stretch_size() + edges);
+        }
+        let containing_block = &containing_block;
         let (layout, is_cached) = self.layout_and_is_cached(
             layout_context,
             &mut positioning_context,
@@ -1218,7 +1264,13 @@ impl IndependentFormattingContext {
         };
 
         let physical_adjusted_content_rect = content_rect
-            .as_physical_deprecated(containing_block)
+            .as_physical(
+                containing_block_writing_mode,
+                LogicalVec2 {
+                    inline: cbis,
+                    block: cbbs,
+                },
+            )
             .translate(containing_block_origin);
 
         let mut base_fragment_info = self.base_fragment_info();
@@ -1317,6 +1369,8 @@ struct AbsoluteAxisSolver {
     box_offsets: LogicalSides1D<AuOrAuto>,
     static_position_rect_axis: RectAxis,
     alignment: AlignFlags,
+    /// Sanderling: the axis of the original parent that is parallel to this one.
+    static_axis: LogicalAxis,
     flip_anchor: bool,
     is_table_or_replaced: bool,
     anchoring: Option<AxisAnchoring>,
@@ -1437,43 +1491,42 @@ impl AbsoluteAxisSolver {
         original_parent_writing_mode: WritingMode,
         containing_block_writing_mode: WritingMode,
     ) -> Au {
-        let (alignment_container, alignment_container_writing_mode, flip_anchor, offsets) = match (
-            self.box_offsets.start.non_auto(),
-            self.box_offsets.end.non_auto(),
-        ) {
-            (None, None) => (
-                self.static_position_rect_axis,
-                original_parent_writing_mode,
-                self.flip_anchor,
-                None,
-            ),
-            (Some(start), Some(end)) => {
-                let alignment_container = RectAxis {
-                    origin: start,
-                    length: self.available_space(),
-                };
-                (
-                    alignment_container,
-                    containing_block_writing_mode,
-                    false,
-                    Some(LogicalSides1D { start, end }),
-                )
-            },
-            // If a single offset is auto, for alignment purposes it resolves to the amount
-            // that makes the inset-modified containing block be exactly as big as the abspos.
-            // Therefore the free space is zero and the alignment value is irrelevant.
-            (Some(start), None) => return start,
-            (None, Some(end)) => {
-                return self.containing_size - size - end;
-            },
-        };
+        let (alignment_container, alignment_container_writing_mode, axis, flip_anchor, offsets) =
+            match (
+                self.box_offsets.start.non_auto(),
+                self.box_offsets.end.non_auto(),
+            ) {
+                (None, None) => (
+                    self.static_position_rect_axis,
+                    original_parent_writing_mode,
+                    self.static_axis,
+                    self.flip_anchor,
+                    None,
+                ),
+                (Some(start), Some(end)) => {
+                    let alignment_container = RectAxis {
+                        origin: start,
+                        length: self.available_space(),
+                    };
+                    (
+                        alignment_container,
+                        containing_block_writing_mode,
+                        self.axis,
+                        false,
+                        Some(LogicalSides1D { start, end }),
+                    )
+                },
+                // If a single offset is auto, for alignment purposes it resolves to the amount
+                // that makes the inset-modified containing block be exactly as big as the abspos.
+                // Therefore the free space is zero and the alignment value is irrelevant.
+                (Some(start), None) => return start,
+                (None, Some(end)) => {
+                    return self.containing_size - size - end;
+                },
+            };
 
-        // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
-
-        let self_value_matches_container = || {
-            self.axis == LogicalAxis::Block ||
-                self_writing_mode.is_bidi_ltr() == alignment_container_writing_mode.is_bidi_ltr()
-        };
+        let self_value_matches_container =
+            || starts_at_same_side(self_writing_mode, alignment_container_writing_mode, axis);
 
         // Here we resolve the alignment to either start, center, or end.
         // Note we need to handle both self-alignment values (when some inset isn't auto)
@@ -1499,7 +1552,7 @@ impl AbsoluteAxisSolver {
             //   physical edge. `left` is the block-start edge in `vertical-lr`
             //   and the block-end edge in `vertical-rl`; `right` is the reverse.
             // https://drafts.csswg.org/css-align/#valdef-justify-content-left
-            AlignFlags::LEFT if self.axis == LogicalAxis::Block => {
+            AlignFlags::LEFT if axis == LogicalAxis::Block => {
                 if alignment_container_writing_mode.is_horizontal() ||
                     alignment_container_writing_mode.block_start_physical_side() ==
                         PhysicalSide::Left
@@ -1510,7 +1563,7 @@ impl AbsoluteAxisSolver {
                 }
             },
             // https://drafts.csswg.org/css-align/#valdef-justify-content-right
-            AlignFlags::RIGHT if self.axis == LogicalAxis::Block => {
+            AlignFlags::RIGHT if axis == LogicalAxis::Block => {
                 if alignment_container_writing_mode.is_horizontal() ||
                     alignment_container_writing_mode.block_start_physical_side() ==
                         PhysicalSide::Right

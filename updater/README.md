@@ -63,23 +63,26 @@ build, so two builds of one commit differ.
 
 ## Making a release
 
-1. The workflow Package builds the program and writes to `target/package`, among others,
-   `sanderling-VERSION-windows-x64-setup.exe` for people and `sanderling-VERSION-windows-x64.tar.zst`
-   for updates. The version has to be higher than the last one, as in `0.1.0-preview.2`.
+1. The workflow Package builds the program for both kinds of processors and writes to
+   `target/package`, among others, `sanderling-VERSION-windows-x64-setup.exe` for people and
+   `sanderling-VERSION-windows-x64.tar.zst` for updates, and the same with `windows-arm64`. A copy
+   takes updates for the processor it was built for. Only the version for x64 on an ARM computer takes
+   the package for ARM, as its pages do not start there; without one it takes its own. The version
+   has to be higher than the last one, as in `0.1.0-preview.2`.
 2. Put the packages of all systems in one folder, and describe them:
 
        sanderling-release announce VERSION OLDEST_SAFE ADDRESS sanderling-VERSION-*.tar.zst \
-           sanderling-VERSION-x86_64.AppImage
+           sanderling-VERSION-x86_64.AppImage sanderling-VERSION-aarch64.AppImage
 
    macOS has a package of its own besides the `.dmg`, `sanderling-VERSION-macos-arm64.tar.zst`, which
-   has to be published too. The AppImage is the file that people download.
+   has to be published too. The AppImages are the files that people download.
 
    `ADDRESS` is the folder they are downloaded from, for a release on GitHub
    `https://github.com/OWNER/REPOSITORY/releases/download/vVERSION`. Add `--urgent` in front of the
    version if it closes a hole, and set `OLDEST_SAFE` to the first version without it.
 3. Publish the packages with the release.
 4. On the computer with the key, `packaging/sign-update.cmd.template` does the rest. Copy it next to the
-   key as `sign-update.cmd`, fill in the version and the hashes of the three packages from
+   key as `sign-update.cmd`, fill in the version and the hashes of the four packages from
    the `SHA256SUMS.txt` of the builds, and double-click the copy. It fetches them from the release,
    stops if one is not what was built, and writes `preview.txt`. By hand:
 

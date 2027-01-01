@@ -22,6 +22,7 @@ use style::{Atom, Zero};
 use taffy::style_helpers::{TaffyMaxContent, TaffyMinContent};
 use taffy::{AvailableSpace, GridItemStyle, LayoutGridContainer, MaybeMath, RequestedAxis, RunMode};
 
+use super::line_relative::{line_relative_sides, physical_rect, physical_sides};
 use super::subgrid::InheritedTracks;
 use super::{
     SpecificTaffyGridInfo, TaffyContainer, TaffyItemBox, TaffyItemBoxInner, TaffyStyloStyle,
@@ -39,7 +40,7 @@ use crate::fragment_tree::{
     FragmentFlags, LayoutRootFragment, PhysicalBoxSides, SpecificLayoutInfo,
 };
 use crate::geom::{
-    LogicalRect, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize, PhysicalVec,
+    LogicalRect, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSize, PhysicalVec,
 };
 use crate::layout_box_base::{
     BlockSizeDependence, IndependentFormattingContextLayoutResult, LayoutBoxBase,
@@ -583,10 +584,41 @@ fn compute_child_layout(
                 .map(Au::from_f32_px)
                 .map_or_else(SizeConstraint::default, SizeConstraint::Definite);
 
+            // Sanderling: the lines of an item can be perpendicular to those of the grid. Then the
+            // height of its area is the space for them.
+            let margins = pbm.margin.map(|margin| margin.auto_is(Au::zero)).block_sum();
+            let margins = margins.to_f32_px();
+            let area_height = inputs
+                .available_space
+                .height
+                .into_option()
+                .map(|height| match inputs.run_mode {
+                    // Taffy has already subtracted them.
+                    RunMode::PerformLayout => height + margins,
+                    _ => height,
+                })
+                .or(inputs.parent_size.height);
+            let available_block_size = area_height
+                .map(|height| Au::from_f32_px((height - pb_sum.block - margins).max(0.0)));
+            let area = ContainingBlock {
+                size: ContainingBlockSize::new(
+                    containing_block.inline_size(),
+                    area_height
+                        .map(Au::from_f32_px)
+                        .map_or_else(SizeConstraint::default, SizeConstraint::Definite),
+                ),
+                style: containing_block.style,
+            };
+            let containing_block = match independent_context.is_orthogonal_to_parent() {
+                true => &area,
+                false => containing_block,
+            };
+
             // Compute inline size
             let inline_size = content_box_known_dimensions.width.unwrap_or_else(|| {
                 let constraint_space =
-                    ConstraintSpace::new(tentative_block_size, style, preferred_aspect_ratio);
+                    ConstraintSpace::new(tentative_block_size, style, preferred_aspect_ratio)
+                        .with_available_block_size(available_block_size.into());
 
                 // TODO: pass min- and max- size
                 let result =
@@ -763,10 +795,15 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         let fragment_flags = child.with_base(|base| base.base_fragment_info.flags);
         let subgridded_axes = child.subgridded_axes();
         let stylo_style = AtomicRef::map(child, |c| &*c.style);
+        let position = self.style.get_position();
         TaffyStyloStyle {
             subgridded_axes,
             place: self.places.get(id).copied().unwrap_or(NO_PLACE),
-            ..TaffyStyloStyle::new(stylo_style, fragment_flags)
+            alignment_of_items: taffy::Size {
+                width: position.justify_items.computed.0.0,
+                height: position.align_items.0,
+            },
+            ..TaffyStyloStyle::new(stylo_style, fragment_flags, self.style.writing_mode)
         }
     }
 
@@ -843,7 +880,7 @@ impl TaffyContainerContext<'_> {
                 |inherited| inherited.axes(),
             ),
             inherited_tracks: self.inherited_tracks.clone(),
-            ..TaffyStyloStyle::new(self.style, self.fragment_flags)
+            ..TaffyStyloStyle::new(self.style, self.fragment_flags, self.style.writing_mode)
         }
     }
 
@@ -1190,12 +1227,23 @@ impl TaffyContainer {
         };
 
         let writing_mode = containing_block.style.writing_mode;
-        let physical_padding = pbm.padding.to_physical(writing_mode);
-        let physical_border = pbm.border.to_physical(writing_mode);
-        let content_box_offset = PhysicalVec::new(
-            physical_padding.left + physical_border.left,
-            physical_padding.top + physical_border.top,
-        );
+        let grid_mode = container_style.writing_mode;
+        let padding_and_border = pbm.padding + pbm.border;
+        // The writing mode of the grid is parallel to that of the block around it here, or the
+        // latter is that of the grid itself.
+        let content_box_offset = {
+            let sides = padding_and_border.to_physical(writing_mode);
+            let sides = line_relative_sides(
+                taffy::Rect {
+                    left: sides.left,
+                    right: sides.right,
+                    top: sides.top,
+                    bottom: sides.bottom,
+                },
+                grid_mode,
+            );
+            PhysicalVec::new(sides.left, sides.top)
+        };
         let mut out_of_flow_candidates = output.oof_candidates.iter();
         let container_content_size = LogicalVec2 {
             inline: content_box_size_override.inline_size(),
@@ -1212,10 +1260,6 @@ impl TaffyContainer {
             .map(|child| (**child).borrow_mut())
             .enumerate()
             .map(|(child_id, mut child)| {
-                fn rect_to_physical_sides<T>(rect: taffy::Rect<T>) -> PhysicalSides<T> {
-                    PhysicalSides::new(rect.top, rect.right, rect.bottom, rect.left)
-                }
-
                 fn size_and_pos_to_physical_rect<T: Default>(
                     position: taffy::Point<T>,
                     size: taffy::Size<T>,
@@ -1228,9 +1272,9 @@ impl TaffyContainer {
 
                 let layout = &child.taffy_layout;
 
-                let padding = rect_to_physical_sides(layout.padding.map(Au::from_f32_px));
-                let border = rect_to_physical_sides(layout.border.map(Au::from_f32_px));
-                let margin = rect_to_physical_sides(layout.margin.map(Au::from_f32_px));
+                let padding = physical_sides(layout.padding.map(Au::from_f32_px), grid_mode);
+                let border = physical_sides(layout.border.map(Au::from_f32_px), grid_mode);
+                let margin = physical_sides(layout.margin.map(Au::from_f32_px), grid_mode);
 
                 // Compute content box size and position.
                 //
@@ -1269,6 +1313,9 @@ impl TaffyContainer {
                 let mut content_rect = content_rect;
                 content_rect.size.width += missing(layout.location.x, layout.size.width);
                 content_rect.size.height += missing(layout.location.y, layout.size.height);
+                let content_rect = physical_rect(content_rect, grid_mode, container_content_size);
+                let padding_and_border_above =
+                    Au::from_f32_px(layout.padding.top) + Au::from_f32_px(layout.border.top);
 
                 let child_specific_layout_info: Option<SpecificLayoutInfo> =
                     std::mem::take(&mut container_ctx.child_specific_layout_infos[child_id]);
@@ -1306,10 +1353,10 @@ impl TaffyContainer {
                         )
                         .with_baselines(Baselines {
                             first: child.taffy_baselines.first.map(|baseline| {
-                                Au::from_f32_px(baseline) - padding.top - border.top
+                                Au::from_f32_px(baseline) - padding_and_border_above
                             }),
                             last: child.taffy_baselines.last.map(|baseline| {
-                                Au::from_f32_px(baseline) - padding.top - border.top
+                                Au::from_f32_px(baseline) - padding_and_border_above
                             }),
                         });
 
@@ -1443,6 +1490,7 @@ impl TaffyContainer {
                                     ),
                                 )
                             })
+                            .map(|rect| physical_rect(rect, grid_mode, container_content_size))
                             .unwrap_or_default();
 
                         let static_position_rect = LogicalRect::from_physical(
@@ -1566,12 +1614,14 @@ impl TaffyContainer {
             content_block_size: container_content_size.block,
             content_inline_size_for_table: None,
             baselines: Baselines {
-                first: output.baselines.first.map(|baseline| {
-                    Au::from_f32_px(baseline) - pbm.padding.block_start - pbm.border.block_start
-                }),
-                last: output.baselines.last.map(|baseline| {
-                    Au::from_f32_px(baseline) - pbm.padding.block_start - pbm.border.block_start
-                }),
+                first: output
+                    .baselines
+                    .first
+                    .map(|baseline| Au::from_f32_px(baseline) - content_box_offset.y),
+                last: output
+                    .baselines
+                    .last
+                    .map(|baseline| Au::from_f32_px(baseline) - content_box_offset.y),
             },
 
             depends_on_block_constraints,

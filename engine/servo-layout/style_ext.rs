@@ -8,6 +8,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use servo_config::pref;
 use style::Zero;
 use style::color::AbsoluteColor;
+use style::computed_value_flags::ComputedValueFlags;
 use style::computed_values::direction::T as Direction;
 use style::computed_values::isolation::T as ComputedIsolation;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
@@ -19,6 +20,7 @@ use style::properties::ComputedValues;
 use style::properties::longhands::backface_visibility::computed_value::T as BackfaceVisiblity;
 use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::properties::longhands::column_span::computed_value::T as ColumnSpan;
+use style::properties::longhands::flex_direction::computed_value::T as FlexDirection;
 use style::properties::longhands::flex_wrap::computed_value::T as FlexWrap;
 use style::servo::selector_parser::PseudoElement;
 use style::values::CSSFloat;
@@ -224,6 +226,15 @@ pub(crate) struct AspectRatio {
 }
 
 impl AspectRatio {
+    /// Sanderling: the same with the axes exchanged. The sizes of the edges already are those that the
+    /// container sees.
+    pub(crate) fn turned(self) -> Self {
+        Self {
+            i_over_b: 1.0 / self.i_over_b,
+            ..self
+        }
+    }
+
     /// Given one side length, compute the other one.
     pub(crate) fn compute_dependent_size(
         &self,
@@ -390,6 +401,9 @@ pub(crate) trait ComputedValuesExt {
         &self,
         padding_border_sums: &LogicalVec2<Au>,
     ) -> Option<AspectRatio>;
+    /// Sanderling: a writing mode with the axes of the container, in which a box gets its sizes.
+    /// It says nothing about where these axes start.
+    fn writing_mode_of_sizes(&self) -> WritingMode;
     fn background_is_transparent(&self) -> bool;
     fn webrender_primitive_flags(&self) -> wr::PrimitiveFlags;
     fn bidi_control_chars(&self) -> (&'static str, &'static str);
@@ -784,6 +798,15 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
+        // Sanderling: lines in another direction than those around the box.
+        // <https://drafts.csswg.org/css-writing-modes/#block-flow>
+        if self
+            .flags
+            .contains(ComputedValueFlags::HAS_OTHER_WRITING_MODE_THAN_PARENT)
+        {
+            return true;
+        }
+
         // TODO: We need to handle CSS Contain here.
         // Sanderling: containers for size queries do.
         !self.used_container_type().is_empty()
@@ -1035,6 +1058,19 @@ impl ComputedValuesExt for ComputedValues {
         *self.get__servo_top_layer() == TopLayer::Auto
     }
 
+    fn writing_mode_of_sizes(&self) -> WritingMode {
+        if !self
+            .flags
+            .contains(ComputedValueFlags::IS_ORTHOGONAL_TO_PARENT)
+        {
+            self.writing_mode
+        } else if self.writing_mode.is_vertical() {
+            WritingMode::horizontal_tb()
+        } else {
+            WritingMode::WRITING_MODE_VERTICAL_RL
+        }
+    }
+
     /// Resolve the preferred aspect ratio for a box that doesn't have a natural
     /// aspect ratio.
     fn preferred_aspect_ratio_for_non_replaced(
@@ -1074,7 +1110,8 @@ impl ComputedValuesExt for ComputedValues {
         }
 
         let to_logical_ratio = |physical_ratio| {
-            if self.writing_mode.is_horizontal() {
+            // Changed for Sanderling: the sizes of a box are those that its container sees.
+            if self.writing_mode_of_sizes().is_horizontal() {
                 physical_ratio
             } else {
                 1.0 / physical_ratio
@@ -1205,12 +1242,31 @@ impl ComputedValuesExt for ComputedValues {
         let inline_end_direction = self.writing_mode.inline_end_physical_side();
         let block_end_direction = self.writing_mode.block_end_physical_side();
 
-        let rightward = inline_end_direction == PhysicalSide::Right ||
+        let mut rightward = inline_end_direction == PhysicalSide::Right ||
             block_end_direction == PhysicalSide::Right;
-        let downward = inline_end_direction == PhysicalSide::Bottom ||
+        let mut downward = inline_end_direction == PhysicalSide::Bottom ||
             block_end_direction == PhysicalSide::Bottom;
 
-        // TODO(stevennovaryo): We should consider the flex-container's CSS (e.g. flow-direction: column-reverse).
+        // Sanderling: what does not fit into a flex container with a reversed direction can be reached
+        // by scrolling to the other side.
+        // <https://drafts.csswg.org/css-overflow-3/#scrollable-overflow-region>
+                if self.get_box().display.inside() == stylo::DisplayInside::Flex {
+            let position = self.get_position();
+            let wrap_is_reversed = position.flex_wrap.contains(FlexWrap::WRAP_REVERSE);
+            let (inline_is_reversed, block_is_reversed) = match position.flex_direction {
+                FlexDirection::Row => (false, wrap_is_reversed),
+                FlexDirection::RowReverse => (true, wrap_is_reversed),
+                FlexDirection::Column => (wrap_is_reversed, false),
+                FlexDirection::ColumnReverse => (wrap_is_reversed, true),
+            };
+            let (horizontal_is_reversed, vertical_is_reversed) =
+                match self.writing_mode.is_vertical() {
+                    true => (block_is_reversed, inline_is_reversed),
+                    false => (inline_is_reversed, block_is_reversed),
+                };
+            rightward ^= horizontal_is_reversed;
+            downward ^= vertical_is_reversed;
+        }
         OverflowDirection {
             rightward,
             downward,

@@ -39,6 +39,7 @@ use tokio::sync::oneshot;
 pub use self::protocol::{PROTOCOL_PORT, TABS_OPTION, serve_protocol};
 pub use self::session::run_session;
 pub use self::tabs::run_tabs;
+pub(crate) use self::tabs::{GivenInput, console_event, dialog_event, encode};
 
 /// Where it listens if nothing else is said, as other drivers do.
 pub const PORT: u16 = 4444;

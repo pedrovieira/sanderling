@@ -1,7 +1,7 @@
 //! The open tabs, and what Servo tells us about their pages.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use servo::{
     UserContentManager, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     WindowRenderingContext, WorldDocumentId, WorldMessage,
 };
+use serde_json::Value;
 use url::Url;
 use vello_cpu::Pixmap;
 use winit::dpi::PhysicalSize;
@@ -35,13 +36,14 @@ use crate::capture_sign;
 use crate::film_places;
 use crate::full_screen_note;
 use crate::history;
+use crate::driver::{console_event, dialog_event};
 use crate::inspect::{self, Inspector};
 use crate::no_sandbox;
 use crate::on_screen;
 use crate::picture;
 use crate::session::{Saved, SavedTab};
 use crate::settings_page;
-use crate::strip::{self, TabView};
+use crate::strip::{self, TabGroup, TabView};
 use crate::tab_color::TabColor;
 use crate::window::Window;
 
@@ -451,6 +453,13 @@ pub struct Tabs {
     /// Lists, dialogs and such that pages have asked for, and those they no longer want.
     pub controls: RefCell<Vec<(WebViewId, EmbedderControl)>>,
     pub hidden_controls: RefCell<Vec<EmbedderControlId>>,
+    /// What the pages that extensions control have on the screen and wait for, as
+    /// `Page.javascriptDialogOpening` has it.
+    pub dialogs: RefCell<HashMap<WebViewId, Value>>,
+    /// The text for each that was accepted.
+    pub accepted_dialogs: RefCell<HashMap<WebViewId, String>>,
+    /// What extensions answer: whether they accept, and a text.
+    pub dialog_answers: RefCell<Vec<(WebViewId, bool, Option<String>)>>,
     /// Pages whose servers ask for a name and a password.
     pub sign_in_requests: RefCell<Vec<(WebViewId, AuthenticationRequest)>>,
     /// Passkeys that pages have asked for, and those they no longer want.
@@ -555,6 +564,9 @@ impl Tabs {
             pop_ups_allowed_on: RefCell::default(),
             controls: RefCell::default(),
             hidden_controls: RefCell::default(),
+            dialogs: RefCell::default(),
+            accepted_dialogs: RefCell::default(),
+            dialog_answers: RefCell::default(),
             sign_in_requests: RefCell::default(),
             passkey_news: RefCell::default(),
             capture_requests: RefCell::default(),
@@ -695,6 +707,7 @@ impl Tabs {
                 title: name(tab),
                 icon: tab.icon.clone(),
                 color: tab.color,
+                group: self.group_of(tab),
                 is_loading: tab.is_loading || tab.is_asking(),
                 can_stop: tab.can_stop(),
                 progress: tab.progress(),
@@ -706,6 +719,33 @@ impl Tabs {
                 is_capturing: tab.captures.running().next().is_some(),
             })
             .collect()
+    }
+
+    fn group_of(&self, tab: &Tab) -> Option<TabGroup> {
+        let page = tab.webview.as_ref().map(WebView::id);
+        let look = self.extensions.group_look(page, tab.id.0)?;
+        Some(TabGroup {
+            title: look.title,
+            color: TabColor::named(look.color),
+        })
+    }
+
+    /// The group that an extension has put a tab into.
+    pub fn group_at(&self, index: usize) -> Option<TabGroup> {
+        self.group_of(self.tabs.borrow().get(index)?)
+    }
+
+    pub fn leave_group(&self, index: usize) {
+        let page = (self.tabs.borrow().get(index)).and_then(|tab| Some(tab.webview.as_ref()?.id()));
+        if let Some(page) = page {
+            self.extensions.ungroup(page);
+        }
+    }
+
+    /// Shows the groups that tabs are in now.
+    pub fn groups_changed(&self) {
+        self.is_changed.set(true);
+        self.window.request_redraw();
     }
 
     /// The number of a page's tab, see [`TabId`].
@@ -741,6 +781,30 @@ impl Tabs {
 
     pub fn has(&self, id: WebViewId) -> bool {
         self.index(id).is_some()
+    }
+
+    pub fn webview(&self, id: WebViewId) -> Option<WebView> {
+        let index = self.index(id)?;
+        self.tabs.borrow()[index].webview.clone()
+    }
+
+    /// The addresses in the history of a page, and which of them it is at.
+    pub fn history_of(&self, id: WebViewId) -> (Vec<Url>, usize) {
+        let index = self.index(id);
+        index.map(|index| self.tabs.borrow()[index].history.clone()).unwrap_or_default()
+    }
+
+    /// Keeps the memory of a page until it goes somewhere else.
+    pub fn stay_awake(&self, id: WebViewId) {
+        if let Some(index) = self.index(id) {
+            self.tabs.borrow_mut()[index].must_stay = true;
+        }
+    }
+
+    /// An extension answers what a page asks the person.
+    pub fn answer_dialog(&self, page: WebViewId, accepts: bool, text: Option<String>) {
+        self.dialog_answers.borrow_mut().push((page, accepts, text));
+        self.window.request_redraw();
     }
 
     /// Who a page's messages are from.
@@ -1413,8 +1477,9 @@ impl Tabs {
             };
             closed.push((tab, Instant::now()));
         }
-        if let Some(webview) = tab.webview {
-            self.leave(webview);
+        match tab.webview {
+            Some(webview) => self.leave(webview),
+            None => self.extensions.empty_closed(tab.id.0),
         }
         let active = self.active.get();
         if index < active {
@@ -1921,6 +1986,7 @@ impl WebViewDelegate for Tabs {
         id: InputEventId,
         result: InputEventResult,
     ) {
+        self.extensions.input_handled(id);
         if self.save_key.get() == Some(id) {
             self.save_key.set(None);
             let is_free = !result.intersects(
@@ -2007,6 +2073,11 @@ impl WebViewDelegate for Tabs {
     }
 
     fn show_console_message(&self, page: WebView, level: servo::ConsoleLogLevel, message: String) {
+        if self.extensions.is_controlled(page.id()) {
+            let context = self.inspector.main_context(page.id()).unwrap_or_default();
+            let (method, params) = console_event(level, &message, context);
+            self.inspector.emit(page.id(), method, params);
+        }
         if self.devtools_open.get() && self.is_active(&page)
             && let Some(log) = self.console.borrow().as_ref()
         {
@@ -2227,10 +2298,21 @@ impl WebViewDelegate for Tabs {
             opener: Some(opener),
             ..Tab::default()
         };
+        let page = tab.webview.as_ref().map(WebView::id);
         self.add(index, tab, true);
+        if let Some(page) = page {
+            self.extensions.tab_opened(parent.id(), page);
+        }
     }
 
     fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
+        if let EmbedderControl::SimpleDialog(dialog) = &control
+            && self.inspector.is_watched(webview.id())
+        {
+            let frame = net::inspector::frame_of(webview.id());
+            let dialog = dialog_event(&webview, dialog, &frame);
+            self.dialogs.borrow_mut().insert(webview.id(), dialog);
+        }
         self.controls.borrow_mut().push((webview.id(), control));
         self.window.request_redraw();
     }
@@ -2595,6 +2677,12 @@ impl extensions::Tabs for Tabs {
         Ok(())
     }
 
+    fn move_to(&self, tab: WebViewId, index: usize) -> Result<(), String> {
+        let from = self.index(tab).ok_or("There is no such tab.")?;
+        Tabs::move_tab(self, from, index.min(self.count() - 1));
+        Ok(())
+    }
+
     fn open_popup(&self, extension_id: &str) -> Result<(), String> {
         *self.popup_wanted.borrow_mut() = Some(extension_id.to_owned());
         self.window.request_redraw();
@@ -2667,8 +2755,10 @@ impl Tabs {
         denied.collect()
     }
 
-    /// The user wants no page of this window to go on with cameras and such.
+    /// The user wants no page of this window to go on with cameras and such, and no extension to
+    /// control one.
     pub fn stop_captures(&self) {
+        self.extensions.stop_control(|page| self.has(page));
         for tab in self.tabs.borrow_mut().iter_mut() {
             if tab.captures.is_busy() {
                 tab.captures.stop();

@@ -375,7 +375,7 @@ impl Work {
             .begin_update()
             .ok_or("another window is updating already")?;
         if self.installation.wants(&news.version)
-            && let Some(package) = news.packages.get(self.installation.system())
+            && let Some(package) = self.installation.package(&news.packages)
         {
             if !package.is_sound() {
                 return Err("the package cannot be fetched safely".into());

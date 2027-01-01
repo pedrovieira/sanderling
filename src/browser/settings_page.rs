@@ -18,6 +18,7 @@ use super::updating::{MOVE_IT, status_line};
 use super::windows::Shared;
 use super::{App, Browser};
 use crate::appearance::Appearance;
+use crate::settings::OnDisk;
 use crate::settings_page::{Question, address, is_own};
 use crate::updates::{Status, name_of_this_version};
 use crate::{address as addresses, default_browser, files, private};
@@ -75,6 +76,7 @@ enum Change {
     KeepHistory(bool),
     GuessLinks(bool),
     GmailAhead(bool),
+    MachineCodeOnDisk(bool),
     UsageReport(bool),
     /// 0 is never.
     SleepAfterMinutes(f32),
@@ -259,6 +261,13 @@ impl Browser {
             Change::GmailAhead(is_on) => {
                 self.settings.gmail_ahead = is_on;
                 self.tabs.want_ahead(is_on);
+                self.save_settings();
+            }
+            Change::MachineCodeOnDisk(is_on) => {
+                self.settings.machine_code_on_disk = (!is_on).then_some(OnDisk::Nothing);
+                if !is_on {
+                    servo::stop_keeping_machine_code();
+                }
                 self.save_settings();
             }
             Change::SleepAfterMinutes(minutes) => {
@@ -463,6 +472,7 @@ impl Browser {
             "microphone_allowed_on": settings.microphone_allowed_on,
             "keep_history": self.keeps_history(),
             "gmail_ahead": settings.gmail_ahead,
+            "machine_code_on_disk": settings.machine_code_on_disk != Some(OnDisk::Nothing),
             "guess_links": settings.guess_links.unwrap_or(true),
             // Null in copies that do not count, which get no switch.
             "usage_report": self.can_count_usage().then(|| self.counts_usage()),

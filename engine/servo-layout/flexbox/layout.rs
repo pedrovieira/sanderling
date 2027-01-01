@@ -38,7 +38,7 @@ use crate::fragment_tree::{
     BoxFragment, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect, FragmentChildren,
     FragmentFlags, LayoutRootFragment, PhysicalBoxSides, SpecificLayoutInfo,
 };
-use crate::geom::{AuOrAuto, LogicalRect, LogicalSides, LogicalVec2};
+use crate::geom::{AuOrAuto, LogicalRect, LogicalSides, LogicalVec2, starts_at_same_side};
 use crate::layout_box_base::{
     BlockSizeDependence, IndependentFormattingContextLayoutResult,
     record_last_layout_block_size_dependence,
@@ -507,12 +507,30 @@ impl FlexContainerConfig {
     }
 
     fn resolve_align_self_for_child(&self, child_style: &ComputedValues) -> AlignFlags {
-        self.resolve_reversable_flex_alignment(
-            child_style
-                .resolve_align_self(self.align_items, AlignFlags::STRETCH)
-                .0,
-            self.flex_wrap_is_reversed,
-        )
+        let alignment = child_style
+            .resolve_align_self(self.align_items, AlignFlags::STRETCH)
+            .0;
+        // Sanderling: the sides of the item itself, whose lines can run in another direction.
+        let is_start = match alignment.value() {
+            AlignFlags::SELF_START => true,
+            AlignFlags::SELF_END => false,
+            _ => {
+                return self
+                    .resolve_reversable_flex_alignment(alignment, self.flex_wrap_is_reversed);
+            },
+        };
+        let cross_axis = match self.flex_axis {
+            FlexAxis::Row => LogicalAxis::Block,
+            FlexAxis::Column => LogicalAxis::Inline,
+        };
+        let starts_at_same_side =
+            starts_at_same_side(child_style.writing_mode, self.writing_mode, cross_axis);
+        let side = if is_start == starts_at_same_side {
+            AlignFlags::START
+        } else {
+            AlignFlags::END
+        };
+        self.resolve_reversable_flex_alignment(alignment.flags() | side, self.flex_wrap_is_reversed)
     }
 
     fn resolve_justify_content_for_child(&self) -> AlignFlags {
@@ -1488,17 +1506,6 @@ impl<'a> FlexItem<'a> {
     }
 }
 
-fn cross_axis_is_item_block_axis(
-    container_is_horizontal: bool,
-    item_is_horizontal: bool,
-    flex_axis: FlexAxis,
-) -> bool {
-    let item_is_orthogonal = item_is_horizontal != container_is_horizontal;
-    let container_is_row = flex_axis == FlexAxis::Row;
-
-    container_is_row ^ item_is_orthogonal
-}
-
 /// Whether an item with a computed preferred cross size of `auto` will stretch
 /// to fill the cross size of its flex line.
 /// <https://drafts.csswg.org/css-flexbox/#stretched>
@@ -2100,6 +2107,16 @@ impl InitialFlexLineLayout<'_> {
                         AlignFlags::FLEX_START
                     }
                 },
+                // Sanderling: columns of vertical boxes are side by side.
+                AlignFlags::LEFT | AlignFlags::RIGHT
+                    if flex_context.config.writing_mode.is_vertical() =>
+                {
+                    let is_left = justify_content_style.value() == AlignFlags::LEFT;
+                    match is_left == flex_context.config.writing_mode.is_vertical_lr() {
+                        true => AlignFlags::START,
+                        false => AlignFlags::END,
+                    }
+                },
                 // On the block axis these keywords are not parallel with the
                 // left-right axis, so they behave as `start`.
                 AlignFlags::LEFT | AlignFlags::RIGHT => AlignFlags::FLEX_START,
@@ -2230,14 +2247,8 @@ impl FlexItem<'_> {
         let independent_formatting_context = &self.box_.independent_formatting_context;
         let is_table = independent_formatting_context.is_table();
         let mut positioning_context = PositioningContext::default();
-        let item_writing_mode = independent_formatting_context.style().writing_mode;
-        let item_is_horizontal = item_writing_mode.is_horizontal();
         let flex_axis = flex_context.config.flex_axis;
-        let cross_axis_is_item_block_axis = cross_axis_is_item_block_axis(
-            containing_block.style.writing_mode.is_horizontal(),
-            item_is_horizontal,
-            flex_axis,
-        );
+        let cross_axis_is_item_block_axis = flex_axis == FlexAxis::Row;
 
         let (inline_size, block_size) = if cross_axis_is_item_block_axis {
             let cross_size = match used_cross_size_override {
@@ -2444,11 +2455,7 @@ impl FlexItem<'_> {
         let independent_formatting_context = &self.box_.independent_formatting_context;
         let is_table = independent_formatting_context.is_table();
         let item_style = independent_formatting_context.style();
-        let cross_axis_is_item_block_axis = cross_axis_is_item_block_axis(
-            containing_block.style.writing_mode.is_horizontal(),
-            item_style.writing_mode.is_horizontal(),
-            flex_context.config.flex_axis,
-        );
+        let cross_axis_is_item_block_axis = flex_context.config.flex_axis == FlexAxis::Row;
         let is_intrinsic_lp = |size: &Size<LengthPercentage>| {
             matches!(
                 size,
@@ -2462,8 +2469,8 @@ impl FlexItem<'_> {
             )
         };
         if !cross_axis_is_item_block_axis {
-            let min_block = item_style.min_box_size(item_style.writing_mode).block;
-            let max_block = item_style.max_box_size(item_style.writing_mode).block;
+            let min_block = item_style.min_box_size(flex_context.config.writing_mode).block;
+            let max_block = item_style.max_box_size(flex_context.config.writing_mode).block;
             let min_block_is_extrinsic = !is_intrinsic_lp(&min_block) &&
                 (!min_block.is_initial() ||
                     item_style.establishes_scroll_container(self.box_.base_fragment_info().flags));
@@ -2785,11 +2792,9 @@ impl FlexItemBox {
     ) -> FlexItem<'_> {
         let flex_axis = config.flex_axis;
         let style = self.style();
-        let cross_axis_is_item_block_axis = cross_axis_is_item_block_axis(
-            containing_block.style.writing_mode.is_horizontal(),
-            style.writing_mode.is_horizontal(),
-            flex_axis,
-        );
+        // Sanderling: all sizes of an item are those that the container sees, also if the lines of the
+        // item are perpendicular to those of the container.
+        let cross_axis_is_item_block_axis = flex_axis == FlexAxis::Row;
         let main_axis = if cross_axis_is_item_block_axis {
             LogicalAxis::Inline
         } else {
@@ -2905,7 +2910,8 @@ impl FlexItemBox {
                 // content sizes have both.
                 if cross_axis_is_item_block_axis && !flex_item.is_replaced() {
                     let constraint_space =
-                        ConstraintSpace::new(cross_size, style, preferred_aspect_ratio);
+                        ConstraintSpace::new(cross_size, style, preferred_aspect_ratio)
+                            .with_available_block_size(stretch_size.cross.into());
                     return flex_item
                         .inline_content_sizes(layout_context, &constraint_space)
                         .sizes;
@@ -2927,7 +2933,8 @@ impl FlexItemBox {
                 // The main axis is the inline axis, so we can get the content size from the normal
                 // preferred widths calculation.
                 let constraint_space =
-                    ConstraintSpace::new(cross_size, style, preferred_aspect_ratio);
+                    ConstraintSpace::new(cross_size, style, preferred_aspect_ratio)
+                        .with_available_block_size(stretch_size.cross.into());
                 let content_sizes = flex_item
                     .inline_content_sizes(layout_context, &constraint_space)
                     .sizes;

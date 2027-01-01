@@ -26,8 +26,6 @@ const UNSUPPORTED_KEYS: [&str; 2] = ["devtools_page", "omnibox"];
 /// Chrome, any page of an extension can ask to read the clipboard.
 pub(super) const CLIPBOARD_READ: &str = "clipboardRead";
 
-/// Permissions for functions that Sanderling does not have yet.
-const UNSUPPORTED_PERMISSIONS: [&str; 1] = ["debugger"];
 
 pub struct Extension {
     pub manifest_version: u32,
@@ -359,10 +357,15 @@ struct Placeholder {
 }
 
 impl Extension {
+    /// Is not the same after an update: every version that is installed has a folder of its own.
+    pub(super) fn source(&self) -> Vec<u8> {
+        let manifest = std::fs::read(self.folder.join("manifest.json")).unwrap_or_default();
+        [self.folder.as_os_str().as_encoded_bytes(), b"\0", &manifest].concat()
+    }
+
     /// What it needs that Sanderling does not have yet, in words for the user.
     pub fn missing_parts(&self) -> String {
         let parts = self.unsupported.iter().map(|name| match name.as_str() {
-            "debugger" => "controlling pages as a developer tool",
             "devtools_page" => "developer tools",
             "omnibox" => "words of its own in the address bar",
             other => other,
@@ -387,9 +390,9 @@ impl Extension {
         let (namespace, name) = api.split_once('.').unwrap_or((api, ""));
         match namespace {
             "alarms" | "bookmarks" | "browsingData" | "contextMenus" | "cookies"
-            | "desktopCapture" | "downloads"
+            | "debugger" | "desktopCapture" | "downloads"
             | "fontSettings" | "history" | "identity" | "idle" | "management" | "notifications"
-            | "offscreen" | "proxy" | "search" | "sidePanel" | "tabCapture" | "topSites" | "userScripts"
+            | "offscreen" | "proxy" | "search" | "sidePanel" | "tabCapture" | "tabGroups" | "topSites" | "userScripts"
             | "webNavigation" | "webRequest" => self.has_permission(namespace),
             "declarativeNetRequest" => {
                 self.has_permission(namespace)
@@ -581,11 +584,6 @@ impl Extension {
         let unsupported = UNSUPPORTED_KEYS
             .into_iter()
             .filter(|key| json.get(key).is_some())
-            .chain(
-                UNSUPPORTED_PERMISSIONS
-                    .into_iter()
-                    .filter(|name| permissions.iter().any(|permission| permission == name)),
-            )
             .map(str::to_owned)
             .collect();
         let commands = manifest

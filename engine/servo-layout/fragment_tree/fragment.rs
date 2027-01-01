@@ -188,6 +188,9 @@ pub(crate) struct TextFragment {
     /// The range of characters this [`TextFragment`] represents within the text of its
     /// original DOM node (modified by text transformation).
     pub character_range_in_dom_node: Range<Utf32CodeUnits>,
+    /// Sanderling: whether this is vertical text with letters that stand upright.
+    pub is_upright: bool,
+
     /// Whether or not this [`TextFragment`] is an empty fragment added for the
     /// benefit of placing a text cursor on an otherwise empty editable line.
     pub is_empty_for_text_cursor: bool,
@@ -660,8 +663,21 @@ impl TextFragment {
         &self,
         point_in_fragment: Point2D<Au, CSSPixel>,
     ) -> Option<Utf32CodeUnits> {
+        // Sanderling: vertical text is searched as if it were horizontal.
+        let rect = self.base.rect();
+        let writing_mode = self.style().writing_mode;
+        let (point_in_fragment, height, end_of_fragment) = if !writing_mode.is_vertical() {
+            (point_in_fragment, rect.height(), rect.max_y())
+        } else {
+            let point = match goes_upwards(writing_mode) {
+                true => Point2D::new(rect.height() - point_in_fragment.y, point_in_fragment.x),
+                false => Point2D::new(point_in_fragment.y, rect.width() - point_in_fragment.x),
+            };
+            (point, rect.width(), rect.width())
+        };
+
         // If the click was far enough above the top of the fragment, then pick the first index.
-        let max_vertical_offset = self.base.rect().height().scale_by(0.25);
+        let max_vertical_offset = height.scale_by(0.25);
         if point_in_fragment.y < -max_vertical_offset {
             return Some(self.character_range_in_dom_node.start);
         }
@@ -671,7 +687,7 @@ impl TextFragment {
         //
         // TODO: It would be nice to just return the last offset here, but <textarea>
         // does not currently make a fragment for all selection indices.
-        if point_in_fragment.y > self.base.rect().max_y() + max_vertical_offset {
+        if point_in_fragment.y > end_of_fragment + max_vertical_offset {
             return None;
         }
 
@@ -816,6 +832,36 @@ pub(crate) enum CumulativeContentRectCalculation<'a> {
 impl<'a> From<&'a LayoutThread> for CumulativeContentRectCalculation<'a> {
     fn from(layout_thread: &'a LayoutThread) -> Self {
         Self::Lazy { layout_thread }
+    }
+}
+
+/// Sanderling: whether the letters of vertical text follow each other from bottom to top.
+pub(crate) fn goes_upwards(writing_mode: WritingMode) -> bool {
+    writing_mode.is_vertical_lr() && !writing_mode.is_line_inverted()
+}
+
+/// Sanderling: a part of the area of a piece of text, between two distances from where its letters
+/// start.
+pub(crate) fn part_of_text_area(
+    area: PhysicalRect<Au>,
+    writing_mode: WritingMode,
+    start: Au,
+    end: Au,
+) -> PhysicalRect<Au> {
+    if !writing_mode.is_vertical() {
+        PhysicalRect::new(
+            PhysicalPoint::new(area.min_x() + start, area.min_y()),
+            PhysicalSize::new(end - start, area.height()),
+        )
+    } else {
+        let top = match goes_upwards(writing_mode) {
+            true => area.max_y() - end,
+            false => area.min_y() + start,
+        };
+        PhysicalRect::new(
+            PhysicalPoint::new(area.min_x(), top),
+            PhysicalSize::new(area.width(), end - start),
+        )
     }
 }
 

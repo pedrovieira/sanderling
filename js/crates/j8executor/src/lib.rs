@@ -1,4 +1,5 @@
-#![cfg_attr(tail_calls, feature(explicit_tail_calls, rust_preserve_none_cc))]
+#![cfg_attr(tail_calls, feature(explicit_tail_calls))]
+#![cfg_attr(preserve_none, feature(rust_preserve_none_cc))]
 #![cfg_attr(tail_calls, expect(incomplete_features, reason = "explicit tail calls are what threaded dispatch needs"))]
 extern crate alloc;
 
@@ -20,6 +21,7 @@ use j8lockfree::SegVec;
 
 mod bindings;
 mod cache;
+pub mod counts;
 mod debug;
 mod event_loop;
 mod evals;

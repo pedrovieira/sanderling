@@ -32,6 +32,10 @@ const MOST_TOP_SITES: usize = 10;
 /// None for undefined.
 pub(super) type Answer = Result<Option<Value>, String>;
 
+/// Above the ids of all real windows, plus the id of a tab: that of a tab that an extension has
+/// opened as a small window.
+pub(super) const POPUP_WINDOWS: u64 = 1 << 30;
+
 impl Extensions {
     pub(super) fn tab_id(&self, webview: WebViewId) -> u64 {
         *self.tab_ids.borrow_mut().entry(webview).or_insert_with(|| {
@@ -53,11 +57,11 @@ impl Extensions {
     }
 
     /// The id of a tab that may have no page yet.
-    fn kept_id(&self, key: u64) -> u64 {
+    pub(super) fn kept_id(&self, key: u64) -> u64 {
         *(self.kept_ids.borrow_mut().entry(key)).or_insert_with(|| self.new_id())
     }
 
-    fn empty_tabs(&self) -> Vec<EmptyTab> {
+    pub(super) fn empty_tabs(&self) -> Vec<EmptyTab> {
         self.environment()
             .map(|environment| environment.tabs.empty())
             .unwrap_or_default()
@@ -69,7 +73,7 @@ impl Extensions {
             "id": self.kept_id(tab.key), "index": tab.index, "windowId": tab.window,
             "active": true, "highlighted": true, "selected": true, "pinned": false, "audible": false,
             "mutedInfo": { "muted": false }, "discarded": false, "autoDiscardable": true,
-            "incognito": false, "groupId": -1, "status": "complete",
+            "incognito": false, "groupId": self.group_of(self.kept_id(tab.key)), "status": "complete",
         });
         if extension.has_permission("tabs") {
             details["url"] = json!("chrome://newtab/");
@@ -182,7 +186,7 @@ impl Extensions {
             "discarded": asleep.is_some(),
             "autoDiscardable": true,
             "incognito": false,
-            "groupId": -1,
+            "groupId": self.group_of(self.tab_id(tab.id())),
             "status": if asleep.is_some() { "unloaded" } else { status(tab) },
             "width": size.width,
             "height": size.height,
@@ -292,6 +296,8 @@ impl Installed {
         let first = args.first().unwrap_or(&Value::Null);
         match (namespace, name) {
             ("tabs", _) => self.call_tabs(extensions, webview, name, args),
+            ("debugger", _) => self.call_debugger(extensions, name, args),
+            ("tabGroups", _) => self.call_tab_groups(extensions, name, args),
             ("windows", _) => self.call_windows(extensions, name, args),
             ("alarms", _) => self.call_alarms(name, args),
             ("action", _) => self.call_action(extensions, name, first),
@@ -598,8 +604,13 @@ impl Installed {
                 let current = extensions.current_window();
                 let mut tabs = extensions.describe_tabs(extension);
                 self.set_popups_apart(extensions, &mut tabs, details);
+                let names_popup = (details["windowId"].as_u64()).is_some_and(|id| id > POPUP_WINDOWS);
                 answer(
                     tabs.into_iter()
+                        .map(|tab| match names_popup {
+                            true => self.in_own_window(extensions, tab),
+                            false => tab,
+                        })
                         .filter(|tab| is_wanted(tab, details, current))
                         .filter(|tab| {
                             patterns.is_empty()
@@ -608,10 +619,11 @@ impl Installed {
                                     .and_then(|url| Url::parse(url).ok())
                                     .is_some_and(|url| patterns.iter().any(|p| p.matches(&url)))
                         })
+                        .map(|tab| self.in_own_window(extensions, tab))
                         .collect(),
                 )
             }
-            "get" => answer(describe(&tab_or_active()?)),
+            "get" => answer(self.in_own_window(extensions, describe(&tab_or_active()?))),
             "getCurrent" => Ok(extensions
                 .tabs()
                 .iter()
@@ -707,6 +719,7 @@ impl Installed {
                 environment.tabs.activate(tab.id())?;
                 Ok(None)
             }
+            "group" | "ungroup" | "move" => self.arrange_tabs(extensions, name, args),
             "detectLanguage" => answer(json!("und")),
             _ => Err(format!(
                 "Sanderling does not support chrome.tabs.{name} yet."
@@ -751,8 +764,8 @@ impl Installed {
             let is_same = |(popup, _): &&(u64, u64)| tab["id"] == *popup;
             popups.iter().find(is_same).map(|(_, below)| *below)
         };
-        let names_window = ["currentWindow", "lastFocusedWindow", "windowId"];
-        if names_window.iter().all(|name| query[name].is_null()) {
+        let names_window = ["currentWindow", "lastFocusedWindow"];
+        if names_window.iter().all(|name| query[name].is_null()) && query["windowId"] != -2 {
             let is_active = |tab: &&Value| tab["active"] == true;
             let shown: Vec<_> = tabs.iter().filter(is_active).filter_map(below).collect();
             for tab in tabs.iter_mut() {
@@ -765,6 +778,26 @@ impl Installed {
         if let Some(ty) = query["windowType"].as_str() {
             tabs.retain(|tab| ty == if below(tab).is_some() { "popup" } else { "normal" });
         }
+    }
+
+    /// What a tab is for the extension that has opened it as a small window: the only one of a
+    /// window of its own. Extensions close such a window by its id, which must not be that of the
+    /// window with the user's tabs.
+    fn in_own_window(&self, extensions: &Extensions, mut tab: Value) -> Value {
+        let id = tab["id"].as_u64().unwrap_or_default();
+        let popups = self.popup_tabs.borrow();
+        if (popups.iter()).any(|(popup, _)| extensions.tab_id(*popup) == id) {
+            tab["windowId"] = json!(POPUP_WINDOWS + id);
+            tab["index"] = json!(0);
+        }
+        tab
+    }
+
+    /// The tab that the extension has opened as the small window with this id.
+    fn popup_window(&self, extensions: &Extensions, id: Option<u64>) -> Option<WebView> {
+        let tab = extensions.tab(id?.checked_sub(POPUP_WINDOWS)?).ok()?;
+        let popups = self.popup_tabs.borrow();
+        popups.iter().any(|(popup, _)| *popup == tab.id()).then_some(tab)
     }
 
     fn call_windows(&self, extensions: &Extensions, name: &str, args: &[Value]) -> Answer {
@@ -789,6 +822,36 @@ impl Installed {
             }
             window
         };
+        let describe_popup = |tab: &WebView| {
+            let tab = extensions.describe_tab(tab, &self.extension);
+            let tab = self.in_own_window(extensions, tab);
+            let mut window = describe(current);
+            window["id"] = tab["windowId"].clone();
+            window["type"] = json!("popup");
+            window["focused"] = tab["active"].clone();
+            window["tabs"] = json!([tab]);
+            window
+        };
+        let popup = self.popup_window(extensions, args.first().and_then(Value::as_u64));
+        match (name, popup) {
+            ("get" | "update", Some(tab)) => {
+                if name == "update" && details["focused"] == true {
+                    let environment = extensions.environment().ok_or("There are no tabs.")?;
+                    environment.tabs.activate(tab.id())?;
+                }
+                let mut window = describe_popup(&tab);
+                if details["populate"] != true {
+                    window.as_object_mut().map(|window| window.remove("tabs"));
+                }
+                return answer(window);
+            }
+            ("remove", Some(tab)) => {
+                let environment = extensions.environment().ok_or("There are no tabs.")?;
+                environment.tabs.close(tab.id())?;
+                return Ok(None);
+            }
+            _ => {}
+        }
         match name {
             "get" | "update" => {
                 let wanted = args.first().and_then(Value::as_i64);
@@ -815,34 +878,33 @@ impl Installed {
                     tabs.iter().find(is_below).and_then(|tab| tab["id"].as_u64())
                 });
                 let tab = extensions.open_tab(url, true)?;
-                self.window_tabs.borrow_mut().push((current, tab.id()));
-                if let Some(below) = below.flatten() {
+                if is_popup {
+                    // Without another tab there is none below it, which no id is.
+                    let below = below.flatten().unwrap_or_default();
                     let mut popups = self.popup_tabs.borrow_mut();
                     popups.retain(|(popup, _)| extensions.is_tab(*popup));
                     popups.push((tab.id(), below));
+                    drop(popups);
+                    return answer(describe_popup(&tab));
                 }
+                self.window_tabs.borrow_mut().push((current, tab.id()));
                 let mut window = describe(current);
                 window["tabs"] = json!([extensions.describe_tab(&tab, &self.extension)]);
                 answer(window)
             }
-            // Only what the extension has opened as a window. The others in it are the user's.
+            // Only what the extension has opened as a window, and of that the last. The others in
+            // it are the user's.
             "remove" => {
                 let id = args.first().and_then(Value::as_u64);
                 let mut tabs = self.window_tabs.borrow_mut();
-                let own: Vec<_> = tabs
-                    .extract_if(.., |(window, _)| Some(*window) == id)
-                    .collect();
+                // The user may have closed some.
+                tabs.retain(|(_, tab)| extensions.is_tab(*tab));
+                let last = tabs.iter().rposition(|(window, _)| Some(*window) == id);
+                let last = last.ok_or("The extension can only close windows that it has opened.")?;
+                let (_, tab) = tabs.remove(last);
                 drop(tabs);
-                if own.is_empty() {
-                    return Err("The extension can only close windows that it has opened.".into());
-                }
                 let environment = extensions.environment().ok_or("There are no tabs.")?;
-                for (_, tab) in own {
-                    // The user may have closed it.
-                    if extensions.is_tab(tab) {
-                        environment.tabs.close(tab)?;
-                    }
-                }
+                environment.tabs.close(tab)?;
                 Ok(None)
             }
             _ => Err(format!(
@@ -1127,6 +1189,8 @@ fn clear_data(extensions: &Extensions, options: &Value, kinds: &Value) -> Answer
         let now = now.map_or(0.0, |now| now.as_secs_f64() * 1000.0);
         let last = since.map(|since| (now - since).max(0.0) / 1000.0);
         past.clear(last.map(Duration::from_secs_f64));
+        // It shows which sites were visited.
+        data.forget_machine_code();
     }
     if !is_done {
         return Err("Some databases are in use and could not be removed.".into());
@@ -1135,7 +1199,7 @@ fn clear_data(extensions: &Extensions, options: &Value, kinds: &Value) -> Answer
     Ok(None)
 }
 
-fn answer(value: Value) -> Answer {
+pub(super) fn answer(value: Value) -> Answer {
     Ok(Some(value))
 }
 

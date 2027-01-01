@@ -190,9 +190,14 @@ impl Network {
             What::Asked(asked) if asked.kind == WEB_SOCKET => {
                 if self.talks.borrow_mut().insert(key) {
                     let initiator = json!({ "type": asked.initiator });
-                    let params = json!({
+                    let mut params = json!({
                         "requestId": id, "url": asked.url, "initiator": initiator, "timestamp": time,
+                        "documentURL": asked.document_url,
                     });
+                    // Ours: whose it is.
+                    if let Some(frame) = asked.page.and_then(|page| frame_of(WorldDocumentId(page))) {
+                        params["frameId"] = frame.into();
+                    }
                     emit("Network.webSocketCreated", params);
                 }
             }

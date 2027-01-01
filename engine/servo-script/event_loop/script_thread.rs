@@ -5670,7 +5670,7 @@ impl ScriptThread {
                 self.handle_fetch_metadata(cx, pipeline_id, metadata)
             },
             FetchResponseMsg::ProcessResponseChunk(_request_id, chunk) => {
-                self.handle_fetch_chunk(cx, pipeline_id, chunk)
+                self.handle_fetch_chunk(cx, pipeline_id, chunk.into_bytes())
             },
             FetchResponseMsg::ProcessResponseEOF(_request_id, eof, timing) => {
                 self.handle_fetch_eof(cx, pipeline_id, eof, timing)

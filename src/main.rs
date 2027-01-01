@@ -42,6 +42,7 @@ mod notice;
 mod notices;
 mod on_screen;
 mod overlay;
+mod page_control;
 mod page_note;
 mod parts;
 mod picture;

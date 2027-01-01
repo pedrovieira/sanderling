@@ -446,8 +446,7 @@ impl Browser {
             && scheme == SCHEME
             && let Some((name, _)) = self.extensions.name_and_icon(&host.to_string())
         {
-            let name: String = name.chars().take(40).collect();
-            return format!("The extension “{name}”");
+            return extension_name(&name);
         }
         let site = capture::site(origin).unwrap_or_else(|| "This file".into());
         shortened(site.strip_prefix("http://").unwrap_or(&site))
@@ -466,6 +465,13 @@ impl Browser {
                 CaptureKind::Camera => users[index].camera = true,
                 CaptureKind::Microphone | CaptureKind::Speaker => users[index].microphone = true,
                 CaptureKind::Screen => users[index].screen = true,
+            }
+        }
+        for name in self.extensions.controllers(|page| self.tabs.has(page)) {
+            let name = extension_name(&name);
+            match users.iter_mut().find(|user| user.name == name) {
+                Some(user) => user.control = true,
+                None => users.push(User { name, control: true, ..User::default() }),
             }
         }
         // The tab that shows, or else the first.
@@ -512,6 +518,11 @@ impl Browser {
             self.tabs.activate(index);
         }
     }
+}
+
+fn extension_name(name: &str) -> String {
+    let name: String = name.chars().take(40).collect();
+    format!("The extension “{name}”")
 }
 
 fn kinds(wish: &CaptureWish) -> Vec<CaptureKind> {

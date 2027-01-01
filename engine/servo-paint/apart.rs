@@ -863,7 +863,11 @@ pub fn serve(content: Content) {
     // SAFETY: the context is current on this thread, and stays so.
     let gl = unsafe { gleam::gl::GlFns::load_with(|name| context.load(name)) };
     let programs = not_used.map(|(known, tell)| {
-        let version = gl.get_string(gleam::gl::RENDERER) + &gl.get_string(gleam::gl::VERSION);
+        let mut version = gl.get_string(gleam::gl::RENDERER) + &gl.get_string(gleam::gl::VERSION);
+        // Windows on ARM can also run the browser for x64, with another driver that may say the same.
+        if cfg!(all(windows, target_arch = "aarch64")) {
+            version += " for ARM";
+        }
         webrender::ProgramCache::new(Some(Box::new(Programs { known, tell, version })))
     });
     let (sender, tasks) = mpsc::channel();

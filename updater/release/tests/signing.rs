@@ -14,8 +14,10 @@ use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData};
 
 const PACKAGE: &[u8] = b"a package";
+const ARM_PACKAGE: &[u8] = b"a package for Windows on ARM";
 const MAC_PACKAGE: &[u8] = b"a package for macOS";
 const APPIMAGE: &[u8] = b"an AppImage";
+const ARM_APPIMAGE: &[u8] = b"an AppImage for ARM";
 
 #[test]
 fn signs_with_a_double_click() {
@@ -30,14 +32,16 @@ fn signs_with_a_double_click() {
     // In the place of what would be fetched from the release.
     for (name, content) in [
         ("sanderling-1.2.3-windows-x64.tar.zst", PACKAGE),
+        ("sanderling-1.2.3-windows-arm64.tar.zst", ARM_PACKAGE),
         ("sanderling-1.2.3-macos-arm64.tar.zst", MAC_PACKAGE),
         ("sanderling-1.2.3-x86_64.AppImage", APPIMAGE),
+        ("sanderling-1.2.3-aarch64.AppImage", ARM_APPIMAGE),
     ] {
         fs::write(work.join(name), content).unwrap();
     }
-    let hashes = [PACKAGE, MAC_PACKAGE, APPIMAGE].map(sha256);
+    let hashes = [PACKAGE, ARM_PACKAGE, MAC_PACKAGE, APPIMAGE, ARM_APPIMAGE].map(sha256);
 
-    for index in 0..3 {
+    for index in 0..5 {
         let mut wrong = hashes.clone();
         wrong[index] = sha256(b"another");
         let output = sign(&folder, &wrong);
@@ -55,11 +59,22 @@ fn signs_with_a_double_click() {
             .unwrap()
     };
     // Without the one for macOS.
-    let [windows, _, linux] = hashes.clone();
-    let output = sign(&folder, &[windows, String::new(), linux]);
+    let [windows, windows_arm, _, linux, linux_arm] = hashes.clone();
+    let output = sign(
+        &folder,
+        &[windows, windows_arm, String::new(), linux, linux_arm],
+    );
     assert!(output.contains("DONE"), "{output}");
     let systems: Vec<_> = read(&public).packages.into_keys().collect();
-    assert_eq!(systems, ["linux-x64-appimage", "windows-x64"]);
+    assert_eq!(
+        systems,
+        [
+            "linux-arm64-appimage",
+            "linux-x64-appimage",
+            "windows-arm64",
+            "windows-x64"
+        ]
+    );
 
     let output = sign(&folder, &hashes);
     assert!(output.contains("DONE"), "{output}");
@@ -67,13 +82,15 @@ fn signs_with_a_double_click() {
     let news = read(&public);
     assert_eq!(news.version.to_string(), "1.2.3");
     assert!(news.packages["windows-x64"].is(PACKAGE));
+    assert!(news.packages["windows-arm64"].is(ARM_PACKAGE));
     assert!(news.packages["macos-arm64"].is(MAC_PACKAGE));
     assert!(news.packages["linux-x64-appimage"].is(APPIMAGE));
+    assert!(news.packages["linux-arm64-appimage"].is(ARM_APPIMAGE));
     let _ = fs::remove_dir_all(&folder);
 }
 
 /// Runs the script without its download. Returns what it says.
-fn sign(folder: &Path, [windows, macos, linux]: &[String; 3]) -> String {
+fn sign(folder: &Path, [windows, arm, macos, linux, linux_arm]: &[String; 5]) -> String {
     let script = include_str!("../../../packaging/sign-update.cmd.template");
     let filled: Vec<String> = script
         .lines()
@@ -83,10 +100,14 @@ fn sign(folder: &Path, [windows, macos, linux]: &[String; 3]) -> String {
                 "set VERSION=1.2.3".into()
             } else if line.starts_with("set WINDOWS=") {
                 format!("set WINDOWS={windows}")
+            } else if line.starts_with("set WINDOWS_ARM64=") {
+                format!("set WINDOWS_ARM64={arm}")
             } else if line.starts_with("set MACOS=") {
                 format!("set MACOS={macos}")
             } else if line.starts_with("set LINUX=") {
                 format!("set LINUX={linux}")
+            } else if line.starts_with("set LINUX_ARM64=") {
+                format!("set LINUX_ARM64={linux_arm}")
             } else {
                 line.into()
             }

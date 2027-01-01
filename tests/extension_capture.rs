@@ -42,6 +42,7 @@ const SCRIPT: &str = r#"
         ({ audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId } } });
     const streamOf = (id) => navigator.mediaDevices.getUserMedia(wanted(id));
     // The loudest frequency of a stream, in Hz, and how loud it is from 0 to 1.
+    // After a delay, sound plays one percent faster until it has caught up: 3030 Hz in place of 3000.
     const listen = async (stream) => {
         const context = new AudioContext();
         const analyser = new AnalyserNode(context, { fftSize: 4096, smoothingTimeConstant: 0 });
@@ -56,7 +57,7 @@ const SCRIPT: &str = r#"
         const most = Math.max(...samples.map(Math.abs));
         await context.close();
         const at = all.indexOf(Math.max(...all));
-        return [Math.round((at * context.sampleRate) / 4096 / 50) * 50, most.toFixed(1)].join();
+        return [Math.round((at * context.sampleRate) / 4096 / 100) * 100, most.toFixed(1)].join();
     };
     const colorOf = (video, x) => {
         const canvas = new OffscreenCanvas(video.videoWidth, video.videoHeight).getContext("2d");

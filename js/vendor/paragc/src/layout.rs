@@ -701,12 +701,12 @@ impl Block {
     pub unsafe fn discard_free_lines(self, epoch: u32) {
         #[cfg(all(any(target_os = "linux", windows), not(miri)))]
         {
-            /// Lines per page
-            const PER_PAGE: usize = PAGE / LINE;
-            let mut from = PER_PAGE.max(Self::FIRST_LINE);
+            // Lines per page. With pages larger than a block, no page has only free lines that are known here.
+            let per_page = system_page() / LINE;
+            let mut from = per_page.max(Self::FIRST_LINE);
             while let Some((start, end)) = self.hole(from, epoch) {
-                let first = start.next_multiple_of(PER_PAGE);
-                let last = end / PER_PAGE * PER_PAGE;
+                let first = start.next_multiple_of(per_page);
+                let last = end / per_page * per_page;
                 if first < last {
                     // SAFETY: the whole pages lie in this block's free lines; see above
                     #[cfg(windows)]
@@ -990,6 +990,16 @@ impl Chunks {
             // SAFETY: the blocks lie in a chunk mapped for this object; the advice only drops the contents (blocks never rely on them), the addresses stay usable
             #[cfg(unix)]
             unsafe {
+                // Pages of the system can be larger than a block, and `madvise` rounds the length up.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let (p, bytes) = {
+                    let page = system_page();
+                    let (start, end) = (p.addr().next_multiple_of(page), (p.addr() + bytes) / page * page);
+                    if start >= end {
+                        continue;
+                    }
+                    (p.with_addr(start), end - start)
+                };
                 libc::madvise(p, bytes, ADVICE)
             };
             // SAFETY: as above, and `take` commits them again
@@ -1187,6 +1197,19 @@ pub const MAGIC: u64 = u64::from_le_bytes(*b"paragcP6");
 /// Page size: public heap parts are page aligned and the file grows by pages; the private heap gives free lines back by whole pages
 #[cfg(any(target_os = "linux", windows))]
 pub const PAGE: usize = 4096;
+
+/// How large the system's pages are. On ARM, Linux has 4, 16 or 64 KiB, as its kernel was built.
+#[cfg(all(target_os = "linux", target_arch = "aarch64", not(miri)))]
+fn system_page() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: it only reads a number
+    *SIZE.get_or_init(|| usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok().filter(|size| size.is_power_of_two()).unwrap_or(1 << 16))
+}
+
+#[cfg(all(any(all(target_os = "linux", not(target_arch = "aarch64")), windows), not(miri)))]
+const fn system_page() -> usize {
+    PAGE
+}
 /// Type table capacity
 #[cfg(crossheap)]
 pub const TYPE_CAP: usize = 1024;

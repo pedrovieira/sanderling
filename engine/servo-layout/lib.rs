@@ -40,6 +40,7 @@ mod positioned;
 mod query;
 mod quotes;
 mod replaced;
+mod scroll_anchoring;
 mod selection;
 mod shapes;
 mod sizing;

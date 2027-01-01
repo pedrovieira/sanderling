@@ -40,7 +40,8 @@ use crate::connector::BoxedBody;
 use crate::inspector::Meter;
 use crate::zstd::ZstdDecoder;
 
-pub const DECODER_BUFFER_SIZE: usize = 8192;
+// Sanderling: 64 KiB buffer reduces chunk allocations when decoding large compressed bundles.
+pub const DECODER_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Marker wrapper for errors that originate from the network body stream
 #[derive(Debug)]

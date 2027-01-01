@@ -552,7 +552,7 @@ impl WebViewRenderer {
             return;
         };
 
-        let offsets = details.scroll_tree.scroll_offsets();
+        let offsets = details.scroll_tree.scroll_positions();
 
         // This might be true if we have not received a display list from the layout
         // associated with this pipeline yet. In that case, the layout is not ready to

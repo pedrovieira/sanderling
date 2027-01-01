@@ -260,6 +260,7 @@ pub(crate) fn outer_inline(
                 ConstraintSpace::new_quirky(block_size, style, aspect_ratio)
             } else {
                 ConstraintSpace::new(block_size, style, aspect_ratio)
+                    .with_available_block_size(block_stretch_size.into())
             }
         } else {
             // Even if the size doesn't directly depend on block constraints, since this box

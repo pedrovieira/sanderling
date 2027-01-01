@@ -3013,35 +3013,45 @@ impl DocumentEventHandler {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
-    #[expect(unsafe_code)]
     pub(crate) fn handle_embedder_scroll_event(
         &self,
         scrolled_node: ExternalScrollId,
         before: LayoutVector2D,
     ) {
-        // If it is a viewport scroll.
         let document = self.window.Document();
-        if scrolled_node.is_root() {
-            document.note_scroll_by_hand(document.upcast(), before);
-            document.handle_viewport_scroll_event();
-        } else {
-            // Otherwise, check whether it is for a relevant element within the document. For a `::before` or `::after`
-            // pseudo element we follow Gecko or Chromium's behavior to ensure that the event reaches the originating
-            // node.
-            let node_id = node_id_from_scroll_id(scrolled_node.0 as usize);
-            let node = unsafe {
-                node::from_untrusted_node_address(UntrustedNodeAddress::from_id(node_id))
-            };
-            let Some(element) = node
-                .inclusive_ancestors(ShadowIncluding::Yes)
-                .find_map(DomRoot::downcast::<Element>)
-            else {
-                return;
-            };
-
-            document.note_scroll_by_hand(element.upcast(), before);
-            element.handle_scroll_event();
+        match self.scrolled_element(scrolled_node) {
+            Some(Some(element)) => document.note_scroll_by_hand(element.upcast(), before),
+            Some(None) => document.note_scroll_by_hand(document.upcast(), before),
+            None => return,
         }
+        self.handle_scroll_event_for(scrolled_node);
+    }
+
+    /// Call this when something was scrolled, by the user or by layout.
+    pub(crate) fn handle_scroll_event_for(&self, scrolled_node: ExternalScrollId) {
+        match self.scrolled_element(scrolled_node) {
+            Some(Some(element)) => element.handle_scroll_event(),
+            Some(None) => self.window.Document().handle_viewport_scroll_event(),
+            None => {},
+        }
+    }
+
+    /// The element that scrolls with this id, or `Some(None)` for the viewport.
+    #[expect(unsafe_code)]
+    fn scrolled_element(&self, scrolled_node: ExternalScrollId) -> Option<Option<DomRoot<Element>>> {
+        if scrolled_node.is_root() {
+            return Some(None);
+        }
+        // Check whether it is for a relevant element within the document. For a `::before` or `::after`
+        // pseudo element we follow Gecko or Chromium's behavior to ensure that the event reaches the originating
+        // node.
+        let node_id = node_id_from_scroll_id(scrolled_node.0 as usize);
+        let node = unsafe {
+            node::from_untrusted_node_address(UntrustedNodeAddress::from_id(node_id))
+        };
+        node.inclusive_ancestors(ShadowIncluding::Yes)
+            .find_map(DomRoot::downcast::<Element>)
+            .map(Some)
     }
 
     /// Whether a finger is on the page.

@@ -26,7 +26,7 @@ use html5ever::serialize::TraversalScope::{ChildrenOnly, IncludeNode};
 use html5ever::{LocalName, Namespace, Prefix, QualName, local_name, namespace_prefix, ns};
 use js::context::{JSContext, NoGC};
 use js::jsapi::{Heap, JSObject};
-use js::jsval::JSVal;
+use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::HandleObject;
 use layout_api::{
@@ -1296,7 +1296,8 @@ pub(crate) fn is_valid_shadow_host_name(name: &LocalName) -> bool {
 pub(crate) fn subtree_filter_bits<Static: StaticAtomSet>(name: &string_cache::Atom<Static>) -> u64 {
     // This must be the hash that Stylo looks for, `AtomExt::get_hash32` in its bloom.rs.
     let hash = name.get_hash();
-    hash_for_subtree_filter((hash >> 32) as u32 ^ hash as u32)
+    let hash = ((hash >> 32) as u32 ^ hash as u32).wrapping_mul(0x9e37_79b9);
+    hash_for_subtree_filter(hash ^ (hash >> 16))
 }
 
 #[inline]
@@ -5672,13 +5673,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(opts) => opts
                 .timeline
                 .as_ref()
-                .and_then(|inner| inner.as_ref().map(Dom::as_rooted)),
+                .map(|inner| inner.as_ref().map(Dom::as_rooted)),
             _ => None,
         };
         let timeline = timeline.unwrap_or_else(|| {
             let document = self.owner_document();
-            DomRoot::upcast(document.Timeline())
+            Some(DomRoot::upcast(document.Timeline()))
         });
+        rooted!(&in(cx) let mut range_start = UndefinedValue());
+        rooted!(&in(cx) let mut range_end = UndefinedValue());
+        if let UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(options) =
+            &options
+        {
+            range_start.set(options.rangeStart.get());
+            range_end.set(options.rangeEnd.get());
+        }
 
         let id = match &options {
             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(options) => {
@@ -5721,12 +5730,20 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             &window,
             None,
             Some(effect.upcast()),
-            Some(Some(&timeline)),
+            Some(timeline.as_deref()),
         );
 
         // Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
         // to animation’s id attribute.
         animation.SetId(id);
+
+        // <https://drafts.csswg.org/scroll-animations-1/#dom-keyframeanimationoptions-rangestart>
+        if !range_start.is_undefined() {
+            animation.SetRangeStart(cx, range_start.handle())?;
+        }
+        if !range_end.is_undefined() {
+            animation.SetRangeEnd(cx, range_end.handle())?;
+        }
 
         // Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
         animation.Play(cx)?;

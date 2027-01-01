@@ -11,6 +11,7 @@ mod tracing;
 
 mod broadcastchannel;
 mod browsingcontext;
+mod code_files;
 mod code_store;
 mod constellation;
 mod constellation_webview;
@@ -31,8 +32,12 @@ mod session_history;
 mod style_settings;
 mod web_locks;
 
+pub use crate::code_files::{
+    MachineCodeOnDisk, count_machine_code, forget_extension_version, keep_machine_code_on_disk,
+    note_extension_version, save_machine_code, stop_keeping_machine_code,
+};
 pub use crate::code_store::{
-    forget_machine_code, processes_with_stored_machine_code, turn_off_stored_machine_code,
+    forget_machine_code, forget_machine_code_at_request_of, forget_machine_code_of, processes_with_stored_machine_code, turn_off_stored_machine_code,
 };
 pub use crate::constellation::{Constellation, InitialConstellationState};
 pub use crate::embedder::ConstellationToEmbedderMsg;

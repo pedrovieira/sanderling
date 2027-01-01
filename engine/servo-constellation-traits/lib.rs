@@ -31,7 +31,7 @@ pub use from_script_message::*;
 use keyboard_types::Modifiers;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::PinchZoomInfos;
-use paint_api::display_list::PaintTimingInfo;
+use paint_api::display_list::{PaintTimingInfo, ScrollPosition};
 use profile_traits::mem::MemoryReportResult;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -295,5 +295,5 @@ pub struct ScrollStateUpdate {
     pub scrolled_node: ExternalScrollId,
     /// A map containing the scroll offsets of the entire scroll tree. This is necessary,
     /// because scroll events can cause other nodes to scroll due to sticky positioning.
-    pub offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
+    pub offsets: FxHashMap<ExternalScrollId, ScrollPosition>,
 }

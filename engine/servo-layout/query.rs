@@ -58,6 +58,7 @@ use crate::dom::NodeExt;
 use crate::flow::inline::text_transform::TextTransformationIterator;
 use crate::fragment_tree::{
     BoxFragment, BoxStyleFlags, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo,
+    part_of_text_area,
 };
 use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalRect, PhysicalSides};
 use crate::layout_impl::LayoutThread;
@@ -1800,16 +1801,22 @@ pub(crate) fn process_text_areas_request(
                 }
                 if let Some((start, end)) = text.advances_of(&range) {
                     let area = text.base.rect().translate(origin.to_vector());
-                    let area = Rect::new(
-                        Point2D::new(area.min_x() + start, area.min_y()),
-                        Size2D::new(end - start, area.height()),
-                    );
+                    let area = part_of_text_area(area, text.style().writing_mode, start, end);
                     // Each word is a text of its own here, but pages expect one area per line.
                     match areas.last_mut() {
                         Some(last)
                             if last.min_y() == area.min_y() &&
                                 last.height() == area.height() &&
                                 (last.max_x() - area.min_x()).abs() <= Au(1) =>
+                        {
+                            *last = last.union(&area);
+                        },
+                        Some(last)
+                            if last.min_x() == area.min_x() &&
+                                last.width() == area.width() &&
+                                ((last.max_y() - area.min_y()).abs() <= Au(1) ||
+                                    (area.max_y() - last.min_y()).abs() <= Au(1)) &&
+                                text.style().writing_mode.is_vertical() =>
                         {
                             *last = last.union(&area);
                         },

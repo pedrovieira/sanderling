@@ -412,14 +412,22 @@ fn sites_send_the_browser_back_to_an_extension() {
     assert!(again.contains("only close windows"), "{again}");
     // A small window is a tab here, but the tab below it is still the active one of its window.
     let popup = "(async () => {
-        const { id } = await chrome.windows.create({ url: SITE + 'window', type: 'popup' });
+        // Another window, which has to stay when the small one is closed.
+        await chrome.windows.create({ url: SITE + 'window' });
+        const { id, tabs } = await chrome.windows.create({ url: SITE + 'window', type: 'popup' });
+        const removed = new Promise((done) => chrome.windows.onRemoved.addListener(done));
+        const same = [(await chrome.windows.get(id)).type === 'popup', tabs[0].windowId === id,
+            (await chrome.tabs.get(tabs[0].id)).windowId === id,
+            (await chrome.tabs.query({ windowId: id })).map((tab) => tab.id).join() === `${tabs[0].id}`];
         const many = async (query) => (await chrome.tabs.query({ active: true, ...query })).length;
         const found = [await many({}), await many({ windowType: 'normal' }),
             await many({ windowType: 'popup' }), await many({ currentWindow: true })];
         await chrome.windows.remove(id);
-        return [...found, await many({})];
+        const rest = [await many({}), await removed === id, ...same];
+        await chrome.windows.remove(1);
+        return [...found, ...rest];
     })()";
-    assert_eq!(browser.text(&own, popup), "2,1,1,1,1");
+    assert_eq!(browser.text(&own, popup), "2,1,1,1,1,true,true,true,true,true");
     let highlight = "chrome.tabs.highlight({ tabs: [0] })";
     assert_eq!(browser.text(&own, highlight), "undefined");
     assert_eq!(tabs.active(), Some(web.id()));

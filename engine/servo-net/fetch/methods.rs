@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::mem;
 
-use bytes::Bytes;
 use content_security_policy as csp;
 use embedder_traits::resources::{self, Resource};
 use headers::{AccessControlExposeHeaders, ContentType, HeaderMapExt};
@@ -1396,7 +1395,7 @@ async fn wait_for_response(
                 if let Some(body) = &inspected {
                     body.add(vec);
                 }
-                target.process_response_chunk(request, Bytes::copy_from_slice(vec));
+                target.process_response_chunk_slice(request, vec);
                 #[cfg(feature = "devtools")]
                 if context.devtools_chan.is_some() {
                     // Now that we've replayed the entire cached body,
@@ -1407,7 +1406,7 @@ async fn wait_for_response(
                         context,
                         response,
                         Some(devtools_traits::HttpResponseBody {
-                            data: Bytes::from(data),
+                            data: bytes::Bytes::from(data),
                             truncated,
                             content_size,
                         }),

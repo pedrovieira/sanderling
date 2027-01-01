@@ -333,7 +333,10 @@ fn sound_and_pictures_go_through_a_bad_network() {
     assert!(fits((width, height), full, &sent[0]) && fits(sent[0].size.unwrap(), full, &sent[0]));
     let (height, width) = seen.size.unwrap();
     assert!(fits((width, height), full, &sent[0]));
-    assert!(seen.decoded > 90 && seen.dropped * 4 < seen.decoded);
+    // After a picture that is lost for good, the others are left out until a key picture comes. That
+    // takes less than a second, in which there are 30, but how often it happens is chance.
+    assert!(seen.decoded > 90 && seen.dropped < seen.decoded);
+    assert!(seen.dropped <= 30 * (seen.key_frames_wanted + 1));
     assert!(heard.audio_energy > 0.05 && heard.sound.silent < heard.sound.given / 2);
     // The sender counts a picture only after it has gone out.
     assert!(sent[0].frames + 1 >= seen.decoded);

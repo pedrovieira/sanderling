@@ -429,6 +429,11 @@ function privacy() {
         "Get pages ready before the click",
         "When the mouse rests on a link. The site can see that its page was fetched.",
       ),
+      toggle(
+        "machine_code_on_disk",
+        "Keep compiled scripts",
+        "Sites you come back to start sooner after a restart. Clearing the history or cookies deletes them.",
+      ),
       ...usageReport(),
     ),
     heading("Exceptions"),

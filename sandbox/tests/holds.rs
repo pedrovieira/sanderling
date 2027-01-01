@@ -31,6 +31,7 @@ mod windows {
     use sanderling_sandbox::{Child, Policy, spawn};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::Graphics::Gdi::{GetDC, GetStockObject};
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
@@ -39,7 +40,7 @@ mod windows {
         HKEY_CURRENT_USER, KEY_READ, RegCreateKeyW, RegOpenKeyExW,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_DUP_HANDLE, PROCESS_VM_READ, WaitForSingleObject,
+        GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_VM_READ, WaitForSingleObject,
     };
     use windows_sys::Win32::System::Time::{
         DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
@@ -334,8 +335,11 @@ mod windows {
                 .map(|_| String::new())
         });
         works("compiled scripts", &mut || {
-            // mov eax, 42; ret
+            // mov eax, 42; ret (mov w0, 42; ret)
+            #[cfg(target_arch = "x86_64")]
             let code = [0xb8_u8, 42, 0, 0, 0, 0xc3];
+            #[cfg(target_arch = "aarch64")]
+            let code = [0x40_u8, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6];
             // SAFETY: the memory is ours, and holds a function without arguments.
             let number = unsafe {
                 let memory = VirtualAlloc(
@@ -348,6 +352,7 @@ mod windows {
                     return Err(io::Error::last_os_error());
                 }
                 ptr::copy_nonoverlapping(code.as_ptr(), memory.cast(), code.len());
+                FlushInstructionCache(GetCurrentProcess(), memory, code.len());
                 std::mem::transmute::<*mut c_void, extern "C" fn() -> i32>(memory)()
             };
             Ok(number.to_string())

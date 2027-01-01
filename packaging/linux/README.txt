@@ -10,7 +10,7 @@ are encrypted there if your desktop has a keyring, such as GNOME Keyring or KWal
 and not encrypted otherwise. Only the AppImage updates itself, every update is
 signed.
 
-It needs a 64-bit Intel or AMD processor, glibc 2.35 or later (Ubuntu 22.04,
+It needs PROCESSOR, glibc 2.35 or later (Ubuntu 22.04,
 Debian 12, Fedora 36 and later), OpenGL, and a Wayland or X11 desktop. 3D pages
 (WebGL) need a Vulkan driver.
 

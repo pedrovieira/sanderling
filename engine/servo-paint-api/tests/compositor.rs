@@ -38,6 +38,7 @@ fn add_mock_scroll_node(tree: &mut ScrollTree) -> (ScrollTreeNodeId, ExternalScr
             touch_action: TouchAction::Auto,
             keeps_scrolling: (false, false),
             offset: LayoutVector2D::zero(),
+            adjusted: 0.,
             offset_changed: Cell::new(false),
         }),
     );
@@ -104,6 +105,7 @@ fn scrolling_stays_with_a_node_that_keeps_it() {
             touch_action: TouchAction::Auto,
             keeps_scrolling: (false, true),
             offset: LayoutVector2D::zero(),
+            adjusted: 0.,
             offset_changed: Default::default(),
         }),
     );
@@ -142,6 +144,7 @@ fn test_scroll_tree_simple_scroll_chaining() {
             touch_action: TouchAction::Auto,
             keeps_scrolling: (false, false),
             offset: LayoutVector2D::zero(),
+            adjusted: 0.,
             offset_changed: Cell::new(false),
         }),
     );
@@ -276,4 +279,39 @@ fn test_scroll_chains_from_fixed_box_to_viewport() {
     assert_eq!(scroll(), Some(fixed_external));
     assert_eq!(scroll(), Some(viewport));
     assert_eq!(scroll(), None);
+}
+
+/// Sanderling: the painter and layout go on from different layouts for a while.
+#[test]
+fn offsets_from_before_an_adjustment_are_read_right() {
+    let mut old = ScrollTree::default();
+    let (id, external_id) = add_mock_scroll_node(&mut old);
+    let scroll = |tree: &mut ScrollTree, y| {
+        tree.set_scroll_offset_for_node_with_external_scroll_id(
+            external_id,
+            LayoutVector2D::new(0., y),
+            ScrollType::Script,
+        )
+    };
+    let offset = |tree: &ScrollTree| tree.get_node(id).offset().unwrap().y;
+    scroll(&mut old, 10.);
+
+    // Something above has grown by 50.
+    let mut new = ScrollTree::default();
+    add_mock_scroll_node(&mut new);
+    new.set_adjustments(&old.scroll_positions(), &[(external_id, 50.)]);
+    new.set_all_scroll_offsets(&old.scroll_positions());
+    assert_eq!(offset(&new), 60.);
+
+    // The user scrolls on in what the painter still has.
+    scroll(&mut old, 15.);
+    new.set_all_scroll_offsets(&old.scroll_positions());
+    assert_eq!(offset(&new), 65.);
+
+    // The next layout moves nothing, and the painter gets it at once.
+    let mut newest = ScrollTree::default();
+    add_mock_scroll_node(&mut newest);
+    newest.set_adjustments(&new.scroll_positions(), &[]);
+    newest.set_all_scroll_offsets(&old.scroll_positions());
+    assert_eq!(offset(&newest), 65.);
 }

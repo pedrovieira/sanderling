@@ -59,6 +59,7 @@ use crate::geom::{
     PhysicalVec,
 };
 use crate::motion::{self, PathBoxes};
+use crate::scroll_anchoring::Scroller;
 use crate::style_ext::{ComputedValuesExt, TransformExt};
 
 #[derive(Clone)]
@@ -257,6 +258,11 @@ pub(crate) struct StackingContextTree {
     /// in which another element is hidden could look the same otherwise, see [`crate::moves`].
     pub hidden_at: Vec<usize>,
 
+    /// Sanderling: the elements that scroll, for [`crate::scroll_anchoring`], which takes them out
+    /// once the tree is complete.
+    #[ignore_malloc_size_of = "Always empty but while this is built"]
+    pub scrollers: Vec<Scroller>,
+
     /// Sanderling: cached `container_timing_enabled` preference for this tree build.
     container_timing_enabled: bool,
 
@@ -367,6 +373,7 @@ impl StackingContextTree {
                 wanted_clip_paths: Default::default(),
             },
             hidden_at: Default::default(),
+            scrollers: Vec::new(),
             container_timing_enabled: pref!(container_timing_enabled),
             may_have_repaired_styles: false,
             layout_generation,
@@ -442,6 +449,7 @@ impl StackingContextTree {
                 touch_action,
                 keeps_scrolling,
                 offset: LayoutVector2D::zero(),
+                adjusted: 0.,
                 offset_changed: Cell::new(false),
             }),
         )
@@ -1178,6 +1186,15 @@ impl BoxFragment {
                 new_scroll_frame_size = Some(scroll_frame_data.scroll_frame_rect.size());
                 established_scroll_frame = true;
                 self.set_generated_scroll_tree_node_id(new_scroll_node_id);
+                let node = stacking_context_tree
+                    .paint_info
+                    .scroll_tree
+                    .get_node(new_scroll_node_id);
+                if let Some(id) = node.external_id() {
+                    stacking_context_tree
+                        .scrollers
+                        .push((id, Arc::downgrade(self)));
+                }
             }
         }
 
@@ -1579,8 +1596,12 @@ impl BoxFragmentWithStyle<'_> {
                     Au::from_f32_px(padding_box.max.y) - containing_block_rect.max_y(),
                     containing_block_rect.min_x() - Au::from_f32_px(padding_box.min.x),
                 );
-                border_rect_in_boundary = border_rect;
                 let content_rect = &scrollable_node_info.content_rect;
+                // It starts further away if it can be scrolled upwards or to the left.
+                border_rect_in_boundary = border_rect.translate(PhysicalVec::new(
+                    Au::from_f32_px(padding_box.min.x - content_rect.min.x),
+                    Au::from_f32_px(padding_box.min.y - content_rect.min.y),
+                ));
                 &PhysicalRect::new(
                     PhysicalPoint::new(
                         Au::from_f32_px(content_rect.min.x),

@@ -3043,6 +3043,10 @@ async fn http_network_fetch(
         if directives.cache {
             context.state.http_cache.clear_for_origin(&url).await;
         }
+        if (directives.cache || directives.storage) && !context.state.is_private {
+            let message = NetToEmbedderMsg::ForgetCompiledScripts(url.clone());
+            context.state.embedder_proxy.send(message);
+        }
         if directives.storage {
             // The embedder derives the site from this net-authenticated URL and clears the
             // site's web/session/IndexedDB/Cache storage; the page cannot name another site.

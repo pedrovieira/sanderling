@@ -335,6 +335,8 @@ const LIMIT_FOR_VISIBLE_AREA: Duration = Duration::from_millis(800);
 
 /// Added for Sanderling: how long a picture for an agent waits for the page to be complete.
 const SCREENSHOT_LIMIT: Duration = Duration::from_millis(200);
+/// The same for a picture that an extension takes in the person's own browser.
+const EXTENSION_SCREENSHOT_LIMIT: Duration = Duration::from_secs(1);
 
 /// How long `requestIdleCallback` waits before it calls.
 const IDLE_CALLBACK_DELAY: Duration = Duration::from_millis(4);
@@ -2930,6 +2932,18 @@ impl Window {
             .unwrap_or_default()
     }
 
+    /// Added for Sanderling: the same for an element.
+    pub(crate) fn scroll_offset_of_element_without_reflow(
+        &self,
+        element: &Element,
+    ) -> Vector2D<f32, LayoutPixel> {
+        let address = element.upcast::<Node>().to_trusted_node_address();
+        self.layout
+            .borrow()
+            .scroll_offset(self.scroll_id_of(element), Some(address))
+            .unwrap_or_default()
+    }
+
     // https://heycam.github.io/webidl/#named-properties-object
     /// <https://html.spec.whatwg.org/multipage/#named-access-on-the-window-object>
     pub(crate) fn create_named_properties_object(
@@ -3393,6 +3407,10 @@ impl Window {
             );
         }
 
+        for scroll_id in reflow_result.adjusted_scrolls {
+            document.event_handler().handle_scroll_event_for(scroll_id);
+        }
+
         if let Some(iframe_sizes) = reflow_result.iframe_sizes {
             document
                 .iframes()
@@ -3432,10 +3450,12 @@ impl Window {
 
         // Changed for Sanderling: an agent gets a picture of what there is, also if the rest never
         // comes.
-        let is_late = embedder_traits::IS_AUTOMATED.load(std::sync::atomic::Ordering::Relaxed) &&
-            self.screenshot_requested_at
-                .get()
-                .is_some_and(|start| start.elapsed() > SCREENSHOT_LIMIT);
+        let limit = match embedder_traits::IS_AUTOMATED.load(std::sync::atomic::Ordering::Relaxed) {
+            true => SCREENSHOT_LIMIT,
+            false => EXTENSION_SCREENSHOT_LIMIT,
+        };
+        let requested_at = self.screenshot_requested_at.get();
+        let is_late = requested_at.is_some_and(|start| start.elapsed() > limit);
         if !is_late && !self.is_ready_for_screenshot(cx) {
             return;
         }

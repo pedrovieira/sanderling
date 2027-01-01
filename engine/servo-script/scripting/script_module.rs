@@ -70,6 +70,7 @@ use crate::dom::types::{
 };
 use crate::dom::window::Window;
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::machine_code;
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
@@ -507,6 +508,7 @@ impl FetchResponseListener for ModuleContext {
         }
 
         let final_url = metadata.final_url;
+        machine_code::note_headers(&final_url, metadata.headers.as_deref());
 
         // Step 2. Let mimeType be the result of extracting a MIME type from response's header list.
         let mime_type: Option<Mime> = metadata.content_type.map(Serde::into_inner).map(Into::into);
