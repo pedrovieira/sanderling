@@ -54,15 +54,16 @@ def verify(checked, labels):
     return {"stages":len(MARKERS),"labels":list(labels),"rgb":[s[2] for s in reference]}
 
 
-def capture_page(browser, root, label):
+def capture_page(browser, root, label, *, name="retained", fixture_name="retained-backdrop.html",
+                 expected=FIXTURE, stages=len(MARKERS), matches=pixels_match):
     import base64
     import time
     from bench_targeted import rgb_frame
     from preview27_parity import serve
 
-    fixture=(Path(__file__).resolve().parents[1]/"tests/retained-backdrop.html").read_bytes()
-    check(sha256(fixture).hexdigest()==FIXTURE,"Retention fixture identity")
-    out=root/"retained"
+    fixture=(Path(__file__).resolve().parents[1]/"tests"/fixture_name).read_bytes()
+    check(sha256(fixture).hexdigest()==expected,"Fixture identity "+fixture_name)
+    out=root/name
     folder=out/label
     folder.mkdir(parents=True)
     (out/"fixture.html").write_bytes(fixture)
@@ -76,27 +77,29 @@ def capture_page(browser, root, label):
         def grab():
             pkt=base64.b64decode(browser.call("screenshot")["data"],validate=True)
             return pkt,rgb_frame(1280,900)
-        for stage in range(len(MARKERS)):
+        for stage in range(stages):
             start=time.monotonic_ns()
             state=json.loads(browser.evaluate(f"JSON.stringify(setStage({stage}))"))
             (folder/f"{stage}.json").write_text(json.dumps(state,sort_keys=True,separators=(",",":")))
             deadline=time.monotonic()+12
             while time.monotonic()<deadline:
                 jpg,pixels=grab()
-                if pixels_match(pixels,stage):
+                if matches(pixels,stage):
                     time.sleep(.2)
                     if (jpg,pixels)==grab():
                         break
                 time.sleep(.1)
             else:
-                raise ValueError("Unstable retained scene "+label+" "+str(stage))
+                (folder/f"{stage}-failed.jpg").write_bytes(jpg)
+                (folder/f"{stage}-failed.rgb.zlib").write_bytes(zlib.compress(pixels))
+                raise ValueError("Unstable scene "+name+" "+label+" "+str(stage))
             (folder/f"{stage}.jpg").write_bytes(jpg)
             (folder/f"{stage}.rgb.zlib").write_bytes(zlib.compress(pixels))
             spans.append([stage,start,time.monotonic_ns()])
     (folder/"spans.json").write_text(json.dumps(spans))
 
 
-def capture(apps):
+def capture(apps, *, name="retained", record=capture_page, verify_frames=verify):
     import os
     import subprocess
     from bench_speedometer import Browser
@@ -105,14 +108,14 @@ def capture(apps):
     root=Path("results")
     labels=scene_labels(apps)
     for label in labels:
-        log=root/("retained-"+label+".log")
+        log=root/(name+"-"+label+".log")
         with log.open("wb") as err, subprocess.Popen([str(apps[label].resolve()),"--mcp","--show"],
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE, stderr=err,text=True,encoding="utf8") as proc:
             try:
-                capture_page(Browser(proc),root,label)
+                record(Browser(proc),root,label)
             finally:
                 proc.stdin.close()
                 proc.wait(timeout=30)
         check(proc.returncode==0 and b"panicked at" not in log.read_bytes(),"Retention browser exit "+label)
-    files={p.relative_to(root).as_posix():p.read_bytes() for p in (root/"retained").rglob("*") if p.is_file()}
-    print(verify(files,labels),flush=True)
+    files={p.relative_to(root).as_posix():p.read_bytes() for p in (root/name).rglob("*") if p.is_file()}
+    print(verify_frames(files,labels),flush=True)

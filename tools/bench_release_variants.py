@@ -160,9 +160,12 @@ def compositor_checks(apps):
     from review_compositor28 import capture as capture_compositor, scene_labels
     if scene_labels(apps):
         capture_compositor(apps)
-    if "v" in apps:
+    if {"v","u"}.intersection(apps):
         from review_retained_backdrop28 import capture as capture_retained
         capture_retained(apps)
+    if "u" in apps:
+        from review_tile_depth28 import capture as capture_depth
+        capture_depth(apps)
 
 
 def prepare(spec, apps):

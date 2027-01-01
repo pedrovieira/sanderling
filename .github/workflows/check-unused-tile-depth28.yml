@@ -1,0 +1,45 @@
+name: Compare opaque depth ordering and alpha-only draws across three Preview 28 browsers
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/check-unused-tile-depth28.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  parity:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            pages
+            tests
+            metrics
+          persist-credentials: false
+      - name: Wait for the production tile-depth packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 harness/tools/wait_release_build.py harness/tools/linux-shipped-unused-tile-depth28.json artifact
+      - name: Install the runner graphics libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Capture controls, hidden mutations, alpha, opaque depth ordering and partial tile updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -B -u harness/tools/bench_release_variants.py harness/tools/linux-shipped-unused-tile-depth28.json compositor-parity
+          git -C harness rev-parse HEAD > results/recorder-revision.txt
+          (cd results && find . -type f ! -name 'manifest.sha256' -print0 | sort -z | xargs -0 sha256sum > manifest.sha256)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-unused-tile-depth28-scenes
+          path: results/
+          retention-days: 14
+          if-no-files-found: error

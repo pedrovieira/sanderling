@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>Picture cache depth and ordering</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;scrollbar-width:none;scroll-behavior:auto;overflow-anchor:none;background:#eee}
+#page{position:relative;height:1800px;background:#eee}
+#back,#front,#glass,#cuts,#marker{position:absolute}
+#back{top:44px;left:36px;width:228px;height:168px;background:blue;z-index:1}
+#front{top:76px;left:110px;width:202px;height:158px;background:red;z-index:3}
+#glass{top:39px;left:414px;width:389px;height:245px;opacity:.56;transform:translateZ(0);background:#34759c;color:#fff;overflow:hidden}
+#glass span{position:absolute;top:11px;left:18px;font-size:28px;letter-spacing:.5px}
+#cuts{top:42px;left:507px;width:157px;height:206px;z-index:5;overflow:hidden;border-radius:43px;transform:rotate(8deg);background:rgba(228,28,178,.5)}
+#cuts b{display:block;position:relative;top:28px;left:21px;width:130px;height:120px;background:rgba(12,190,65,.7)}
+#marker{position:fixed;left:0;top:0;width:26px;height:26px;z-index:20;background:lime}
+</style>
+<div id="page"><div id="back"></div><div id="front"></div><div id="glass"><span>alpha before depth</span></div><div id="cuts"><b></b></div></div><div id="marker"></div>
+<script>
+"use strict";
+const page=document.querySelector("#page"),back=document.querySelector("#back"),front=document.querySelector("#front");
+const glass=document.querySelector("#glass"),cuts=document.querySelector("#cuts"),marker=document.querySelector("#marker");
+const labels=["lime","yellow","blue","cyan","red","magenta","lime"];
+function setStage(n) {
+  if(n===1) {front.style.display="none";glass.firstChild.textContent="mutated while opaque is hidden";glass.style.opacity=".37";cuts.style.transform="translate(53px,22px) rotate(-13deg)";}
+  if(n===2) {front.style.display="block";front.style.zIndex="0";glass.style.opacity=".73";cuts.style.borderRadius="12px 57px";}
+  if(n===3) {front.style.zIndex="5";front.style.transform="translate(16px,6px)";front.style.borderRadius="34px";cuts.firstChild.style.background="rgba(245,110,10,.48)";}
+  if(n===4) {scrollTo(0,160);glass.style.top="241px";cuts.style.top="260px";back.style.top="204px";front.style.top="236px";}
+  if(n===5) {back.style.visibility="hidden";glass.style.transform="translate3d(-82px,17px,0)";cuts.remove();page.insertBefore(cuts,front);}
+  if(n===6) {scrollTo(0,0);page.appendChild(cuts);for(const el of [back,front,glass,cuts,cuts.firstChild]) el.style.cssText="";glass.firstChild.textContent="alpha before depth";}
+  marker.style.background=labels[n];
+  const rows=[page,back,front,glass,cuts,cuts.firstChild,marker].map(el=>{
+    const r=el.getBoundingClientRect(),s=getComputedStyle(el);
+    return [el.tagName,el.id,[r.x,r.y,r.width,r.height],s.display,s.visibility,s.zIndex,s.opacity,s.transform,s.backgroundColor,el.textContent];
+  });
+  return {stage:n,scroll:[scrollX,scrollY],order:Array.from(page.children).map(x=>x.id),rows};
+}
+</script>

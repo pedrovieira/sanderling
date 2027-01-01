@@ -24,6 +24,8 @@ STUDIES = {
           ("paint_opaque_tile","try_fill","render_impl","composite_simple")),
     "v": ("f4cd6dc0838d5d260c91eb99b5bff4ff0251e701",
           ("use_spanning_backdrop","post_update","render_impl","composite_simple")),
+    "u": ("cf89c8355a967bb72090486e4d94cb6f8a4d8fcb",
+          ("clear_alpha_tile","draw_alpha_batch_container","render_impl","composite_simple")),
 }
 
 
@@ -117,6 +119,9 @@ def record(root, label="g"):
         if label=="v":
             from review_retained_backdrop28 import capture_page
             capture_page(browser,root,label)
+        if label=="u":
+            from review_tile_depth28 import capture_page
+            capture_page(browser,root,label)
     run(app,breakpoints,after_actions=extra_pages)
 
 
@@ -158,11 +163,16 @@ def review(root, label="g"):
         require(inputs("patches/"+name+".html")==patch_page(name) and
                 zlib.decompress(inputs("patches/"+name+".rgb.zlib"))==bytes(color)*(1280*900), "Patch pixels "+name)
     retained = []
-    if label=="v":
-        from review_retained_backdrop28 import MARKERS, verify
-        files={p.relative_to(root).as_posix():p.read_bytes() for p in (root/"retained").rglob("*") if p.is_file()}
-        meta["retained_frames"]=verify(files,[label])
-        retained=json.loads(files["retained/v/spans.json"])
+    if label in ("u","v"):
+        if label=="v":
+            from review_retained_backdrop28 import MARKERS, verify
+            prefix="retained"
+        else:
+            from review_tile_depth28 import MARKERS, verify
+            prefix="depth"
+        files={p.relative_to(root).as_posix():p.read_bytes() for p in (root/prefix).rglob("*") if p.is_file()}
+        meta[prefix+"_frames"]=verify(files,[label])
+        retained=json.loads(files[f"{prefix}/{label}/spans.json"])
         require([row[0] for row in retained]==list(range(len(MARKERS))) and
                 all(spans[-1][2]<lo<hi for _,lo,hi in retained) and
                 all(a[2]<=b[1] for a,b in zip(retained,retained[1:])),"Post-benchmark scene span order")
@@ -199,6 +209,8 @@ def review(root, label="g"):
     require(total["render_impl"]>0 and total["composite_simple"]>0 and meta["marks"]==1160,"Positive controls or official marks")
     if label=="v":
         require(total["post_update"]>0,"Tile-cache backend positive control")
+    if label=="u":
+        require(total["draw_alpha_batch_container"]>0,"Alpha batch positive control")
     with (root/"coverage.csv").open("w",newline="",encoding="utf8") as f:
         writer=csv.writer(f);writer.writerow(["suite","phase",*names])
         for suite in sorted({w[2] for w in windows}):
@@ -208,7 +220,10 @@ def review(root, label="g"):
                 phases_with_solid_fills=len(phase_hits),suites_with_solid_fills=len({r[0] for r in phase_hits}))
     meta["patch_counts"]={p:{n:patch_counts[p,n] for n in names} for p in COLORS}
     if retained:
-        meta["retained_entries"]={stage:{n:retained_counts[stage,n] for n in names} for stage,_,_ in retained}
+        meta[prefix+"_entries"]={stage:{n:retained_counts[stage,n] for n in names} for stage,_,_ in retained}
+    if label=="u":
+        meta["phases_with_unused_depth_omitted"]=meta.pop("phases_with_solid_fills")
+        meta["suites_with_unused_depth_omitted"]=meta.pop("suites_with_solid_fills")
     save(root/"coverage.json",meta)
     print(meta,flush=True)
 
