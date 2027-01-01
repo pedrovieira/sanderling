@@ -19,7 +19,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use super::extension_moves::Moves;
 use super::moving_tabs::Travel;
 use super::updating::{OpenTabs, Restart};
-use super::{Browser, pop_ups};
+use super::{Browser, capture, pop_ups};
 use crate::ahead::Ahead;
 use crate::address;
 use crate::appearance::SystemTheme;
@@ -402,6 +402,7 @@ impl Browser {
         self.tabs.sleep_after.set(self.settings.sleep_after());
         self.tabs.want_ahead(self.settings.gmail_ahead);
         pop_ups::choose(&self.tabs, &self.settings);
+        capture::choose(&self.tabs, &self.settings);
         self.apply_appearance();
         self.arrange_tabs();
         self.arrange_frame();

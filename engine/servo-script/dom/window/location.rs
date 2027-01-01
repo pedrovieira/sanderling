@@ -7,6 +7,7 @@ use js::context::JSContext;
 use net_traits::request::Referrer;
 use script_bindings::dom::MutNullableDom;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
+use servo_constellation_traits::navigation_entries::NavigationState;
 use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
 use servo_url::ServoUrl;
 
@@ -21,6 +22,7 @@ use crate::dom::document::Document;
 use crate::dom::domstringlist::DOMStringList;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::urlhelper::UrlHelper;
+use crate::dom::navigation::navigation::NavigateSource;
 use crate::dom::window::Window;
 use crate::navigation::{navigate, navigate_elsewhere};
 
@@ -120,15 +122,25 @@ impl Location {
         load_data.about_base_url = navigable_document.about_base_url();
         // Step 3. If location's relevant Document is not yet completely loaded,
         // and the incumbent global object does not have transient activation, then set historyHandling to "replace".
-        //
-        // TODO: check for transient activation
-        let history_handling = if !navigable_document.completely_loaded() {
-            NavigationHistoryBehavior::Replace
-        } else {
-            history_handling
-        };
+        let history_handling = Self::replace_if_loading(&navigable_document, history_handling);
         // Step 4. Navigate navigable to url using sourceDocument, with exceptionsEnabled set to true and historyHandling set to historyHandling.
-        navigate(cx, navigable, history_handling, false, load_data);
+        let source = NavigateSource::default();
+        navigate(cx, navigable, history_handling, false, load_data, source);
+    }
+
+    /// Added for Sanderling: a page that sends the user on by itself while it loads leaves no entry
+    /// behind, or the back button would lead to it, and it would send them on again.
+    fn replace_if_loading(
+        document: &Document,
+        history_handling: NavigationHistoryBehavior,
+    ) -> NavigationHistoryBehavior {
+        let is_by_user = GlobalScope::incumbent()
+            .and_then(DomRoot::downcast::<Window>)
+            .is_some_and(|window| window.has_transient_activation());
+        if document.completely_loaded() || is_by_user {
+            return history_handling;
+        }
+        NavigationHistoryBehavior::Replace
     }
 
     /// Added for Sanderling: the same for the window of another process, such as the page around a
@@ -167,6 +179,7 @@ impl Location {
         url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
         navigation_type: NavigationType,
+        navigation_state: NavigationState,
     ) {
         fn incumbent_window() -> DomRoot<Window> {
             let incumbent_global = GlobalScope::incumbent().expect("no incumbent global object");
@@ -213,7 +226,7 @@ impl Location {
 
         // Initiate navigation
         // TODO: rethrow exceptions, set exceptions enabled flag.
-        let load_data = LoadData::new(
+        let mut load_data = LoadData::new(
             LoadOrigin::Script(load_origin),
             url,
             source_document.about_base_url(),
@@ -229,7 +242,9 @@ impl Location {
             source_document.has_trustworthy_ancestor_origin(),
             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
-        navigate(cx, window, history_handling, reload_triggered, load_data);
+        load_data.navigation_state = navigation_state;
+        let source = NavigateSource::default();
+        navigate(cx, window, history_handling, reload_triggered, load_data, source);
     }
 
     /// Get if this `Location`'s [relevant `Document`][1] is non-null.
@@ -333,16 +348,37 @@ impl Location {
             if let Some(copy_url) = f(document.url())? {
                 // Step 5: Terminate these steps if copyURL is null.
                 // Step 6: Location-object navigate to copyURL.
+                // Changed for Sanderling: Servo always made a new entry here.
+                let history_handling =
+                    Self::replace_if_loading(&document, NavigationHistoryBehavior::Auto);
                 self.navigate(
                     cx,
                     document.window(),
                     copy_url,
-                    NavigationHistoryBehavior::Push,
+                    history_handling,
                     NavigationType::Normal,
+                    None,
                 );
             }
         }
         Ok(())
+    }
+
+    /// Added for Sanderling: `navigation.reload()`, which has something to keep with the entry.
+    pub(crate) fn reload_with_navigation_state(
+        &self,
+        cx: &mut JSContext,
+        window: &Window,
+        state: NavigationState,
+    ) {
+        self.navigate(
+            cx,
+            window,
+            window.get_url(),
+            NavigationHistoryBehavior::Replace,
+            NavigationType::ReloadByScript,
+            state,
+        );
     }
 
     /// Perform a user-requested reload (the unlabeled paragraph after
@@ -361,6 +397,7 @@ impl Location {
             url,
             NavigationHistoryBehavior::Replace,
             NavigationType::ReloadByConstellation,
+            None,
         );
     }
 }
@@ -390,6 +427,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
             url,
             NavigationHistoryBehavior::Replace,
             NavigationType::ReloadByScript,
+            None,
         );
         Ok(())
     }

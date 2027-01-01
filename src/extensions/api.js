@@ -681,6 +681,7 @@
     }
     if (needs("privacy")) {
       // Sanderling has none of these features, so they are off and nobody can turn them on.
+      // Calls always work like this, and never go around a proxy.
       const off = (value) => ({
         get: (_, callback) => answer(Promise.resolve({ value, levelOfControl: "not_controllable" }), callback),
         set: (_, callback) => answer(Promise.resolve(), callback),
@@ -689,7 +690,7 @@
       });
       const settings = (names) => Object.fromEntries(names.map((name) => [name, off(false)]));
       chrome.privacy = {
-        network: { ...settings(["networkPredictionEnabled"]), webRTCIPHandlingPolicy: off("disable_non_proxied_udp") },
+        network: { ...settings(["networkPredictionEnabled"]), webRTCIPHandlingPolicy: off("default_public_interface_only") },
         services: settings(["alternateErrorPagesEnabled", "autofillAddressEnabled", "autofillCreditCardEnabled", "passwordSavingEnabled", "safeBrowsingEnabled", "searchSuggestEnabled", "spellingServiceEnabled", "translationServiceEnabled"]),
         websites: settings(["adMeasurementEnabled", "doNotTrackEnabled", "fledgeEnabled", "hyperlinkAuditingEnabled", "protectedContentEnabled", "relatedWebsiteSetsEnabled", "topicsEnabled"]),
         IPHandlingPolicy: { DEFAULT: "default", DEFAULT_PUBLIC_AND_PRIVATE_INTERFACES: "default_public_and_private_interfaces", DEFAULT_PUBLIC_INTERFACE_ONLY: "default_public_interface_only", DISABLE_NON_PROXIED_UDP: "disable_non_proxied_udp" },
@@ -779,7 +780,6 @@
       printerProvider: [[], ["onGetPrintersRequested", "onGetUsbPrinterInfoRequested", "onGetCapabilityRequested", "onPrintRequested"]],
       identity: [["getAuthToken"], ["onSignInChanged"]],
       sessions: [["getRecentlyClosed", "getDevices", "restore"], ["onChanged"]],
-      tabCapture: [["capture", "getCapturedTabs", "getMediaStreamId"], ["onStatusChanged"]],
       tabGroups: [["get", "update", "move"], ["onCreated", "onUpdated", "onRemoved", "onMoved"]],
       webAuthenticationProxy: [["attach", "detach", "completeCreateRequest", "completeGetRequest", "completeIsUvpaaRequest"], ["onCreateRequest", "onGetRequest", "onIsUvpaaRequest", "onRequestCanceled", "onRemoteSessionStateChange"]],
       tts: [["speak", "stop", "pause", "resume", "isSpeaking", "getVoices"]],
@@ -803,8 +803,48 @@
     if (chrome.tabGroups && !chrome.tabGroups.Color) {
       Object.assign(chrome.tabGroups, { TAB_GROUP_ID_NONE: -1, query: (...args) => answer(Promise.resolve([]), splitCallback(args)[1]), Color: capitals(["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]) });
     }
-    if (chrome.tabCapture && !chrome.tabCapture.TabCaptureState) {
-      chrome.tabCapture.TabCaptureState = capitals(["pending", "active", "stopped", "error"]);
+    if (needs("tabCapture")) {
+      const capture = remote("tabCapture", ["getCapturedTabs", "getMediaStreamId"]);
+      chrome.tabCapture = {
+        ...capture,
+        capture: (options, callback) => {
+          const start = async () => {
+            const chromeMediaSourceId = await capture.getMediaStreamId({});
+            const wanted = (name) =>
+              options?.[name] ? { mandatory: { ...options[`${name}Constraints`]?.mandatory, chromeMediaSource: "tab", chromeMediaSourceId } } : false;
+            return navigator.mediaDevices.getUserMedia({ audio: wanted("audio"), video: wanted("video") });
+          };
+          return answer(start(), callback);
+        },
+        ...eventsOf("tabCapture", ["onStatusChanged"]),
+        TabCaptureState: capitals(["pending", "active", "stopped", "error"]),
+      };
+    }
+    // The user chooses. Resolves to the name for `getUserMedia`, which is empty for no.
+    const { choose } = remote("mediaDevices", ["choose"]);
+    const chosen = (name) => ({ mandatory: { chromeMediaSource: "desktop", chromeMediaSourceId: name } });
+    if (globalThis.MediaDevices && location.protocol === "chrome-extension:") {
+      // With tabs and their sound, which websites cannot have.
+      MediaDevices.prototype.getDisplayMedia = async function getDisplayMedia(options = {}) {
+        const wantsSound = Boolean(options.audio);
+        const { id, audio } = await choose({ sources: ["tab", "window", "screen", ...(wantsSound ? ["audio"] : [])] });
+        if (!id) throw new DOMException("Permission denied", "NotAllowedError");
+        return this.getUserMedia({ video: chosen(id), audio: audio && chosen(id) });
+      };
+    }
+    if (needs("desktopCapture")) {
+      const { choose, cancel } = remote("desktopCapture", ["choose", "cancel"]);
+      let last = 0;
+      chrome.desktopCapture = {
+        chooseDesktopMedia: (sources, ...rest) => {
+          const callback = rest.find((arg) => typeof arg === "function");
+          const number = ++last;
+          answer(choose({ sources, number }), ({ id = "", audio = false } = {}) => callback?.(id, { canRequestAudioTrack: audio }));
+          return number;
+        },
+        cancelChooseDesktopMedia: (number) => void cancel(number),
+        DesktopCaptureSourceType: capitals(["screen", "window", "tab", "audio"]),
+      };
     }
     if (needs("history")) {
       chrome.history = {
@@ -1650,7 +1690,254 @@
     });
   };
 
+  // `webkitRequestFileSystem`, where recorders keep their films. See `files.rs`.
+  const addFiles = () => {
+    const files = runtime.getURL("_sanderling/files");
+    const ask = async (name, path, more, body) => {
+      const wish = JSON.stringify({ do: name, path, ...more });
+      const response = await pageFetch(`${files}?${encodeURIComponent(wish)}`, { method: body ? "POST" : "GET", body });
+      const kind = response.headers.get("x-kind");
+      if (kind === "bytes") return response.blob();
+      const { value, name: error, text } = await response.json();
+      if (kind === "error") throw new DOMException(text, error);
+      return value;
+    };
+    const tell = (promise, done, failed) =>
+      void promise.then(
+        (value) => typeof done === "function" && done(value),
+        (error) => typeof failed === "function" && failed(error),
+      );
+    // An empty path is the folder itself.
+    const within = (folder, path) => {
+      const [root, ...names] = String(path).startsWith("/") ? [folder.split("/")[0]] : folder.split("/");
+      for (const name of String(path).split("/")) {
+        if (name === "..") names.pop();
+        else if (name && name !== ".") names.push(name);
+      }
+      return [root, ...names].join("/");
+    };
+    const typeOf = (name) => {
+      const types = { webm: "video/webm", mp4: "video/mp4", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", txt: "text/plain", html: "text/html", json: "application/json" };
+      return types[name.split(".").at(-1).toLowerCase()] ?? "";
+    };
+
+    class FileWriter extends EventTarget {
+      #path;
+      constructor(path, length) {
+        super();
+        this.#path = path;
+        Object.assign(this, { position: 0, length, readyState: 0, error: null });
+        for (const name of ["writestart", "progress", "write", "writeend", "error", "abort"]) this[`on${name}`] = null;
+      }
+      #fire(type, loaded, total) {
+        const event = new ProgressEvent(type, { lengthComputable: true, loaded, total });
+        this.dispatchEvent(event);
+        this[`on${type}`]?.(event);
+      }
+      #change(total, work) {
+        if (this.readyState === 1) throw new DOMException("The writer is busy.", "InvalidStateError");
+        this.readyState = 1;
+        this.error = null;
+        const run = async () => {
+          await null;
+          this.#fire("writestart", 0, total);
+          try {
+            this.length = (await work()).size;
+            this.#fire("progress", total, total);
+            this.readyState = 2;
+            this.#fire("write", total, total);
+          } catch (error) {
+            this.error = error;
+            this.readyState = 2;
+            this.#fire("error", 0, total);
+          }
+          this.#fire("writeend", total, total);
+        };
+        // What a listener throws is the page's own.
+        run().catch(reportError);
+      }
+      write(data) {
+        if (!(data instanceof Blob)) throw new TypeError("parameter 1 is not of type 'Blob'.");
+        const { position } = this;
+        this.#change(data.size, async () => {
+          const result = await ask("write", this.#path, { position }, data);
+          this.position = position + data.size;
+          return result;
+        });
+      }
+      truncate(size) {
+        this.#change(0, async () => {
+          const result = await ask("cut", this.#path, { position: Math.max(0, Number(size) || 0) });
+          this.position = Math.min(this.position, result.size);
+          return result;
+        });
+      }
+      seek(offset) {
+        if (this.readyState === 1) throw new DOMException("The writer is busy.", "InvalidStateError");
+        const from = offset < 0 ? this.length + offset : offset;
+        this.position = Math.min(Math.max(0, Math.trunc(from) || 0), this.length);
+      }
+      abort() {}
+    }
+
+    class Entry {
+      #path;
+      constructor(path, isDirectory) {
+        this.#path = path;
+        this.isDirectory = isDirectory;
+        this.isFile = !isDirectory;
+        this.name = path.split("/").slice(1).at(-1) ?? "";
+        this.fullPath = `/${path.split("/").slice(1).join("/")}`;
+      }
+      static pathOf = (entry) => entry.#path;
+      get filesystem() {
+        return systemOf(this.#path.split("/")[0]);
+      }
+      toURL() {
+        const [root, ...names] = this.#path.split("/");
+        return `filesystem:${runtime.getURL("")}${root}/${names.map((name) => encodeURI(name).replace(/[?#]/g, encodeURIComponent)).join("/")}`;
+      }
+      getMetadata(done, failed) {
+        const about = async () => {
+          const { size, modified } = await ask("about", this.#path);
+          return { size, modificationTime: new Date(modified) };
+        };
+        tell(about(), done, failed);
+      }
+      remove(done, failed) {
+        tell(ask("remove", this.#path).then(() => {}), done, failed);
+      }
+      getParent(done, failed) {
+        const names = this.#path.split("/");
+        tell(Promise.resolve(new DirectoryEntry(names.length > 1 ? names.slice(0, -1).join("/") : this.#path, true)), done, failed);
+      }
+      moveTo(folder, name, done, failed) {
+        this.#put("move", folder, name, done, failed);
+      }
+      copyTo(folder, name, done, failed) {
+        this.#put("copy", folder, name, done, failed);
+      }
+      #put(how, folder, name, done, failed) {
+        const put = async () => entryOf(await ask(how, this.#path, { to: `${folder.#path}/${name ?? this.name}` }));
+        tell(put(), done, failed);
+      }
+    }
+    class FileEntry extends Entry {
+      file(done, failed) {
+        const path = Entry.pathOf(this);
+        const read = async () => {
+          const { modified } = await ask("about", path);
+          return new File([await ask("read", path)], this.name, { type: typeOf(this.name), lastModified: modified });
+        };
+        tell(read(), done, failed);
+      }
+      createWriter(done, failed) {
+        const path = Entry.pathOf(this);
+        tell(ask("about", path).then(({ size }) => new FileWriter(path, size)), done, failed);
+      }
+    }
+    class DirectoryEntry extends Entry {
+      #get(path, options, directory, done, failed) {
+        const { create = false, exclusive = false } = options ?? {};
+        const wish = { create: Boolean(create), exclusive: Boolean(exclusive), directory };
+        tell(ask("get", within(Entry.pathOf(this), path ?? ""), wish).then(entryOf), done, failed);
+      }
+      getFile(path, options, done, failed) {
+        this.#get(path, options, false, done, failed);
+      }
+      getDirectory(path, options, done, failed) {
+        this.#get(path, options, true, done, failed);
+      }
+      createReader() {
+        let isRead = false;
+        // All at once, and then an empty list for the end.
+        const read = async () => {
+          if (isRead) return [];
+          isRead = true;
+          return (await ask("list", Entry.pathOf(this))).map(entryOf);
+        };
+        return { readEntries: (done, failed) => tell(read(), done, failed) };
+      }
+      removeRecursively(done, failed) {
+        tell(ask("remove", Entry.pathOf(this), { recursive: true }).then(() => {}), done, failed);
+      }
+    }
+    const entryOf = ({ path, directory }) => new (directory ? DirectoryEntry : FileEntry)(path, directory);
+    const systems = {};
+    const systemOf = (root) =>
+      (systems[root] ??= {
+        name: `${runtime.getURL("").slice(0, -1).replace("://", "_")}_0:${root === "persistent" ? "Persistent" : "Temporary"}`,
+        root: new DirectoryEntry(root, true),
+      });
+    const quota = {
+      queryUsageAndQuota: (done) => tell(navigator.storage.estimate().then(({ usage = 0, quota = 2 ** 33 }) => [usage, quota]), (both) => done?.(...both)),
+      requestQuota: (bytes, done) => tell(Promise.resolve(bytes), done),
+    };
+    Object.assign(globalThis, {
+      TEMPORARY: 0,
+      PERSISTENT: 1,
+      webkitRequestFileSystem: (type, size, done, failed) => tell(Promise.resolve(systemOf(Number(type) === 1 ? "persistent" : "temporary")), done, failed),
+      webkitResolveLocalFileSystemURL: (url, done, failed) => {
+        const find = async () => {
+          const start = `filesystem:${runtime.getURL("")}`;
+          if (!String(url).startsWith(start)) throw new DOMException("The URL is not one of these files.", "EncodingError");
+          return entryOf(await ask("about", decodeURIComponent(String(url).slice(start.length)).replace(/\/$/, "")));
+        };
+        tell(find(), done, failed);
+      },
+    });
+    for (const name of ["webkitPersistentStorage", "webkitTemporaryStorage"]) {
+      Object.defineProperty(navigator, name, { value: quota, configurable: true });
+    }
+  };
+
+  // The page of the button opens as small as can be, and the browser then gives it the size of its
+  // content, which takes a moment. In Chrome it has that size as soon as a script asks for one.
+  // Cookie-Editor, for example, would else fit itself into the smallest view for good.
+  const tellSizeEarly = () => {
+    const [smallest, widest, highest] = [26, 800, 600];
+    const own = (object, name) => Object.getOwnPropertyDescriptor(object, name);
+    const [width, height] = [own(globalThis, "innerWidth"), own(globalThis, "innerHeight")];
+    if (!width?.get || !height?.get || globalThis.top !== globalThis) return;
+    const isSmallest = () => width.get.call(globalThis) <= smallest && height.get.call(globalThis) <= smallest;
+    if (!isSmallest()) return;
+    const measure = () => {
+      const page = document.documentElement;
+      // The same as in popup.rs.
+      if (!page.style.width) {
+        page.style.width = "min-content";
+        page.style.outline = "1px solid #8888";
+        page.style.outlineOffset = "-1px";
+      }
+      return page.getBoundingClientRect();
+    };
+    const tell = (object, name, side, most, isIt) => {
+      const usual = own(object, name);
+      if (!usual?.get) return;
+      Object.defineProperty(object, name, {
+        ...usual,
+        get() {
+          const value = usual.get.call(this);
+          if (!isIt(this) || !document.body) return value;
+          if (!isSmallest()) {
+            Object.defineProperty(object, name, usual);
+            return value;
+          }
+          return Math.min(most, Math.max(value, Math.ceil(measure()[side])));
+        },
+      });
+    };
+    const isWindow = () => true;
+    const isPage = (element) => element === document.documentElement;
+    tell(globalThis, "innerWidth", "width", widest, isWindow);
+    tell(globalThis, "innerHeight", "height", highest, isWindow);
+    tell(globalThis.Element.prototype, "clientWidth", "width", widest, isPage);
+    tell(globalThis.Element.prototype, "clientHeight", "height", highest, isPage);
+  };
+
   addPageApis();
+  if (!isBackground) tellSizeEarly();
+  if (!(isBackground && extension.worker)) addFiles();
   if (!navigator.locks) addLocks();
   if (!globalThis.caches) addCaches();
   if (!isBackground && extension.worker) addWorkerContainer();

@@ -19,7 +19,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{
     CorsSettings, CredentialsMode, Destination, Referrer, Request as NetTraitsRequest,
-    RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
+    RedirectMode, RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
 };
 use net_traits::{
     CoreResourceMsg, CoreResourceThread, ExposedMetadata, FetchChannels, FetchMetadata,
@@ -297,6 +297,7 @@ fn request_init_from_request(request: NetTraitsRequest, global: &GlobalScope) ->
     builder.id = request.id;
     builder.reload_navigation = request.reload_navigation;
     builder.history_navigation = request.history_navigation;
+    builder.passed_on = request.passed_on;
     builder
 }
 
@@ -392,6 +393,12 @@ pub(crate) fn Fetch(
     //         service-workers mode to "none".
     if global.is::<ServiceWorkerGlobalScope>() {
         request_builder.service_workers_mode = ServiceWorkersMode::None;
+        // Sanderling: this is `fetch(event.request)` for a page that loads. The browser does not
+        // let workers navigate. All that matters of it is that the page follows redirects itself.
+        if request_builder.mode == RequestMode::Navigate {
+            request_builder.mode = RequestMode::SameOrigin;
+            request_builder.redirect_mode = RedirectMode::Manual;
+        }
     }
 
     // Step 8. Let relevantRealm be this’s relevant realm.
@@ -685,12 +692,14 @@ impl FetchCallState {
                         fill_headers_with_metadata(cx, &self.response, m);
                         self.response.set_type(cx, DOMResponseType::Cors);
                     },
-                    FilteredMetadata::Opaque => {
+                    FilteredMetadata::Opaque { held } => {
                         self.response.set_type(cx, DOMResponseType::Opaque);
+                        self.response.set_held(held);
                     },
-                    FilteredMetadata::OpaqueRedirect(url) => {
+                    FilteredMetadata::OpaqueRedirect { url, held } => {
                         self.response.set_type(cx, DOMResponseType::Opaqueredirect);
                         self.response.set_final_url(url);
+                        self.response.set_held(held);
                     },
                 },
             },

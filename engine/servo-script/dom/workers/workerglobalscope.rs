@@ -23,9 +23,9 @@ use headers::{HeaderMapExt, ReferrerPolicy as ReferrerPolicyHeader};
 use js::context::JSContext;
 #[cfg(feature = "devtools")]
 use js::conversions::ToJSValConvertible;
-use js::jsapi::{GCReason, Heap, JSContext as RawJSContext, Value};
+use js::jsapi::{GCReason, Heap, JSContext as RawJSContext, JSGCParamKey, Value};
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::JS_GC;
+use js::rust::wrappers2::{JS_GC, JS_GetGCParameter};
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
 use net_traits::cookie_context::FramePlace;
@@ -92,6 +92,7 @@ use crate::dom::promise::RootedPromise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::serviceworker::cachestorage::CacheStorage;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
@@ -331,8 +332,10 @@ pub(crate) struct WorkerGlobalScope {
     #[conditional_malloc_size_of]
     closing: Arc<AtomicBool>,
     execution_ready: AtomicBool,
-    /// Added for Sanderling: whether tasks have run since garbage was last collected.
-    may_have_garbage: Cell<bool>,
+    /// Added for Sanderling: when the first task ran since garbage was last collected.
+    garbage_since: Cell<Option<Instant>>,
+    /// Added for Sanderling: how many bytes the heap had after that.
+    heap_without_garbage: Cell<u32>,
     /// Added for Sanderling: when garbage may be collected again.
     next_collection: Cell<Option<Instant>>,
     #[ignore_malloc_size_of = "Defined in js"]
@@ -422,6 +425,13 @@ pub(crate) struct WorkerGlobalScope {
     online: Cell<bool>,
 }
 
+/// Added for Sanderling: how many bytes the garbage collector looks after.
+#[expect(unsafe_code)]
+fn heap_size(cx: &JSContext) -> u32 {
+    // SAFETY: This only reads a number.
+    unsafe { JS_GetGCParameter(cx, JSGCParamKey::JSGC_BYTES) }
+}
+
 impl WorkerGlobalScope {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
@@ -467,7 +477,8 @@ impl WorkerGlobalScope {
             worker_type,
             worker_url: DomRefCell::new(worker_url),
             closing: closing.clone(),
-            may_have_garbage: Default::default(),
+            garbage_since: Default::default(),
+            heap_without_garbage: Default::default(),
             next_collection: Default::default(),
             execution_ready: AtomicBool::new(false),
             runtime: DomRefCell::new(Some(runtime)),
@@ -576,18 +587,28 @@ impl WorkerGlobalScope {
 
     /// Added for Sanderling: tasks have run, so there may be garbage.
     pub(crate) fn note_garbage(&self) {
-        self.may_have_garbage.set(true);
+        if self.garbage_since.get().is_none() {
+            self.garbage_since.set(Some(Instant::now()));
+        }
     }
 
     /// Added for Sanderling: how long the worker has to be idle until garbage is collected.
     /// `None` when there is none.
-    pub(crate) fn time_until_collection(&self) -> Option<Duration> {
+    pub(crate) fn time_until_collection(&self, cx: &JSContext) -> Option<Duration> {
         const IDLE: Duration = Duration::from_secs(1);
-        self.may_have_garbage.get().then(|| {
-            self.next_collection.get().map_or(IDLE, |next| {
-                next.saturating_duration_since(Instant::now()).max(IDLE)
-            })
-        })
+        /// Some workers have a little to do many times each second, for as long as the page is
+        /// open.
+        const LONGEST: Duration = Duration::from_secs(10);
+        const MUCH: u32 = 16 << 20;
+        let since = self.garbage_since.get()?;
+        let is_overdue = since.elapsed() >= LONGEST && {
+            let kept = self.heap_without_garbage.get();
+            heap_size(cx) >= kept.saturating_add(MUCH.max(kept / 2))
+        };
+        let idle = if is_overdue { Duration::ZERO } else { IDLE };
+        Some(self.next_collection.get().map_or(idle, |next| {
+            next.saturating_duration_since(Instant::now()).max(idle)
+        }))
     }
 
     /// Added for Sanderling: workers often wait for the page after a burst of work. The JavaScript
@@ -599,7 +620,8 @@ impl WorkerGlobalScope {
         // SAFETY: This runs between tasks, as `ScriptThread::collect_garbage` does.
         unsafe { JS_GC(cx, GCReason::API) };
         servo_allocator::release_memory();
-        self.may_have_garbage.set(false);
+        self.garbage_since.set(None);
+        self.heap_without_garbage.set(heap_size(cx));
         // Spend at most a fiftieth of the time on this.
         let wait = COLLECT_AFTER.max(start.elapsed() * 50);
         self.next_collection.set(Some(Instant::now() + wait));
@@ -649,6 +671,11 @@ impl WorkerGlobalScope {
 
     pub(crate) fn policy_container(&self) -> Ref<'_, Arc<PolicyContainer>> {
         self.policy_container.borrow()
+    }
+
+    /// Added for Sanderling.
+    pub(crate) fn set_policy_container(&self, policy_container: PolicyContainer) {
+        *self.policy_container.borrow_mut() = Arc::new(policy_container);
     }
 
     pub(crate) fn set_csp_list(&self, csp_list: Option<CspList>) {
@@ -789,6 +816,8 @@ impl WorkerGlobalScope {
                     dedicated.forward_simple_error_at_worker();
                 } else if let Some(shared) = self.downcast::<SharedWorkerGlobalScope>() {
                     shared.forward_simple_error_at_worker();
+                } else if let Some(service_worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+                    service_worker.script_has_run(false);
                 }
 
                 // TODO Step 1.2. Run the environment discarding steps for inside settings.
@@ -812,20 +841,21 @@ impl WorkerGlobalScope {
             define_all_exposed_interfaces(cx, self.upcast());
             // Step 9. Set inside settings's execution ready flag.
             self.execution_ready.store(true, Ordering::Relaxed);
-            match script {
-                Script::Classic(script) => {
-                    _ = self.globalscope.run_a_classic_script(
+            let is_fine = match script {
+                Script::Classic(script) => self
+                    .globalscope
+                    .run_a_classic_script(
                         cx,
                         script,
                         RethrowErrors::No,
                         None, // return_value
-                    );
-                },
+                    )
+                    .is_ok(),
                 Script::Module(module_tree) => {
-                    self.globalscope.run_a_module_script(cx, module_tree, false);
+                    self.globalscope.run_a_module_script(cx, module_tree, false)
                 },
                 _ => unreachable!(),
-            }
+            };
             if let Some(dedicated) = self.downcast::<DedicatedWorkerGlobalScope>() {
                 dedicated.fire_queued_messages(cx);
             } else if let Some(shared) = self.downcast::<SharedWorkerGlobalScope>() {
@@ -834,6 +864,9 @@ impl WorkerGlobalScope {
                 // Step 13. If the initial Connect arrived before execution-ready,
                 // queue the global task to fire its connect event now.
                 shared.fire_pending_connect(cx);
+            } else if let Some(service_worker) = self.downcast::<ServiceWorkerGlobalScope>() {
+                // <https://w3c.github.io/ServiceWorker/#run-service-worker-algorithm>
+                service_worker.script_has_run(is_fine);
             }
         }
     }
@@ -847,6 +880,11 @@ impl WorkerGlobalScope {
         metadata: &Metadata,
         policy_container: &PolicyContainer,
     ) -> bool {
+        // The browser has given a service worker its address and its policies already.
+        if self.is::<ServiceWorkerGlobalScope>() {
+            return true;
+        }
+
         // Step 1. Set worker global scope's url to response's url.
         self.set_url(metadata.final_url.clone());
 

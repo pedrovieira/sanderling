@@ -29,6 +29,7 @@ use super::{
 };
 use crate::SharedStyle;
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
+use crate::flow::inline::EmphasisMark;
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::FragmentStatus;
 use crate::geom::{
@@ -190,6 +191,12 @@ pub(crate) struct TextFragment {
     /// Whether or not this [`TextFragment`] is an empty fragment added for the
     /// benefit of placing a text cursor on an otherwise empty editable line.
     pub is_empty_for_text_cursor: bool,
+    /// Sanderling: the marks of `text-emphasis`.
+    #[conditional_malloc_size_of]
+    pub emphasis: Option<Arc<EmphasisMark>>,
+    /// Sanderling: whether this is in a script whose letters fill squares. Lines below such text
+    /// go through the letters.
+    pub is_east_asian: bool,
 }
 
 #[derive(MallocSizeOf)]

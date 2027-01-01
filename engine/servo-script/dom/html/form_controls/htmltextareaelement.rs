@@ -31,11 +31,11 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::document::Document;
 use crate::dom::document_embedder_controls::ControlElement;
 use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::directionality::is_text_right_to_left;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
-use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::form_controls::input_type::text_input_widget::TextInputWidget;
 use crate::dom::html::form_controls::text_control::TextControlElement;
 use crate::dom::html::form_controls::text_input::{KeyReaction, Lines, TextInput};
@@ -161,9 +161,16 @@ impl HTMLTextAreaElement {
         )
     }
 
-    pub(crate) fn auto_directionality(&self) -> String {
-        let value: String = String::from(self.Value());
-        HTMLInputElement::directionality_from_value(&value)
+    /// Sanderling: for `dir=auto`.
+    pub(crate) fn is_value_right_to_left(&self) -> bool {
+        is_text_right_to_left(&self.Value().str()).unwrap_or(false)
+    }
+
+    fn update_direction_after_change(&self, no_gc: &NoGC) {
+        let element = self.upcast::<Element>();
+        if element.state().intersects(ElementState::DIR_STATES) {
+            element.update_own_direction(no_gc);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-fe-mutable>
@@ -351,6 +358,7 @@ impl TextControlElement for HTMLTextAreaElement {
     }
 
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
+        self.update_direction_after_change(cx.no_gc());
         self.update_related_validity_states(cx);
 
         let placeholder_shown =
@@ -809,6 +817,7 @@ impl VirtualMethods for HTMLTextAreaElement {
         el.text_input
             .safe_borrow_mut(cx.no_gc())
             .clone_content_from(&self.text_input.borrow());
+        el.update_direction_after_change(cx.no_gc());
         el.update_related_validity_states(cx);
     }
 

@@ -2,9 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use euclid::default::{Point2D, Rect, Size2D, Transform2D, Vector2D};
+use euclid::default::{Rect, Size2D, Transform2D, Vector2D};
 use malloc_size_of::MallocSizeOfOps;
-use paint_api::CrossProcessPaintApi;
+use paint_api::{CrossProcessPaintApi, ImageUpdate};
 use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use profile_traits::mem::Report;
 use servo_base::Epoch;
@@ -88,14 +88,20 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
-        // We round up the floating pixel values to draw the pixels
-        let source_rect = source_rect.ceil();
         // It discards the extra pixels (if any) that won't be painted
-        let snapshot = if Rect::from_size(snapshot.size().to_f64()).contains_rect(&source_rect) {
-            snapshot.get_rect(source_rect.to_u32())
-        } else {
-            snapshot
+        let whole_pixels = source_rect
+            .round_out()
+            .intersection(&Rect::from_size(snapshot.size().to_f64()));
+        let Some(whole_pixels) = whole_pixels.filter(|rect| !rect.is_empty()) else {
+            return;
         };
+        let snapshot = if whole_pixels.size == snapshot.size().to_f64() {
+            snapshot
+        } else {
+            snapshot.get_rect(whole_pixels.to_u32())
+        };
+        // Sanderling: parts of pixels count. Servo rounded them up.
+        let source_rect = source_rect.translate(-whole_pixels.origin.to_vector());
 
         if !shadow_options.filters.is_empty() {
             self.draw_filtered(
@@ -108,6 +114,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
                         draw_target,
                         snapshot,
                         dest_rect,
+                        source_rect,
                         smoothing_enabled,
                         composition_options,
                         transform,
@@ -127,6 +134,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
                     draw_target,
                     snapshot.clone(),
                     dest_rect,
+                    source_rect,
                     smoothing_enabled,
                     composition_options,
                     transform,
@@ -137,6 +145,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             &mut self.draw_target,
             snapshot,
             dest_rect,
+            source_rect,
             smoothing_enabled,
             composition_options,
             transform,
@@ -153,6 +162,10 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
+        if style.is_zero_size_gradient() {
+            return; // Paint nothing if gradient size is zero.
+        }
+
         self.draw_shape(
             style,
             shadow_options,
@@ -177,6 +190,10 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
+        if style.is_zero_size_gradient() {
+            return; // Paint nothing if gradient size is zero.
+        }
+
         self.draw_shape(
             style,
             shadow_options,
@@ -356,6 +373,21 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
         self.paint_api
             .update_image(image_key, descriptor, data, canvas_epoch);
+    }
+
+    /// Added for Sanderling: see [`CanvasCommand::Present`]. No page waits for this picture, so the
+    /// painter is asked to draw.
+    pub(crate) fn present(&mut self, image_key: ImageKey) {
+        let (descriptor, data) = self.draw_target.image_descriptor_and_serializable_data();
+        self.paint_api.update_images(
+            image_key.into(),
+            [
+                ImageUpdate::UpdateImage(image_key, descriptor, data, None),
+                ImageUpdate::Redraw,
+            ]
+            .into_iter()
+            .collect(),
+        );
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
@@ -675,6 +707,7 @@ fn write_image<DrawTarget: GenericDrawTarget>(
     draw_target: &mut DrawTarget,
     snapshot: Snapshot,
     dest_rect: Rect<f64>,
+    source_rect: Rect<f64>,
     smoothing_enabled: bool,
     composition_options: CompositionOptions,
     transform: Transform2D<f64>,
@@ -684,11 +717,10 @@ fn write_image<DrawTarget: GenericDrawTarget>(
     }
 
     // Sanderling: pages draw a picture into a new canvas only to read its pixels.
-    if draw_target.copy_snapshot(&snapshot, dest_rect, composition_options, transform) {
+    let is_whole = source_rect == Rect::from_size(snapshot.size().to_f64());
+    if is_whole && draw_target.copy_snapshot(&snapshot, dest_rect, composition_options, transform) {
         return;
     }
-
-    let image_rect = Rect::new(Point2D::zero(), snapshot.size().cast());
 
     // From spec https://html.spec.whatwg.org/multipage/#dom-context-2d-drawimage
     // When scaling up, if the imageSmoothingEnabled attribute is set to true, the user agent should attempt
@@ -707,22 +739,9 @@ fn write_image<DrawTarget: GenericDrawTarget>(
     draw_target.draw_surface(
         source_surface,
         dest_rect,
-        image_rect,
+        source_rect,
         filter,
         composition_options,
         transform,
     );
-}
-
-pub(crate) trait RectToi32 {
-    fn ceil(&self) -> Rect<f64>;
-}
-
-impl RectToi32 for Rect<f64> {
-    fn ceil(&self) -> Rect<f64> {
-        Rect::new(
-            Point2D::new(self.origin.x.ceil(), self.origin.y.ceil()),
-            Size2D::new(self.size.width.ceil(), self.size.height.ceil()),
-        )
-    }
 }

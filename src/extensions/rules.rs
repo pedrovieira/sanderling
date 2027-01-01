@@ -1270,6 +1270,10 @@ impl Rules {
 impl Rules {
     /// None if no rules are for this request.
     fn facts(&self, request: &Request) -> Option<Facts> {
+        // As in Chrome.
+        if request.is_browsers_own {
+            return None;
+        }
         let url = request.current_url();
         if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
             return None;

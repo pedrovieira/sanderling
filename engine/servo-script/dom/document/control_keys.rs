@@ -355,7 +355,7 @@ impl DocumentEventHandler {
 }
 
 /// 0.5 and a step of 0.1 make 0.6, and not 0.6000000000000001.
-pub(crate) fn without_rest(value: f64) -> f64 {
+fn without_rest(value: f64) -> f64 {
     const PLACES: f64 = 1e10;
     if value.abs() > 1e5 {
         return value;
@@ -476,6 +476,7 @@ impl HTMLInputElement {
 
     pub(super) fn commit_change_by_key(&self, cx: &mut JSContext) {
         self.owner_document().note_edit();
+        self.set_user_validity(cx.no_gc(), true);
         self.fire_value_change_events(cx, ValueChangeEvents::Input | ValueChangeEvents::Change);
     }
 }

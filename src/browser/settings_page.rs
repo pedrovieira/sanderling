@@ -69,6 +69,7 @@ enum Change {
     Zoom(f32),
     InterfaceSize(f64),
     ReopenTabs(bool),
+    StartAsleep(bool),
     AdBlocking(bool),
     PopUpBlocking(bool),
     KeepHistory(bool),
@@ -78,6 +79,7 @@ enum Change {
     /// 0 is never.
     SleepAfterMinutes(f32),
     Webgl(bool),
+    HardwareDecoding(bool),
     Sandbox(bool),
     Updates(bool),
     ExtensionUpdates(bool),
@@ -90,6 +92,8 @@ enum List {
     AdsAllowedOn,
     PopUpsAllowedOn,
     LocalNetworkAllowedOn,
+    CameraAllowedOn,
+    MicrophoneAllowedOn,
 }
 
 impl App {
@@ -162,6 +166,8 @@ impl Browser {
             Wish::Add(list, typed) => self.add_to_list(list, &typed)?,
             Wish::Remove(list, entry) => self.remove_from_list(list, &entry),
             Wish::Forget(name) => {
+                // Sites could tell by them who has been there before.
+                crate::capture::forget_names();
                 // It would hold on to that, and has no tab that could be closed.
                 if name.as_deref().is_none_or(|name| name.ends_with("google.com")) {
                     self.tabs.end_ahead();
@@ -228,6 +234,10 @@ impl Browser {
                 self.settings.reopen_tabs = is_on;
                 self.save_settings();
             }
+            Change::StartAsleep(is_on) => {
+                self.settings.start_asleep = is_on;
+                self.save_settings();
+            }
             Change::AdBlocking(is_on) => {
                 self.settings.ad_blocking = (!is_on).then_some(false);
                 self.ad_choices_changed();
@@ -258,6 +268,11 @@ impl Browser {
             }
             Change::Webgl(is_on) => {
                 self.settings.webgl = (!is_on).then_some(false);
+                self.save_settings();
+            }
+            Change::HardwareDecoding(is_on) => {
+                self.settings.hardware_decoding = (!is_on).then_some(false);
+                sanderling_media::set_hardware_decoding(is_on);
                 self.save_settings();
             }
             Change::Sandbox(is_on) => {
@@ -306,6 +321,8 @@ impl Browser {
             List::AdsAllowedOn => &mut self.settings.ads_allowed_on,
             List::PopUpsAllowedOn => &mut self.settings.pop_ups_allowed_on,
             List::LocalNetworkAllowedOn => &mut self.settings.local_network_allowed_on,
+            List::CameraAllowedOn => &mut self.settings.camera_allowed_on,
+            List::MicrophoneAllowedOn => &mut self.settings.microphone_allowed_on,
             List::StartPages => unreachable!("these are addresses"),
         }
     }
@@ -321,7 +338,14 @@ impl Browser {
             }
             return Ok(());
         }
-        let site = site(&url).ok_or("This is not the address of a site.")?;
+        let site = match list {
+            // Others under the same domain can belong to anybody.
+            List::CameraAllowedOn | List::MicrophoneAllowedOn => {
+                super::capture::site_for_settings(&url)
+                    .ok_or("Only sites with an address that starts with \"https:\" can have this.")?
+            }
+            _ => site(&url).ok_or("This is not the address of a site.")?,
+        };
         let sites = self.list(list);
         if !sites.contains(&site) {
             sites.push(site);
@@ -345,6 +369,7 @@ impl Browser {
             List::StartPages => self.save_settings(),
             List::AdsAllowedOn => self.ad_choices_changed(),
             List::PopUpsAllowedOn => self.pop_up_choices_changed(),
+            List::CameraAllowedOn | List::MicrophoneAllowedOn => self.capture_choices_changed(),
             List::LocalNetworkAllowedOn => {
                 let sites = &self.settings.local_network_allowed_on;
                 self.extensions.allow_local_network_on(sites);
@@ -427,12 +452,15 @@ impl Browser {
             "zoom": settings.zoom.unwrap_or(1.0),
             "interface_size": settings.interface_size(),
             "reopen_tabs": settings.reopen_tabs,
+            "start_asleep": settings.start_asleep,
             "start_pages": settings.start_pages,
             "ad_blocking": self.ad_blocker.is_on(),
             "ads_allowed_on": settings.ads_allowed_on,
             "pop_up_blocking": self.tabs.blocks_pop_ups.get(),
             "pop_ups_allowed_on": settings.pop_ups_allowed_on,
             "local_network_allowed_on": settings.local_network_allowed_on,
+            "camera_allowed_on": settings.camera_allowed_on,
+            "microphone_allowed_on": settings.microphone_allowed_on,
             "keep_history": self.keeps_history(),
             "gmail_ahead": settings.gmail_ahead,
             "guess_links": settings.guess_links.unwrap_or(true),
@@ -440,6 +468,7 @@ impl Browser {
             "usage_report": self.can_count_usage().then(|| self.counts_usage()),
             "sleep_after_minutes": settings.sleep_after().map_or(0.0, |time| time.as_secs_f32() / 60.0),
             "webgl": settings.webgl.unwrap_or(true),
+            "hardware_decoding": settings.hardware_decoding.unwrap_or(true),
             "sandbox": settings.sandbox.unwrap_or(true),
             "sealing": crate::sealing::state(),
             "downloads": folder,
@@ -477,6 +506,10 @@ mod tests {
         assert!(matches!(
             read(r#"{"forget":"a.example"}"#),
             Ok(Wish::Forget(Some(_)))
+        ));
+        assert!(matches!(
+            read(r#"{"set":{"start_asleep":true}}"#),
+            Ok(Wish::Set(Change::StartAsleep(true)))
         ));
         // A mistake must not become "all of them".
         assert!(read(r#"{"forget":1}"#).is_err());

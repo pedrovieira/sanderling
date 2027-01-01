@@ -41,16 +41,18 @@ use servo_base::generic_channel::GenericCallback;
 use servo_base::generic_channel::{GenericReceiver, GenericSender};
 use servo_base::id::{
     BrowsingContextId, HistoryStateId, LCPCandidateID, PipelineId, PipelineNamespaceId,
-    PipelineNamespaceRequest, ScriptEventLoopId, ServiceWorkerId, WebViewId,
+    PipelineNamespaceRequest, ScriptEventLoopId, WebViewId,
 };
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
 #[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::prefs::PrefValue;
+use servo_constellation_traits::navigation_entries::NavigationEntryId;
+use servo_constellation_traits::service_workers::NewServiceWorker;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
-    ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData,
+    ScriptToConstellationSender, ScrollStateUpdate, StructuredSerializedData,
     TargetSnapshotParams, WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
@@ -152,21 +154,17 @@ pub enum UpdatePipelineIdReason {
     Navigation,
     /// The pipeline id is being updated due to a history traversal.
     Traversal,
+    /// Sanderling: a page of the history that is not there any more is loaded again. Its id is
+    /// used once there is something to show.
+    LoadingAgain,
 }
 
 /// Messages sent to the `ScriptThread` event loop from the `Constellation`, `Paint`, and (for
 /// now) `Layout`.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptThreadMessage {
-    /// Update the state of a service worker.
-    UpdateServiceWorkerState {
-        /// The identity of the service worker.
-        worker_id: ServiceWorkerId,
-        /// The new state of the service worker.
-        state: ServiceWorkerState,
-        /// The pipeline.
-        pipeline_id: PipelineId,
-    },
+    /// Added for Sanderling: start a service worker in a thread of its own.
+    RunServiceWorker(Box<NewServiceWorker>),
     /// Span a new `Pipeline` in this `ScriptThread` and start fetching the contents
     /// according to the provided `LoadData`. This will ultimately create a `Window`
     /// and all associated data structures such as `Layout` in the `ScriptThread`.
@@ -262,7 +260,13 @@ pub enum ScriptThreadMessage {
         UpdatePipelineIdReason,
     ),
     /// Updates the history state and url of a given pipeline.
-    UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl),
+    /// Changed for Sanderling: with the entry of the history that it is at now.
+    UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl, Option<NavigationEntryId>),
+    /// Added for Sanderling: another frame has a new entry, and with it entries of this page are gone.
+    NavigationEntriesLost(PipelineId),
+    /// Added for Sanderling: going back or forward leaves this page for another one, which is at this
+    /// entry of the history.
+    LeavesByTraversal(PipelineId, ServoUrl, NavigationEntryId),
     /// Removes inaccesible history states.
     RemoveHistoryStates(PipelineId, Vec<HistoryStateId>),
     /// Focus a `Document` as part of the focusing steps which focuses all parent `Document`s of a

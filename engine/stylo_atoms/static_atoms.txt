@@ -12,6 +12,9 @@
 -moz-mac-titlebar-height
 -moz-overlay-scrollbar-fade-duration
 -moz-submit-string
+addstream
+bufferedamountlow
+connectionstatechange
 DOMContentLoaded
 a
 abort
@@ -27,6 +30,7 @@ any-hover
 any-pointer
 aspect-ratio
 audio
+audioprocess
 beforeinput
 beforetoggle
 beforeunload
@@ -54,8 +58,10 @@ compositionstart
 compositionupdate
 controllerchange
 cuechange
+currententrychange
 cursive
 dark
+dataavailable
 datachannel
 date
 datetime-local
@@ -65,6 +71,7 @@ device-pixel-ratio
 device-width
 dir
 display-mode
+dispose
 durationchange
 email
 embed
@@ -87,6 +94,7 @@ frameset
 fullscreenchange
 fullscreenerror
 g
+gatheringstatechange
 gattserverdisconnected
 grid
 hairline
@@ -95,6 +103,7 @@ height
 hidden
 hover
 icecandidate
+icecandidateerror
 iceconnectionstatechange
 icegatheringstatechange
 iframe
@@ -127,6 +136,10 @@ mousedown
 mousemove
 mouseover
 mouseup
+mute
+navigate
+navigateerror
+navigatesuccess
 negotiationneeded
 none
 normal
@@ -159,11 +172,13 @@ referrer
 reftest-wait
 rejectionhandled
 removesourcebuffer
+removestream
 removetrack
 reset
 resize
 resolution
 resourcetimingbufferfull
+resume
 right
 rtl
 safe-area-inset-bottom
@@ -179,6 +194,7 @@ search
 seeked
 seeking
 select
+selectedcandidatepairchange
 selectend
 selectionchange
 selectstart
@@ -194,7 +210,9 @@ squeeze
 squeezeend
 squeezestart
 srclang
+start
 statechange
+stop
 storage
 stroke
 stroke-opacity
@@ -209,6 +227,7 @@ textarea
 time
 timeupdate
 toggle
+tonechange
 track
 transitioncancel
 transitionend
@@ -218,6 +237,7 @@ tspan
 uncapturederror
 unhandledrejection
 unload
+unmute
 update
 updateend
 updatestart

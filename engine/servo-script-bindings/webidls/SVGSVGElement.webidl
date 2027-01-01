@@ -11,19 +11,19 @@ interface SVGSVGElement : SVGGraphicsElement {
   [SameObject] readonly attribute SVGAnimatedLength width;
   [SameObject] readonly attribute SVGAnimatedLength height;
 
-  //attribute float currentScale;
-  //[SameObject] readonly attribute DOMPointReadOnly currentTranslate;
+  attribute float currentScale;
+  [SameObject] readonly attribute DOMPoint currentTranslate;
 
   //NodeList getIntersectionList(DOMRectReadOnly rect, SVGElement? referenceElement);
   //NodeList getEnclosureList(DOMRectReadOnly rect, SVGElement? referenceElement);
   //boolean checkIntersection(SVGElement element, DOMRectReadOnly rect);
   //boolean checkEnclosure(SVGElement element, DOMRectReadOnly rect);
 
-  //void deselectAll();
+  undefined deselectAll();
 
-  //SVGNumber createSVGNumber();
-  //SVGLength createSVGLength();
-  //SVGAngle createSVGAngle();
+  [NewObject] SVGNumber createSVGNumber();
+  [NewObject] SVGLength createSVGLength();
+  [NewObject] SVGAngle createSVGAngle();
   [NewObject] DOMPoint createSVGPoint();
   [NewObject] DOMMatrix createSVGMatrix();
   [NewObject] DOMRect createSVGRect();
@@ -48,8 +48,8 @@ interface SVGSVGElement : SVGGraphicsElement {
 
   // From SVGFitToViewBox.
   [SameObject] readonly attribute SVGAnimatedRect viewBox;
+  [SameObject] readonly attribute SVGAnimatedPreserveAspectRatio preserveAspectRatio;
 };
 
-//SVGSVGElement includes SVGFitToViewBox;
 //SVGSVGElement includes SVGZoomAndPan;
 //SVGSVGElement includes WindowEventHandlers;

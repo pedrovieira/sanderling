@@ -28,7 +28,6 @@ use servo_config::opts::Opts;
 use servo_config::prefs::Preferences;
 
 use crate::event_loop::NewScriptEventLoopProcessInfo;
-use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 
 /// Sanderling: the first argument of a process with decoders.
 pub const DECODER_PROCESS: &str = "--decoder-process";
@@ -109,7 +108,6 @@ fn start_helper(
 #[expect(clippy::large_enum_variant)]
 pub enum UnprivilegedContent {
     ScriptEventLoop(NewScriptEventLoopProcessInfo),
-    ServiceWorker(ServiceWorkerUnprivilegedContent),
     /// Sanderling: no pages, but the decoders for the films and the sound of one page process.
     Decoders(DecodersContent),
     /// Sanderling: no pages, but WebGL for all of them.
@@ -160,7 +158,6 @@ impl UnprivilegedContent {
     pub fn opts(&self) -> Opts {
         match self {
             UnprivilegedContent::ScriptEventLoop(content) => content.opts.clone(),
-            UnprivilegedContent::ServiceWorker(content) => content.opts.clone(),
             UnprivilegedContent::Decoders(content) => content.opts.clone(),
             #[cfg(feature = "webgl")]
             UnprivilegedContent::Graphics(content) => content.opts.clone(),
@@ -173,7 +170,6 @@ impl UnprivilegedContent {
     pub fn prefs(&self) -> &Preferences {
         match self {
             UnprivilegedContent::ScriptEventLoop(content) => &content.prefs,
-            UnprivilegedContent::ServiceWorker(content) => &content.prefs,
             UnprivilegedContent::Decoders(content) => &content.prefs,
             #[cfg(feature = "webgl")]
             UnprivilegedContent::Graphics(content) => &content.prefs,
@@ -202,8 +198,24 @@ impl UnprivilegedContent {
                 "SANDERLING_WEBGL_COPY",
                 "SANDERLING_WEBGL_FORESIGHT",
             ],
+            // The same for the decoders of the card.
+            UnprivilegedContent::Decoders(_) => &[
+                "SANDERLING_HARDWARE_DECODING",
+                "SANDERLING_RENDER_NODE",
+                "LIBVA_DRIVER_NAME",
+                "LIBVA_DRIVERS_PATH",
+            ],
             _ => &[],
         }
+    }
+
+    /// Sanderling: what the user has chosen and the new process has to know before it locks itself
+    /// in. These count more than the variables of the same names.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn choices(&self) -> Option<(std::ffi::OsString, std::ffi::OsString)> {
+        let is_off = matches!(self, UnprivilegedContent::Decoders(_)) &&
+            !sanderling_media::hardware_decoding();
+        is_off.then(|| ("SANDERLING_HARDWARE_DECODING".into(), "0".into()))
     }
 
     /// Sanderling: tells the new process what it is for, before it gets this. The sandbox depends
@@ -345,12 +357,22 @@ fn note_sandbox(error: Option<&impl ToString>) {
 pub fn spawn_multiprocess(
     content: UnprivilegedContent,
 ) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
+    #[cfg(feature = "webgl")]
+    if matches!(content, UnprivilegedContent::Graphics(_) | UnprivilegedContent::Drawing(_)) {
+        static DRIVERS: std::sync::Once = std::sync::Once::new();
+        DRIVERS.call_once(|| {
+            for (file, error) in sanderling_sandbox::open_vulkan_drivers() {
+                log::warn!("WebGL may not find a driver: {}: {error}", file.display());
+            }
+        });
+    }
     let (link, sender) = ipc_channel::ipc::link_to_content_process()?;
     let content_end = link.content_end();
     let environment: Vec<_> = ["RUST_BACKTRACE", "RUST_LOG", "SANDERLING_SLOW_STEPS"]
         .into_iter()
         .chain(content.variables().iter().copied())
         .filter_map(|name| Some((name.into(), env::var_os(name)?)))
+        .chain(content.choices())
         .chain(place())
         .collect();
     let child = sanderling_sandbox::spawn(
@@ -393,6 +415,7 @@ pub fn spawn_multiprocess(
         .into_iter()
         .chain(content.variables().iter().copied())
         .filter_map(|name| Some((name.into(), env::var_os(name)?)))
+        .chain(content.choices())
         .chain(place());
     let arguments = [content.argument(), &token];
     let errors = sanderling_sandbox::error_output();

@@ -24,6 +24,7 @@ use crate::media_element_source_node::MediaElementSourceNodeMessage;
 use crate::oscillator_node::{OscillatorNodeMessage, OscillatorNodeOptions};
 use crate::panner_node::{PannerNodeMessage, PannerNodeOptions};
 use crate::param::{Param, ParamRate, ParamType, UserAutomationEvent};
+use crate::script_processor_node::ScriptProcessorOptions;
 use crate::stereo_panner::StereoPannerOptions;
 use crate::wave_shaper_node::{WaveShaperNodeMessage, WaveShaperNodeOptions};
 
@@ -48,7 +49,7 @@ pub enum AudioNodeInit {
     OscillatorNode(OscillatorNodeOptions),
     PannerNode(PannerNodeOptions),
     PeriodicWave,
-    ScriptProcessorNode,
+    ScriptProcessorNode(#[ignore_malloc_size_of = "Shared with the page"] ScriptProcessorOptions),
     StereoPannerNode(StereoPannerOptions),
     WaveShaperNode(WaveShaperNodeOptions),
 }

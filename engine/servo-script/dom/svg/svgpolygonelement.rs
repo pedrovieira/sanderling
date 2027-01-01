@@ -21,6 +21,7 @@ use crate::dom::svg::svgpointlist::SVGPointList;
 pub(crate) struct SVGPolygonElement {
     svggeometryelement: SVGGeometryElement,
     points: MutNullableDom<SVGPointList>,
+    animated_points: MutNullableDom<SVGPointList>,
 }
 
 impl SVGPolygonElement {
@@ -32,6 +33,7 @@ impl SVGPolygonElement {
         SVGPolygonElement {
             svggeometryelement: SVGGeometryElement::new_inherited(local_name, prefix, document),
             points: Default::default(),
+            animated_points: Default::default(),
         }
     }
 
@@ -57,12 +59,13 @@ impl SVGPolygonElementMethods<crate::DomTypeHolder> for SVGPolygonElement {
     /// <https://svgwg.org/svg2-draft/shapes.html#__svg__SVGAnimatedPoints__points>
     fn Points(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGPointList> {
         self.points
-            .or_init(|| SVGPointList::new(cx, self.upcast()))
+            .or_init(|| SVGPointList::new(cx, self.upcast(), false))
     }
 
     /// <https://svgwg.org/svg2-draft/shapes.html#__svg__SVGAnimatedPoints__animatedPoints>
     fn AnimatedPoints(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGPointList> {
-        self.Points(cx)
+        self.animated_points
+            .or_init(|| SVGPointList::new(cx, self.upcast(), true))
     }
 }
 

@@ -59,6 +59,10 @@ package = "servo-fonts"
 [dependencies.html5ever]
 version = "0.40.1"
 
+[dependencies.kurbo]
+version = "0.13.1"
+features = ["euclid"]
+
 [dependencies.libc]
 version = "0.2"
 

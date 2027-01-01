@@ -93,6 +93,10 @@ package = "servo-fonts-traits"
 [dependencies.http]
 version = "1.4"
 
+[dependencies.hyper_serde]
+version = "=0.9.0"
+package = "servo-hyper-serde"
+
 [dependencies.ipc-channel]
 version = "0.23"
 
@@ -111,6 +115,17 @@ package = "servo-layout-api"
 version = "0.4.32"
 
 # Added for Sanderling: decoders and sound for pages in processes of their own.
+[dependencies.sanderling-store]
+path = "../../store"
+
+[dependencies.tokio]
+version = "1"
+features = ["sync"]
+
+[dependencies.uuid]
+version = "1.12.1"
+features = ["v4"]
+
 [dependencies.sanderling-media]
 path = "../../media"
 
@@ -133,6 +148,11 @@ package = "servo-paint-api"
 [dependencies.parking_lot]
 version = "0.12"
 features = ["serde"]
+
+[dependencies.postcard]
+version = "1.1.3"
+features = ["use-std"]
+default-features = false
 
 [dependencies.profile_traits]
 version = "=0.9.0"

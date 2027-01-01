@@ -222,7 +222,9 @@ impl Browser {
             }
             Panel::Overlay => {
                 let overlay = self.shown_overlay()?;
-                overlay.field_id().or(overlay.is_dialog().then_some(0))
+                // Enter alone never lets a page see or hear.
+                let has_first = overlay.is_dialog() && !overlay.is_consent();
+                overlay.field_id().or(has_first.then_some(0))
             }
             _ => None,
         }
@@ -275,6 +277,11 @@ impl Browser {
                     printing.window.is_typing = id == print_window::PAGES;
                     printing.window.pages.select_all();
                     printing.window.changed();
+                }
+            }
+            Spot::Part(Panel::Overlay, id) => {
+                if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
+                    overlay.reveal(id);
                 }
             }
             Spot::Part(Panel::Find, 0) => {
@@ -589,6 +596,15 @@ impl Browser {
                     };
                     self.nudge(part.id, right, up);
                 }
+                // What a page can get to see lies in rows and columns.
+                Kind::Radio(_) if panel == Panel::Overlay && self.is_choosing_screen() => {
+                    let tiles = parts.iter().filter(|part| matches!(part.kind, Kind::Radio(_)));
+                    let places: Vec<_> = tiles.map(|part| (part.id, part.place)).collect();
+                    if let Some(id) = towards(&places, part.id, *key) {
+                        self.focus_on(Spot::Part(panel, id));
+                        self.use_overlay(|overlay| overlay.choose(id));
+                    }
+                }
                 Kind::Radio(_) => {
                     let is_radio = |part: &&Part| matches!(part.kind, Kind::Radio(_));
                     // Only those next to each other belong together.
@@ -631,6 +647,44 @@ impl Browser {
             return false;
         };
         self.parts(panel).iter().any(|part| part.id == id && part.is_field())
+    }
+
+    fn is_choosing_screen(&self) -> bool {
+        self.shown_overlay().is_some_and(|overlay| overlay.is_screens())
+    }
+
+    /// The first key for a question about cameras and such only shows where the keys go, so that
+    /// one that was meant for something else is no answer. Returns whether it was that.
+    pub(super) fn go_to_consent(&mut self, event: &KeyEvent) -> bool {
+        let is_consent = self.shown_overlay().is_some_and(|overlay| overlay.is_consent());
+        let Key::Named(key) = &event.logical_key else {
+            return is_consent;
+        };
+        if !is_consent || *key == NamedKey::Escape {
+            return false;
+        }
+        match key {
+            NamedKey::Enter if !self.is_choosing_screen() => {
+                self.focus_on(Spot::Part(Panel::Overlay, 0));
+                // Enter twice in a row is no answer either.
+                if let Some(overlay) = overlay(&mut self.overlays, &self.tabs) {
+                    overlay.calm_down();
+                }
+            }
+            NamedKey::ArrowLeft
+            | NamedKey::ArrowRight
+            | NamedKey::ArrowUp
+            | NamedKey::ArrowDown => {
+                self.focus_parts(Panel::Overlay, true);
+                if self.is_choosing_screen()
+                    && let Some(Spot::Part(_, id)) = self.focus
+                {
+                    self.use_overlay(|overlay| overlay.choose(id));
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     /// From one of the developer tools to the names of all of them.
@@ -881,6 +935,10 @@ impl Browser {
             Panel::Password => browser.press_on_password_window(),
             Panel::Import => browser.click_import(),
             Panel::Printing => browser.click_printing(),
+            // A part of a list can be out of sight, where no click gets.
+            Panel::Overlay if browser.is_choosing_screen() && !part.is_button() => {
+                browser.use_overlay(|overlay| overlay.choose(part.id));
+            }
             Panel::Overlay => {
                 let cursor = browser.cursor;
                 browser.use_overlay(|overlay| {

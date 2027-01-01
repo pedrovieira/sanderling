@@ -12,6 +12,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 use servo_base::id::MessagePortId;
 use strum::EnumIter;
+use webrender_api::ImageKey;
 
 use crate::PortMessageTask;
 
@@ -195,4 +196,6 @@ impl MessagePortImpl {
 pub struct TransferableOffscreenCanvas {
     pub width: u64,
     pub height: u64,
+    /// Added for Sanderling: what the placeholder canvas element shows, if there is one.
+    pub placeholder_key: Option<ImageKey>,
 }

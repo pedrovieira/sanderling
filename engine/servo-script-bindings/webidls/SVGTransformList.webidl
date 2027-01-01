@@ -8,13 +8,17 @@ interface SVGTransformList {
   readonly attribute unsigned long length;
   readonly attribute unsigned long numberOfItems;
 
-  undefined clear();
-  SVGTransform initialize(SVGTransform newItem);
+  [Throws] undefined clear();
+  [Throws] SVGTransform initialize(SVGTransform newItem);
   [Throws] SVGTransform getItem(unsigned long index);
-  SVGTransform insertItemBefore(SVGTransform newItem, unsigned long index);
+  [Throws] SVGTransform insertItemBefore(SVGTransform newItem, unsigned long index);
   [Throws] SVGTransform replaceItem(SVGTransform newItem, unsigned long index);
   [Throws] SVGTransform removeItem(unsigned long index);
-  SVGTransform appendItem(SVGTransform newItem);
+  [Throws] SVGTransform appendItem(SVGTransform newItem);
+  getter SVGTransform (unsigned long index);
+  [Throws] setter undefined (unsigned long index, SVGTransform newItem);
+
+  // Additional methods not common to other list interfaces.
   [NewObject, Throws] SVGTransform createSVGTransformFromMatrix(optional DOMMatrix2DInit matrix = {});
-  SVGTransform? consolidate();
+  [Throws] SVGTransform? consolidate();
 };

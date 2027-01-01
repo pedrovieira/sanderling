@@ -5,6 +5,7 @@
 pub(crate) use self::window::*;
 pub(crate) mod barprop;
 pub(crate) mod dissimilaroriginwindow;
+pub(crate) mod external;
 pub(crate) mod history;
 pub(crate) mod idledeadline;
 mod layout_image;

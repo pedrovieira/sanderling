@@ -11,8 +11,8 @@ use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{CssRule as StyleCssRule, CssRuleType};
 
 use super::csscontainerrule::CSSContainerRule;
-use super::cssfontfacerule::CSSFontFaceRule;
 use super::csscounterstylerule::CSSCounterStyleRule;
+use super::cssfontfacerule::CSSFontFaceRule;
 use super::cssfontfeaturevaluesrule::CSSFontFeatureValuesRule;
 use super::cssimportrule::CSSImportRule;
 use super::csskeyframerule::CSSKeyframeRule;
@@ -22,6 +22,7 @@ use super::csslayerstatementrule::CSSLayerStatementRule;
 use super::cssmediarule::CSSMediaRule;
 use super::cssnamespacerule::CSSNamespaceRule;
 use super::cssnesteddeclarations::CSSNestedDeclarations;
+use super::csspositiontryrule::CSSPositionTryRule;
 use super::csspropertyrule::CSSPropertyRule;
 use super::cssscoperule::CSSScopeRule;
 use super::cssstylerule::CSSStyleRule;
@@ -86,6 +87,8 @@ impl CSSRule {
         } else if let Some(rule) = self.downcast::<CSSLayerStatementRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSPositionTryRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSPropertyRule>() {
             rule as &dyn SpecificCSSRule
@@ -233,15 +236,22 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            rule @ (StyleCssRule::StartingStyle(_) |
-                StyleCssRule::PositionTry(_) |
-                StyleCssRule::CustomMedia(_)) => DomRoot::upcast(CSSUnsupportedRule::new(
+            StyleCssRule::PositionTry(s) => DomRoot::upcast(CSSPositionTryRule::new(
                 cx,
                 window,
                 parent_rule,
                 parent_stylesheet,
-                rule,
+                s,
             )),
+            rule @ (StyleCssRule::StartingStyle(_) | StyleCssRule::CustomMedia(_)) => {
+                DomRoot::upcast(CSSUnsupportedRule::new(
+                    cx,
+                    window,
+                    parent_rule,
+                    parent_stylesheet,
+                    rule,
+                ))
+            },
             StyleCssRule::NestedDeclarations(s) => DomRoot::upcast(CSSNestedDeclarations::new(
                 cx,
                 window,
@@ -383,9 +393,12 @@ impl CSSRule {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::StartingStyle(_) |
-            StyleCssRule::PositionTry(_) |
-            StyleCssRule::CustomMedia(_) => {
+            StyleCssRule::PositionTry(s) => {
+                if let Some(rule) = self.downcast::<CSSPositionTryRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
+            StyleCssRule::StartingStyle(_) | StyleCssRule::CustomMedia(_) => {
                 if let Some(rule) = self.downcast::<CSSUnsupportedRule>() {
                     rule.update_rule(style_rule.clone());
                 }

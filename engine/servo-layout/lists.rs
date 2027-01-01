@@ -432,19 +432,18 @@ fn named_counter_text(name: &str, value: i32) -> Option<String> {
         return (number <= largest).then_some(text);
     }
     if let Some(letters) = letters_by_place(name) {
-        if number > 9999 {
-            return None;
-        }
+        // Georgian has a letter for ten thousand too.
+        let ten_thousand = match (number / 10000, name) {
+            (0, _) => None,
+            (1, "georgian") => Some('ჵ'),
+            _ => return None,
+        };
         let letters: Vec<_> = letters.chars().collect();
-        return Some(
-            (0..4usize)
-                .rev()
-                .filter_map(|place| {
-                    let digit = number / 10u32.pow(place as u32) % 10;
-                    (digit > 0).then(|| letters.get(place * 9 + digit as usize - 1))?
-                })
-                .collect(),
-        );
+        let digits = (0..4usize).rev().filter_map(|place| {
+            let digit = number / 10u32.pow(place as u32) % 10;
+            (digit > 0).then(|| letters.get(place * 9 + digit as usize - 1).copied())?
+        });
+        return Some(ten_thousand.into_iter().chain(digits).collect());
     }
     let fixed = match name {
         "cjk-earthly-branch" => "子丑寅卯辰巳午未申酉戌亥",

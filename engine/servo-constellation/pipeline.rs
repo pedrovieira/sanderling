@@ -5,6 +5,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
+use embedder_traits::frame_features::FrameFeature;
 use embedder_traits::{AnimationState, FocusSequenceNumber};
 use layout_api::ScriptThreadFactory;
 use log::{debug, error, warn};
@@ -16,7 +17,7 @@ use script_traits::{
 };
 use servo_base::generic_channel::SendError;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
-use servo_constellation_traits::{LoadData, ServiceWorkerManagerFactory, TargetSnapshotParams};
+use servo_constellation_traits::{LoadData, TargetSnapshotParams};
 use servo_url::ServoUrl;
 
 use crate::Constellation;
@@ -113,17 +114,28 @@ impl Pipeline {
         FramePlace::of_page(&self.load_data.page_origin(), self.load_data.parent_place.as_ref())
     }
 
+    /// Added for Sanderling: whether the pages around its page let it use this. What the header of its
+    /// own page says about that, only its process knows.
+    pub(crate) fn may_use(&self, feature: FrameFeature) -> bool {
+        self.load_data.frame_features.as_ref().is_none_or(|features| {
+            // The second one is after redirects within the site.
+            features.allow(feature, &self.load_data.page_origin()) ||
+                features.allow(feature, &self.url.origin())
+        })
+    }
+
     /// Possibly starts a script thread, in a new process if requested.
-    pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
+    pub(crate) fn spawn<STF: ScriptThreadFactory>(
         new_pipeline_info: NewPipelineInfo,
         event_loop: Rc<EventLoop>,
         group: BrowsingContextGroupRef,
-        constellation: &Constellation<STF, SWF>,
+        constellation: &Constellation<STF>,
         webview_hidden: bool,
     ) -> Result<Self, SendError> {
         event_loop.add_webview(new_pipeline_info.webview_state.id);
         event_loop.add_page(
             new_pipeline_info.new_pipeline_id,
+            new_pipeline_info.webview_state.id,
             &new_pipeline_info.load_data,
         );
         let target_snapshot_params = new_pipeline_info.target_snapshot_params;
@@ -165,7 +177,7 @@ impl Pipeline {
         load_data: LoadData,
     ) -> Self {
         event_loop.add_webview(webview_id);
-        event_loop.note_page(id);
+        event_loop.note_page(id, webview_id, &load_data.url);
         let pipeline = Self {
             id,
             browsing_context_id,

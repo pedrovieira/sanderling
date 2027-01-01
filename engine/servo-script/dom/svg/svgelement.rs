@@ -380,7 +380,9 @@ impl VirtualMethods for SVGElement {
                 &local_name!("d")
         ) || matches!(
             &**attr.local_name(),
-            "color" |
+            "clip-rule" |
+                "color" |
+                "transform-origin" |
                 "flood-color" |
                 "flood-opacity" |
                 "font-family" |
@@ -481,8 +483,14 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
 
         // > 3. If options["focusVisible"] is true, or does not exist but in an
         // >    implementation-defined  way the user agent determines it would be best to do so,
-        // >    then indicate focus. TODO: Implement this.
-        // TODO: Implement this.
+        // >    then indicate focus.
+        //
+        // The case where it does not exist is handled when the focus changes.
+        if let Some(focus_visible) = options.focusVisible {
+            self.owner_document()
+                .focus_handler()
+                .indicate_focus(cx.no_gc(), focus_visible);
+        }
 
         // > 4. If options["preventScroll"] is false, then scroll a target into view given this,
         // >    "auto", "center", and "center".
@@ -493,7 +501,7 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
             };
             self.upcast::<Element>().scroll_into_view_with_options(
                 cx,
-                ScrollBehavior::Smooth,
+                ScrollBehavior::Auto,
                 scroll_axis,
                 scroll_axis,
                 None,
@@ -601,6 +609,12 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         );
         self.parse_svg_attribute(
             &mut parser_context,
+            "clip-rule",
+            longhands::clip_rule::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &mut parser_context,
             "fill-rule",
             longhands::fill_rule::parse_declared,
             push,
@@ -698,6 +712,7 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             "pointer-events" => pointer_events,
             "stop-color" => stop_color,
             "stop-opacity" => stop_opacity,
+            "transform-origin" => transform_origin,
             "text-anchor" => text_anchor,
         }
 

@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use embedder_traits::capture::CaptureKind;
 use embedder_traits::{self, AllowOrDeny, EmbedderMsg, PermissionFeature, WakeLockType};
 use js::context::JSContext;
 use js::conversions::ConversionResult;
@@ -316,6 +317,16 @@ pub(crate) fn descriptor_permission_state(
         return PermissionState::Denied;
     }
 
+    // Added for Sanderling: for these, the browser keeps what the user has said.
+    let device = match feature {
+        PermissionName::Camera => Some(CaptureKind::Camera),
+        PermissionName::Microphone => Some(CaptureKind::Microphone),
+        _ => None,
+    };
+    if let Some(device) = device {
+        return capture_permission_state(device, &global_scope);
+    }
+
     // Step 5. Let key be the result of generating a permission key for descriptor with settings.
     // Step 6. Let entry be the result of getting a permission store entry with descriptor and key.
     // Step 7. If entry is not null, return a PermissionState enum value from entry's state.
@@ -334,6 +345,22 @@ pub(crate) fn descriptor_permission_state(
     // of feature, taking into account any permission state constraints for descriptor's
     // name.
     PermissionState::Prompt
+}
+
+fn capture_permission_state(device: CaptureKind, global_scope: &GlobalScope) -> PermissionState {
+    let (Some(webview_id), Some((sender, receiver))) =
+        (global_scope.webview_id(), generic_channel::channel())
+    else {
+        return PermissionState::Denied;
+    };
+    let origin = global_scope.origin().immutable().clone();
+    let question = EmbedderMsg::CapturePermission(webview_id, origin, device, sender);
+    global_scope.send_to_embedder(question);
+    match receiver.recv() {
+        Ok(Some(true)) => PermissionState::Granted,
+        Ok(None) => PermissionState::Prompt,
+        Ok(Some(false)) | Err(_) => PermissionState::Denied,
+    }
 }
 
 /// <https://w3c.github.io/permissions/#request-permission-to-use>

@@ -91,7 +91,7 @@ impl WebGLThreads {
     /// Sends an exit message to close the WebGLThreads and release all WebGLContexts.
     pub fn exit(&self) {
         MAY_EXIT.store(true, Ordering::Release);
-        if self.0.send(WebGLMsg::Exit).is_err() {
+        if self.0.send(WebGLMsg::Exit).is_err() && !servo_base::generic_channel::is_ending() {
             warn!("Could not exit WebGLThread.");
         }
     }

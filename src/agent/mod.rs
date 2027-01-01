@@ -47,7 +47,7 @@ use winit::event_loop::EventLoopProxy;
 
 use self::mcp::{Content, Message};
 use self::pages::Pages;
-use self::requests::Requests;
+pub(crate) use self::requests::{Requests, STAGES as REQUEST_STAGES};
 use self::session::{Session, Turn};
 use self::tools::Call;
 use crate::browser;

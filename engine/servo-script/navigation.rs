@@ -13,7 +13,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::ViewportDetails;
 use embedder_traits::user_contents::UserContentManagerId;
-use http::{HeaderValue, header};
+use http::{HeaderValue, Method, header};
 use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::page_redirects;
@@ -32,6 +32,7 @@ use script_traits::{DocumentActivity, NewPipelineInfo, WebViewState};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSend;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+use servo_constellation_traits::navigation_entries::NavigationState;
 use servo_constellation_traits::{
     LeavingWindow, LoadData, LoadOrigin, NavigationHistoryBehavior, ScriptToConstellationMessage,
     TargetSnapshotParams,
@@ -41,11 +42,14 @@ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use url::Position;
 
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
+use crate::dom::bindings::codegen::Bindings::NavigationBinding::NavigationType;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::document::{AbortReason, Document};
 use crate::dom::element::Element;
+use crate::dom::history::PushOrReplace;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+use crate::dom::navigation::navigation::{NavigateSource, Outcome};
 use crate::dom::node::node::NodeTraits;
 use crate::dom::window::Window;
 use crate::dom::windowproxy::WindowProxy;
@@ -459,24 +463,40 @@ fn navigate_to_fragment(
     window: &Window,
     url: &ServoUrl,
     history_handling: NavigationHistoryBehavior,
+    source: NavigateSource,
+    navigation_state: NavigationState,
 ) {
     let doc = window.Document();
     // Step 1. Let navigation be navigable's active window's navigation API.
-    // TODO
     // Step 2. Let destinationNavigationAPIState be navigable's active session history entry's navigation API state.
-    // TODO
     // Step 3. If navigationAPIState is not null, then set destinationNavigationAPIState to navigationAPIState.
-    // TODO
+    let navigation = window.existing_navigation();
+    let state = navigation_state.or_else(|| navigation.as_ref()?.current_state());
+    let push_or_replace = if history_handling == NavigationHistoryBehavior::Replace {
+        PushOrReplace::Replace
+    } else {
+        PushOrReplace::Push
+    };
 
     // Step 4. Let continue be the result of firing a push/replace/reload navigate event
     // at navigation with navigationType set to historyHandling, isSameDocument set to true,
     // userInvolvement set to userInvolvement, sourceElement set to sourceElement,
     // destinationURL set to url, and navigationAPIState set to destinationNavigationAPIState.
-    // TODO
-    // Step 5. If continue is false, then return.
-    // TODO
+    if let Some(navigation) = navigation {
+        let kind = match push_or_replace {
+            PushOrReplace::Push => NavigationType::Push,
+            PushOrReplace::Replace => NavigationType::Replace,
+        };
+        let outcome =
+            navigation.fire_for_place(cx, kind, url, true, source, state.clone(), None);
+        // Step 5. If continue is false, then return.
+        if outcome != Outcome::GoesOn {
+            return;
+        }
+    }
 
-    window.History(cx).remember_scroll_position();
+    let history = window.History(cx);
+    history.remember_scroll_position();
     // Step 6. Let historyEntry be a new session history entry, with
     // Step 7. Let entryToReplace be navigable's active session history entry if historyHandling is "replace", otherwise null.
     // Step 8. Let history be navigable's active document's history object.
@@ -484,14 +504,9 @@ fn navigate_to_fragment(
     // Step 10. Let scriptHistoryLength be history's length.
     // Step 11. If historyHandling is "push", then:
     // Step 13. Set navigable's active session history entry to historyEntry.
-    window.send_to_constellation(ScriptToConstellationMessage::NavigatedToFragment(
-        url.clone(),
-        history_handling,
-    ));
     // Step 12. Set navigable's active document's URL to url.
     let old_url = doc.url();
-    doc.set_url(url.clone());
-    window.History(cx).enter_fragment(cx);
+    history.enter_fragment(cx, url, push_or_replace, state);
     // Step 14. Update document for history step application given navigable's active document,
     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
     doc.update_document_for_history_step_application(&old_url, url);
@@ -513,6 +528,7 @@ pub(crate) fn navigate(
     history_handling: NavigationHistoryBehavior,
     force_reload: bool,
     mut load_data: LoadData,
+    source: NavigateSource,
 ) {
     let document = window.Document();
 
@@ -564,7 +580,10 @@ pub(crate) fn navigate(
         // Note: `targetNavigable` is not actually defined in the spec, "active document" is
         // assumed to be the correct reference based on WPT results
         if let LoadOrigin::Script(initiator_origin) = initiator_origin_snapshot {
-            if load_data.url == document.url() && initiator_origin.same_origin(&*document.origin())
+            // Changed for Sanderling: a form that sends something makes a new entry in other browsers.
+            if load_data.url == document.url() &&
+                load_data.method == Method::GET &&
+                initiator_origin.same_origin(&*document.origin())
             {
                 NavigationHistoryBehavior::Replace
             } else {
@@ -602,9 +621,41 @@ pub(crate) fn navigate(
     {
         // Step 14.1. Navigate to a fragment given navigable, url, historyHandling,
         // userInvolvement, sourceElement, navigationAPIState, and navigationId.
-        navigate_to_fragment(cx, window, &load_data.url, history_handling);
+        let state = load_data.navigation_state;
+        navigate_to_fragment(cx, window, &load_data.url, history_handling, source, state);
         // Step 14.2. Return.
         return;
+    }
+
+    // Added for Sanderling: the page hears of it, and may do it by itself. This is step 21, but the
+    // steps before it already hold the page around this one up.
+    if load_data.url.scheme() != "javascript" &&
+        let Some(navigation) = window.existing_navigation() &&
+        let LoadOrigin::Script(initiator_origin) = &load_data.load_origin &&
+        initiator_origin.same_origin_domain(&document.origin().snapshot())
+    {
+        let kind = if force_reload {
+            NavigationType::Reload
+        } else if history_handling == NavigationHistoryBehavior::Replace {
+            NavigationType::Replace
+        } else {
+            NavigationType::Push
+        };
+        let state = load_data
+            .navigation_state
+            .clone()
+            .or_else(|| navigation.current_state().filter(|_| force_reload));
+        let outcome =
+            navigation.fire_for_place(cx, kind, &load_data.url, false, source, state, None);
+        if outcome != Outcome::GoesOn {
+            return;
+        }
+    }
+
+    // Sanderling: a form that was sent before, but whose turn has not come yet, stays here, as in
+    // Chromium.
+    if load_data.url.scheme() != "javascript" {
+        window.set_ongoing_navigation();
     }
 
     // Step 15. If navigable's parent is non-null, then set navigable's is delaying load events to true.
@@ -815,7 +866,8 @@ pub(crate) fn leave_for_other(
         history_handling
     };
     if let Some(url) = place_in_page {
-        return navigate_to_fragment(cx, window, &url, history_handling);
+        let source = NavigateSource::default();
+        return navigate_to_fragment(cx, window, &url, history_handling, source, None);
     }
     let window_proxy = window.window_proxy();
     if window_proxy.parent().is_some() {

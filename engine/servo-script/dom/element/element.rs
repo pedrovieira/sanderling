@@ -50,8 +50,9 @@ use selectors::sink::Push;
 use selectors::subtree_filter::hash_for_subtree_filter;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
 use string_cache::StaticAtomSet;
+use servo_url::ServoUrl;
 use style::applicable_declarations::ApplicableDeclarationBlock;
-use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use style::attr::{AttrValue, LengthOrPercentageOrAuto, parse_integer};
 use style::computed_values::visibility::T as Visibility;
 use style::context::QuirksMode;
 use style::invalidation::element::restyle_hints::RestyleHint;
@@ -122,10 +123,13 @@ use crate::dom::bindings::domname::{
     self, is_valid_attribute_local_name, namespace_from_domstring,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
-use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
+use crate::dom::bindings::inheritance::{
+    Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId, SVGElementTypeId,
+    SVGGraphicsElementTypeId,
+};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
-use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
+use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout, ToLayoutOptional};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
 use crate::dom::css::styleblock::StyleBlock;
@@ -149,6 +153,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
+use crate::dom::html::links::htmlhyperlinkelementutils::HyperlinkElementTraits;
 use crate::dom::html::htmlbodyelement::HTMLBodyElement;
 use crate::dom::html::htmlbuttonelement::HTMLButtonElement;
 use crate::dom::html::htmlcollection::HTMLCollection;
@@ -200,6 +205,7 @@ use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::svg::geometry;
 use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
@@ -918,16 +924,6 @@ impl Element {
         true
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#the-directionality>
-    pub(crate) fn directionality(&self) -> String {
-        self.downcast::<HTMLElement>()
-            .and_then(|html_element| html_element.directionality())
-            .unwrap_or_else(|| {
-                let node = self.upcast::<Node>();
-                node.parent_directionality()
-            })
-    }
-
     pub(crate) fn is_root(&self) -> bool {
         match self.node.GetParentNode() {
             None => false,
@@ -1554,36 +1550,6 @@ impl<'dom> LayoutDom<'dom, Element> {
             ));
         }
 
-        // Textual input, specifically text entry and domain specific input has
-        // a default preferred size.
-        //
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
-        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
-        let size = self
-            .downcast::<HTMLInputElement>()
-            .and_then(|input_element| {
-                // FIXME(pcwalton): More use of atoms, please!
-                match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
-                    Some("hidden") | Some("range") | Some("color") | Some("checkbox") |
-                    Some("radio") | Some("file") | Some("submit") | Some("image") |
-                    Some("reset") | Some("button") => None,
-                    // Others
-                    _ => match input_element.size_for_layout() {
-                        0 => None,
-                        s => Some(s as i32),
-                    },
-                }
-            });
-
-        if let Some(size) = size {
-            let value = specified::NoCalcLength::from_servo_character_width(size);
-            push(PropertyDeclaration::Width(
-                specified::Size::LengthPercentage(NonNegative(
-                    specified::LengthPercentage::Length(value),
-                )),
-            ));
-        }
-
         // Sanderling: the content is in a shadow tree, and fills the box of the object.
         let natural_size = if let Some(object) = self.downcast::<HTMLObjectElement>() {
             if object.shows_content() {
@@ -1836,12 +1802,35 @@ impl<'dom> LayoutDom<'dom, Element> {
             .and_then(|element| element.get_rowspan())
     }
 
+    /// Changed for Sanderling: also for `<input>`, where a `width` would keep the field from stretching
+    /// in flexboxes and grids.
     pub(crate) fn get_textarea_size(self) -> Option<TextAreaSize> {
-        self.downcast::<HTMLTextAreaElement>()
-            .map(|element| TextAreaSize {
-                rows: element.get_rows(),
+        if let Some(element) = self.downcast::<HTMLTextAreaElement>() {
+            return Some(TextAreaSize {
+                rows: Some(element.get_rows()),
                 columns: element.get_cols(),
-            })
+            });
+        }
+
+        // Textual input, specifically text entry and domain specific input has
+        // a default preferred size.
+        //
+        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-a-text-entry-widget>
+        // <https://html.spec.whatwg.org/multipage/#the-input-element-as-domain-specific-widgets>
+        let element = self.downcast::<HTMLInputElement>()?;
+        // FIXME(pcwalton): More use of atoms, please!
+        match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
+            Some("hidden") | Some("range") | Some("color") | Some("checkbox") | Some("radio") |
+            Some("file") | Some("submit") | Some("image") | Some("reset") | Some("button") => None,
+            // Others
+            _ => match element.size_for_layout() {
+                0 => None,
+                columns => Some(TextAreaSize {
+                    rows: None,
+                    columns,
+                }),
+            },
+        }
     }
 
     #[inline]
@@ -1968,6 +1957,19 @@ impl<'dom> LayoutDom<'dom, Element> {
                 .shadow_root
                 .as_ref()
                 .map(|sr| sr.to_layout())
+        }
+    }
+
+    /// Added for Sanderling, see [`HTMLElement::popover_trigger`].
+    #[expect(unsafe_code)]
+    pub(crate) fn popover_trigger_for_layout(self) -> Option<LayoutDom<'dom, HTMLElement>> {
+        unsafe {
+            self.unsafe_get()
+                .rare_data
+                .borrow_for_layout()
+                .as_ref()?
+                .popover_trigger
+                .to_layout()
         }
     }
 
@@ -3142,7 +3144,7 @@ impl Element {
             return false;
         }
         // Step 2: If element is a script element, then for each attribute of element’s attribute list:
-        if self.is::<HTMLScriptElement>() {
+        if self.is::<HTMLScriptElement>() || self.is::<SVGScriptElement>() {
             for attr in self.attrs().borrow().iter() {
                 // Step 2.1: If attribute’s name contains an ASCII case-insensitive match
                 // for "<link", "<script", or "<style", return "Not Nonceable".
@@ -3413,11 +3415,19 @@ impl Element {
     }
 
     pub(crate) fn explicitly_set_tab_index(&self) -> Option<i32> {
-        if self.has_attribute(&local_name!("tabindex")) {
-            Some(self.get_int_attribute(&local_name!("tabindex"), 0))
-        } else {
-            None
-        }
+        self.with_attribute(&ns!(), &local_name!("tabindex"), |attribute| {
+            let value = attribute.value();
+            match *value {
+                // This is also the number for a text that is not one.
+                AttrValue::Int(ref text, -1) => text
+                    .get()
+                    .is_none_or(|text| parse_integer(text.chars()).is_ok())
+                    .then_some(-1),
+                AttrValue::Int(_, number) => Some(number),
+                _ => None,
+            }
+        })
+        .flatten()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tabindex>
@@ -3434,8 +3444,9 @@ impl Element {
         // > 3. Return 0 if this is an a, area, button, frame, iframe, input, object, select, textarea,
         // > or SVG a element, or is a summary element that is a summary for its parent details;
         // > otherwise -1.
-        //
-        // Note: We do not currently support SVG `a` elements.
+        if self.is::<SVGAElement>() {
+            return 0;
+        }
         if matches!(
             self.upcast::<Node>().type_id(),
             NodeTypeId::Element(ElementTypeId::HTMLElement(
@@ -6220,10 +6231,13 @@ impl Element {
                 let element = self.downcast::<HTMLElement>().unwrap();
                 Some(element as &dyn Activatable)
             },
-            // Added for Sanderling: links in pictures did nothing.
-            NodeTypeId::Element(ElementTypeId::SVGElement(..)) => self
-                .downcast::<SVGAElement>()
-                .map(|element| element as &dyn Activatable),
+            // Added for Sanderling: nothing happened when a link in a drawing was clicked.
+            NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGGraphicsElement(
+                SVGGraphicsElementTypeId::SVGAElement,
+            ))) => {
+                let element = self.downcast::<SVGAElement>().unwrap();
+                Some(element as &dyn Activatable)
+            },
             _ => None,
         };
         element.filter(|elem| elem.is_instance_activatable())
@@ -6414,6 +6428,14 @@ impl Element {
         }
     }
 
+    pub(crate) fn active_state(&self) -> bool {
+        self.state.get().contains(ElementState::ACTIVE)
+    }
+
+    pub(crate) fn hover_state(&self) -> bool {
+        self.state.get().contains(ElementState::HOVER)
+    }
+
     pub(crate) fn focus_state(&self) -> bool {
         self.state.get().contains(ElementState::FOCUS)
     }
@@ -6600,13 +6622,37 @@ impl Element {
         self.upcast::<Node>().is_connected()
     }
 
+    /// Added for Sanderling: the address of a link as it is written. Links in drawings can have the
+    /// older `xlink:href`.
+    pub(crate) fn link_address(&self) -> Option<String> {
+        let href = local_name!("href");
+        self.get_attribute_string_value(&href).or_else(|| {
+            self.is::<SVGAElement>()
+                .then(|| self.get_attribute_string_value_with_namespace(&ns!(xlink), &href))?
+        })
+    }
+
+    /// Added for Sanderling: the whole address, if this is a link.
+    pub(crate) fn link_url(&self) -> Option<ServoUrl> {
+        if let Some(link) = self.downcast::<HTMLAnchorElement>() {
+            link.full_href_url_for_user_interface()
+        } else if let Some(link) = self.downcast::<HTMLAreaElement>() {
+            link.full_href_url_for_user_interface()
+        } else {
+            self.downcast::<SVGAElement>()?.full_href_url_for_user_interface()
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#cannot-navigate>
     pub(crate) fn cannot_navigate(&self) -> bool {
         // > An element element cannot navigate if any of the following are true:
         // >  - element's node document is not fully active; or
         // >  - element is not an a element and is not connected.
         let document = self.owner_document();
-        !document.is_fully_active() || (!self.is::<HTMLAnchorElement>() && !self.is_connected())
+        !document.is_fully_active() || 
+            (!self.is::<HTMLAnchorElement>() &&
+                !self.is::<SVGAElement>() &&
+                !self.is_connected())
     }
 
     pub(crate) fn get_computed_role(&self, cx: &mut JSContext) -> Option<DOMString> {

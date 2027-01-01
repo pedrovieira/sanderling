@@ -341,8 +341,10 @@ impl<'a> Session<'a> {
             });
             let asked = Instant::now();
             let answer = self.ask(document, "quiet", options, limit + TIMERS)?;
+            // It has so much to do that it does not get to answer.
+            let is_silent = answer.is_none();
             let answer = answer.unwrap_or_default();
-            if answer["isQuiet"] == false {
+            if answer["isQuiet"] != true && answer["isLeaving"] != true {
                 moving += asked.elapsed();
             }
             if answer["isLeaving"] == true && Instant::now() < restless_end {
@@ -375,7 +377,8 @@ impl<'a> Session<'a> {
                 self.wait(QUIET, || self.requests.changes() != changes)?;
                 continue;
             }
-            let is_moving = answer["isQuiet"] == false && self.requests.changes() == changes;
+            let is_moving = (answer["isQuiet"] == false || is_silent && is_there && moving >= MOVING_LIMIT)
+                && self.requests.changes() == changes;
             if (is_moving || Instant::now() >= restless_end)
                 && self.pages.is_open(document)
                 && !self.requests.is_waiting_for_page(webview)

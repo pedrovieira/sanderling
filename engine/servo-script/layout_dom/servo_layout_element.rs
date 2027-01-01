@@ -106,6 +106,13 @@ impl<'dom> ServoLayoutElement<'dom> {
             .containing_shadow_root_for_layout()
             .map_or(0, |root| root.upcast::<Node>().opaque().0)
     }
+
+    /// Added for Sanderling: what opened this popover. That is what it is anchored to.
+    pub fn popover_trigger(&self) -> Option<ServoLayoutNode<'dom>> {
+        self.element
+            .popover_trigger_for_layout()
+            .map(|trigger| trigger.upcast::<Node>().into())
+    }
 }
 
 impl<'dom> From<LayoutDom<'dom, Element>> for ServoLayoutElement<'dom> {

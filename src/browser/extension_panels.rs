@@ -4,12 +4,14 @@
 use std::rc::Rc;
 
 use sanderling::extensions::{MenuKind, Notification};
+use sanderling_media::capture;
 use serde_json::Value;
 use servo::ContextMenuElementInformation;
 use vello_cpu::kurbo::Rect;
 
 use super::Browser;
 use super::bookmark_bar::Choice;
+use super::capturing::CAPTURE;
 use super::extension_installs::Card;
 use crate::menu::Row;
 use crate::notices::Wish;
@@ -91,6 +93,7 @@ impl Browser {
                 buttons: vec!["Allow".into(), "Don't allow".into()],
             })
         }));
+        notifications.extend(self.capture_notices());
         notifications.extend(self.extension_card.as_ref().map(Card::notification));
         self.notices.update(notifications, &self.context);
         self.window.request_redraw();
@@ -104,6 +107,12 @@ impl Browser {
         let (extension, id) = (&notification.extension_id, &notification.id);
         if extension == QUESTION {
             if self.click_card(id, &wish) {
+                return true;
+            }
+            if let Some(id) = id.strip_prefix(CAPTURE) {
+                if let (Wish::Button(_), Ok(id)) = (wish, id.parse()) {
+                    capture::stop(id);
+                }
                 return true;
             }
             let answer = match wish {

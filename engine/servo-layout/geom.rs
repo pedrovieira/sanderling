@@ -102,13 +102,16 @@ impl<T> LogicalVec2<T> {
     }
 }
 
-impl<T: Clone> LogicalVec2<Size<T>> {
-    pub fn map_inline_and_block_sizes<U>(
+impl LogicalVec2<Size<Au>> {
+    pub(crate) fn map_inline_and_block_sizes(
         &self,
-        inline_f: impl FnOnce(T) -> U,
-        block_f: impl FnOnce(T) -> U,
-    ) -> LogicalVec2<Size<U>> {
-        self.map_inline_and_block_axes(|size| size.map(inline_f), |size| size.map(block_f))
+        inline_f: impl FnOnce(Au) -> Au,
+        block_f: impl FnOnce(Au) -> Au,
+    ) -> LogicalVec2<Size<Au>> {
+        self.map_inline_and_block_axes(
+            |size| size.map_to_content_box(inline_f),
+            |size| size.map_to_content_box(block_f),
+        )
     }
 }
 

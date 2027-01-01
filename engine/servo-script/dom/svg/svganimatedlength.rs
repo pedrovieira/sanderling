@@ -60,9 +60,9 @@ impl SVGAnimatedLengthMethods<crate::DomTypeHolder> for SVGAnimatedLength {
 }
 
 /// Defines the getters for the attributes of an SVG element that are lengths. Each needs a
-/// field with the name of the attribute.
+/// field, and the name of the attribute at the end if it is not that of the field.
 macro_rules! svg_length_attributes {
-    ($($getter:ident => $field:ident, $direction:ident, $default:literal;)*) => {
+    ($($getter:ident => $field:ident, $direction:ident, $default:literal $(, $name:literal)?;)*) => {
         $(
             fn $getter(
                 &self,
@@ -72,7 +72,10 @@ macro_rules! svg_length_attributes {
                     crate::dom::svg::svganimatedlength::SVGAnimatedLength::new(
                         cx,
                         self.upcast(),
-                        html5ever::LocalName::from(stringify!($field)),
+                        html5ever::LocalName::from(
+                            // The first of them counts.
+                            [$($name,)? stringify!($field)][0],
+                        ),
                         crate::dom::svg::svglength::SVGLengthDirection::$direction,
                         $default,
                     )

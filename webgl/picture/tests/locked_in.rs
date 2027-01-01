@@ -74,6 +74,10 @@ fn draws_when_locked_in() {
     }
     let output = sanderling_sandbox::error_output();
     #[cfg(windows)]
+    for (file, error) in sanderling_sandbox::open_vulkan_drivers() {
+        println!("{}: {error}", file.display());
+    }
+    #[cfg(windows)]
     let _child = sanderling_sandbox::spawn(
         &program,
         &arguments,

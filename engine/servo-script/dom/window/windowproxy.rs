@@ -87,6 +87,7 @@ use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::node::NodeTraits;
+use crate::dom::navigation::navigation::NavigateSource;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
@@ -659,6 +660,7 @@ impl WindowProxy {
                     NavigationHistoryBehavior::Replace,
                     false,
                     load_data,
+                    NavigateSource::default(),
                 );
             }
         } else {
@@ -678,6 +680,7 @@ impl WindowProxy {
                     NavigationHistoryBehavior::Push,
                     false,
                     load_data,
+                    NavigateSource::default(),
                 );
             }
         }
@@ -1052,6 +1055,11 @@ impl WindowProxy {
         &self,
     ) -> Option<(OriginSnapshot, Vec<ImmutableOrigin>)> {
         let pipeline_id = self.currently_active()?;
+        // Sanderling: this thread knows it.
+        if let Some(document) = ScriptThread::find_document(pipeline_id) {
+            let ancestors = document.internal_ancestor_origin_objects_list().clone()?;
+            return Some((document.origin().snapshot(), ancestors));
+        }
         let (result_sender, result_receiver) = generic_channel::channel().unwrap();
         self.global()
             .script_to_constellation_chan()

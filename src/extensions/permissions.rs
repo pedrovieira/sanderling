@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use servo::StringRequest;
 
 use super::companions::Program;
+use super::desktop_capture::CaptureWish;
 use super::manifest::{Access, Extension, parse_patterns};
 use crate::whole_file;
 
@@ -33,6 +34,7 @@ pub enum Wish {
     },
     /// To start it, and talk to it.
     Program(Program),
+    Capture(CaptureWish),
 }
 
 /// What a call asks for.
@@ -202,11 +204,13 @@ pub fn wishes(access: &Access) -> Vec<String> {
             "clipboardWrite" => "change what you have copied".into(),
             "cookies" => "read and change cookies of the websites that it may use".into(),
             "declarativeNetRequest" => "block content on any page".into(),
+            "desktopCapture" => "record your screen, asking you each time".into(),
             "downloads" => "manage your downloads".into(),
             "favicon" => READ_ICONS.into(),
             "history" => CHANGE_HISTORY.into(),
             "notifications" => "show notifications".into(),
             "tabs" | "webNavigation" | "declarativeNetRequestFeedback" => READ_HISTORY.into(),
+            "tabCapture" => "record the tabs that you use it on".into(),
             "userScripts" => "run scripts from others on websites".into(),
             "nativeMessaging" => "talk to other programs on this computer".into(),
             "privacy" => "change your privacy settings".into(),

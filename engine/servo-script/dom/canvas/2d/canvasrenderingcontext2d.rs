@@ -14,9 +14,10 @@ use webrender_api::ImageKey;
 use super::canvas_state::CanvasState;
 use crate::canvas_context::{CanvasContext, CanvasHelpers, HTMLCanvasElementOrOffscreenCanvas};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasColorType, CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap,
-    CanvasLineJoin, CanvasRenderingContext2DMethods, CanvasRenderingContext2DSettings,
-    CanvasFontKerning, CanvasTextAlign, CanvasTextBaseline, ImageSmoothingQuality,
+    CanvasColorType, CanvasDirection, CanvasFillRule, CanvasFontKerning, CanvasFontStretch,
+    CanvasFontVariantCaps, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
+    CanvasRenderingContext2DMethods, CanvasRenderingContext2DSettings, CanvasTextAlign,
+    CanvasTextBaseline, CanvasTextRendering, ImageDataSettings, ImageSmoothingQuality,
     PredefinedColorSpace,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
@@ -100,6 +101,9 @@ impl CanvasRenderingContext2D {
     ) -> Option<CanvasRenderingContext2D> {
         let canvas_state =
             CanvasState::new(global, Size2D::new(size.width as u64, size.height as u64))?;
+        if !settings.alpha {
+            canvas_state.make_opaque();
+        }
         Some(CanvasRenderingContext2D {
             reflector_: Reflector::new(),
             canvas,
@@ -268,6 +272,46 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
     fn SetFontKerning(&self, value: CanvasFontKerning) {
         self.canvas_state.set_font_kerning(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontstretch>
+    fn FontStretch(&self) -> CanvasFontStretch {
+        self.canvas_state.font_stretch()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontstretch>
+    fn SetFontStretch(&self, value: CanvasFontStretch) {
+        self.canvas_state.set_font_stretch(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontvariantcaps>
+    fn FontVariantCaps(&self) -> CanvasFontVariantCaps {
+        self.canvas_state.font_variant_caps()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontvariantcaps>
+    fn SetFontVariantCaps(&self, value: CanvasFontVariantCaps) {
+        self.canvas_state.set_font_variant_caps(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textrendering>
+    fn TextRendering(&self) -> CanvasTextRendering {
+        self.canvas_state.text_rendering()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textrendering>
+    fn SetTextRendering(&self, value: CanvasTextRendering) {
+        self.canvas_state.set_text_rendering(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lang>
+    fn Lang(&self) -> DOMString {
+        self.canvas_state.lang()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lang>
+    fn SetLang(&self, value: DOMString) {
+        self.canvas_state.set_lang(value)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-canvas-getcontextattributes>
@@ -679,9 +723,15 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
         cx: &mut JSContext,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
-        self.canvas_state
-            .create_image_data(cx, &self.global(), sw, sh)
+        self.canvas_state.create_image_data(
+            cx,
+            &self.global(),
+            sw,
+            sh,
+            settings.colorSpace.unwrap_or(self.color_space),
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createimagedata>
@@ -702,9 +752,18 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
         sy: i32,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
-        self.canvas_state
-            .get_image_data(cx, self.canvas.size(), &self.global(), sx, sy, sw, sh)
+        self.canvas_state.get_image_data(
+            cx,
+            self.canvas.size(),
+            &self.global(),
+            sx,
+            sy,
+            sw,
+            sh,
+            settings.colorSpace.unwrap_or(self.color_space),
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>

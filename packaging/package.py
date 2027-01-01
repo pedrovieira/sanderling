@@ -75,16 +75,24 @@ def runtime_dlls(program):
 
 
 def native_licenses(target=TARGET):
-    """What cargo-about does not look for: license files in the packages for C and C++ code, and that of our data."""
+    """What cargo-about does not look for: license files in the packages for C and C++ code, notices, and
+    the license of our data."""
     metadata = json.loads(
         run("cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target)
     )
     used = {node["id"] for node in metadata["resolve"]["nodes"]}
     sections = []
     for package in sorted(metadata["packages"], key=lambda package: package["name"]):
-        if package["id"] not in used or not package.get("links"):
+        if package["id"] not in used:
             continue
         folder = Path(package["manifest_path"]).parent
+        # Such as the terms of Google's VP8 decoder, which the packages for VP8 are made after.
+        for path in sorted(folder.glob("NOTICE*")):
+            text = path.read_text(encoding="utf-8", errors="replace").strip()
+            title = f"{package['name']} {package['version']}: {path.name}"
+            sections.append(f"{'=' * 80}\n{title}\n\n{text}\n")
+        if not package.get("links"):
+            continue
         for path in sorted(folder.rglob("*")):
             inside = path.relative_to(folder)
             if (

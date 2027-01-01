@@ -45,6 +45,15 @@ pub(crate) enum ObjectStoreOrIndex {
     Index(Dom<IDBIndex>),
 }
 
+pub(crate) fn to_cursor_direction(direction: IDBCursorDirection) -> CursorDirection {
+    match direction {
+        IDBCursorDirection::Next => CursorDirection::Next,
+        IDBCursorDirection::Nextunique => CursorDirection::NextUnique,
+        IDBCursorDirection::Prev => CursorDirection::Prev,
+        IDBCursorDirection::Prevunique => CursorDirection::PrevUnique,
+    }
+}
+
 #[dom_struct]
 pub(crate) struct IDBCursor {
     reflector_: Reflector,
@@ -172,12 +181,7 @@ impl IDBCursor {
         param: &IterationParam,
     ) -> AsyncOperation {
         let step = CursorStep {
-            direction: match self.direction {
-                IDBCursorDirection::Next => CursorDirection::Next,
-                IDBCursorDirection::Nextunique => CursorDirection::NextUnique,
-                IDBCursorDirection::Prev => CursorDirection::Prev,
-                IDBCursorDirection::Prevunique => CursorDirection::PrevUnique,
-            },
+            direction: to_cursor_direction(self.direction),
             key: param.key.clone(),
             primary_key: param.primary_key.clone(),
             position: self.position.borrow().clone(),

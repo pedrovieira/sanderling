@@ -54,6 +54,8 @@ mod geolocation_delegate;
 mod gstreamer_plugins;
 mod javascript_evaluator;
 mod network_manager;
+mod calls;
+mod capture;
 mod passkeys;
 mod proxies;
 mod responders;
@@ -139,6 +141,7 @@ pub use net_traits::sites::Sites;
 pub use crate::site_data_manager::{SiteData, SiteDataManager, StorageType, StoredSite};
 pub use crate::user_content_manager::UserContentManager;
 pub use crate::webview::{WebView, WebViewBuilder};
+pub use crate::capture::{CaptureDevicesRequest, CaptureRequest};
 pub use crate::passkeys::PasskeyRequest;
 pub use crate::webview_delegate::{
     AlertDialog, AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest,

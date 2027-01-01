@@ -1237,7 +1237,11 @@ pub(crate) fn fetch_a_single_module_script(
     // Step 10. If destination is "worker", "sharedworker", or "serviceworker", and isTopLevel is true,
     // then set request's mode to "same-origin".
     let mode = match destination {
-        Destination::Worker | Destination::SharedWorker if is_top_level => RequestMode::SameOrigin,
+        Destination::Worker | Destination::SharedWorker | Destination::ServiceWorker
+            if is_top_level =>
+        {
+            RequestMode::SameOrigin
+        },
         _ => RequestMode::CorsMode,
     };
 

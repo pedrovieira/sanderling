@@ -1017,7 +1017,11 @@ impl ResourceCache {
         let tiling_threshold = self.tiling_threshold();
         let image = match self.resources.image_templates.get_mut(image_key) {
             Some(res) => res,
-            None => panic!("Attempt to update non-existent image"),
+            // Sanderling: a worker can still draw into a canvas that its page has thrown away.
+            None => {
+                warn!("Attempt to update non-existent image");
+                return;
+            },
         };
 
         let mut tiling = image.tiling;

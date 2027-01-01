@@ -84,6 +84,9 @@ path = "lib.rs"
 path = "../../webgl/checker"
 optional = true
 
+[dependencies.sanderling-calls]
+path = "../../calls"
+
 [dependencies.sanderling-passkeys]
 path = "../../passkeys"
 

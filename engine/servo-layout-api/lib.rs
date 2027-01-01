@@ -86,6 +86,7 @@ use style::stylist::Stylist;
 #[cfg(debug_assertions)]
 use style::thread_state::{self, ThreadState};
 use style::values::computed::Overflow;
+use style::values::specified::color::ColorSchemeFlags;
 use style_traits::CSSPixel;
 use uuid::Uuid;
 use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutVector2D};
@@ -365,6 +366,10 @@ pub trait Layout {
     /// [`Theme`] actually changed or `false` otherwise.
     fn set_theme(&mut self, theme: Theme) -> bool;
 
+    /// Added for Sanderling: like [`Self::set_theme`], for the color schemes that the page says it
+    /// supports.
+    fn set_page_color_schemes(&mut self, color_schemes: ColorSchemeFlags) -> bool;
+
     /// Set the [`ViewportDetails`] on this [`Layout`]'s [`Device`]. The caller should also
     /// trigger a new layout when this happens, though it can happen later. Returns `true`
     /// if the [`ViewportDetails`] actually changed or `false` otherwise.
@@ -544,6 +549,12 @@ pub trait Layout {
     ) -> CSSPixelRectVec;
     /// Sanderling: Where to paint a caret that is not in a text, see [`CaretPlace`].
     fn set_caret_place(&self, place: Option<CaretPlace>);
+
+    /// Sanderling: the ids of the `<clipPath>` elements that boxes of the last layout ask for.
+    fn wanted_clip_paths(&self) -> Vec<String>;
+
+    /// Sanderling: what these elements look like. Only to be called if something has changed.
+    fn set_clip_paths(&self, clip_paths: ClipPaths);
     fn hit_test(&self, flags: HitTestFlags, point: LayoutPoint) -> HitTestResult;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
     fn stylist_mut(&mut self) -> &mut Stylist;
@@ -904,6 +915,18 @@ pub struct ReflowRequestAccessibility {
     pub rooted_nodes_for_integrity_check: Option<FxHashSet<OpaqueNode>>,
 }
 
+/// Sanderling: what a `<clipPath>` leaves of a box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnClipPath {
+    pub outline: kurbo::BezPath,
+    pub is_even_odd: bool,
+    /// Whether 1 stands for the width and height of the box, and not for a pixel.
+    pub is_relative: bool,
+}
+
+/// By the ids of the elements, as they are written in addresses. Those that cannot be used are left out.
+pub type ClipPaths = Arc<FxHashMap<String, DrawnClipPath>>;
+
 /// Information needed for a script-initiated reflow.
 #[derive(Debug)]
 pub struct ReflowRequest {
@@ -1237,9 +1260,10 @@ pub struct TextAreaSize {
     /// The number of rows in this `<textarea>`, which is used to determine
     /// its intrinsic block size.
     /// <https://html.spec.whatwg.org/multipage/#textarea-effective-height>
-    pub rows: u32,
+    /// Sanderling: `None` for an `<input>` with text, which is as high as its contents.
+    pub rows: Option<u32>,
     /// The number of columns in this `<textarea>`, which is used to determine
-    /// its intrinsic inline size.
+    /// its intrinsic inline size. For an `<input>`, that is its `size`.
     /// <https://html.spec.whatwg.org/multipage/#textarea-effective-width>
     pub columns: u32,
 }

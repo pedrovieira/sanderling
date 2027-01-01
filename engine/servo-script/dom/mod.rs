@@ -340,6 +340,11 @@ pub(crate) mod userscripts;
 pub(crate) mod values;
 pub(crate) mod visualviewport;
 pub(crate) mod wakelock;
+pub(crate) mod navigation;
+pub(crate) use self::navigation::{
+    navigateevent, navigationactivation, navigationcurrententrychangeevent, navigationdestination,
+    navigationhistoryentry, navigationprecommitcontroller, navigationtransition,
+};
 pub(crate) mod weblocks;
 pub(crate) use self::weblocks::*;
 pub(crate) use self::wakelock::*;

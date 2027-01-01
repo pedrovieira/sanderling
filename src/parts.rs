@@ -104,6 +104,10 @@ impl Part {
         self.is_enabled && is_stop
     }
 
+    pub fn is_button(&self) -> bool {
+        self.kind == Kind::Button
+    }
+
     pub fn is_field(&self) -> bool {
         matches!(self.kind, Kind::Field { .. })
     }

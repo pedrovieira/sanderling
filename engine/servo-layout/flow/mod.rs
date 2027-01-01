@@ -600,6 +600,7 @@ impl BlockFormattingContext {
                 // > of a scrollbar in CSS pixels.
                 //
                 // TODO(mttr): This should take scrollbar size into consideration.
+                let rows = i32::try_from(textarea_size.rows?).unwrap_or(i32::MAX);
                 let style = &base?.style;
                 let font_ref =
                     get_font_for_first_font_for_style(style, &layout_context.font_context)?;
@@ -608,7 +609,6 @@ impl BlockFormattingContext {
                     font_ref.metrics(),
                     &InlineContainerStateFlags::empty(),
                 );
-                let rows = i32::try_from(textarea_size.rows).unwrap_or(i32::MAX);
                 Some(line_height * rows)
             })
             .unwrap_or(content_block_size);
@@ -2416,7 +2416,7 @@ fn justify_self_alignment(
     }
     match alignment {
         AlignFlags::NORMAL => {},
-        AlignFlags::CENTER => return free_space / 2,
+        AlignFlags::CENTER | AlignFlags::ANCHOR_CENTER => return free_space / 2,
         AlignFlags::END => return free_space,
         _ => return Au::zero(),
     }

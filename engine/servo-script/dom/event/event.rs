@@ -928,6 +928,11 @@ impl Event {
         &*target_node.GetRootNode(&GetRootNodeOptions::empty()) != shadow_root.upcast::<Node>()
     }
 
+    /// Added for Sanderling: sets the canceled flag, also if a listener could not.
+    pub(crate) fn cancel(&self) {
+        self.set_flags(EventFlags::Canceled);
+    }
+
     /// <https://dom.spec.whatwg.org/#set-the-canceled-flag>
     fn set_the_cancelled_flag(&self) {
         if self.cancelable.get() && !self.has_flag(EventFlags::InPassiveListener) {

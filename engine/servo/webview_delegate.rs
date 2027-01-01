@@ -19,12 +19,15 @@ use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
 use servo_base::id::PipelineId;
 use servo_constellation_traits::{EmbedderToConstellationMessage, NavigationRequestId};
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
+use embedder_traits::capture::CaptureKind;
+use servo_url::ImmutableOrigin;
 use servo_url::outside::OutsideLink;
 use tokio::sync::oneshot::Sender;
 use url::Url;
 use webrender_api::units::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
 
 use crate::clipboard_delegate::StringRequest;
+use crate::capture::{CaptureDevicesRequest, CaptureRequest};
 use crate::passkeys::PasskeyRequest;
 use crate::proxies::ConstellationProxy;
 use crate::responders::{AutomaticResponder, OneshotSender, ServoErrorSender};
@@ -1005,6 +1008,32 @@ pub trait WebViewDelegate {
 
     /// Sanderling: the page wants to make or use a passkey of its site.
     fn request_passkey(&self, _webview: WebView, _request: PasskeyRequest) {}
+
+    /// Added for Sanderling: a page wants to use a camera, a microphone or a screen. It is
+    /// refused if the request is dropped.
+    fn request_capture(&self, _webview: WebView, _request: CaptureRequest) {}
+
+    /// Added for Sanderling: a page wants to know which cameras, microphones and speakers there
+    /// are.
+    fn request_capture_devices(&self, _webview: WebView, _request: CaptureDevicesRequest) {}
+
+    /// Added for Sanderling: calls `on_change` whenever they may have changed, until that fails.
+    fn watch_capture_devices(&self, _webview: WebView, _on_change: GenericCallback<()>) {}
+
+    /// Added for Sanderling: whether a page of this origin may use such a device. `None` if the
+    /// user will be asked.
+    fn capture_permission(
+        &self,
+        _webview: WebView,
+        _origin: ImmutableOrigin,
+        _kind: CaptureKind,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
+    /// Sanderling: the page has asked for a system with keys for protected films, of which there are
+    /// none. Many only ask to know. With `is_needed`, it has a film that cannot be played without.
+    fn notify_protected_media(&self, _webview: WebView, _is_needed: bool) {}
 
     /// Sanderling: it no longer wants to.
     fn cancel_passkey(&self, _webview: WebView) {}

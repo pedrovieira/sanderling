@@ -1131,7 +1131,8 @@ pub(crate) fn editing_action_from_keyboard_event(
         })
         .optional_shortcut(cfg!(target_os = "macos"), Modifiers::CONTROL, 'E', || {
             Some(EditingAction::MoveCursor(
-                EditingDirection::Backward,
+                // Changed for Sanderling: Servo went to the start.
+                EditingDirection::Forward,
                 EditingMotion::LineStartOrEnd,
                 update_selection,
             ))
@@ -1197,6 +1198,31 @@ pub(crate) fn editing_action_from_keyboard_event(
                 update_selection,
             ))
         })
+        // Added for Sanderling: the keys for this on a Mac, whose keyboards often have no Home.
+        .optional_shortcut(
+            cfg!(target_os = "macos"),
+            Modifiers::META,
+            Key::Named(NamedKey::ArrowUp),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Backward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
+        .optional_shortcut(
+            cfg!(target_os = "macos"),
+            Modifiers::META,
+            Key::Named(NamedKey::ArrowDown),
+            || {
+                Some(EditingAction::MoveCursor(
+                    EditingDirection::Forward,
+                    EditingMotion::DocumentStartOrEnd,
+                    update_selection,
+                ))
+            },
+        )
         .shortcut(ALT_OR_CONTROL, Key::Named(NamedKey::Backspace), || {
             Some(EditingAction::Backspace(EditingMotion::Word))
         })

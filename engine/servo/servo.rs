@@ -52,7 +52,6 @@ use profile_traits::{mem, time};
 use rustc_hash::FxHashMap;
 use script::JSEngineSetup;
 #[cfg(feature = "multiprocess")]
-use script::ServiceWorkerManager;
 #[cfg(feature = "multiprocess")]
 use servo_background_hang_monitor::HangMonitorRegister;
 #[cfg(all(feature = "multiprocess", unix))]
@@ -96,6 +95,7 @@ use servo_geometry::{
     DeviceIndependentIntRect, convert_rect_to_css_pixel, convert_size_to_css_pixel,
 };
 use servo_media::ServoMedia;
+use servo_url::ImmutableOrigin;
 use servo_url::outside::OutsideLink;
 use servo_media::player::context::GlContext;
 use servo_wakelock::DefaultWakeLockDelegate;
@@ -112,6 +112,8 @@ use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectReq
 use crate::geolocation_delegate::{PositionRequest, PositionWatch};
 use crate::javascript_evaluator::JavaScriptEvaluator;
 use crate::network_manager::NetworkManager;
+use crate::calls::Calls;
+use crate::capture::{CaptureDevicesRequest, CaptureRequest};
 use crate::passkeys::PasskeyRequest;
 use crate::proxies::ConstellationProxy;
 use crate::responders::ServoErrorChannel;
@@ -297,6 +299,8 @@ struct ServoInner {
     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
     /// that asked for them.
     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
+    /// Sanderling: for WebRTC.
+    calls: RefCell<Calls>,
 }
 
 impl ServoInner {
@@ -716,6 +720,40 @@ impl ServoInner {
                     warn!("Failed to respond to GetClipboardAccess: {error}");
                 }
             },
+            EmbedderMsg::Capture(webview_id, origin, wish, callback) => {
+                let request = CaptureRequest::new(*wish, origin, callback);
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().request_capture(webview, request);
+                }
+            },
+            EmbedderMsg::CaptureDevices(webview_id, origin, callback) => {
+                let request = CaptureDevicesRequest::new(origin, callback);
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().request_capture_devices(webview, request);
+                }
+            },
+            EmbedderMsg::WatchCaptureDevices(webview_id, _, callback) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().watch_capture_devices(webview, callback);
+                }
+            },
+            EmbedderMsg::CapturePermission(webview_id, origin, kind, sender) => {
+                let state = match self.get_webview_handle(webview_id) {
+                    Some(webview) => webview.delegate().capture_permission(webview, origin, kind),
+                    None => Some(false),
+                };
+                let _ = sender.send(state);
+            },
+            EmbedderMsg::ProtectedMedia(webview_id, is_needed) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().notify_protected_media(webview, is_needed);
+                }
+            },
+            EmbedderMsg::OpenCalls(webview_id, origin, orders, events) => {
+                if self.get_webview_handle(webview_id).is_some() {
+                    self.calls.borrow_mut().open(webview_id, origin, orders, events);
+                }
+            },
             EmbedderMsg::Passkey(webview_id, origin, request, callback) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let request = PasskeyRequest::new(
@@ -1035,6 +1073,7 @@ impl ServoInner {
                 }
             },
             ConstellationToEmbedderMsg::WebViewClosed(webview_id) => {
+                self.calls.borrow_mut().close(webview_id);
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.delegate().notify_closed(webview);
                 }
@@ -1319,6 +1358,7 @@ impl Servo {
             pending_scroll_bar_visits: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
+            calls: Default::default(),
         }))
     }
 
@@ -1435,6 +1475,19 @@ impl Servo {
         let mut preferences = prefs::get().clone();
         preferences.set_value(name, value);
         prefs::set(preferences);
+    }
+
+    /// Sanderling: whether pages of this origin in this tab, or in a frame of it, use a camera or a
+    /// microphone now. Only then calls (WebRTC) tell them the addresses of this computer in the
+    /// local network. Otherwise there are names in place of them.
+    pub fn set_capturing(&self, webview: WebViewId, origin: &ImmutableOrigin, is_capturing: bool) {
+        self.0.calls.borrow_mut().set_capturing(webview, origin, is_capturing);
+    }
+
+    /// Sanderling: whether this tab, or a frame of it, is in a call (WebRTC) and hears from the
+    /// other side. That can be without any sound or picture.
+    pub fn is_in_call(&self, webview: WebViewId) -> bool {
+        self.0.calls.borrow().is_in_call(webview)
     }
 
     pub fn network_manager<'a>(&'a self) -> Ref<'a, NetworkManager> {
@@ -1624,7 +1677,7 @@ fn create_constellation(
 
     let layout_factory = Arc::new(LayoutFactoryImpl());
 
-    Constellation::<script::ScriptThread, script::ServiceWorkerManager>::start(
+    Constellation::<script::ScriptThread>::start(
         embedder_to_constellation_receiver,
         initial_state,
         layout_factory,
@@ -1731,6 +1784,15 @@ fn lock_in(work: Work) -> std::io::Result<()> {
         Work::Pages => {},
         Work::Decoding => {
             sanderling_media::prepare_decoders();
+            // The driver of the graphics card is only started once it can no longer reach files of
+            // the user.
+            #[cfg(target_os = "linux")]
+            if sanderling_media::hardware_decoding() {
+                sanderling_sandbox::confine_to_drivers()?;
+                if sanderling_media::prepare_card() {
+                    return sanderling_sandbox::confine(Kind::DecodersOnCard);
+                }
+            }
             return sanderling_sandbox::confine(Kind::Decoders);
         },
         Work::Graphics => return sanderling_sandbox::confine(Kind::Graphics),
@@ -1951,9 +2013,6 @@ fn run_process(token: String, last_error: fn() -> Option<String>, work: Work) {
 
             // Shut down the `FetchThread` if it had been started in the course of execution.
             FetchThread::exit();
-        },
-        UnprivilegedContent::ServiceWorker(content) => {
-            content.start::<ServiceWorkerManager>();
         },
         // Done above.
         _ => {},

@@ -189,12 +189,14 @@ unsafe fn read_object<T: Serializable<crate::DomTypeHolder>>(
 
     // 2. Get the transferred object from its storage, using the key.
     let objects = T::serialized_storage(StructuredData::Reader(sc_reader));
-    let objects_map = objects
-        .as_mut()
-        .expect("The SC holder does not have any relevant objects");
-    let serialized = objects_map
-        .remove(&id)
-        .expect("No object to be deserialized found.");
+    // Changed for Sanderling: Servo ended the page here. The history keeps `history.state` without
+    // files and pictures.
+    let Some((objects_map, serialized)) = objects.as_mut().and_then(|objects_map| {
+        let serialized = objects_map.remove(&id)?;
+        Some((objects_map, serialized))
+    }) else {
+        return ptr::null_mut();
+    };
     if objects_map.is_empty() {
         *objects = None;
     }

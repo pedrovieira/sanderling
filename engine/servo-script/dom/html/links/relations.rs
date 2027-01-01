@@ -12,11 +12,13 @@ use net_traits::request::Referrer;
 use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
 use style::str::HTML_SPACE_CHARACTERS;
 
+use crate::dom::navigation::navigation::NavigateSource;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::document::visited;
 use crate::dom::element::referrer_policy_for_element;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
+use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
@@ -206,7 +208,10 @@ impl LinkRelations {
 
         let allowed_relations = if element.is::<HTMLLinkElement>() {
             Self::ALLOWED_LINK_RELATIONS
-        } else if element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>() {
+        } else if element.is::<HTMLAnchorElement>() ||
+            element.is::<HTMLAreaElement>() ||
+            element.is::<SVGAElement>()
+        {
             Self::ALLOWED_ANCHOR_OR_AREA_RELATIONS
         } else if element.is::<HTMLFormElement>() {
             Self::ALLOWED_FORM_RELATIONS
@@ -348,6 +353,7 @@ pub(crate) fn get_element_target(
     assert!(
         subject.is::<HTMLAreaElement>() ||
             subject.is::<HTMLAnchorElement>() ||
+            subject.is::<SVGAElement>() ||
             subject.is::<HTMLFormElement>()
     );
 
@@ -440,6 +446,7 @@ pub(crate) fn follow_hyperlink(
     subject: &Element,
     relations: LinkRelations,
     hyperlink_suffix: Option<String>,
+    is_user: bool,
 ) {
     // Step 1: If subject cannot navigate, then return.
     if subject.cannot_navigate() {
@@ -456,7 +463,10 @@ pub(crate) fn follow_hyperlink(
     // control key (depending on the platform).
     let document = subject.owner_document();
     let target_attribute_value =
-        if subject.is::<HTMLAreaElement>() || subject.is::<HTMLAnchorElement>() {
+        if subject.is::<HTMLAreaElement>() ||
+            subject.is::<HTMLAnchorElement>() ||
+            subject.is::<SVGAElement>()
+        {
             if document
                 .event_handler()
                 .alternate_action_keyboard_modifier_active()
@@ -490,18 +500,18 @@ pub(crate) fn follow_hyperlink(
         Some(name) => {
             // Sanderling: the address is for the pop-up blocker.
             let url = subject
-                .get_attribute_string_value(&local_name!("href"))
+                .link_address()
                 .and_then(|href| document.encoding_parse_a_url(&href).ok());
             let (maybe_chosen, window_open_type) =
                 source.choose_a_navigable(cx, &name, noopener, url.as_ref());
             let history_handling = if window_open_type != WindowOpenType::ExistingOrNone {
                 NavigationHistoryBehavior::Replace
             } else {
-                NavigationHistoryBehavior::Push
+                NavigationHistoryBehavior::Auto
             };
             (maybe_chosen, history_handling)
         },
-        None => (Some(source), NavigationHistoryBehavior::Push),
+        None => (Some(source), NavigationHistoryBehavior::Auto),
     };
 
     // Step 8: If targetNavigable is null, then return.
@@ -517,9 +527,9 @@ pub(crate) fn follow_hyperlink(
         // Step 9: Let urlString be the result of applying the URL serializer to urlRecord.
         // TODO: Implement this.
 
-        let mut href = subject
-            .get_attribute_string_value(&local_name!("href"))
-            .unwrap();
+        let Some(mut href) = subject.link_address() else {
+            return;
+        };
 
         // Step 10: If hyperlinkSuffix is non-null, then append it to urlString.
         if let Some(suffix) = hyperlink_suffix {
@@ -573,8 +583,17 @@ pub(crate) fn follow_hyperlink(
                 history_handling,
                 false,
                 load_data,
+                NavigateSource {
+                    is_user,
+                    element: Some(subject),
+                    form_data: None,
+                },
             ),
             None => {
+                let history_handling = match history_handling {
+                    NavigationHistoryBehavior::Auto => NavigationHistoryBehavior::Push,
+                    other => other,
+                };
                 navigate_elsewhere(&document, &chosen, history_handling, load_data);
             },
         }

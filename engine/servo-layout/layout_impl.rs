@@ -16,8 +16,8 @@ use accesskit::{ActionRequest, Node};
 use app_units::Au;
 use bitflags::bitflags;
 use embedder_traits::{
-    EmbedderMsg, REDUCES_MOTION, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails, opacities,
-    transforms,
+    EmbedderMsg, REDUCES_MOTION, ScriptToEmbedderChan, Theme, UntrustedNodeAddress,
+    ViewportDetails, opacities, transforms,
 };
 use encoding_rs::ISO_8859_8;
 use euclid::{Point2D, Rect, Scale, Size2D};
@@ -26,7 +26,7 @@ use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
-    CaretPlace, ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode, HitTestFlags,
+    CaretPlace, ClipPaths, ContainerTimingRecord, DangerousStyleElement, DangerousStyleNode, HitTestFlags,
     HitTestResult, IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory,
     LayoutNode, NodeRenderingType, OffsetParentResponse, PendingRestyle, PhysicalSides, QueryMsg,
     ReflowGoal, ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle,
@@ -46,7 +46,7 @@ use profile_traits::time::{
     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
 };
 use profile_traits::{path, time_profile};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
@@ -86,6 +86,7 @@ use style::traversal::DomTraversal;
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::GenericFontFamily;
 use style::values::computed::{CSSPixelLength, FontSize, Length, NonNegativeLength};
+use style::values::specified::color::ColorSchemeFlags;
 use style::values::specified::font::{KeywordInfo, QueryFontMetricsFlags};
 use style::{Zero, driver};
 use style_traits::{CSSPixel, SpeculativePainter};
@@ -95,6 +96,7 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
+use crate::anchor_positioning::{AnchorContext, AnchoredBoxes};
 use crate::context::{ImageResolver, LayoutContext, StyleImage};
 use crate::display_list::{
     DisplayListBuilder, DisplayListScratch, HitTest, Masks, PaintTimingHandler, PaintedParts,
@@ -226,6 +228,10 @@ pub struct LayoutThread {
     /// make without a new one, see [`moves`].
     needs_whole_display_list: Cell<bool>,
 
+    /// Sanderling: Whether something looks different than in the current display list, but too far
+    /// away to be seen, see [`Fades::are_out_of_sight`].
+    has_old_looks_out_of_sight: Cell<bool>,
+
     /// Sanderling: The transforms that the next display list names.
     moving_nodes: RefCell<MovingNodes>,
 
@@ -242,6 +248,11 @@ pub struct LayoutThread {
     /// don't simply clear the stacking context tree when it becomes dirty is that we need
     /// to preserve scroll offsets from the old tree to the new one.
     need_new_stacking_context_tree: Cell<bool>,
+
+    /// Sanderling: what the `<clipPath>` elements look like that boxes are cut with, and the ids of
+    /// all that boxes ask for.
+    clip_paths: RefCell<ClipPaths>,
+    wanted_clip_paths: RefCell<FxHashSet<String>>,
 
     /// Sanderling: The viewport of the latest reflow, for building a [`StackingContextTree`] when
     /// a layout query turns out to need one.
@@ -264,6 +275,16 @@ pub struct LayoutThread {
     pending_numbering_has_numbers: Cell<bool>,
     /// Sanderling: whether those flushes found changes in stylesheets.
     pending_stylesheets: Cell<bool>,
+
+    /// Sanderling: The boxes that are anchored to others in the last layout.
+    anchored_boxes: RefCell<AnchoredBoxes>,
+
+    /// Sanderling: Whether some of these have to be laid out again, as their anchors were scrolled.
+    has_moved_anchors: Cell<bool>,
+
+    /// Sanderling: see the fields with these names in [`AnchorContext`].
+    anchor_rules_version: Cell<usize>,
+    shown_times: Cell<usize>,
 
     /// Sanderling: The texts of counters, list items and quotes, if there are any.
     numbering: RefCell<Option<Arc<Numbering>>>,
@@ -385,6 +406,17 @@ impl Layout for LayoutThread {
         }
 
         device.set_color_scheme(theme);
+        self.device_has_changed = true;
+        true
+    }
+
+    fn set_page_color_schemes(&mut self, color_schemes: ColorSchemeFlags) -> bool {
+        let device = self.stylist.device_mut();
+        if color_schemes == device.page_color_schemes() {
+            return false;
+        }
+
+        device.set_page_color_schemes(color_schemes);
         self.device_has_changed = true;
         true
     }
@@ -796,6 +828,16 @@ impl Layout for LayoutThread {
         })
     }
 
+    fn wanted_clip_paths(&self) -> Vec<String> {
+        self.wanted_clip_paths.borrow().iter().cloned().collect()
+    }
+
+    fn set_clip_paths(&self, clip_paths: ClipPaths) {
+        *self.clip_paths.borrow_mut() = clip_paths;
+        self.need_new_stacking_context_tree.set(true);
+        self.set_needs_new_display_list();
+    }
+
     fn set_caret_place(&self, place: Option<CaretPlace>) {
         if self.caret_place.replace(place) != place {
             self.need_new_display_list.set(true);
@@ -901,12 +943,17 @@ impl Layout for LayoutThread {
     }
 
     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult> {
-        time_profile!(
+        let is_shown = matches!(reflow_request.reflow_goal, ReflowGoal::UpdateTheRendering);
+        let result = time_profile!(
             profile_time::ProfilerCategory::Layout,
             self.profiler_metadata(),
             self.time_profiler_chan.clone(),
             || with_layout_state(|| self.handle_reflow(reflow_request)),
-        )
+        );
+        if is_shown {
+            self.shown_times.set(self.shown_times.get() + 1);
+        }
+        result
     }
 
     fn ensure_stacking_context_tree(&self, viewport_details: ViewportDetails) {
@@ -933,6 +980,9 @@ impl Layout for LayoutThread {
         scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
     ) {
         self.has_scrolled.set(None);
+        if self.has_old_looks_out_of_sight.get() {
+            self.set_needs_new_display_list();
+        }
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
         let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
             warn!("Received scroll offsets before finishing layout.");
@@ -944,6 +994,9 @@ impl Layout for LayoutThread {
             .scroll_tree
             .set_all_scroll_offsets(scroll_states);
         self.note_scrolling(&stacking_context_tree.paint_info.scroll_tree);
+        if !offsets.is_empty() {
+            self.note_moved_anchors();
+        }
 
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
         // makes every one of them stale without any reflow occurring. Requesting an accessibility
@@ -1131,11 +1184,14 @@ impl LayoutThread {
             fading_names: Default::default(),
             fading_fragments: Default::default(),
             has_new_opacities: Cell::new(false),
+            has_old_looks_out_of_sight: Cell::new(false),
             painted_parts: Default::default(),
             needs_whole_display_list: Cell::new(true),
             moving_nodes: Default::default(),
             new_moves: Default::default(),
             need_new_stacking_context_tree: Cell::new(false),
+            clip_paths: Default::default(),
+            wanted_clip_paths: Default::default(),
             viewport_details: Cell::new(config.viewport_details),
             has_containers: Cell::new(false),
             has_styled_once: Cell::new(false),
@@ -1144,6 +1200,10 @@ impl LayoutThread {
             pending_numbering_box_changes: Cell::new(false),
             pending_numbering_has_numbers: Cell::new(false),
             pending_stylesheets: Cell::new(false),
+            anchored_boxes: RefCell::default(),
+            has_moved_anchors: Cell::new(false),
+            anchor_rules_version: Cell::new(0),
+            shown_times: Cell::new(0),
             numbering: Default::default(),
             has_counter_styles: Cell::new(false),
             has_scrolled: Cell::new(None),
@@ -1200,6 +1260,9 @@ impl LayoutThread {
     fn can_skip_reflow_request_entirely(&self, reflow_request: &ReflowRequest) -> bool {
         // If a restyle is necessary, restyle and reflow is a necessity.
         if reflow_request.restyle.is_some() {
+            return false;
+        }
+        if self.has_to_move_anchored_boxes(reflow_request) {
             return false;
         }
         // If the accessibility tree needs an update, we need reflow to build the accessibility tree.
@@ -1401,6 +1464,20 @@ impl LayoutThread {
         });
         let mut reflow_statistics = Default::default();
 
+        // Sanderling: this is a layout for new places only, without new styles.
+        let restyle_nothing = || ReflowRequestRestyle {
+            reason: RestyleReason::DOMChanged,
+            dirty_root: Some(root_element.as_node().trusted_address()),
+            stylesheets_changed: false,
+            has_unknown_stylesheet_changes: false,
+            pending_restyles: Vec::new(),
+            changed_parents: Vec::new(),
+            moved_nodes: Vec::new(),
+        };
+        if self.has_to_move_anchored_boxes(&reflow_request) {
+            reflow_request.restyle = Some(restyle_nothing());
+        }
+
         let mut reflow_accessibility = std::mem::take(&mut reflow_request.accessibility);
         let mut accessibility_damage = to_accessibility_damage_map(
             reflow_accessibility
@@ -1425,15 +1502,7 @@ impl LayoutThread {
             container_queries::note_sizes(root_element, pass >= MAX_CONTAINER_SIZE_PASSES)
         {
             pass += 1;
-            reflow_request.restyle = Some(ReflowRequestRestyle {
-                reason: RestyleReason::DOMChanged,
-                dirty_root: Some(root_element.as_node().trusted_address()),
-                stylesheets_changed: false,
-                has_unknown_stylesheet_changes: false,
-                pending_restyles: Vec::new(),
-                changed_parents: Vec::new(),
-                moved_nodes: Vec::new(),
-            });
+            reflow_request.restyle = Some(restyle_nothing());
             let (phases_run, sizes, _) = self.restyle_and_build_trees(
                 &mut reflow_request,
                 document,
@@ -1449,6 +1518,21 @@ impl LayoutThread {
 
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
+
+            // Sanderling: with less in it, something may not be scrolled as far as it was.
+            if self.has_moved_anchors.get() {
+                reflow_request.restyle = Some(restyle_nothing());
+                let (phases_run, sizes, _) = self.restyle_and_build_trees(
+                    &mut reflow_request,
+                    document,
+                    root_element,
+                    &image_resolver,
+                    accessibility_damage.as_mut(),
+                );
+                reflow_phases_run.insert(phases_run);
+                iframe_sizes.extend(sizes);
+                self.build_stacking_context_tree_for_reflow(&reflow_request);
+            }
         }
         let mut early_scroll = None;
         if self.has_to_paint_before_scrolling(&reflow_request) &&
@@ -1608,7 +1692,8 @@ impl LayoutThread {
                 .force_stylesheet_origins_dirty(Origin::Author.into());
         }
 
-        document.flush_shadow_root_stylesheets_if_necessary(&mut self.stylist, guards.author);
+        let have_shadow_styles_changed =
+            document.flush_shadow_root_stylesheets_if_necessary(&mut self.stylist, guards.author);
 
         let invalidation_set = self.stylist.flush(guards);
 
@@ -1631,6 +1716,7 @@ impl LayoutThread {
         StylistStylesheetUpdate {
             invalidation_set,
             changed_web_fonts,
+            have_shadow_styles_changed,
         }
     }
 
@@ -1672,6 +1758,7 @@ impl LayoutThread {
 
         let mut device_has_changed = false;
         let mut have_stylesheets_affected = false;
+        let mut have_shadow_styles_changed = false;
         let mut has_selectors_affected = false;
         let mut changed_web_fonts = WebFontSetDifference::default();
 
@@ -1697,6 +1784,7 @@ impl LayoutThread {
                 &user_agent_stylesheets,
             );
             changed_web_fonts = stylist_update.changed_web_fonts;
+            have_shadow_styles_changed = stylist_update.have_shadow_styles_changed;
             have_stylesheets_affected = stylist_update
                 .invalidation_set
                 .process_style(dangerous_root_element, Some(&snapshot_map));
@@ -1740,7 +1828,20 @@ impl LayoutThread {
                 .clone_from(&reflow_request.new_top_layer);
         }
 
+        let have_rules_changed = have_stylesheets_affected ||
+            device_has_changed ||
+            reflow_request.stylesheets_changed() ||
+            have_shadow_styles_changed;
+        if have_rules_changed {
+            self.anchor_rules_version
+                .set(self.anchor_rules_version.get() + 1);
+            if !self.anchored_boxes.borrow().boxes.is_empty() {
+                self.has_moved_anchors.set(true);
+            }
+        }
+
         let layout_context = LayoutContext {
+            anchoring: self.anchor_context(),
             fades: Fades::default(),
             has_containers: AtomicBool::new(false),
             numbering: CurrentNumbering::new(self.numbering.borrow().clone().unwrap_or_default()),
@@ -1828,6 +1929,15 @@ impl LayoutThread {
                     if had_damage || device_has_changed || self.box_tree.borrow().is_none() {
                         self.has_pending_layout_damage.set(true);
                     }
+                    // Boxes with anchors have to be placed again, once there is a layout.
+                    let have_anchors_moved =
+                        layout_context.anchoring.has_moved.load(Ordering::Relaxed);
+                    if have_anchors_moved {
+                        self.has_moved_anchors.set(true);
+                    }
+                    if self.has_moved_anchors.get() && (have_anchors_moved || have_rules_changed) {
+                        self.has_pending_layout_damage.set(true);
+                    }
                     collect_unused_rules(layout_context.style_context.stylist.rule_tree());
                     return (
                         ReflowPhasesRun::DeferredLayout,
@@ -1838,7 +1948,9 @@ impl LayoutThread {
 
                 dirty_root = traversed_root.as_node();
                 ran_recalc_style = true;
-            } else if !needs_deferred_layout {
+            } else if !needs_deferred_layout &&
+                !(self.has_moved_anchors.get() && necessary_phases.contains(ReflowPhases::Layout))
+            {
                 if device_has_changed && !necessary_phases.contains(ReflowPhases::Layout) {
                     self.pending_device_damage.set(true);
                     self.has_pending_layout_damage.set(true);
@@ -1862,6 +1974,16 @@ impl LayoutThread {
         let pending_stylesheets = self.pending_stylesheets.replace(false);
 
         if had_pending && ran_recalc_style && dirty_root != dangerous_root_element.as_node() {
+            if let Some(dirty_element) = dirty_root.as_element() {
+                has_selector::mark_way_to(dirty_element);
+            }
+            dirty_root = dangerous_root_element.as_node();
+        }
+
+        let has_moved_anchors = self.has_moved_anchors.replace(false) ||
+            layout_context.anchoring.has_moved.load(Ordering::Relaxed);
+        if has_moved_anchors {
+            self.anchored_boxes.borrow().mark_for_layout();
             if let Some(dirty_element) = dirty_root.as_element() {
                 has_selector::mark_way_to(dirty_element);
             }
@@ -1931,7 +2053,17 @@ impl LayoutThread {
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);
         }
-        if damage.contains(LayoutDamage::Repaint) {
+        let is_out_of_sight = damage == LayoutDamage::Repaint &&
+            damage_from_environment.is_empty() &&
+            !self.need_new_display_list.get() &&
+            !self.need_new_stacking_context_tree.get() &&
+            self.stacking_context_tree
+                .borrow()
+                .as_ref()
+                .is_some_and(|tree| layout_context.fades.are_out_of_sight(tree));
+        if is_out_of_sight {
+            self.has_old_looks_out_of_sight.set(true);
+        } else if damage.contains(LayoutDamage::Repaint) {
             self.need_new_display_list.set(true);
             if !damage.contains(LayoutDamage::RebuildStackingContextTree) &&
                 let Some(stacking_context_tree) = self.stacking_context_tree.borrow_mut().as_mut()
@@ -1941,6 +2073,7 @@ impl LayoutThread {
                 stacking_context_tree.may_have_repaired_styles = true;
             }
             let only_moves = layout_context.fades.only_moves() &&
+                !self.has_old_looks_out_of_sight.get() &&
                 damage_from_environment.is_empty() &&
                 LayoutDamage::RecalculateOverflow.contains(damage);
             if !only_moves {
@@ -1997,6 +2130,9 @@ impl LayoutThread {
                 .all(|layout_root| layout_root.try_layout(&layout_context))
             {
                 self.bump_layout_generation();
+                self.anchored_boxes
+                    .borrow_mut()
+                    .update(std::mem::take(&mut *layout_context.anchoring.found.lock()));
                 return (
                     ReflowPhasesRun::RanLayout,
                     std::mem::take(&mut *layout_context.iframe_sizes.lock()),
@@ -2045,6 +2181,9 @@ impl LayoutThread {
 
         self.replace_fragment_tree(fragment_tree);
         self.bump_layout_generation();
+        self.anchored_boxes
+            .borrow_mut()
+            .update(std::mem::take(&mut *layout_context.anchoring.found.lock()));
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
             println!(
@@ -2240,7 +2379,7 @@ impl LayoutThread {
                 Some(tree) => (
                     Some(tree.paint_info.scroll_tree.scroll_offsets()),
                     tree.paint_info.scroll_tree.nodes.len(),
-                    tree.clip_store.0.len(),
+                    tree.clip_store.clips.len(),
                 ),
                 None => (None, 0, 0),
             };
@@ -2254,11 +2393,14 @@ impl LayoutThread {
             self.id.into(),
             TopLayerContents::new(&self.top_layer.borrow()),
             !self.have_ever_generated_display_list.get(),
+            self.clip_paths.borrow().clone(),
             self.layout_generation.get(),
             prev_scroll_nodes_cap,
             prev_clips_cap,
             &self.debug,
         );
+        *self.wanted_clip_paths.borrow_mut() =
+            std::mem::take(&mut new_stacking_context_tree.clip_store.wanted_clip_paths);
 
         // When a new StackingContextTree is built, it contains a freshly built
         // ScrollTree. We want to preserve any existing scroll offsets in that tree,
@@ -2268,6 +2410,21 @@ impl LayoutThread {
                 .paint_info
                 .scroll_tree
                 .set_all_scroll_offsets(&old_scroll_offsets);
+
+            if self.anchored_boxes.borrow().depend_on_scrolling() {
+                let new_scroll_offsets = new_stacking_context_tree
+                    .paint_info
+                    .scroll_tree
+                    .scroll_offsets();
+                let has_changes = old_scroll_offsets.iter().any(|(id, offset)| {
+                    new_scroll_offsets
+                        .get(id)
+                        .is_some_and(|new_offset| new_offset != offset)
+                });
+                if has_changes {
+                    self.has_moved_anchors.set(true);
+                }
+            }
         }
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
@@ -2421,6 +2578,7 @@ impl LayoutThread {
             reflow_request.frame_focused,
             self.caret_place.get(),
             self.device().color_scheme() == PrefersColorScheme::Dark,
+            self.device().page_color_schemes(),
             &self.fading_names.borrow(),
             &moving_nodes,
             &mut fading,
@@ -2481,6 +2639,7 @@ impl LayoutThread {
         self.have_ever_generated_display_list.set(true);
         self.need_new_display_list.set(false);
         self.needs_whole_display_list.set(false);
+        self.has_old_looks_out_of_sight.set(false);
         self.previously_highlighted_dom_node
             .set(reflow_request.highlighted_dom_node);
         true
@@ -2505,7 +2664,11 @@ impl LayoutThread {
         offset: LayoutVector2D,
     ) -> Option<LayoutVector2D> {
         self.has_scrolled.set(None);
-        self.stacking_context_tree
+        if self.has_old_looks_out_of_sight.get() {
+            self.set_needs_new_display_list();
+        }
+        let offset = self
+            .stacking_context_tree
             .borrow_mut()
             .as_mut()?
             .paint_info
@@ -2514,7 +2677,51 @@ impl LayoutThread {
                 external_scroll_id,
                 offset,
                 ScrollType::Script,
-            )
+            );
+        if offset.is_some() {
+            self.note_moved_anchors();
+        }
+        offset
+    }
+
+    /// Sanderling: Asks for another layout after something was scrolled, if boxes are anchored to
+    /// what is in it.
+    fn note_moved_anchors(&self) {
+        if self.anchored_boxes.borrow().depend_on_scrolling() {
+            self.has_moved_anchors.set(true);
+            self.set_needs_new_display_list();
+        }
+    }
+
+    /// Sanderling: Whether scrolling is a reason for a layout. As in other browsers, scripts do not
+    /// see that before the page is shown again.
+    fn has_to_move_anchored_boxes(&self, reflow_request: &ReflowRequest) -> bool {
+        self.has_moved_anchors.get() &&
+            reflow_request.restyle.is_none() &&
+            matches!(reflow_request.reflow_goal, ReflowGoal::UpdateTheRendering)
+    }
+
+    /// Sanderling: What the layout of boxes with anchors has to know.
+    fn anchor_context(&self) -> AnchorContext {
+        let mut scroll_offsets = FxHashMap::default();
+        if self.has_scrolled() &&
+            let Some(tree) = self.stacking_context_tree.borrow().as_ref()
+        {
+            scroll_offsets = tree.paint_info.scroll_tree.scroll_offsets();
+            scroll_offsets.retain(|_, offset| *offset != LayoutVector2D::zero());
+        }
+        let anchored_boxes = self.anchored_boxes.borrow();
+        AnchorContext {
+            pipeline_id: self.id,
+            scroll_offsets,
+            top_layer: self.top_layer.borrow().clone(),
+            rules_version: self.anchor_rules_version.get(),
+            shown_times: self.shown_times.get(),
+            has_anchored_boxes: !anchored_boxes.boxes.is_empty(),
+            around_anchors: anchored_boxes.around_anchors.clone(),
+            has_moved: AtomicBool::new(false),
+            found: Mutex::default(),
+        }
     }
 
     /// Tells the painter and the accessibility tree how far a script has scrolled something.
@@ -2593,6 +2800,7 @@ impl LayoutThread {
         self.old_fragments.borrow_mut().clear();
         self.need_new_display_list.set(false);
         self.needs_whole_display_list.set(true);
+        self.has_old_looks_out_of_sight.set(false);
         self.new_moves.borrow_mut().clear();
         self.has_styled_once.set(false);
         self.has_pending_layout_damage.set(false);
@@ -2806,12 +3014,10 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
             .0
             .font_group_with_size(ServoArc::new(font.clone()), base_size.into());
 
-        let Some(first_font_metrics) = font_group
-            .first(font_context)
-            .map(|font| font.metrics().clone())
-        else {
+        let Some(first_font) = font_group.first(font_context) else {
             return Default::default();
         };
+        let first_font_metrics = first_font.metrics().clone();
 
         // Only use the x-height of this font if it is non-zero. Some fonts return
         // inaccurate metrics, which shouldn't be used.
@@ -2842,7 +3048,7 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
         FontMetrics {
             x_height,
             zero_advance_measure,
-            cap_height: None,
+            cap_height: first_font.cap_height().map(CSSPixelLength::from),
             ic_width,
             ascent: first_font_metrics.ascent.into(),
             script_percent_scale_down: None,
@@ -3092,6 +3298,8 @@ impl ReflowPhases {
 
 /// Summarizes changes after flushing stylesheets on the `Stylist`.
 struct StylistStylesheetUpdate {
+    /// Sanderling: Whether a shadow tree has other style sheets now.
+    have_shadow_styles_changed: bool,
     /// Information about what kind of selectors changed.
     invalidation_set: StylesheetInvalidationSet,
     /// A list of changes to the set of web fonts.

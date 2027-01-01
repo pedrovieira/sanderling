@@ -60,9 +60,7 @@ impl MixedMessage {
     pub(crate) fn pipeline_id(&self) -> Option<PipelineId> {
         match self {
             MixedMessage::FromConstellation(inner_msg) => match inner_msg {
-                ScriptThreadMessage::UpdateServiceWorkerState { pipeline_id, .. } => {
-                    Some(*pipeline_id)
-                },
+                ScriptThreadMessage::RunServiceWorker(..) => None,
                 ScriptThreadMessage::StopDelayingLoadEventsMode(id) => Some(*id),
                 ScriptThreadMessage::SpawnPipeline(new_pipeline_info) => new_pipeline_info
                     .parent_info
@@ -88,6 +86,8 @@ impl MixedMessage {
                 ScriptThreadMessage::PostMessage { target: id, .. } => Some(*id),
                 ScriptThreadMessage::UpdatePipelineId(_, _, _, id, _) => Some(*id),
                 ScriptThreadMessage::UpdateHistoryState(id, ..) => Some(*id),
+                ScriptThreadMessage::LeavesByTraversal(id, ..) => Some(*id),
+                ScriptThreadMessage::NavigationEntriesLost(id) => Some(*id),
                 ScriptThreadMessage::RemoveHistoryStates(id, ..) => Some(*id),
 
                 ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(id, ..) => Some(*id),

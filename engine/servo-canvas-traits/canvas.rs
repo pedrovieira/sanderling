@@ -4,6 +4,7 @@
 
 use std::default::Default;
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::ops::Range;
 use std::str::FromStr;
 
 use euclid::Angle;
@@ -23,6 +24,61 @@ use webrender_api::ImageKey;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Path(pub BezPath);
+
+impl Path {
+    /// Added for Sanderling: the path without the subpaths that have no length, for which round caps
+    /// would draw a dot, or `None` if nothing is left.
+    /// <https://html.spec.whatwg.org/multipage/#trace-a-path>
+    pub fn without_dots(self) -> Option<Self> {
+        /// Calls the function with each subpath: where it begins and ends, and if it has a length.
+        fn each_subpath(elements: &[PathEl], mut found: impl FnMut(Range<usize>, bool)) {
+            let mut begin = 0;
+            let mut at = None;
+            let mut has_length = false;
+            for (index, element) in elements.iter().enumerate() {
+                match element {
+                    PathEl::MoveTo(point) => {
+                        if index > begin {
+                            found(begin..index, has_length);
+                        }
+                        begin = index;
+                        at = Some(*point);
+                        has_length = false;
+                    },
+                    PathEl::LineTo(a) => has_length |= Some(*a) != at,
+                    PathEl::QuadTo(a, b) => has_length |= Some(*a) != at || Some(*b) != at,
+                    PathEl::CurveTo(a, b, c) => {
+                        has_length |= Some(*a) != at || Some(*b) != at || Some(*c) != at;
+                    },
+                    PathEl::ClosePath => {},
+                }
+            }
+            if elements.len() > begin {
+                found(begin..elements.len(), has_length);
+            }
+        }
+
+        let elements = self.0.elements();
+        let (mut has_dots, mut has_others) = (false, false);
+        each_subpath(elements, |_, has_length| {
+            has_dots |= !has_length;
+            has_others |= has_length;
+        });
+        if !has_others {
+            return None;
+        }
+        if !has_dots {
+            return Some(self);
+        }
+        let mut rest = BezPath::new();
+        each_subpath(elements, |range, has_length| {
+            if has_length {
+                rest.extend(elements[range].iter().copied());
+            }
+        });
+        Some(Path(rest))
+    }
+}
 
 impl MallocSizeOf for Path {
     fn size_of(&self, _ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
@@ -756,6 +812,9 @@ pub enum CanvasCommand {
         Transform2D<f64>,
     ),
     UpdateImage(Option<Epoch>),
+    /// Added for Sanderling: shows the canvas as this image, which belongs to someone else. This is
+    /// how a worker draws into a canvas of a page.
+    Present(ImageKey),
     ProcessBatchMessages(Vec<CanvasCommand>),
 }
 

@@ -197,9 +197,11 @@ impl KeyframeEffect {
             .map(|(keyframe, offset)| {
                 let mut block = PropertyDeclarationBlock::new();
                 let mut add = |property: LonghandId, value: &str| {
-                    if let Some(declaration) =
-                        parse_single_property_declaration(property.into(), value, &mut context)
-                    {
+                    if let Some(declaration) = parse_single_property_declaration(
+                        PropertyId::NonCustom(property.into()),
+                        value,
+                        &mut context,
+                    ) {
                         for declaration in declaration.block.declarations() {
                             block.push(declaration.clone(), Importance::Normal);
                         }
@@ -562,7 +564,7 @@ fn check_easing(document: &Document, easing: &DOMString) -> ErrorResult {
     let url = document.url().into_url().into();
     let mut context =
         parser_context_for_document(document, CssRuleType::Style, ParsingMode::DEFAULT, &url);
-    let property = LonghandId::AnimationTimingFunction.into();
+    let property = PropertyId::NonCustom(LonghandId::AnimationTimingFunction.into());
     match parse_single_property_declaration(property, &easing.str(), &mut context) {
         Some(_) => Ok(()),
         None => Err(Error::Type(c"\"easing\" is not valid".to_owned())),
@@ -610,7 +612,7 @@ fn process_property_indexed_keyframes(
                 },
             };
             let declaration = value.and_then(|value| {
-                parse_single_property_declaration(property, &value.str(), &mut context)
+                parse_single_property_declaration(property.clone(), &value.str(), &mut context)
             });
             keyframes[place].1.declarations.extend(declaration);
         }
@@ -820,7 +822,7 @@ fn get_property_declarations(
 fn get_property_values(
     cx: &mut JSContext,
     object: HandleObject,
-) -> Fallible<Vec<(NonCustomPropertyId, Vec<Option<DOMString>>)>> {
+) -> Fallible<Vec<(PropertyId, Vec<Option<DOMString>>)>> {
     // The spec tells us to iterate over all animatable properties and see if they're defined
     // on the object. Instead we can iterate over the own properties of the object and see
     // if they're animated properties, that's easier.
@@ -850,7 +852,6 @@ fn get_property_values(
         let Some(property_id) = lookup_css_property_by_idl_attribute_name(&property_name) else {
             continue;
         };
-        debug_assert!(property_id.is_animatable());
 
         // Step 6.1 Let raw value be the result of calling the [[Get]] internal method on keyframe input,
         // with property name as the property key and keyframe input as the receiver.
@@ -879,7 +880,7 @@ fn get_property_values(
 
 /// Parses `input` as a value for `property`, returning `None` on failure.
 fn parse_single_property_declaration(
-    property: NonCustomPropertyId,
+    property: PropertyId,
     input: &str,
     parser_context: &mut ParserContext<'_>,
 ) -> Option<KeyframePropertyDeclaration> {
@@ -891,7 +892,7 @@ fn parse_single_property_declaration(
         .parse_entirely(|parser| {
             PropertyDeclaration::parse_into(
                 &mut declaration,
-                PropertyId::NonCustom(property),
+                property.clone(),
                 parser_context,
                 parser,
             )
@@ -902,22 +903,21 @@ fn parse_single_property_declaration(
     block.extend(declaration.drain(), Importance::Normal);
 
     Some(KeyframePropertyDeclaration {
-        property_id: PropertyId::NonCustom(property),
+        property_id: property,
         block,
     })
 }
 
 /// This is the inverse of <https://drafts.csswg.org/web-animations-1/#animation-property-name-to-idl-attribute-name>.
-fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<NonCustomPropertyId> {
-    // TODO: Step 1. If property follows the <custom-property-name> production, return property.
-
-    // Step 2. If property refers to the CSS float property, return the string "cssFloat".
-    if attribute_name == "cssFloat" {
-        return Some(LonghandId::Float.into());
+fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<PropertyId> {
+    // Step 1. If property follows the <custom-property-name> production, return property.
+    if let Ok(name) = style::custom_properties::parse_name(attribute_name) {
+        return Some(PropertyId::Custom(name.into()));
     }
 
+    // Step 2. If property refers to the CSS float property, return the string "cssFloat".
     // Step 3. If property refers to the CSS offset property, return the string "cssOffset".
-    // NOTE: "offset" is not supported yet.
+    // The names in the table below know both.
 
     // Step 4. Otherwise, return the result of applying the CSS property to IDL attribute algorithm
     // [CSSOM] to property.
@@ -943,6 +943,7 @@ fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<Non
     IDL_ATTRIBUTE_TO_ANIMATED_PROPERTY_LOOKUP_TABLE
         .get(attribute_name)
         .copied()
+        .map(PropertyId::NonCustom)
 }
 
 /// <https://drafts.csswg.org/web-animations-1/#animation-property-name-to-idl-attribute-name>
@@ -951,6 +952,17 @@ fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<Non
 /// Panics when the property name is empty or consists only of `-` characters.
 /// In general it is assumed that `property_name` is a CSS property.
 fn animation_property_name_to_idl_attribute_name(property_name: &str) -> String {
+    if property_name.starts_with("--") {
+        return property_name.to_owned();
+    }
+
+    // Added for Sanderling: `offset` in a keyframe is its place in the animation.
+    match property_name {
+        "float" => return "cssFloat".to_owned(),
+        "offset" => return "cssOffset".to_owned(),
+        _ => {},
+    }
+
     let mut idl_attribute_name = String::with_capacity(property_name.len());
 
     let mut chunks = property_name.split('-');

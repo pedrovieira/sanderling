@@ -10,6 +10,7 @@ use vello_cpu::kurbo::{BezPath, Point, Rect, RoundedRect, Vec2};
 use winit::window::Theme;
 
 use crate::canvas::{Canvas, Color};
+use crate::capture_sign::{self, CaptureSign, dot_color};
 use crate::frame::FrameView;
 use crate::tab_color::{self, TabColor};
 use crate::text::{Fonts, Line};
@@ -156,6 +157,10 @@ pub enum Target {
     OtherBookmarks,
     /// The rest of the bar.
     BookmarksBar,
+    /// The sign that a page uses a camera, a microphone or a screen.
+    Capture,
+    /// The button on it.
+    StopCapture,
     /// Folds the list of tabs at the side.
     SideToggle,
     /// The edge of that list, for making it wider.
@@ -181,6 +186,10 @@ pub struct TabView {
     pub is_pinned: bool,
     /// Whether something has happened there that the user has not seen.
     pub has_news: bool,
+    /// Whether it uses a camera, a microphone or a screen.
+    pub is_capturing: bool,
+    /// Whether an extension has its sound or picture.
+    pub is_captured: bool,
 }
 
 impl PartialEq for TabView {
@@ -195,7 +204,9 @@ impl PartialEq for TabView {
             && self.is_loading == other.is_loading
             && self.title == other.title
             && self.is_pinned == other.is_pinned
+            && self.is_captured == other.is_captured
             && self.has_news == other.has_news
+            && self.is_capturing == other.is_capturing
     }
 }
 
@@ -274,6 +285,7 @@ pub struct View<'a> {
     pub extensions: &'a [ButtonView],
     /// None if the bar does not show.
     pub bookmarks: Option<&'a BookmarksView>,
+    pub capture: Option<&'a CaptureSign>,
     /// Whether the page is a bookmark. None if it cannot be one.
     pub is_bookmarked: Option<bool>,
     /// Where a bookmark goes if the mouse lets go of it now.
@@ -349,6 +361,8 @@ struct Parts<'a> {
     extensions: usize,
     has_star: bool,
     bookmarks: Option<&'a BookmarksView>,
+    /// How wide the button is that stops cameras and such.
+    capture: Option<f64>,
 }
 
 /// Where everything is.
@@ -377,6 +391,8 @@ struct Layout {
     bookmarks: Vec<Rect>,
     more: Option<Rect>,
     other: Option<Rect>,
+    /// The sign about cameras and such, and the button on it.
+    capture: Option<(Rect, Rect)>,
 }
 
 impl Layout {
@@ -499,8 +515,14 @@ impl Layout {
             }
             more = has_more.then(|| bookmark(left, MORE));
         }
+        let capture = parts.capture.map(|button| {
+            let top = height + if parts.bookmarks.is_some() { BOOKMARKS_HEIGHT } else { 0.0 };
+            let bar = Rect::new(0.0, top, width, top + capture_sign::HEIGHT);
+            (bar, CaptureSign::stop_area(bar, button))
+        });
         Self {
             bottom: height,
+            capture,
             window_buttons,
             new_tab: has_tabs.then(|| button(after_tabs, TABS_HEIGHT / 2.0)),
             tabs,
@@ -571,6 +593,8 @@ impl Layout {
         )
         // Last, because the others are on it.
         .chain(one(self.bar, Target::BookmarksBar))
+        .chain(one(self.capture.map(|(_, stop)| stop), Target::StopCapture))
+        .chain(one(self.capture.map(|(sign, _)| sign), Target::Capture))
         .find(|(place, _)| place.contains(point))
         .map(|(_, target)| target)
     }
@@ -590,6 +614,8 @@ impl Layout {
             Target::Downloads => self.downloads,
             Target::Extension(index) => self.extensions.get(index).copied(),
             Target::Menu => Some(self.menu),
+            Target::Capture => self.capture.map(|(sign, _)| sign),
+            Target::StopCapture => self.capture.map(|(_, stop)| stop),
             Target::Star => self.star,
             Target::Bookmark(index) => self.bookmarks.get(index).copied(),
             Target::MoreBookmarks => self.more,
@@ -693,6 +719,7 @@ impl Strip {
         let canvas = &mut self.canvas;
         let side = |length: f64| (length * scale).round() as u32;
         let bottom = layout.bar.map_or(layout.bottom, |bar| bar.y1);
+        let bottom = layout.capture.map_or(bottom, |(sign, _)| sign.y1);
         canvas.begin(side(view.width), side(bottom));
         let whole = Rect::new(0.0, 0.0, view.width, bottom);
         canvas.fill(&scaled(whole, scale), colors.behind_tabs(view.frame.is_clear));
@@ -843,6 +870,11 @@ impl Strip {
             draw_bookmarks(canvas, fonts, view, bookmarks, colors, &layout);
         }
 
+        if let (Some((bar, _)), Some(sign)) = (layout.capture, view.capture) {
+            let is_hovered = view.hovered == Some(Target::StopCapture);
+            sign.draw(canvas, view.theme, bar, is_hovered, scale);
+        }
+
         // At the lower edge: how far the page has come.
         let progress = view.tabs.get(view.active).map_or(0.0, |tab| tab.progress);
         if progress > 0.0 {
@@ -956,6 +988,7 @@ impl View<'_> {
             extensions: self.extensions.len(),
             has_star: self.is_bookmarked.is_some(),
             bookmarks: self.bookmarks,
+            capture: self.capture.map(|sign| sign.button),
         })
     }
 
@@ -988,6 +1021,7 @@ impl View<'_> {
         targets.extend([Target::Star, Target::Update, Target::Shield, Target::Downloads].into_iter().filter_map(shown));
         targets.extend((0..self.extensions.len()).map(Target::Extension));
         targets.push(Target::Menu);
+        targets.extend([Target::Capture, Target::StopCapture].into_iter().filter_map(shown));
         targets
     }
 
@@ -1152,6 +1186,23 @@ pub fn draw_tab(
         let dot = Point::new(icon.center().x, icon.y1 + 4.0);
         let dot = Rect::from_center_size(dot, (4.0, 4.0));
         canvas.fill(&rounded(dot, 2.0, scale), colors.accent);
+    }
+
+    if tab.is_capturing || tab.is_captured {
+        // Next to the title if there is no icon.
+        let has_icon = text_left > icon.x1;
+        let center = match has_icon {
+            true => Point::new(icon.x1 - 1.0, icon.y0 + 1.0),
+            false => Point::new(place.x0 + 15.0, middle),
+        };
+        let dot = |size| rounded(Rect::from_center_size(center, (size, size)), size / 2.0, scale);
+        if has_icon {
+            // For telling it apart from any icon.
+            canvas.fill(&dot(12.0), colors.front);
+        } else {
+            text_left = place.x0 + 25.0;
+        }
+        canvas.fill(&dot(8.0), dot_color(colors.text));
     }
 
     let close = close_button(place).filter(|_| !tab.is_pinned && (is_active || look.is_hovered));

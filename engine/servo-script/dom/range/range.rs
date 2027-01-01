@@ -43,6 +43,7 @@ use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::selection::{Selection, SelectionLiveRangeNotification};
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::text::Text;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::window::Window;
@@ -1412,6 +1413,8 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
                 script.set_already_started(false);
                 // Step 8.2. Set script's parser document to null.
                 script.set_parser_inserted(false);
+            } else if let Some(script) = node.downcast::<SVGScriptElement>() {
+                script.may_run_again(cx);
             }
         }
 

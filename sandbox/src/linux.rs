@@ -20,6 +20,10 @@ pub enum Kind {
     /// Has the decoders of the system, which it has loaded before. It cannot make any code run that
     /// was not there from the start.
     Decoders,
+    /// The same, with a graphics card that it opened before, see [`confine_to_drivers`]. It can
+    /// also give the card work. What the driver's own calls let through is up to the driver: that
+    /// one program cannot read the memory of another there is its promise, not ours.
+    DecodersOnCard,
     /// Has the driver of the graphics card. That is many files, which it opens when it needs them,
     /// and it makes machine code.
     Graphics,
@@ -64,6 +68,7 @@ const DRIVERS: &[&str] = &[
 /// The user can have put drivers elsewhere, and says so in these. They are lists.
 const DRIVER_VARIABLES: &[&str] = &[
     "LD_LIBRARY_PATH",
+    "LIBVA_DRIVERS_PATH",
     "VK_DRIVER_FILES",
     "VK_ICD_FILENAMES",
     "VK_LAYER_PATH",
@@ -72,7 +77,8 @@ const DRIVER_VARIABLES: &[&str] = &[
 /// Locks this process in for good. It keeps what it has open, and otherwise cannot open files,
 /// connect to anything, start programs, or reach other processes.
 ///
-/// Call this while there is only one thread: the others would keep a part of their rights.
+/// Call this while there is only one thread: the others would keep a part of their rights. The only
+/// exception is [`Kind::DecodersOnCard`].
 pub fn confine(kind: Kind) -> io::Result<()> {
     // Nothing that is started from here could get more rights, such as with sudo. The other two
     // need this.
@@ -80,14 +86,23 @@ pub fn confine(kind: Kind) -> io::Result<()> {
     check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }.into())?;
     // The filter below already refuses everything that this does. It is there in case that the
     // filter has a hole. Systems from before 2021 do not have it.
-    if let Err(error) = shut_out_files(kind) {
-        let is_missing = matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP));
-        if !is_missing {
-            return Err(io::Error::other(format!("Landlock: {error}")));
-        }
-    }
+    shut_out_files_if_possible(kind)?;
     // There is nothing without it. Only very old or very small systems do not have it.
     filter_calls(kind).map_err(|error| io::Error::other(format!("seccomp: {error}")))
+}
+
+/// A first step for a process that has to start a driver before [`confine`]. Afterwards, this thread
+/// and those that it starts can only read what drivers read, and talk to graphics cards. Drivers
+/// start threads that `confine` no longer reaches with Landlock, only with the filter for calls.
+/// These keep what is set here. It also keeps the driver from leaving compiled shaders in the
+/// user's folder, where the process with WebGL could find them.
+///
+/// Does nothing before Linux 5.13, which has no Landlock.
+pub fn confine_to_drivers() -> io::Result<()> {
+    // SAFETY: only numbers are passed.
+    check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }.into())?;
+    // For files, it needs the same as the process with WebGL.
+    shut_out_files_if_possible(Kind::Graphics)
 }
 
 /// Closes what the browser had open when it started this process, except for the error output.
@@ -194,6 +209,15 @@ fn let_in_drivers(rules: c_int, known_rights: u64) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn shut_out_files_if_possible(kind: Kind) -> io::Result<()> {
+    match shut_out_files(kind) {
+        Err(error) if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) => {
+            Err(io::Error::other(format!("Landlock: {error}")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuses all that Landlock knows how to refuse. There are only exceptions for drivers.
@@ -354,6 +378,18 @@ const ALLOWED_FOR_DRIVERS: &[c_long] = &[
     libc::SYS_dup2,
 ];
 
+/// The letter of all calls to graphics cards, `DRM_IOCTL_BASE`.
+const CARD: u32 = (b'd' as u32) << 8;
+/// Those that each driver has for itself: they make room on the card, map it and start work.
+const CARD_DRIVER: std::ops::Range<u32> = 0x40..0xa0;
+/// Those that all drivers have in common, as far as decoding needs them: the version, closing a
+/// piece of the card's memory, asking what it can do, memory as an open file, and waiting for work
+/// that has been started. Left out are above all those that take memory by its number, which others
+/// can guess, and those for the screen.
+const CARD_COMMON: &[u32] = &[
+    0x00, 0x09, 0x0c, 0x2d, 0x2e, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xca, 0xcb, 0xcc, 0xcd,
+];
+
 /// Builds the program that the kernel runs for each call.
 struct Filter(Vec<sock_filter>);
 
@@ -427,7 +463,7 @@ fn filter(kind: Kind) -> Vec<sock_filter> {
     // What is not named here is refused below. That includes the second set of numbers that some
     // kernels have on x86-64, with a bit of its own.
     filter.load(offset_of!(libc::seccomp_data, nr));
-    if matches!(kind, Kind::Decoders | Kind::Network) {
+    if matches!(kind, Kind::Decoders | Kind::DecodersOnCard | Kind::Network) {
         for number in [libc::SYS_mprotect, libc::SYS_mmap] {
             filter.call(number, |filter| {
                 filter.load_argument(2);
@@ -460,6 +496,25 @@ fn filter(kind: Kind) -> Vec<sock_filter> {
         filter.call(libc::SYS_kcmp, |filter| {
             filter.load_argument(0);
             filter.only(&[std::process::id()], libc::EPERM);
+        });
+    }
+    if kind == Kind::DecodersOnCard {
+        // Nothing else that it has open knows calls with this letter.
+        filter.call(libc::SYS_ioctl, |filter| {
+            filter.load_argument(1);
+            filter.mask(0xff00);
+            filter.unless_equal_skip(CARD, 2 * CARD_COMMON.len() as u8 + 6);
+            filter.load_argument(1);
+            filter.mask(0xff);
+            for number in CARD_COMMON {
+                filter.unless_equal_skip(*number, 1);
+                filter.answer(libc::SECCOMP_RET_ALLOW);
+            }
+            let at_least = libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K;
+            filter.add(at_least, CARD_DRIVER.end, 2, 0);
+            filter.add(at_least, CARD_DRIVER.start, 0, 1);
+            filter.answer(libc::SECCOMP_RET_ALLOW);
+            filter.refuse(libc::ENOTTY);
         });
     }
     for number in ALLOWED {

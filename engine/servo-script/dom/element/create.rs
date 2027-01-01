@@ -122,6 +122,11 @@ use crate::dom::svg::svgsymbolelement::SVGSymbolElement;
 use crate::dom::svg::svgtextelement::SVGTextElement;
 use crate::dom::svg::svgtspanelement::SVGTSpanElement;
 use crate::dom::svg::svguseelement::SVGUseElement;
+use crate::dom::svg::svgdescelement::SVGDescElement;
+use crate::dom::svg::svgmetadataelement::SVGMetadataElement;
+use crate::dom::svg::svgswitchelement::SVGSwitchElement;
+use crate::dom::svg::svgtextpathelement::SVGTextPathElement;
+use crate::dom::svg::svgviewelement::SVGViewElement;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::realms::enter_auto_realm;
 
@@ -165,7 +170,7 @@ fn create_svg_element(
         local_name!("filter") => make!(SVGFilterElement),
         local_name!("marker") => make!(SVGMarkerElement),
         local_name!("mask") => make!(SVGMaskElement),
-        local_name!("script") => make!(SVGScriptElement),
+        local_name!("script") => make!(SVGScriptElement, creator),
         local_name!("style") => make!(SVGStyleElement, creator),
         local_name!("animate") => make!(SVGAnimateElement),
         local_name!("set") => make!(SVGSetElement),
@@ -180,6 +185,11 @@ fn create_svg_element(
         local_name!("text") => make!(SVGTextElement),
         local_name!("tspan") => make!(SVGTSpanElement),
         local_name!("use") => make!(SVGUseElement),
+        local_name!("desc") => make!(SVGDescElement),
+        local_name!("metadata") => make!(SVGMetadataElement),
+        local_name!("switch") => make!(SVGSwitchElement),
+        local_name!("textPath") => make!(SVGTextPathElement),
+        local_name!("view") => make!(SVGViewElement),
         _ => make!(SVGElement),
     }
 }

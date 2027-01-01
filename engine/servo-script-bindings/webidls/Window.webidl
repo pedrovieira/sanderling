@@ -22,6 +22,7 @@
   [Replaceable] readonly attribute BarProp scrollbars;
   [Replaceable] readonly attribute BarProp statusbar;
   [Replaceable] readonly attribute BarProp toolbar;
+  [Replaceable] readonly attribute External external;
   attribute DOMString status;
   [CrossOriginCallable] undefined close();
   [CrossOriginReadable] readonly attribute boolean closed;

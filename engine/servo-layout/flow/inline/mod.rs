@@ -68,6 +68,7 @@
 //! The code for this phase, can mainly be found in `line.rs`.
 //!
 
+mod annotations;
 pub mod construct;
 pub(crate) mod ellipsis;
 mod full_width;
@@ -80,6 +81,8 @@ mod small_kana;
 pub mod text_run;
 pub mod text_transform;
 
+pub(crate) use annotations::EmphasisMark;
+
 use std::cell::{Cell, OnceCell};
 use std::mem;
 use std::ops::Range;
@@ -89,6 +92,7 @@ use std::sync::{Arc, OnceLock};
 use app_units::{Au, MAX_AU};
 use atomic_refcell::AtomicRef;
 use bitflags::bitflags;
+use annotations::{Emphasis, RubyColumn, is_ruby, is_ruby_text};
 use construct::InlineFormattingContextBuilder;
 use ellipsis::{LineClamp, Shortening};
 use fonts::{FontMetrics, FontRef, ShapedTextSlice};
@@ -97,6 +101,7 @@ use icu_properties::props::{EnumeratedProperty, LineBreak as ICULineBreak};
 use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
 use inline_box::{InlineBox, InlineBoxContainerState, InlineBoxIdentifier, InlineBoxes};
 use layout_api::LayoutNode;
+use line_breaker::LineBreaker;
 use line::{
     AbsolutelyPositionedLineItem, AtomicLineItem, FloatLineItem, LineItem, LineItemLayout,
     TextRunLineItem,
@@ -113,6 +118,7 @@ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
 use style::context::{QuirksMode, SharedStyleContext};
 use style::properties::ComputedValues;
+use style::properties::style_structs::InheritedText;
 use style::values::computed::BaselineShift;
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::generics::font::LineHeight;
@@ -145,9 +151,12 @@ use crate::fragment_tree::{
     CollapsedMargin, Fragment, FragmentChildren, FragmentFlags, PositioningFragment,
     WithLogicalRect,
 };
-use crate::geom::{LogicalRect, LogicalSides1D, LogicalVec2};
+use crate::display_list::widgets;
+use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
 use crate::layout_box_base::LayoutBoxBase;
-use crate::positioned::{AbsolutelyPositionedBox, PositioningContext};
+use crate::positioned::{
+    AbsolutelyPositionedBox, PositioningContext, PositioningContextLength,
+};
 use crate::sizing::{ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult};
 use crate::style_ext::{ComputedValuesExt, PaddingBorderMargin};
 
@@ -238,9 +247,17 @@ impl BlockLevelBox {
             true, /* for_block_level */
         );
 
+        // Sanderling: what is absolutely positioned in the block may belong to an inline box around it.
+        let mut positioning_context_for_inline_box = layout
+            .inline_box_state_stack
+            .iter()
+            .any(|state| state.containing_block.is_some())
+            .then(PositioningContext::default);
         let fragment = layout_block_level_child(
             layout.layout_context,
-            layout.positioning_context,
+            positioning_context_for_inline_box
+                .as_mut()
+                .unwrap_or(layout.positioning_context),
             self,
             layout.sequential_layout_state.as_deref_mut(),
             &mut layout.placement_state,
@@ -259,6 +276,7 @@ impl BlockLevelBox {
         layout.push_line_item_to_unbreakable_segment(LineItem::BlockLevel(
             layout.current_inline_box_identifier(),
             fragment,
+            positioning_context_for_inline_box,
         ));
 
         layout.commit_current_segment_to_line();
@@ -928,6 +946,7 @@ impl UnbreakableSegmentUnderConstruction {
         self.line_items
             .iter()
             .rev()
+            .filter(|item| !matches!(item, LineItem::AbsolutelyPositioned(..)))
             .map_while(|item| match item {
                 LineItem::InlineStartBoxPaddingBorderMargin(state) => Some(state),
                 _ => None,
@@ -1109,6 +1128,12 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// Sanderling: lines are broken as if there were only this much space. They are still
     /// aligned in all the space there is.
     balanced_space: Option<Au>,
+
+    /// Sanderling: the marks beside the current text.
+    emphasis: Option<Emphasis>,
+
+    /// Sanderling: the `<ruby>` elements that we are in.
+    ruby: Vec<RubyColumn>,
 }
 
 impl InlineFormattingContextLayout<'_> {
@@ -1215,6 +1240,9 @@ impl InlineFormattingContextLayout<'_> {
             inline_box.identifier.index_in_inline_boxes as usize
         );
         self.inline_box_states.push(inline_box_state.clone());
+        if is_ruby(&inline_box_state.base.style) {
+            self.ruby.push(RubyColumn::default());
+        }
         self.inline_box_state_stack.push(inline_box_state);
     }
 
@@ -1225,6 +1253,9 @@ impl InlineFormattingContextLayout<'_> {
             Some(inline_box_state) => inline_box_state,
             None => return, // We are at the root.
         };
+        if is_ruby(&inline_box_state.base.style) {
+            self.ruby.pop();
+        }
 
         self.current_line_segment
             .max_block_size
@@ -1273,6 +1304,65 @@ impl InlineFormattingContextLayout<'_> {
             false, /* for_block_level */
             true,  /* is_last_line */
         );
+
+        self.lay_out_waiting_absolutes();
+    }
+
+    /// Added for Sanderling: see [`inline_box::InlineContainingBlock`].
+    fn lay_out_waiting_absolutes(&mut self) {
+        let containing_block = self.placement_state.containing_block;
+        let writing_mode = containing_block.style.writing_mode;
+        for inline_box_state in &self.inline_box_states {
+            let Some(inline_containing_block) = &inline_box_state.containing_block else {
+                continue;
+            };
+            let mut inline_containing_block = inline_containing_block.borrow_mut();
+            let Some(start) = inline_containing_block.start else {
+                continue;
+            };
+            let end = inline_containing_block.end;
+            for waiting in inline_containing_block.waiting.drain(..) {
+                let mut positioning_context = waiting.positioning_context;
+                let rect = LogicalRect {
+                    start_corner: start - waiting.fragment_start,
+                    size: LogicalVec2 {
+                        inline: (end.inline - start.inline).max(Au::zero()),
+                        block: (end.block - start.block).max(Au::zero()),
+                    },
+                }
+                .as_physical(writing_mode, waiting.fragment_size);
+                let inline_box = self.ifc.inline_boxes.get(&inline_box_state.identifier);
+                let children = positioning_context.layout_collected_children_of_inline_box(
+                    self.layout_context,
+                    &inline_box.borrow().base,
+                    rect,
+                    waiting.fragment_size.to_physical_size(writing_mode),
+                );
+
+                let fragment_rect = LogicalRect {
+                    start_corner: waiting.fragment_start + waiting.relative_offset,
+                    size: waiting.fragment_size,
+                };
+                positioning_context.adjust_static_position_of_hoisted_fragments(
+                    &fragment_rect,
+                    writing_mode,
+                    PositioningContextLength::zero(),
+                );
+                self.positioning_context.append(positioning_context);
+
+                // These are painted where their placeholders are. Here, they count for what can be
+                // scrolled to.
+                let fragment = PositioningFragment::new_around(
+                    self.root_nesting_level.style.clone(),
+                    fragment_rect.as_physical_deprecated(containing_block),
+                    children,
+                );
+                self.fragments.push(WithLogicalRect::new(
+                    Fragment::Positioning(fragment),
+                    fragment_rect,
+                ));
+            }
+        }
     }
 
     /// Finish layout of all inline boxes for the current line. This will gather all
@@ -1929,6 +2019,15 @@ impl InlineFormattingContextLayout<'_> {
             block_contribution.max_assign(&font_block_conribution);
         }
 
+        let emphasis = self
+            .emphasis
+            .as_ref()
+            .filter(|_| !slice.all_white_space())
+            .map(|emphasis| {
+                block_contribution.max_assign(&emphasis.block_sizes);
+                emphasis.mark.clone()
+            });
+
         let mut segment_flags = SegmentContentFlags::empty();
         if slice.has_non_hangable_non_removable_content() {
             segment_flags.insert(SegmentContentFlags::IncorporateTrailingWhiteSpace);
@@ -1955,6 +2054,7 @@ impl InlineFormattingContextLayout<'_> {
                 info: info.clone(),
                 character_range_in_dom_node: character_range,
                 is_empty_for_text_cursor: false,
+                emphasis,
             },
         ));
     }
@@ -1993,6 +2093,7 @@ impl InlineFormattingContextLayout<'_> {
                 character_range_in_dom_node: caret_placeholder.character_index..
                     caret_placeholder.character_index + Utf32CodeUnits(1),
                 is_empty_for_text_cursor: true,
+                emphasis: None,
             },
         ));
 
@@ -2027,6 +2128,9 @@ impl InlineFormattingContextLayout<'_> {
         }
 
         if segment_flags.contains(SegmentContentFlags::Contentful) {
+            if self.is_in_ruby() {
+                self.note_ruby_base();
+            }
             self.current_line_segment.has_content = true;
         }
 
@@ -2103,12 +2207,15 @@ impl InlineFormattingContextLayout<'_> {
     /// line).
     fn rewind_trailing_inline_box_starts(&mut self) {
         let mut removal_start = self.current_line.line_items.len();
-        for item in self.current_line.line_items.iter().rev() {
-            let LineItem::InlineStartBoxPaddingBorderMargin(state) = item else {
-                break;
+        for (index, item) in self.current_line.line_items.iter().enumerate().rev() {
+            let state = match item {
+                LineItem::InlineStartBoxPaddingBorderMargin(state) => state,
+                // Sanderling: this is no content. It goes along with the start of its box.
+                LineItem::AbsolutelyPositioned(..) => continue,
+                _ => break,
             };
 
-            removal_start -= 1;
+            removal_start = index;
 
             if !state.writing_direction_reversed {
                 state.leading_edge_on_current_line.set(false);
@@ -2136,7 +2243,7 @@ impl InlineFormattingContextLayout<'_> {
         if self.current_line_segment.line_items.is_empty() {
             return;
         }
-        if self.text_wrap_mode == TextWrapMode::Nowrap {
+        if self.text_wrap_mode == TextWrapMode::Nowrap || self.is_in_ruby_base() {
             return;
         }
         if !self.unbreakable_segment_fits_on_line() {
@@ -2262,6 +2369,7 @@ impl InlineFormattingContextLayout<'_> {
         self.current_line.has_content |= self.current_line_segment.has_content;
 
         self.current_line_segment.reset();
+        self.forget_ruby_base();
     }
 
     #[inline]
@@ -2274,6 +2382,47 @@ bitflags! {
     struct SegmentContentFlags: u8 {
         const IncorporateTrailingWhiteSpace = 1 << 0;
         const Contentful = 1 << 1;
+    }
+}
+
+/// Sanderling: what the style of a text says about where its lines may break.
+#[derive(PartialEq)]
+struct LineBreakRules {
+    /// Whether `word-break` is `break-all`. For `break-word`, see `can_break_words` in
+    /// `text_run.rs`, and for `keep-all` see `shaping_queue.rs`.
+    breaks_all: bool,
+    /// For `auto`, the UA determines the set of line-breaking restrictions to use.
+    /// So it's fine if we always treat it as `normal`.
+    line_break: LineBreak,
+}
+
+impl From<&InheritedText> for LineBreakRules {
+    fn from(style: &InheritedText) -> Self {
+        Self {
+            breaks_all: style.word_break == WordBreak::BreakAll,
+            line_break: match style.line_break {
+                LineBreak::Auto => LineBreak::Normal,
+                line_break => line_break,
+            },
+        }
+    }
+}
+
+impl LineBreakRules {
+    fn options<'a>(&self, content_locale: Option<&'a LanguageIdentifier>) -> LineBreakOptions<'a> {
+        let mut options = LineBreakOptions::default();
+        options.strictness = Some(match self.line_break {
+            LineBreak::Loose => LineBreakStrictness::Loose,
+            LineBreak::Strict => LineBreakStrictness::Strict,
+            LineBreak::Anywhere => LineBreakStrictness::Anywhere,
+            LineBreak::Normal | LineBreak::Auto => LineBreakStrictness::Normal,
+        });
+        options.word_option = Some(match self.breaks_all {
+            true => LineBreakWordOption::BreakAll,
+            false => LineBreakWordOption::Normal,
+        });
+        options.content_locale = content_locale;
+        options
     }
 }
 
@@ -2300,42 +2449,52 @@ impl InlineFormattingContext {
             .last()
             .expect("Should have at least one SharedInlineStyle for the root of an IFC")
             .clone();
-        let (word_break, line_break, lang) = {
+        let (rules, lang) = {
             let styles = shared_inline_styles.style.borrow();
             let text_style = styles.get_inherited_text();
             (
-                text_style.word_break,
-                text_style.line_break,
+                LineBreakRules::from(text_style),
                 styles.get_font()._x_lang.clone(),
             )
         };
 
-        let mut options = LineBreakOptions::default();
-
-        // TODO: These settings need to be handled on an inline box basis and not based
-        // on the paragraph's style.
-        options.strictness = Some(match line_break {
-            LineBreak::Loose => LineBreakStrictness::Loose,
-            LineBreak::Normal => LineBreakStrictness::Normal,
-            LineBreak::Strict => LineBreakStrictness::Strict,
-            LineBreak::Anywhere => LineBreakStrictness::Anywhere,
-            // For `auto`, the UA determines the set of line-breaking restrictions to use.
-            // So it's fine if we always treat it as `normal`.
-            LineBreak::Auto => LineBreakStrictness::Normal,
-        });
-        options.word_option = Some(match word_break {
-            WordBreak::Normal | WordBreak::KeepAll => LineBreakWordOption::Normal,
-            // Sanderling: see `can_break_words` in `text_run.rs`.
-            WordBreak::BreakWord => LineBreakWordOption::Normal,
-            WordBreak::BreakAll => LineBreakWordOption::BreakAll,
-        });
-
         // Enable Chinese/Japanese line breaking behavior when this inline formatting context
         // has a Japanese or Chinese language set.
         let content_locale = LanguageIdentifier::try_from_locale_bytes(lang.0.as_bytes()).ok();
-        options.content_locale = content_locale.as_ref();
 
-        let mut shaping_queue = ShapingQueue::new(&text_content, options);
+        // Sanderling: some of the text may be broken by other rules than the block says.
+        let mut other_rules: Vec<(Range<Utf8CodeUnits>, LineBreakRules)> = Vec::new();
+        for item in &builder.inline_items {
+            let InlineItem::TextRun(text_run) = item else {
+                continue;
+            };
+            let text_run = text_run.borrow();
+            let style = text_run.inline_styles().style.borrow();
+            let rules_of_run = LineBreakRules::from(style.get_inherited_text());
+            if rules_of_run == rules {
+                continue;
+            }
+            let range = text_run.text_range.clone();
+            match other_rules.last_mut() {
+                Some((last_range, last_rules))
+                    if last_range.end == range.start && *last_rules == rules_of_run =>
+                {
+                    last_range.end = range.end;
+                },
+                _ => other_rules.push((range, rules_of_run)),
+            }
+        }
+
+        let mut line_breaker =
+            LineBreaker::new(&text_content, rules.options(content_locale.as_ref()));
+        for (range, rules) in other_rules {
+            line_breaker.replace_breaks_inside(
+                &text_content,
+                range,
+                rules.options(content_locale.as_ref()),
+            );
+        }
+        let mut shaping_queue = ShapingQueue::new(&text_content, line_breaker);
         for item in &mut builder.inline_items {
             match item {
                 InlineItem::TextRun(text_run) => {
@@ -2559,6 +2718,8 @@ impl InlineFormattingContext {
             line_count: 0,
             ends_at_current_line: false,
             balanced_space,
+            emphasis: None,
+            ruby: Vec::new(),
         };
 
         for item in self.inline_items.iter() {
@@ -3108,7 +3269,9 @@ impl IndependentFormattingContext {
                 .layout_collected_children(layout.layout_context, &mut fragment);
         }
 
+        let is_ruby_text = layout.is_in_ruby() && is_ruby_text(self.style());
         if layout.text_wrap_mode == TextWrapMode::Wrap &&
+            !is_ruby_text &&
             !layout
                 .ifc
                 .previous_character_prevents_soft_wrap_opportunity(offset_in_text)
@@ -3118,10 +3281,40 @@ impl IndependentFormattingContext {
 
         let size = pbm_sums.sum() +
             LogicalVec2::from_physical_size(&fragment.base.rect().size, container_writing_mode);
+        if is_ruby_text {
+            let place = layout.prepare_ruby_text(self.style(), size, bidi_level);
+            let fragment = Arc::new(fragment);
+            self.base.set_fragment(Fragment::Box(fragment.clone()));
+            layout.push_line_item_to_unbreakable_segment(LineItem::Atomic(
+                layout.current_inline_box_identifier(),
+                AtomicLineItem {
+                    fragment,
+                    size: LogicalVec2 {
+                        inline: Au::zero(),
+                        block: size.block,
+                    },
+                    positioning_context: child_positioning_context,
+                    baseline_offset_in_parent: place.baseline_offset_in_parent,
+                    baseline_offset_in_item: place.baseline_offset_in_item,
+                    inline_shift: place.inline_shift,
+                    bidi_level,
+                },
+            ));
+            layout.finish_ruby_text(&place, bidi_level);
+            return;
+        }
+
         let baseline_offset = self
             .pick_baseline(&fragment.baselines(container_writing_mode))
             .map(|baseline| pbm_sums.block_start + baseline)
-            .unwrap_or(size.block);
+            .unwrap_or_else(|| {
+                // Sanderling: checkboxes and radio buttons stand on the line, as in other browsers,
+                // and not on their margin.
+                let is_native = widgets::is_drawn_by_layout(&self.style());
+                let margin = is_native
+                    .then(|| LogicalSides::from_physical(&fragment.margin(), container_writing_mode));
+                size.block - margin.map_or(Au::zero(), |margin| margin.block_end)
+            });
 
         let (block_sizes, baseline_offset_in_parent) =
             self.get_block_sizes_and_baseline_offset(layout, size.block, baseline_offset);
@@ -3145,6 +3338,7 @@ impl IndependentFormattingContext {
                 positioning_context: child_positioning_context,
                 baseline_offset_in_parent,
                 baseline_offset_in_item: baseline_offset,
+                inline_shift: Au::zero(),
                 bidi_level,
             },
         ));
@@ -3375,6 +3569,9 @@ struct ContentSizesComputation<'layout_data> {
     text_wrap_mode_stack: Vec<TextWrapMode>,
     /// Whether the inline content size depends on block constraints.
     depends_on_block_constraints: bool,
+    /// Sanderling: for each `<ruby>` that we are in, how long the line was before the base that has
+    /// no `<rt>` yet.
+    ruby_base_starts: Vec<Au>,
 }
 
 impl<'layout_data> ContentSizesComputation<'layout_data> {
@@ -3429,8 +3626,14 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
 
                 self.text_wrap_mode_stack
                     .push(layout_style.style().slow_clone_text_wrap_mode());
+                if is_ruby(layout_style.style()) {
+                    self.ruby_base_starts.push(self.max_content_so_far());
+                }
             },
-            InlineItem::EndInlineBox(..) => {
+            InlineItem::EndInlineBox(inline_box) => {
+                if !self.ruby_base_starts.is_empty() && is_ruby(&inline_box.borrow().base.style) {
+                    self.ruby_base_starts.pop();
+                }
                 let length = self.ending_inline_pbm_stack.pop().unwrap_or_else(Au::zero);
                 self.commit_pending_opening_pbm_for_inline_boxes();
                 self.add_inline_size(length);
@@ -3455,6 +3658,20 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                             self.process_text_segment(&parent_style, segment)
                         },
                     }
+                }
+            },
+            InlineItem::Atomic(atomic, ..)
+                if !self.ruby_base_starts.is_empty() && is_ruby_text(atomic.borrow().style()) =>
+            {
+                // This only counts as far as it is longer than its base.
+                self.commit_pending_opening_pbm_for_inline_boxes();
+                self.commit_pending_whitespace();
+                let outer = self.outer_inline_content_sizes_of_float_or_atomic(&atomic.borrow());
+                let end = self.current_line.max_content;
+                if let Some(start) = self.ruby_base_starts.last_mut() {
+                    let missing = (outer.max_content - (end - *start)).max(Au::zero());
+                    *start = end + missing;
+                    self.add_inline_size(missing);
                 }
             },
             InlineItem::Atomic(atomic, offset_in_text, _level) => {
@@ -3518,8 +3735,14 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         segment: &TextRunSegment,
     ) {
         let style_text = parent_style.get_inherited_text();
-        let can_wrap = style_text.text_wrap_mode == TextWrapMode::Wrap;
-        let can_break_anywhere = can_wrap &&
+        // The base of a ruby is not taken apart, but there may be a break before it.
+        let is_in_ruby_base = self
+            .ruby_base_starts
+            .last()
+            .is_some_and(|start| *start < self.max_content_so_far());
+        let can_wrap = style_text.text_wrap_mode == TextWrapMode::Wrap && !is_in_ruby_base;
+        let can_wrap_inside = can_wrap && self.ruby_base_starts.is_empty();
+        let can_break_anywhere = can_wrap_inside &&
             (style_text.overflow_wrap == OverflowWrap::Anywhere ||
                 style_text.word_break == WordBreak::BreakWord);
 
@@ -3547,7 +3770,8 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         for (run_index, run) in segment.runs.iter().enumerate() {
             // Break before each unbreakable run in this TextRun, except the first unless the
             // linebreaker was set to break before the first run.
-            if can_wrap && (run_index != 0 || break_at_start) {
+            if (can_wrap_inside && run_index != 0) || (can_wrap && run_index == 0 && break_at_start)
+            {
                 self.line_break_opportunity();
             }
 
@@ -3622,6 +3846,10 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         if can_wrap {
             self.line_break_opportunity();
         }
+    }
+
+    fn max_content_so_far(&self) -> Au {
+        self.current_line.max_content + self.pending_whitespace.max_content
     }
 
     fn add_inline_size(&mut self, size: Au) {
@@ -3734,6 +3962,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             ending_inline_pbm_stack: Vec::new(),
             text_wrap_mode_stack: Vec::new(),
             depends_on_block_constraints: false,
+            ruby_base_starts: Vec::new(),
         }
         .traverse(inline_formatting_context)
     }

@@ -68,6 +68,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::{
     GetRootNodeOptions, NodeConstants, NodeMethods,
 };
 use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
+use script_bindings::codegen::GenericBindings::HTMLSlotElementBinding::HTMLSlotElementMethods;
 use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
@@ -80,6 +81,7 @@ use crate::dom::bindings::domname::namespace_from_domstring;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{
     Castable, CharacterDataTypeId, ElementTypeId, EventTargetTypeId, HTMLElementTypeId, NodeTypeId,
+    SVGElementTypeId,
 };
 use crate::dom::bindings::root::{
     Dom, DomRoot, DomSlice, LayoutDom, MutNullableDom, ToLayout, UnrootedDom,
@@ -208,7 +210,9 @@ bitflags! {
         /// animating image. This flag is never cleared once it is set.
         const HAS_EVER_ANIMATED = 1 << 3;
 
-        // There is one free bit here.
+        /// Sanderling: the text that gives this element its direction may have changed. See
+        /// `dom/element/directionality.rs`.
+        const DIRECTION_IS_STALE = 1 << 4;
 
         /// Whether the style declarations mapped from attributes (presentational hints)
         /// have been resolved already and are up-to-date.
@@ -777,26 +781,6 @@ impl Node {
         pointer_event
             .upcast::<Event>()
             .dispatch(cx, self.upcast::<EventTarget>(), false);
-    }
-
-    pub(crate) fn parent_directionality(&self) -> String {
-        let mut current = self.GetParentNode();
-
-        loop {
-            match current {
-                Some(node) => {
-                    if let Some(directionality) = node
-                        .downcast::<HTMLElement>()
-                        .and_then(|html_element| html_element.directionality())
-                    {
-                        return directionality;
-                    } else {
-                        current = node.GetParentNode();
-                    }
-                },
-                None => return "ltr".to_owned(),
-            }
-        }
     }
 
     /// Implements the combination of:
@@ -1674,6 +1658,9 @@ impl Node {
         // TODO Step 10. For each NodeIterator object iterator whose root’s node document is node’s
         // node document: run the NodeIterator pre-remove steps given node and iterator.
 
+        // Added for Sanderling.
+        document.event_handler().node_will_be_removed(cx.no_gc(), node);
+
         // Step 11. Let oldPreviousSibling be node’s previous sibling.
         let old_previous_sibling = node.prev_sibling.get();
 
@@ -1710,6 +1697,18 @@ impl Node {
             },
         }
 
+        // Added for Sanderling: a shadow root knows its slots by name, so the slots in `node` leave the
+        // list of the old one here, and go into that of the new one below.
+        let slots: Vec<DomRoot<HTMLSlotElement>> = node
+            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .filter_map(|element| element.downcast::<HTMLSlotElement>().map(DomRoot::from_ref))
+            .collect();
+        if let Some(shadow_root) = node.containing_shadow_root() {
+            for slot in &slots {
+                shadow_root.unregister_slot(slot.Name(), slot);
+            }
+        }
+
         // Step 13. Remove node from oldParent’s children.
         old_parent.move_child(cx, node);
         old_parent.children_changed_by_move(
@@ -1736,14 +1735,16 @@ impl Node {
         }
 
         // Step 16. If node has an inclusive descendant that is a slot:
-        if node.has_slot_descendant(cx.no_gc()) {
+        if !slots.is_empty() {
             // Step 16.1. Run assign slottables for a tree with oldParent’s root.
             old_parent
                 .GetRootNode(&GetRootNodeOptions::empty())
                 .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
 
             // Step 16.2. Run assign slottables for a tree with node.
-            node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            // Changed for Sanderling: as in the removing steps, and once more below, for the
+            // nodes that a slot showed.
+            node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
         }
 
         // Step 17. Add transient registered observers given node and oldParent.
@@ -1769,6 +1770,11 @@ impl Node {
         // Step 20. If child is null, then append node to newParent’s children.
         // Step 21. Otherwise, insert node into newParent’s children before child’s index.
         new_parent.add_child(cx, MoveOrInsert::Move, node, child);
+        if let Some(shadow_root) = new_parent.containing_shadow_root() {
+            for slot in &slots {
+                shadow_root.register_slot(slot);
+            }
+        }
         new_parent.children_changed_by_move(
             cx,
             &ChildrenMutation::insert(new_previous_sibling.as_deref(), child),
@@ -1798,6 +1804,10 @@ impl Node {
         // Step 24. Run assign slottables for a tree with node’s root.
         node.GetRootNode(&GetRootNodeOptions::empty())
             .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+        // Added for Sanderling: only now do the slots in it know that they have left a shadow tree.
+        if !slots.is_empty() {
+            node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
+        }
 
         // Step 25. For each shadow-including inclusive descendant inclusiveDescendant of node, in
         // shadow-including tree order:
@@ -1879,6 +1889,8 @@ impl Node {
             document.id_map().resolve_all(no_gc, document.upcast());
         }
 
+        document.update_directions(no_gc);
+
         // SAFETY: traced_node is unrooted, but we have a reference to "self" so it won't be freed.
         let traced_node = Dom::from_ref(self);
 
@@ -1926,6 +1938,8 @@ impl Node {
         if may_select_by_id(&selectors_str) {
             document.id_map().resolve_all(cx.no_gc(), document.upcast());
         }
+
+        document.update_directions(cx.no_gc());
 
         // Sanderling: collect `Vec<Dom<Node>>` directly under `no_gc` so we avoid rooting and
         // immediately unrooting every matched element.
@@ -3400,13 +3414,16 @@ impl Node {
                     }
 
                     // Step 11.1. Only record descendants that actually have post-connection steps:
-                    // `HTMLIFrameElement`, `HTMLObjectElement`, `HTMLScriptElement`, or elements
+                    // `HTMLIFrameElement`, `HTMLObjectElement`, the two kinds of scripts, or elements
                     // with a `nonce` attribute when the document has a header-delivered CSP.
                     let needs_post_connection = match descendant.type_id() {
                         NodeTypeId::Element(ElementTypeId::HTMLElement(
                             HTMLElementTypeId::HTMLIFrameElement |
                             HTMLElementTypeId::HTMLObjectElement |
                             HTMLElementTypeId::HTMLScriptElement,
+                        )) |
+                        NodeTypeId::Element(ElementTypeId::SVGElement(
+                            SVGElementTypeId::SVGScriptElement,
                         )) => true,
                         NodeTypeId::Element(_) => {
                             has_header_csp &&
@@ -3638,6 +3655,9 @@ impl Node {
         // Added for Sanderling.
         if parent.is_connected() {
             document.focus_handler().node_will_be_removed(node);
+            document
+                .event_handler()
+                .node_will_be_removed(cx.no_gc(), node);
         }
 
         // Step 5.
@@ -5065,6 +5085,9 @@ impl VirtualMethods for Node {
         let document = self.owner_doc_unrooted(cx.no_gc());
         document.content_and_heritage_changed(cx.no_gc(), self);
         document.note_children_changed_for_has_selectors(cx.no_gc(), self, mutation);
+        if document.directions().has_auto_elements() {
+            self.note_text_changed_for_directions(cx.no_gc());
+        }
     }
 
     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {

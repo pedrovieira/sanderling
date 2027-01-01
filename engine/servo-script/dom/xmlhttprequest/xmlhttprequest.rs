@@ -1097,8 +1097,8 @@ impl XMLHttpRequest {
                 FetchMetadata::Filtered { filtered, .. } => match filtered {
                     FilteredMetadata::Basic(m) => (Some(m.headers), m.status, m.final_url),
                     FilteredMetadata::Cors(m) => (Some(m.headers), m.status, m.final_url),
-                    FilteredMetadata::Opaque => return Err(Error::Network(None)),
-                    FilteredMetadata::OpaqueRedirect(_) => return Err(Error::Network(None)),
+                    FilteredMetadata::Opaque { .. } => return Err(Error::Network(None)),
+                    FilteredMetadata::OpaqueRedirect { .. } => return Err(Error::Network(None)),
                 },
             },
             Err(_) => {

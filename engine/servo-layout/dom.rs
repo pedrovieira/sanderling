@@ -57,7 +57,7 @@ pub struct InnerDOMLayoutData {
 }
 
 impl InnerDOMLayoutData {
-    fn pseudo_layout_data(
+    pub(crate) fn pseudo_layout_data(
         &self,
         pseudo_element: PseudoElement,
     ) -> Option<ArcRefCell<InnerDOMLayoutData>> {
@@ -277,7 +277,7 @@ impl LayoutBox {
         }
     }
 
-    fn with_independent_formatting_context<T>(
+    pub(crate) fn with_independent_formatting_context<T>(
         &self,
         callback: impl FnOnce(&IndependentFormattingContext) -> Option<T>,
     ) -> Option<T> {

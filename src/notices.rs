@@ -30,6 +30,9 @@ const MOST_LINES: usize = 6;
 /// The browser's own questions must not hide anything.
 const MOST_LINES_OF_QUESTIONS: usize = 24;
 
+/// What the names of the browser's own start with that stay until what they are about ends.
+pub const FIXED: &str = "fixed ";
+
 /// What a click asks for.
 pub enum Wish {
     Nothing,
@@ -140,7 +143,7 @@ impl Notices {
         );
         let height = notice.place.height() / notice.scale;
         let buttons = notice.notification.buttons.len();
-        let wish = if close_area().contains(point) {
+        let wish = if can_close(&notice.notification) && close_area().contains(point) {
             Wish::Close
         } else if buttons > 0 && point.1 > height - BUTTON - PADDING {
             let button = (0..buttons).find(|index| button_area(*index, height).contains(point));
@@ -231,7 +234,9 @@ impl Notice {
             let baseline = PADDING + index as f64 * LINE + LINE / 2.0 + strip::TEXT_SIZE * 0.36;
             canvas.text(&line, size, (left * scale, baseline * scale), *color);
         }
-        draw_lines(canvas, close_area().center(), CROSS, scale, colors.text);
+        if can_close(notification) {
+            draw_lines(canvas, close_area().center(), CROSS, scale, colors.text);
+        }
         if let Some(progress) = notification.progress {
             let bar = Rect::new(PADDING, bar_top, WIDTH - PADDING, bar_top + BAR);
             canvas.fill(&scaled(bar, scale), colors.field);
@@ -264,6 +269,10 @@ impl Notice {
             .or_insert_with(|| read().map(Arc::new))
             .clone()
     }
+}
+
+fn can_close(notification: &Notification) -> bool {
+    !(notification.extension_id.is_empty() && notification.id.starts_with(FIXED))
 }
 
 fn close_area() -> Rect {

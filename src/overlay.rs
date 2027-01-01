@@ -20,23 +20,25 @@ use crate::canvas::Canvas;
 use crate::color_picker::{self, ColorPicker};
 use crate::menu::{ARROW_RIGHT, CHECK};
 use crate::parts::{Kind, Part, RowState};
-use crate::strip::{self, draw_lines, rounded, scaled};
+use crate::question::{self, Consent, Question};
+use crate::screen_chooser::{Picked, ScreenChooser};
+use crate::strip::{self, Colors, draw_lines, rounded, scaled};
 use crate::text::{Fonts, Line};
 use crate::text_field::TextField;
 
 const ROW: f64 = 26.0;
-const LINE: f64 = 20.0;
+pub const LINE: f64 = 20.0;
 const PADDING: f64 = 6.0;
 const INDENT: f64 = 14.0;
-const DIALOG_WIDTH: f64 = 420.0;
-const DIALOG_PADDING: f64 = 20.0;
-const BUTTON: (f64, f64) = (84.0, 30.0);
+pub const DIALOG_WIDTH: f64 = 420.0;
+pub const DIALOG_PADDING: f64 = 20.0;
+pub const BUTTON: (f64, f64) = (84.0, 30.0);
 const FIELD: f64 = 32.0;
 const NARROWEST: f64 = 120.0;
 const WIDEST: f64 = 480.0;
 /// Pages choose how long their messages are.
-const LONGEST_MESSAGE: usize = 2000;
-const MOST_LINES: usize = 20;
+pub const LONGEST_MESSAGE: usize = 2000;
+pub const MOST_LINES: usize = 20;
 const LONGEST_LABEL: usize = 200;
 
 /// The window that an overlay is on. Lengths are in pixels of the screen.
@@ -73,14 +75,11 @@ pub enum Outcome {
     Extension(ExtensionClick),
     /// Closed, and this address is to go to its app.
     OpenApp(Url),
-}
-
-/// What the browser itself asks or says about a page, such as whether it may open another app.
-pub struct Question {
-    pub title: String,
-    pub text: String,
-    /// The address to open and what the button for that says. None if there is nothing to choose.
-    pub app_link: Option<(Url, &'static str)>,
+    /// Closed, and this is what the user says to a page that wants devices. The numbers are those of
+    /// the devices that were chosen, one for each kind.
+    Consent(WebViewId, Consent, Vec<usize>),
+    /// Closed, and the page gets the screen or window with this number, or none.
+    Share(WebViewId, Option<usize>),
 }
 
 /// A click or a key this soon after a question has come was meant for the page. So are those that
@@ -205,13 +204,9 @@ enum Content {
         field: TextField,
         buttons: Vec<Rect>,
     },
-    Question {
-        app_link: Option<(Url, &'static str)>,
-        lines: Vec<Line>,
-        buttons: Vec<Rect>,
-        /// Since when it has been on the screen without a click or a key that was not meant for it.
-        calm_since: Option<Instant>,
-    },
+    Question(question::Asked),
+    /// The screens and windows that a page can get.
+    Screens(ScreenChooser),
 }
 
 pub struct Overlay {
@@ -228,6 +223,9 @@ pub struct Overlay {
     chosen: Option<usize>,
     /// How far a list has scrolled.
     offset: f64,
+    /// For what the browser itself asks: since when it has been on the screen without a click or a
+    /// key that was not meant for it.
+    calm_since: Option<Instant>,
     is_drawn: bool,
 }
 
@@ -355,6 +353,7 @@ impl Overlay {
                 rows,
                 chosen,
                 offset: 0.0,
+                calm_since: None,
                 is_drawn: false,
             }
             .with_chosen_in_sight(),
@@ -369,23 +368,40 @@ impl Overlay {
         fonts: &mut Fonts,
         room: Room,
     ) -> Self {
-        let count = if question.app_link.is_some() { 2 } else { 1 };
-        let layout = Layout::new(&question.title, &question.text, None, count, fonts, room);
+        let (asked, size) = question::Asked::new(question, fonts, room);
+        Self::of_browser(page, Content::Question(asked), size, window, room)
+    }
+
+    /// Lets the user choose a screen or a window for a page.
+    pub fn choose_screen(
+        page: WebViewId,
+        chooser: ScreenChooser,
+        window: Rc<WindowRenderingContext>,
+        room: Room,
+    ) -> Self {
+        let size = chooser.size();
+        Self::of_browser(Some(page), Content::Screens(chooser), size, window, room)
+    }
+
+    fn of_browser(
+        page: Option<WebViewId>,
+        content: Content,
+        (width, height): (f64, f64),
+        window: Rc<WindowRenderingContext>,
+        room: Room,
+    ) -> Self {
+        let (width, height) = ((width * room.scale).round(), (height * room.scale).round());
         Self {
             page,
             id: None,
             canvas: Canvas::new(window),
             room,
-            place: layout.place,
-            content: Some(Content::Question {
-                app_link: question.app_link,
-                lines: layout.lines,
-                buttons: layout.buttons,
-                calm_since: None,
-            }),
+            place: centered(width, height, room),
+            content: Some(content),
             rows: Vec::new(),
             chosen: None,
             offset: 0.0,
+            calm_since: None,
             is_drawn: false,
         }
     }
@@ -394,25 +410,50 @@ impl Overlay {
         self.id == Some(id)
     }
 
+    /// Whether it is about a link for another app.
+    pub fn is_app_question(&self) -> bool {
+        matches!(&self.content, Some(Content::Question(asked)) if asked.is_about_app())
+    }
+
+    /// Whether the browser itself asks or says something.
     pub fn is_question(&self) -> bool {
-        matches!(self.content, Some(Content::Question { .. }))
+        matches!(self.content, Some(Content::Question(_)))
+    }
+
+    /// Whether the page waits for a camera, a microphone or a screen.
+    pub fn is_consent(&self) -> bool {
+        match &self.content {
+            Some(Content::Question(asked)) => asked.is_consent(),
+            content => matches!(content, Some(Content::Screens(_))),
+        }
+    }
+
+    pub fn is_screens(&self) -> bool {
+        matches!(self.content, Some(Content::Screens(_)))
+    }
+
+    fn is_of_browser(&self) -> bool {
+        matches!(self.content, Some(Content::Question(_) | Content::Screens(_)))
     }
 
     /// Another tab is on the screen now.
     pub fn hidden(&mut self) {
-        if let Some(Content::Question { calm_since, .. }) = &mut self.content {
-            *calm_since = None;
-        }
+        self.calm_since = None;
+    }
+
+    /// Has the next click or key wait again before it can be an answer.
+    pub fn calm_down(&mut self) {
+        self.calm_since = self.calm_since.map(|_| Instant::now());
     }
 
     /// Whether a click or a key now can be an answer. If not, that has to wait once more.
     fn is_calm(&mut self) -> bool {
-        let Some(Content::Question { calm_since, .. }) = &mut self.content else {
+        if !self.is_of_browser() {
             return true;
-        };
-        let is_calm = calm_since.is_some_and(|since| since.elapsed() >= CALM);
-        if !is_calm && calm_since.is_some() {
-            *calm_since = Some(Instant::now());
+        }
+        let is_calm = (self.calm_since).is_some_and(|since| since.elapsed() >= CALM);
+        if !is_calm && self.calm_since.is_some() {
+            self.calm_since = Some(Instant::now());
         }
         is_calm
     }
@@ -423,10 +464,7 @@ impl Overlay {
 
     /// Messages stay until they are answered. Clicking elsewhere closes the others.
     pub fn is_dialog(&self) -> bool {
-        matches!(
-            self.content,
-            Some(Content::Dialog { .. } | Content::Question { .. })
-        )
+        matches!(self.content, Some(Content::Dialog { .. })) || self.is_of_browser()
     }
 
     pub fn is_select(&self) -> bool {
@@ -485,6 +523,15 @@ impl Overlay {
             self.is_drawn &= !is_changed;
             return is_changed;
         }
+        let is_changed = match &mut self.content {
+            Some(Content::Question(asked)) => asked.mouse_moved(inside),
+            Some(Content::Screens(chooser)) => chooser.mouse_moved(inside),
+            _ => false,
+        };
+        if is_changed {
+            self.is_drawn = false;
+            return true;
+        }
         let row = self.row_at(point);
         if row.is_none() && (self.is_dialog() || self.contains(point)) {
             return false;
@@ -508,14 +555,33 @@ impl Overlay {
                 Outcome::Stays
             };
         }
-        if !self.is_calm() {
+        // Choosing does nothing yet.
+        let has_chosen = match &mut self.content {
+            Some(Content::Question(asked)) => asked.choose_at(inside),
+            Some(Content::Screens(chooser)) => chooser.choose_at(inside),
+            _ => false,
+        };
+        self.is_drawn &= !has_chosen;
+        if has_chosen || !self.is_calm() {
             return Outcome::Stays;
         }
-        if let Some(Content::Dialog { buttons, .. } | Content::Question { buttons, .. }) =
-            &self.content
-        {
-            let (x, y) = self.inside(point);
-            let button = buttons.iter().position(|button| button.contains((x, y)));
+        match &self.content {
+            Some(Content::Question(asked)) => {
+                return match asked.button_at(inside) {
+                    Some(button) => self.answer(button),
+                    None => Outcome::Stays,
+                };
+            }
+            Some(Content::Screens(chooser)) => {
+                return match chooser.button_at(inside) {
+                    Some(picked) => self.share(picked),
+                    None => Outcome::Stays,
+                };
+            }
+            _ => {}
+        }
+        if let Some(Content::Dialog { buttons, .. }) = &self.content {
+            let button = buttons.iter().position(|button| button.contains(inside));
             return match button {
                 Some(0) => self.accept(),
                 Some(_) => self.dismiss(),
@@ -529,6 +595,23 @@ impl Overlay {
             }
             None => Outcome::Stays,
         }
+    }
+
+    /// The user has pressed a button of a question.
+    fn answer(&mut self, button: usize) -> Outcome {
+        match self.content.take() {
+            Some(Content::Question(asked)) => asked.answer(self.page, button),
+            _ => Outcome::Closed,
+        }
+    }
+
+    fn share(&mut self, picked: Picked) -> Outcome {
+        self.content = None;
+        let number = match picked {
+            Picked::Source(number) => Some(number),
+            Picked::Cancel => None,
+        };
+        self.page.map_or(Outcome::Closed, |page| Outcome::Share(page, number))
     }
 
     pub fn is_color(&self) -> bool {
@@ -548,10 +631,8 @@ impl Overlay {
         let (lines, buttons, labels) = match &self.content {
             Some(Content::Color { picker, .. }) => return picker.pieces(corner, scale),
             Some(Content::Dialog { lines, buttons, .. }) => (lines, buttons, ["OK", "Cancel"]),
-            Some(Content::Question { app_link, lines, buttons, .. }) => {
-                let label = app_link.as_ref().map_or("OK", |(_, label)| label);
-                (lines, buttons, [label, "Cancel"])
-            }
+            Some(Content::Question(asked)) => return asked.parts(corner, scale),
+            Some(Content::Screens(chooser)) => return chooser.parts(corner, scale),
             _ => {
                 let rows = self.rows.iter().enumerate();
                 let rows = rows.filter(|(_, row)| row.action != Action::Separator);
@@ -616,6 +697,15 @@ impl Overlay {
 
     /// Takes a row by its number.
     pub fn choose(&mut self, index: usize) -> Outcome {
+        if let Some(Content::Screens(chooser)) = &mut self.content {
+            // Enter on what is chosen already shares it.
+            let is_again = chooser.is_chosen(index);
+            if !is_again && chooser.choose(index) {
+                self.is_drawn = false;
+                return Outcome::Stays;
+            }
+            return if is_again { self.accept() } else { Outcome::Stays };
+        }
         if self.rows.get(index).is_none_or(|row| !is_choice(row.action)) {
             return Outcome::Stays;
         }
@@ -638,7 +728,19 @@ impl Overlay {
     }
 
     pub fn scroll(&mut self, pixels: f64) {
+        if let Some(Content::Screens(chooser)) = &mut self.content {
+            self.is_drawn &= !chooser.scroll(pixels / self.room.scale);
+            return;
+        }
         self.set_offset(self.offset - pixels / self.room.scale);
+    }
+
+    /// Has something with this number in sight, before the keys go to it.
+    pub fn reveal(&mut self, id: usize) {
+        if let Some(Content::Screens(chooser)) = &mut self.content {
+            chooser.reveal(id);
+            self.is_drawn = false;
+        }
     }
 
     /// Goes to the next or previous row that can be chosen.
@@ -688,10 +790,18 @@ impl Overlay {
         if !self.is_calm() {
             return Outcome::Stays;
         }
-        if let Some(Content::Question { app_link, .. }) = &mut self.content {
-            let app_link = app_link.take();
-            self.content = None;
-            return app_link.map_or(Outcome::Closed, |(url, _)| Outcome::OpenApp(url));
+        match &self.content {
+            // Nobody lets a page look into the room by a key that was meant for something else: one
+            // has to go to a button first.
+            Some(Content::Question(asked)) if asked.is_consent() => return Outcome::Stays,
+            Some(Content::Question(_)) => return self.answer(0),
+            Some(Content::Screens(chooser)) => {
+                return match chooser.accept() {
+                    Some(picked) => self.share(picked),
+                    None => Outcome::Stays,
+                };
+            }
+            _ => {}
         }
         // Pages have asked for all the others.
         let Some(owner) = self.page else {
@@ -842,7 +952,8 @@ impl Overlay {
     pub fn dismiss(&mut self) -> Outcome {
         match self.content.take() {
             Some(Content::Dialog { dialog, .. }) => dialog.dismiss(),
-            Some(Content::Question { .. }) => {}
+            Some(Content::Question(asked)) => return asked.dismiss(self.page),
+            Some(Content::Screens(_)) => return self.share(Picked::Cancel),
             // Keeps what was selected before.
             Some(Content::Select(select)) => select.submit(),
             Some(Content::Menu { menu, .. }) => menu.dismiss(),
@@ -902,9 +1013,7 @@ impl Overlay {
             self.is_drawn = true;
             self.draw_picture(fonts, theme);
         }
-        if let Some(Content::Question { calm_since, .. }) = &mut self.content {
-            calm_since.get_or_insert_with(Instant::now);
-        }
+        self.calm_since.get_or_insert_with(Instant::now);
         self.canvas
             .show(self.place.x0.round() as i32, self.place.y0.round() as i32);
     }
@@ -925,32 +1034,23 @@ impl Overlay {
 
         if let Some(Content::Color { picker, .. }) = &mut self.content {
             picker.draw(canvas, fonts, colors, scale);
-        } else if let Some((lines, prompt, buttons, labels)) = match &self.content {
-            Some(Content::Dialog {
-                dialog,
-                lines,
-                field,
-                buttons,
-            }) => {
-                let prompt = matches!(dialog, SimpleDialog::Prompt(_)).then_some(field);
-                Some((lines, prompt, buttons, ["OK", "Cancel"]))
-            }
-            Some(Content::Question {
-                app_link,
-                lines,
-                buttons,
-                ..
-            }) => {
-                let label = app_link.as_ref().map_or("OK", |(_, label)| label);
-                Some((lines, None, buttons, [label, "Cancel"]))
-            }
-            _ => None,
-        } {
-            let is_question = matches!(self.content, Some(Content::Question { .. }));
+        } else if let Some(Content::Question(asked)) = &self.content {
+            asked.draw(canvas, fonts, colors, scale);
+        } else if let Some(Content::Screens(chooser)) = &self.content {
+            chooser.draw(canvas, fonts, colors, scale);
+        } else if let Some(Content::Dialog {
+            dialog,
+            lines,
+            field,
+            buttons,
+        }) = &self.content
+        {
+            let prompt = matches!(dialog, SimpleDialog::Prompt(_)).then_some(field);
+            let labels = ["OK", "Cancel"];
             for (index, line) in lines.iter().enumerate() {
                 let y = (DIALOG_PADDING + index as f64 * LINE + 14.0) * scale;
-                // The first of a page's own says which site this is.
-                let color = if index == 0 && !is_question {
+                // The first says which site this is.
+                let color = if index == 0 {
                     colors.faint
                 } else {
                     colors.text
@@ -962,15 +1062,7 @@ impl Overlay {
                 strip::draw_field(canvas, fonts, field, place, true, scale, colors);
             }
             for (index, place) in buttons.iter().enumerate() {
-                let (back, text) = match index {
-                    0 => (colors.accent, colors.front),
-                    _ => (colors.field, colors.text),
-                };
-                canvas.fill(&rounded(*place, 6.0, scale), back);
-                let line = fonts.line(labels[index], size);
-                let x = place.center().x * scale - f64::from(line.width) / 2.0;
-                let y = (place.center().y + strip::TEXT_SIZE * 0.36) * scale;
-                canvas.text(&line, size, (x, y), text);
+                draw_button(canvas, fonts, colors, labels[index], *place, index == 0, scale);
             }
         } else {
             canvas.clip(whole.inset(-(PADDING - 2.0) * scale));
@@ -1012,6 +1104,28 @@ impl Overlay {
         }
         self.canvas.finish();
     }
+}
+
+/// `is_main` is for the one that most want.
+pub fn draw_button(
+    canvas: &mut Canvas,
+    fonts: &mut Fonts,
+    colors: &Colors,
+    label: &str,
+    place: Rect,
+    is_main: bool,
+    scale: f64,
+) {
+    let (back, text) = match is_main {
+        true => (colors.accent, colors.front),
+        false => (colors.field, colors.text),
+    };
+    canvas.fill(&rounded(place, 6.0, scale), back);
+    let size = (strip::TEXT_SIZE * scale) as f32;
+    let line = fonts.line(label, size);
+    let x = place.center().x * scale - f64::from(line.width) / 2.0;
+    let y = (place.center().y + strip::TEXT_SIZE * 0.36) * scale;
+    canvas.text(&line, size, (x, y), text);
 }
 
 /// The number of the text box of a message.

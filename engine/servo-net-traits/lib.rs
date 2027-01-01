@@ -36,7 +36,7 @@ use servo_base::generic_channel::{
     SendResult,
 };
 use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId, WebViewId};
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::ServoUrl;
 use uuid::Uuid;
 
 use crate::response::RedirectTaint;
@@ -50,8 +50,8 @@ use crate::fetch::headers::determine_nosniff;
 use crate::filemanager_thread::FileManagerThreadMsg;
 use crate::http_status::HttpStatus;
 use crate::mime_classifier::{ApacheBugFlag, MimeClassifier};
-use crate::request::{Request, RequestBuilder};
-use crate::response::{Response, ResponseInit};
+use crate::request::{Destination, Request, RequestBuilder, RequestMode, ResponseTainting};
+use crate::response::{Response, ResponseInit, ResponseType};
 
 pub mod blob_url_store;
 pub mod cookie_context;
@@ -72,6 +72,7 @@ pub mod quality;
 pub mod request;
 pub(crate) mod resource_fetch_timing;
 pub mod response;
+pub mod service_workers;
 pub mod sites;
 pub mod structured_token;
 pub use resource_fetch_timing::{
@@ -96,41 +97,6 @@ pub enum LoadContext {
     Font,
     TextTrack,
     CacheManifest,
-}
-
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-pub struct CustomResponse {
-    #[serde(
-        deserialize_with = "::hyper_serde::deserialize",
-        serialize_with = "::hyper_serde::serialize"
-    )]
-    pub headers: HeaderMap,
-    #[serde(
-        deserialize_with = "::hyper_serde::deserialize",
-        serialize_with = "::hyper_serde::serialize"
-    )]
-    pub raw_status: (StatusCode, String),
-    pub body: Vec<u8>,
-}
-
-impl CustomResponse {
-    pub fn new(
-        headers: HeaderMap,
-        raw_status: (StatusCode, String),
-        body: Vec<u8>,
-    ) -> CustomResponse {
-        CustomResponse {
-            headers,
-            raw_status,
-            body,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-pub struct CustomResponseMediator {
-    pub response_chan: GenericCallback<Option<CustomResponse>>,
-    pub load_url: ServoUrl,
 }
 
 /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)
@@ -347,8 +313,15 @@ impl From<Metadata> for ExposedMetadata {
 pub enum FilteredMetadata {
     Basic(ExposedMetadata),
     Cors(ExposedMetadata),
-    Opaque,
-    OpaqueRedirect(ServoUrl),
+    /// Sanderling: `held` is what the browser keeps the answer as, if it does. A service worker can
+    /// pass it on with that.
+    Opaque {
+        held: Option<service_workers::HeldId>,
+    },
+    OpaqueRedirect {
+        url: ServoUrl,
+        held: Option<service_workers::HeldId>,
+    },
 }
 
 impl From<FetchMetadata> for Metadata {
@@ -385,7 +358,7 @@ impl FetchMetadata {
         if let Self::Filtered { filtered, .. } = self {
             match filtered {
                 FilteredMetadata::Basic(_) | FilteredMetadata::Cors(_) => CorsStatus::Safe,
-                FilteredMetadata::Opaque | FilteredMetadata::OpaqueRedirect(_) => {
+                FilteredMetadata::Opaque { .. } | FilteredMetadata::OpaqueRedirect { .. } => {
                     CorsStatus::Unsafe
                 },
             }
@@ -395,23 +368,79 @@ impl FetchMetadata {
     }
 }
 
+/// Added for Sanderling: whether `fetch()` has asked for this, or something else that shows no answer.
+/// Pictures, scripts and so on have a destination.
+fn is_from_script(request: &Request) -> bool {
+    request.destination == Destination::None &&
+        request.pipeline_id.is_some() &&
+        !request.synchronous &&
+        matches!(
+            request.mode,
+            RequestMode::NoCors | RequestMode::SameOrigin | RequestMode::CorsMode
+        )
+}
+
+/// Added for Sanderling: whether the page may not read the answer, and does not need it for
+/// anything else than to put it into a cache or to hand it on. Then the browser keeps it.
+fn is_only_held(request: &Request, response: &Response) -> bool {
+    is_from_script(request) &&
+        matches!(
+            response.response_type,
+            ResponseType::Opaque | ResponseType::OpaqueRedirect
+        )
+}
+
+/// Leaves only a name for the answer.
+fn keep_answer(
+    request: &Request,
+    response: &Response,
+    metadata: &mut Result<FetchMetadata, NetworkError>,
+) {
+    let Some(page) = request.pipeline_id else {
+        return;
+    };
+    let Ok(FetchMetadata::Filtered { filtered, unsafe_ }) = metadata else {
+        return;
+    };
+    let id = service_workers::hold(page, response.clone());
+    let url = match filtered {
+        FilteredMetadata::Opaque { held } => {
+            *held = id;
+            request.url()
+        },
+        FilteredMetadata::OpaqueRedirect { url, held } => {
+            *held = id;
+            url.clone()
+        },
+        _ => return,
+    };
+    *unsafe_ = Metadata::default(url);
+}
+
 impl FetchTaskTarget for GenericCallback<FetchResponseMsg> {
     fn process_request_body(&mut self, request: &Request) {
         let _ = self.send(FetchResponseMsg::ProcessRequestBody(request.id));
     }
 
     fn process_response(&mut self, request: &Request, response: &Response) {
-        let _ = self.send(FetchResponseMsg::ProcessResponse(
-            request.id,
-            response.metadata(),
-        ));
+        let mut metadata = response.metadata();
+        if is_only_held(request, response) {
+            keep_answer(request, response, &mut metadata);
+        }
+        let _ = self.send(FetchResponseMsg::ProcessResponse(request.id, metadata));
     }
 
     fn process_response_chunk(&mut self, request: &Request, chunk: bytes::Bytes) {
+        if request.response_tainting == ResponseTainting::Opaque && is_from_script(request) {
+            return service_workers::note_held_growth();
+        }
         let _ = self.send(FetchResponseMsg::ProcessResponseChunk(request.id, chunk));
     }
 
     fn process_response_eof(&mut self, request: &Request, response: &Response) {
+        if is_only_held(request, response) {
+            service_workers::note_held_growth();
+        }
         let result = response
             .get_network_error()
             .map_or_else(|| Ok(()), |network_error| Err(network_error.clone()));
@@ -904,8 +933,11 @@ pub enum CoreResourceMsg {
     GetCacheEntries(GenericSender<Vec<CacheEntryDescriptor>>),
     /// Clear the network cache.
     ClearCache(Option<GenericSender<()>>),
-    /// Send the service worker network mediator for an origin to CoreResourceThread
-    NetworkMediator(GenericSender<CustomResponseMediator>, ImmutableOrigin),
+    /// Added for Sanderling: the browser wants the script of a service worker. No page can ask this.
+    LoadServiceWorkerScript(
+        Box<service_workers::ScriptQuestion>,
+        GenericCallback<Result<service_workers::StoredScript, service_workers::ScriptFailure>>,
+    ),
     /// Message forwarded to file manager's handler
     ToFileManager(FileManagerThreadMsg),
     TotalSizeOfInFlightKeepAliveRecords(PipelineId, GenericSender<u64>),
@@ -1296,10 +1328,13 @@ impl Metadata {
         }
 
         if let Some(mime) = content_type {
-            self.headers
-                .as_mut()
-                .unwrap()
-                .typed_insert(ContentType::from(mime.clone()));
+            // Sanderling: a server can send parameters that are not allowed in headers.
+            if let Ok(value) = HeaderValue::from_bytes(mime.as_ref().as_bytes()) {
+                self.headers
+                    .as_mut()
+                    .unwrap()
+                    .insert(header::CONTENT_TYPE, value);
+            }
             if let Some(charset) = mime.get_param(mime::CHARSET) {
                 self.charset = Some(charset.to_string());
             }

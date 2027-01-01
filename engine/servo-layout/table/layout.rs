@@ -1197,6 +1197,92 @@ impl<'a> TableLayout<'a> {
         }
     }
 
+    /// Added for Sanderling: once the heights of the rows are known, percentages of them count for the
+    /// contents of the cells. This is *Row layout (second pass)*. As in Chrome, the table, the row or
+    /// the cell must have a height of its own.
+    /// <https://drafts.csswg.org/css-tables/#row-layout>
+    fn layout_cells_in_row_again(
+        &mut self,
+        layout_context: &LayoutContext,
+        containing_block_for_table: &ContainingBlock,
+    ) {
+        let writing_mode = containing_block_for_table.style.writing_mode;
+        let table_has_height = containing_block_for_table.size.block_size().is_some();
+        // Not for percentages of something unknown: in tables that are nested with `height: 100%`,
+        // every level would double the work.
+        let has_height = |style: &ComputedValues| {
+            style
+                .box_size(writing_mode)
+                .block
+                .to_numeric()
+                .is_some_and(|height| !height.has_percentage())
+        };
+        for row_index in 0..self.table.size.height {
+            for column_index in 0..self.table.size.width {
+                let Some(old) = &self.cells_laid_out[row_index][column_index] else {
+                    continue;
+                };
+                if !old.layout.depends_on_block_constraints {
+                    continue;
+                }
+                let TableSlot::Cell(cell) = &self.table.slots[row_index][column_index] else {
+                    continue;
+                };
+                let cell = cell.borrow();
+                if !table_has_height &&
+                    !has_height(cell.context.style()) &&
+                    !has_height(&self.table.rows[row_index].borrow().base.style)
+                {
+                    continue;
+                }
+
+                let rows = row_index..row_index + cell.rowspan;
+                let columns = column_index..column_index + cell.colspan;
+                let border_spacing = self.table.border_spacing();
+                let padding_border_sums = LogicalVec2 {
+                    inline: old.padding.inline_sum() + old.border.inline_sum(),
+                    block: old.padding.block_sum() + old.border.block_sum(),
+                };
+                let content_size = |tracks: &[Au], spacing: Au, padding_border_sum: Au| {
+                    let tracks_and_spacing =
+                        tracks.iter().sum::<Au>() + spacing * (tracks.len() as i32 - 1);
+                    (tracks_and_spacing - padding_border_sum).max(Au::zero())
+                };
+                let containing_block_for_children = ContainingBlock {
+                    size: ContainingBlockSize::new(
+                        content_size(
+                            &self.distributed_column_widths[columns],
+                            border_spacing.inline,
+                            padding_border_sums.inline,
+                        ),
+                        SizeConstraint::Definite(content_size(
+                            &self.row_sizes[rows],
+                            border_spacing.block,
+                            padding_border_sums.block,
+                        )),
+                    ),
+                    style: &cell.context.base.style,
+                };
+                let mut positioning_context = PositioningContext::default();
+                let layout = cell.context.layout(
+                    layout_context,
+                    &mut positioning_context,
+                    &containing_block_for_children,
+                    containing_block_for_table,
+                    cell.context.preferred_aspect_ratio(&padding_border_sums),
+                    &LazySize::intrinsic(),
+                );
+                let (padding, border) = (old.padding, old.border);
+                self.cells_laid_out[row_index][column_index] = Some(CellLayout {
+                    layout,
+                    padding,
+                    border,
+                    positioning_context,
+                });
+            }
+        }
+    }
+
     /// Do the first layout of a table row, after laying out the cells themselves. This is
     /// more or less and implementation of <https://drafts.csswg.org/css-tables/#row-layout>.
     fn do_first_row_layout(&mut self, writing_mode: WritingMode) -> Vec<Au> {
@@ -1778,6 +1864,8 @@ impl<'a> TableLayout<'a> {
         assert_eq!(self.table.size.height, self.row_sizes.len());
         assert_eq!(self.table.size.width, self.distributed_column_widths.len());
 
+        self.layout_cells_in_row_again(layout_context, containing_block_for_children);
+
         if self.table.size.width == 0 && self.table.size.height == 0 {
             let content_rect = LogicalRect {
                 start_corner: LogicalVec2::zero(),
@@ -1822,7 +1910,8 @@ impl<'a> TableLayout<'a> {
                     .get_row_rect(0)
                     .max_block_position();
                 baselines.first = Some(row_end);
-                baselines.last = Some(row_end);
+                // Changed for Sanderling: the last baseline is that of an inline-block with the
+                // table in it, for which a table without any text counts for nothing.
             }
 
             let row_is_collapsed = self.is_row_collapsed(row_index);
@@ -1869,6 +1958,7 @@ impl<'a> TableLayout<'a> {
                     &mut row_fragment_layout,
                     row_group_fragment_layout.as_mut(),
                     positioning_context,
+                    containing_block_for_children,
                     self.is_column_collapsed(column_index) || row_is_collapsed,
                 );
             }
@@ -1997,6 +2087,7 @@ impl<'a> TableLayout<'a> {
         row_fragment_layout: &mut RowFragmentLayout,
         row_group_fragment_layout: Option<&mut RowGroupFragmentLayout>,
         positioning_context_for_table: &mut PositioningContext,
+        containing_block_for_children: &ContainingBlock,
         is_collapsed: bool,
     ) {
         // The PositioningContext for cells is, in order or preference, the PositioningContext of the row,
@@ -2032,7 +2123,9 @@ impl<'a> TableLayout<'a> {
             if row_index == 0 {
                 baselines.first = Some(baseline);
             }
-            baselines.last = Some(baseline);
+            if layout.layout.baselines.first.is_some() {
+                baselines.last = Some(baseline);
+            }
         }
         let mut row_relative_cell_rect = dimensions.get_cell_rect(
             TableSlotCoordinates::new(column_index, row_index),
@@ -2040,6 +2133,12 @@ impl<'a> TableLayout<'a> {
             cell.colspan,
         );
         row_relative_cell_rect.start_corner -= row_fragment_layout.rect.start_corner;
+        // Sanderling: `top` and `left` move cells as well.
+        let cell_style = cell.context.style();
+        if cell_style.get_box().position == Position::Relative {
+            row_relative_cell_rect.start_corner +=
+                relative_adjustement(cell_style, containing_block_for_children);
+        }
         let row_relative_cell_content_rect =
             row_relative_cell_rect.deflate(&(layout.padding + layout.border));
         let mut fragment = cell.create_fragment(
@@ -3044,20 +3143,29 @@ impl CellOrColumnOuterSizes {
             ),
         };
 
-        let get_size_for_axis = |size: &Size<ComputedLengthPercentage>| {
+        let get_size_for_axis = |size: &Size<ComputedLengthPercentage>, padding_border_sum: Au| {
+            // Sanderling: cells have no margins.
+            if let Size::StretchFunction(size) = size {
+                return Size::StretchFunction(Au::from(size.to_length()?))
+                    .resolve_stretch_function(box_sizing, Au::zero(), padding_border_sum)
+                    .to_numeric();
+            }
             // Note that measures treat all size values other than <length>
             // as the initial value of the property.
             size.to_numeric()
                 .and_then(|length_percentage| length_percentage.to_length())
                 .map(Au::from)
         };
+        let get_sizes = |sizes: &LogicalVec2<Size<ComputedLengthPercentage>>| LogicalVec2 {
+            inline: get_size_for_axis(&sizes.inline, padding_border_sums.inline),
+            block: get_size_for_axis(&sizes.block, padding_border_sums.block),
+        };
 
         let size = style.box_size(writing_mode);
         if is_in_fixed_mode {
             return Self {
                 percentage: size.map(|v| v.to_percentage()),
-                preferred: outer_option_size(size.map(get_size_for_axis))
-                    .map(|v| v.unwrap_or_default()),
+                preferred: outer_option_size(get_sizes(&size)).map(|v| v.unwrap_or_default()),
                 min: LogicalVec2::default(),
                 max: LogicalVec2::default(),
             };
@@ -3067,9 +3175,9 @@ impl CellOrColumnOuterSizes {
         let max_size = style.max_box_size(writing_mode);
 
         Self {
-            min: outer_size(min_size.map(|v| get_size_for_axis(v).unwrap_or_default())),
-            preferred: outer_size(size.map(|v| get_size_for_axis(v).unwrap_or_default())),
-            max: outer_option_size(max_size.map(get_size_for_axis)),
+            min: outer_size(get_sizes(&min_size).map(|v| v.unwrap_or_default())),
+            preferred: outer_size(get_sizes(&size).map(|v| v.unwrap_or_default())),
+            max: outer_option_size(get_sizes(&max_size)),
             percentage: get_size_percentage_contribution(&size, &max_size),
         }
     }

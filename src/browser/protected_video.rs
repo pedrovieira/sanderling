@@ -1,7 +1,9 @@
 //! Let an installed browser play protected titles in its own app window.
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
+use sanderling::ad_block::site;
 use url::Url;
 
 use super::Browser;
@@ -9,6 +11,26 @@ use super::bookmark_bar::Choice;
 use crate::menu::Row;
 use crate::private;
 use crate::tabs::TabId;
+
+/// How long the note about a protected film shows.
+const NOTE_FOR: Duration = Duration::from_secs(20);
+/// Longer names of sites would leave no room for the rest.
+const LONGEST_SITE: usize = 40;
+
+/// What the user reads. `is_film` is whether the page has shown that it has such a film, and
+/// `is_there` whether this computer has a browser for it.
+fn note(site: Option<&str>, is_film: bool, is_there: bool) -> String {
+    let site = site.filter(|site| site.chars().count() <= LONGEST_SITE);
+    let place = site.map_or("on this page".to_owned(), |site| format!("on {site}"));
+    let browser = match is_there {
+        true => "another browser",
+        false => "Chrome or Edge",
+    };
+    match is_film {
+        true => format!("This video {place} is protected. It needs {browser}."),
+        false => format!("Videos {place} are protected. They need {browser}."),
+    }
+}
 
 // Construct a public address from known routes. Never forward the original query,
 // fragment, credentials, or a page-supplied redirect to another browser.
@@ -80,6 +102,17 @@ fn without_locale(path: &str) -> &str {
     }
 }
 
+/// Whether this is a page of one of the services above, wherever on it.
+fn is_of_service(url: &Url) -> bool {
+    let hosts = [
+        "netflix.com",
+        "www.netflix.com",
+        "disneyplus.com",
+        "www.disneyplus.com",
+    ];
+    url.scheme() == "https" && url.host_str().is_some_and(|host| hosts.contains(&host))
+}
+
 fn player() -> Option<(&'static str, PathBuf)> {
     #[cfg(windows)]
     let candidates = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"]
@@ -146,6 +179,45 @@ impl Browser {
         ))
     }
 
+    /// Tells the user, once for each page, why its film does not play. Many pages ask for keys
+    /// without having such a film: the user only hears of it if there is one, or if it is a page of a
+    /// service that has no others.
+    pub(super) fn update_protected_note(&mut self, is_switched: bool) {
+        // It is about a page that is no longer there.
+        if self.shows_film_note() && (is_switched || !self.tabs.has_told_of_protected()) {
+            self.close_pop_up_notice();
+        }
+        let Some(news) = self.tabs.protected_news() else {
+            return;
+        };
+        let url = self.tabs.url();
+        // Without the address that is being typed, which has nothing to do with it.
+        let target = url
+            .as_ref()
+            .and_then(|url| destination(url, private::is_private()));
+        let is_service = url.as_ref().is_some_and(is_of_service);
+        // Another notice stays until it has gone or has an answer.
+        if !(news.is_needed || is_service) || self.notice.is_some() {
+            return;
+        }
+        self.tabs.tell_of_protected();
+        let player = player();
+        let site = url.as_ref().and_then(site);
+        let text = note(site.as_deref(), news.is_needed, player.is_some());
+        let tab = self.tabs.id_at(self.tabs.active_index());
+        let button = match (player, target, tab) {
+            (Some((name, _)), Some(target), Some(tab)) => {
+                Some((format!("Open {name}"), Choice::Watch(tab, target)))
+            }
+            _ => None,
+        };
+        let (labels, choices) = match &button {
+            Some((label, choice)) => (vec![label.as_str()], vec![choice.clone()]),
+            None => (vec!["OK"], Vec::new()),
+        };
+        self.show_for(NOTE_FOR, true, &text, labels, choices);
+    }
+
     pub(super) fn offer_player(&self, rows: &mut Vec<Row<Choice>>) {
         let Some((tab, target)) = self.player_target() else {
             return;
@@ -193,6 +265,33 @@ mod tests {
     use super::*;
     fn target(input: &str) -> Option<String> {
         destination(&Url::parse(input).unwrap(), false)
+    }
+
+    #[test]
+    fn notes() {
+        let long = "a".repeat(41);
+        for (site, is_film, is_there, expected) in [
+            (
+                Some("netflix.com"),
+                false,
+                true,
+                "Videos on netflix.com are protected. They need another browser.",
+            ),
+            (
+                Some("example.com"),
+                true,
+                false,
+                "This video on example.com is protected. It needs Chrome or Edge.",
+            ),
+            (
+                Some(&long),
+                true,
+                true,
+                "This video on this page is protected. It needs another browser.",
+            ),
+        ] {
+            assert_eq!(note(site, is_film, is_there), expected);
+        }
     }
 
     #[test]

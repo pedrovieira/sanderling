@@ -435,6 +435,12 @@ where
     Crossbeam(RoutedReceiver<T>),
 }
 
+/// Sanderling: whether the browser ends, which closes all routed channels. Then a closed one says
+/// nothing about the process on the other side.
+pub fn is_ending() -> bool {
+    ROUTER.is_shut_down()
+}
+
 impl<T> GenericReceiver<T>
 where
     T: for<'de> Deserialize<'de> + Serialize,

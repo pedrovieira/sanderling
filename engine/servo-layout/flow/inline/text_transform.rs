@@ -14,7 +14,11 @@ use arrayvec::ArrayVec;
 use icu_casemap::CaseMapper;
 use icu_casemap::options::TitlecaseOptions;
 use icu_locale_core::LanguageIdentifier;
-use icu_properties::props::{EnumeratedProperty, GeneralCategory, GeneralCategoryGroup};
+use icu_properties::props::{
+    EastAsianWidth, EmojiPresentation, EnumeratedProperty, GeneralCategory, GeneralCategoryGroup,
+    Script,
+};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use icu_segmenter::WordSegmenter;
 use icu_segmenter::options::WordBreakInvariantOptions;
 use malloc_size_of_derive::MallocSizeOf;
@@ -100,6 +104,30 @@ pub struct WhitespaceCollapse<InputIterator> {
     /// the collapsed whitespace and in the next iteration the non-whitespace character
     /// must be returned. This value caches it until the next iteration.
     character_pending_to_return: Option<char>,
+
+    /// Sanderling: the last character that was not white space.
+    previous_character: Option<char>,
+}
+
+/// Sanderling: whether a line break in the source is removed instead of being shown as a space, which
+/// Chinese and Japanese text does without. Like in other browsers, emoji keep the space.
+///
+/// <https://drafts.csswg.org/css-text-3/#line-break-transform>
+fn line_break_is_removed(before: Option<char>, after: Option<char>) -> bool {
+    const ZERO_WIDTH_SPACE: char = '\u{200b}';
+    if before == Some(ZERO_WIDTH_SPACE) || after == Some(ZERO_WIDTH_SPACE) {
+        return true;
+    }
+    let is_wide = |character: char| {
+        !character.is_ascii() &&
+            matches!(
+                CodePointMapData::<EastAsianWidth>::new().get(character),
+                EastAsianWidth::Fullwidth | EastAsianWidth::Wide | EastAsianWidth::Halfwidth
+            ) &&
+            CodePointMapData::<Script>::new().get(character) != Script::Hangul &&
+            !CodePointSetData::new::<EmojiPresentation>().contains(character)
+    };
+    before.is_some_and(is_wide) && after.is_some_and(is_wide)
 }
 
 impl<InputIterator: Iterator<Item = char>> WhitespaceCollapse<InputIterator> {
@@ -114,6 +142,7 @@ impl<InputIterator: Iterator<Item = char>> WhitespaceCollapse<InputIterator> {
             following_newline: false,
             trimming_leading_white_space: should_trim_leading_white_space,
             character_pending_to_return: None,
+            previous_character: None,
         }
     }
 
@@ -166,6 +195,7 @@ impl<InputIterator: Iterator<Item = char>> Iterator for WhitespaceCollapse<Input
             // Once we produce a non-whitespace character, we are no longer trimming leading whitespace.
             self.trimming_leading_white_space = false;
             self.following_newline = false;
+            self.previous_character = Some(character);
             return Some(CharacterTransformIteration::one_to_one(character));
         }
 
@@ -206,9 +236,25 @@ impl<InputIterator: Iterator<Item = char>> Iterator for WhitespaceCollapse<Input
                         Some('\n'),
                     )
                 } else {
-                    self.iteration_for_collapsed_whitespace(
-                        collected_whitespace + Utf32CodeUnits(1),
-                    )
+                    collected_whitespace += Utf32CodeUnits(1);
+                    let next = loop {
+                        match self.input_iterator.next() {
+                            Some(next)
+                                if InlineFormattingContextBuilder::is_document_white_space(
+                                    next,
+                                ) =>
+                            {
+                                collected_whitespace += Utf32CodeUnits(1)
+                            },
+                            next => break next,
+                        }
+                    };
+                    self.character_pending_to_return = next;
+                    if line_break_is_removed(self.previous_character, next) {
+                        CharacterTransformIteration::collapse(collected_whitespace, None)
+                    } else {
+                        self.iteration_for_collapsed_whitespace(collected_whitespace)
+                    }
                 };
 
                 self.following_newline = true;
@@ -234,6 +280,7 @@ impl<InputIterator: Iterator<Item = char>> Iterator for WhitespaceCollapse<Input
             // Once we produce a non-whitespace character, we are no longer trimming leading whitespace.
             self.trimming_leading_white_space = false;
             self.following_newline = false;
+            self.previous_character = Some(character);
             return Some(CharacterTransformIteration::one_to_one(character));
         }
 

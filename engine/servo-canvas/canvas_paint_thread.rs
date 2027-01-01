@@ -337,13 +337,16 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ) => {
+                // Sanderling: with all of the pixels that are only partly in it. What is read starts
+                // there, so the part to draw has to be told from there too.
+                let whole_pixels = source_rect.round_out();
                 let snapshot = self
                     .canvas(canvas_id)
-                    .read_pixels(Some(source_rect.to_u32()));
+                    .read_pixels(Some(whole_pixels.to_u32()));
                 self.canvas(other_canvas_id).draw_image(
                     snapshot,
                     dest_rect,
-                    source_rect,
+                    source_rect.translate(-whole_pixels.origin.to_vector()),
                     smoothing,
                     shadow_options,
                     composition_options,
@@ -363,6 +366,7 @@ impl CanvasPaintThread {
             CanvasCommand::UpdateImage(canvas_epoch) => {
                 self.canvas(canvas_id).update_image_rendering(canvas_epoch);
             },
+            CanvasCommand::Present(image_key) => self.canvas(canvas_id).present(image_key),
             CanvasCommand::PopClips(clips) => self.canvas(canvas_id).pop_clips(clips),
             CanvasCommand::ProcessBatchMessages(messages) => {
                 for message in messages {
@@ -673,6 +677,14 @@ impl Canvas {
             #[cfg(feature = "vello")]
             Canvas::Vello(canvas_data) => canvas_data.update_image_rendering(canvas_epoch),
             Canvas::VelloCPU(canvas_data) => canvas_data.update_image_rendering(canvas_epoch),
+        }
+    }
+
+    fn present(&mut self, image_key: ImageKey) {
+        match self {
+            #[cfg(feature = "vello")]
+            Canvas::Vello(canvas_data) => canvas_data.present(image_key),
+            Canvas::VelloCPU(canvas_data) => canvas_data.present(image_key),
         }
     }
 

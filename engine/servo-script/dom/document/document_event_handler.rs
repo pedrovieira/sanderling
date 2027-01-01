@@ -55,11 +55,13 @@ use servo_constellation_traits::{
 };
 use servo_url::ServoUrl;
 use style::Atom;
+use stylo_dom::ElementState;
 use style_traits::CSSPixel;
 use webrender_api::ExternalScrollId;
 use webrender_api::units::LayoutVector2D;
 
 use crate::dom::bindings::codegen::Bindings::DataTransferBinding::DataTransferMethods;
+use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
 #[cfg(feature = "gamepad")]
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionName;
 use crate::dom::bindings::inheritance::{ElementTypeId, HTMLElementTypeId, NodeTypeId};
@@ -89,20 +91,20 @@ use crate::dom::html::htmldialogelement::HTMLDialogElement;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
-use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElementTraits;
 use crate::dom::links::relations::prepare_to_follow_hyperlink;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::types::{
     CompositionEvent, Element, Event, EventTarget, GlobalScope, HTMLAnchorElement, HTMLAreaElement,
-    HTMLElement, HTMLImageElement, HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList,
-    WheelEvent, Window,
+    HTMLElement, HTMLImageElement, HTMLLabelElement, MouseEvent, SVGAElement, Touch, TouchEvent,
+    TouchList, WheelEvent, Window,
 };
 use crate::dom::window::scrolling::ScrollIntention;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
 use crate::dom::window::windowproxy::WindowOpenType;
 use crate::drag::drag_gesture::DragGesture;
+use crate::dom::navigation::navigation::NavigateSource;
 use crate::navigation::navigate;
 use crate::realms::enter_auto_realm;
 
@@ -1382,10 +1384,11 @@ impl DocumentEventHandler {
             let Some(anchor) = target
                 .upcast::<Node>()
                 .inclusive_ancestors(ShadowIncluding::Yes)
-                .find_map(DomRoot::downcast::<HTMLAnchorElement>)
+                .filter_map(DomRoot::downcast::<Element>)
+                .find(|element| element.is::<HTMLAnchorElement>() || element.is::<SVGAElement>())
         {
             let status = anchor
-                .full_href_url_for_user_interface()
+                .link_url()
                 .map(|url| url.to_string());
             self.window
                 .send_to_embedder(EmbedderMsg::Status(self.window.webview_id(), status));
@@ -1400,7 +1403,7 @@ impl DocumentEventHandler {
             previous_hover_target
                 .upcast::<Node>()
                 .inclusive_ancestors(ShadowIncluding::Yes)
-                .any(|node| node.is::<HTMLAnchorElement>())
+                .any(|node| node.is::<HTMLAnchorElement>() || node.is::<SVGAElement>())
         }) {
             self.window
                 .send_to_embedder(EmbedderMsg::Status(self.window.webview_id(), None));
@@ -1503,6 +1506,49 @@ impl DocumentEventHandler {
         element_for_activation.set_active_state(no_gc, true);
         self.current_active_element
             .set(Some(&*element_for_activation));
+    }
+
+    /// Sanderling: `node` goes from its place now. If the pointer is over something in it, or presses
+    /// something there, its parent takes over, as in Chromium. Otherwise the elements around it would
+    /// match `:hover` or `:active` for ever.
+    pub(crate) fn node_will_be_removed(&self, no_gc: &NoGC, node: &Node) {
+        let Some(element) = node.downcast::<Element>() else {
+            return;
+        };
+        let parent = || {
+            node.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
+                .skip(1)
+                .find_map(|ancestor| ancestor.downcast::<Element>().map(DomRoot::from_ref))
+        };
+        let leave = |target: &MutNullableDom<Element>, unset: &dyn Fn(&Element)| {
+            let Some(current) = target.get().filter(|current| {
+                node.is_shadow_including_inclusive_ancestor_of(current.upcast())
+            }) else {
+                return;
+            };
+            for ancestor in current
+                .upcast::<Node>()
+                .inclusive_ancestors(ShadowIncluding::Yes)
+            {
+                if let Some(element) = ancestor.downcast::<Element>() {
+                    unset(element);
+                }
+                if &*ancestor == node {
+                    break;
+                }
+            }
+            target.set(parent().as_deref());
+        };
+        if element.hover_state() {
+            leave(&self.current_hover_target, &|element| {
+                element.set_hover_state(no_gc, false)
+            });
+        }
+        if element.active_state() {
+            leave(&self.current_active_element, &|element| {
+                element.set_state(no_gc, ElementState::ACTIVE, false)
+            });
+        }
     }
 
     fn unset_active_element(&self, no_gc: &NoGC) {
@@ -3130,24 +3176,28 @@ impl DocumentEventHandler {
         };
 
         let document = self.window.Document();
-        let mut scrolling_box = document
+        let Some(mut scrolling_box) = document
             .focus_handler()
             .focused_area()
             .element()
             .or(self.most_recently_clicked_element.get().as_deref())
             .and_then(|element| element.scrolling_box(cx, ScrollContainerQueryFlags::Inclusive))
-            .unwrap_or_else(|| {
-                document.viewport_scrolling_box(cx, ScrollContainerQueryFlags::Inclusive)
-            });
+            .or_else(|| document.viewport_scrolling_box(cx, ScrollContainerQueryFlags::Inclusive))
+        else {
+            return;
+        };
 
         while !scrolling_box.can_keyboard_scroll_in_axis(cx, scroll_axis) {
             // Always fall back to trying to scroll the entire document.
             if scrolling_box.is_viewport() {
                 break;
             }
-            let parent = scrolling_box.parent(cx).unwrap_or_else(|| {
+            let parent = scrolling_box.parent(cx).or_else(|| {
                 document.viewport_scrolling_box(cx, ScrollContainerQueryFlags::Inclusive)
             });
+            let Some(parent) = parent else {
+                return;
+            };
             scrolling_box = parent;
         }
 
@@ -3899,13 +3949,7 @@ impl DocumentEventHandler {
         let Some(url) = node
             .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
             .find_map(|node| {
-                if let Some(anchor) = node.downcast::<HTMLAnchorElement>() {
-                    return anchor.full_href_url_for_user_interface();
-                }
-                if let Some(area) = node.downcast::<HTMLAreaElement>() {
-                    return area.full_href_url_for_user_interface();
-                }
-                None
+                node.downcast::<Element>()?.link_url()
             })
         else {
             return;
@@ -3939,7 +3983,12 @@ impl DocumentEventHandler {
         let target = Trusted::new(target_window);
         let load_data = LoadData::new_for_new_unrelated_webview(url);
         let task = task!(open_link_in_new_webview: move |cx| {
-            navigate(cx, &target.root(), NavigationHistoryBehavior::Replace, false, load_data);
+            let source = NavigateSource {
+                is_user: true,
+                ..Default::default()
+            };
+            let handling = NavigationHistoryBehavior::Replace;
+            navigate(cx, &target.root(), handling, false, load_data, source);
         });
         target_document
             .owner_global()
@@ -3954,15 +4003,34 @@ impl DocumentEventHandler {
         pointer_event: &PointerEvent,
         target: &EventTarget,
     ) -> bool {
-        let result = pointer_event.upcast::<Event>().fire(cx, target);
+        // Changed for Sanderling: before the event, as the standard and Chromium have it.
+        pointer_event.upcast::<Event>().set_trusted(true);
         Self::light_dismiss_activities(cx, pointer_event, target);
-        result
+        pointer_event.upcast::<Event>().fire(cx, target)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#run-light-dismiss-activities>
     ///
     /// target is passed explicitly, because it might not be set on event
     fn light_dismiss_activities(cx: &mut JSContext, event: &PointerEvent, target: &EventTarget) {
+        // Sanderling: the release of the secondary button must not close the menu that its press has
+        // opened. See <https://github.com/whatwg/html/issues/10905>.
+        if let Some(node) = target.downcast::<Node>() {
+            let document = node.owner_doc();
+            let overlay_handler = document.overlay_handler();
+            let type_ = event.upcast::<Event>().type_();
+            if type_ == *"pointerdown" {
+                overlay_handler.remember_what_is_open_at_pointerdown(cx.no_gc());
+            } else if type_ == *"pointerup" &&
+                event.upcast::<MouseEvent>().Button() == 2 &&
+                overlay_handler.has_opened_something_since_pointerdown(cx.no_gc())
+            {
+                overlay_handler.set_popover_pointerdown_target(None);
+                overlay_handler.set_dialog_pointerdown_target(None);
+                return;
+            }
+        }
+
         // Step 1. Run light dismiss open popovers with event.
         target.light_dismiss_open_popovers(cx, event);
 

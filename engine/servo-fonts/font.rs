@@ -16,7 +16,7 @@ use euclid::default::Rect;
 use euclid::num::Zero;
 use font_types::{BigEndian, NameId};
 use fonts_traits::tag::{CBDT, CLIG, COLR, ITAL, LIGA, SBIX, SLNT, WDTH, WGHT};
-use fonts_traits::{FontDescriptor, FontFaceRuleInfo, SkrifaFont};
+use fonts_traits::{FontDescriptor, FontFaceRuleInfo, FontSizeAdjustMetric, SkrifaFont};
 use hashlink::LruCache;
 use icu_locale_core::subtags::Language;
 use icu_properties::props::{EnumeratedProperty, GeneralCategory};
@@ -25,7 +25,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
 use read_fonts::TableProvider;
 use read_fonts::collections::int_set::Domain;
-use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions, PathSink};
+use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions, PathElement, PathSink};
 use read_fonts::types::Tag;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
@@ -271,8 +271,98 @@ impl FontMetrics {
     }
 }
 
+/// Sanderling: finds which part of an outline is between two heights, for lines below or above text
+/// that leave a gap where letters reach into them.
+struct InkInBand {
+    lower: f32,
+    upper: f32,
+    start: (f32, f32),
+    point: (f32, f32),
+    ink: Option<(f32, f32)>,
+}
+
+impl InkInBand {
+    fn new(lower: f32, upper: f32) -> Self {
+        Self {
+            lower,
+            upper,
+            start: (0.0, 0.0),
+            point: (0.0, 0.0),
+            ink: None,
+        }
+    }
+
+    fn curve_through(&mut self, place: impl Fn(f32, f32) -> (f32, f32)) {
+        const STEPS: usize = 8;
+        for step in 1..=STEPS {
+            let share = step as f32 / STEPS as f32;
+            let (x, y) = place(1.0 - share, share);
+            self.line_to(x, y);
+        }
+    }
+}
+
+impl PathSink for InkInBand {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.start = (x, y);
+        self.point = (x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let from = std::mem::replace(&mut self.point, (x, y));
+        let to = (x, y);
+        if from.1.max(to.1) <= self.lower || from.1.min(to.1) >= self.upper {
+            return;
+        }
+        // Where the line enters and leaves the band.
+        let at_height = |height: f32| {
+            if from.1 == to.1 {
+                return from.0;
+            }
+            let share = ((height - from.1) / (to.1 - from.1)).clamp(0.0, 1.0);
+            from.0 + (to.0 - from.0) * share
+        };
+        let (one, other) = if from.1 == to.1 {
+            (from.0, to.0)
+        } else {
+            (at_height(self.lower), at_height(self.upper))
+        };
+        let (left, right) = self.ink.unwrap_or((f32::MAX, f32::MIN));
+        self.ink = Some((left.min(one).min(other), right.max(one).max(other)));
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (x0, y0) = self.point;
+        self.curve_through(|a, b| {
+            let (first, middle, last) = (a * a, 2.0 * a * b, b * b);
+            (
+                x0 * first + x1 * middle + x * last,
+                y0 * first + y1 * middle + y * last,
+            )
+        });
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (x0, y0) = self.point;
+        self.curve_through(|a, b| {
+            let weights = [a * a * a, 3.0 * a * a * b, 3.0 * a * b * b, b * b * b];
+            (
+                x0 * weights[0] + x1 * weights[1] + x2 * weights[2] + x * weights[3],
+                y0 * weights[0] + y1 * weights[1] + y2 * weights[2] + y * weights[3],
+            )
+        });
+    }
+
+    fn close(&mut self) {
+        let (x, y) = self.start;
+        self.line_to(x, y);
+    }
+}
+
 #[derive(Debug, Default)]
 struct CachedShapeData {
+    /// Sanderling: see [`Font::ink_between`]. The keys are a glyph and two heights, as bits.
+    ink: FxHashMap<(GlyphId, u32, u32), Option<(f32, f32)>>,
     glyph_advances: FxHashMap<GlyphId, FractionalPixel>,
     glyph_bounds: FxHashMap<GlyphId, Rect<f32>>,
     glyph_indices: FxHashMap<char, Option<GlyphId>>,
@@ -284,6 +374,14 @@ impl malloc_size_of::MallocSizeOf for CachedShapeData {
             self.glyph_bounds.size_of(ops) +
             self.glyph_indices.size_of(ops)
     }
+}
+
+fn cap_height(font: &SkrifaFont, size: Au) -> Option<Au> {
+    font.metrics()
+        .scaled_f32(size.to_f32_px())
+        .cap_height()
+        .filter(|height| *height > 0.)
+        .map(Au::from_f32_px)
 }
 
 pub struct Font {
@@ -377,7 +475,7 @@ impl malloc_size_of::MallocSizeOf for Font {
 impl Font {
     pub fn new(
         template: FontTemplateRef,
-        descriptor: FontDescriptor,
+        mut descriptor: FontDescriptor,
         data: Option<FontData>,
         synthesized_small_caps: Option<FontRef>,
         skrifa_font_cache: &SkrifaFontCache,
@@ -385,6 +483,7 @@ impl Font {
         let mut handle =
             PlatformFont::new_from_template(template.clone(), Some(descriptor.pt_size), &data)?;
 
+        let data_for_size = descriptor.size_adjust.and_then(|_| data.clone());
         let data_and_index = data
             .map(|data| OnceLock::from(FontDataAndIndex { data, index: 0 }))
             .unwrap_or_default();
@@ -393,6 +492,39 @@ impl Font {
         else {
             return Err("Could not create Skrifa font for font");
         };
+
+        // Added for Sanderling.
+        // <https://drafts.csswg.org/css-fonts-5/#font-size-adjust-prop>
+        if let Some(size_adjust) = descriptor.size_adjust {
+            let metrics = handle.metrics();
+            let metric = match size_adjust.metric {
+                FontSizeAdjustMetric::ExHeight => Some(metrics.x_height),
+                FontSizeAdjustMetric::CapHeight => cap_height(&skrifa_font, descriptor.pt_size),
+                FontSizeAdjustMetric::ChWidth => metrics.zero_horizontal_advance,
+                FontSizeAdjustMetric::IcWidth => metrics.ic_horizontal_advance,
+                FontSizeAdjustMetric::IcHeight => None,
+            };
+            let aspect = metric
+                .map(|metric| metric.to_f32_px() / descriptor.pt_size.to_f32_px())
+                .filter(|aspect| aspect.is_finite() && *aspect > 0.)
+                .unwrap_or(match size_adjust.metric {
+                    FontSizeAdjustMetric::ExHeight | FontSizeAdjustMetric::ChWidth => 0.5,
+                    FontSizeAdjustMetric::CapHeight => {
+                        metrics.ascent.to_f32_px() / metrics.em_size.to_f32_px().max(1.)
+                    },
+                    FontSizeAdjustMetric::IcWidth | FontSizeAdjustMetric::IcHeight => 1.,
+                });
+            // Larger text than this is of no use, and would need too much memory.
+            let scale = size_adjust.factor() / aspect;
+            if scale.is_finite() {
+                descriptor.pt_size = descriptor.pt_size.scale_by(scale).min(Au::from_px(10_000));
+                handle = PlatformFont::new_from_template(
+                    template.clone(),
+                    Some(descriptor.pt_size),
+                    &data_for_size,
+                )?;
+            }
+        }
 
         let variation_axes = servo_config::pref!(layout_css_font_variations_enabled)
             .then(|| VariationAxes::from_skrifa_font(&skrifa_font))
@@ -448,6 +580,11 @@ impl Font {
             has_color_bitmap_or_colr_table: OnceLock::new(),
             family_name: Default::default(),
         })
+    }
+
+    /// Added for Sanderling: the height of capital letters, if the font tells it.
+    pub fn cap_height(&self) -> Option<Au> {
+        cap_height(&self.skrifa_font, self.descriptor.pt_size)
     }
 
     /// A unique identifier for the font, allowing comparison.
@@ -792,6 +929,17 @@ impl Font {
         self.glyph_index(codepoint).is_some()
     }
 
+    fn uncached_glyph_h_advance(&self, glyph_id: GlyphId) -> FractionalPixel {
+        // Sanderling: with `font-size: 0`, there is no glyph to load on Linux, and macOS takes a size
+        // of 12 instead.
+        if self.descriptor.pt_size <= Au(0) {
+            return 0.0;
+        }
+        self.handle
+            .glyph_h_advance(glyph_id)
+            .unwrap_or(LAST_RESORT_GLYPH_ADVANCE as FractionalPixel)
+    }
+
     #[inline]
     pub fn glyph_h_advance(&self, glyph_id: GlyphId) -> FractionalPixel {
         // Sanderling: Lock-free fast path for low glyph IDs (covers ASCII and common glyphs).
@@ -801,10 +949,7 @@ impl Font {
                 return f64::from_bits(cached);
             }
 
-            let new_width = self
-                .handle
-                .glyph_h_advance(glyph_id)
-                .unwrap_or(LAST_RESORT_GLYPH_ADVANCE as FractionalPixel);
+            let new_width = self.uncached_glyph_h_advance(glyph_id);
             let bits = new_width.to_bits();
             if bits != LOW_GLYPH_ADVANCE_UNCACHED {
                 slot.store(bits, Ordering::Relaxed);
@@ -819,10 +964,7 @@ impl Font {
             }
         }
 
-        let new_width = self
-            .handle
-            .glyph_h_advance(glyph_id)
-            .unwrap_or(LAST_RESORT_GLYPH_ADVANCE as FractionalPixel);
+        let new_width = self.uncached_glyph_h_advance(glyph_id);
         let mut cache = self.cached_shape_data.write();
         cache.glyph_advances.insert(glyph_id, new_width);
         new_width
@@ -849,6 +991,25 @@ impl Font {
         if let Some(outline) = self.skrifa_font().outline_glyphs().get(glyph_id.into()) {
             let _ = outline.draw(&options, DrawMemory::Scratch, sink);
         }
+    }
+
+    /// Sanderling: whether a glyph can be drawn from its outline.
+    pub fn has_outline(&self, glyph_id: GlyphId) -> bool {
+        let mut elements: Vec<PathElement> = Vec::new();
+        self.draw_outline(glyph_id, &mut elements);
+        !elements.is_empty()
+    }
+
+    /// Sanderling: from where to where a glyph has ink between two heights above the baseline.
+    pub fn ink_between(&self, glyph_id: GlyphId, lower: f32, upper: f32) -> Option<(f32, f32)> {
+        let key = (glyph_id, lower.to_bits(), upper.to_bits());
+        if let Some(ink) = self.cached_shape_data.read().ink.get(&key) {
+            return *ink;
+        }
+        let mut band = InkInBand::new(lower, upper);
+        self.draw_outline(glyph_id, &mut band);
+        self.cached_shape_data.write().ink.insert(key, band.ink);
+        band.ink
     }
 
     /// Sanderling: see [`FontMetrics::square_glyph`].
@@ -1647,5 +1808,34 @@ impl VariationAxes {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod ink_tests {
+    use super::{InkInBand, PathSink};
+
+    #[test]
+    fn ink_between_two_heights() {
+        // A triangle that stands on its point, 10 wide at the height 0 and ending at -10.
+        let ink = |lower, upper| {
+            let mut band = InkInBand::new(lower, upper);
+            band.move_to(0.0, 0.0);
+            band.line_to(10.0, 0.0);
+            band.line_to(5.0, -10.0);
+            band.close();
+            band.ink
+        };
+        assert_eq!(ink(-4.0, -2.0), Some((1.0, 9.0)));
+        assert_eq!(ink(-14.0, -11.0), None);
+        assert_eq!(ink(1.0, 2.0), None);
+
+        // A round letter that only just reaches into the band.
+        let mut band = InkInBand::new(-3.0, -1.0);
+        band.move_to(0.0, 0.0);
+        band.quad_to(5.0, -4.0, 10.0, 0.0);
+        band.close();
+        let (left, right) = band.ink.unwrap();
+        assert!(left > 0.5 && left < 4.0 && right > 6.0 && right < 9.5);
     }
 }

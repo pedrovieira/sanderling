@@ -8,6 +8,7 @@ use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use net_traits::pub_domains::reg_suffix;
+use sanderling_media::capture;
 use serde_json::{Map, Value, json};
 use servo::user_contents::MatchPattern;
 use servo::{LoadStatus, Sites, StorageType, StringRequest, WebView, WebViewId, WorldMessage};
@@ -86,7 +87,7 @@ impl Extensions {
         all.chain(empty).collect()
     }
 
-    fn tabs(&self) -> Vec<WebView> {
+    pub(super) fn tabs(&self) -> Vec<WebView> {
         self.environment()
             .map(|environment| environment.tabs.all())
             .unwrap_or_default()
@@ -122,7 +123,7 @@ impl Extensions {
             .map_or_else(|| self.current_window(), |place| place.window)
     }
 
-    fn active(&self) -> Option<WebView> {
+    pub(super) fn active(&self) -> Option<WebView> {
         let active = self.environment()?.tabs.active()?;
         self.tabs().into_iter().find(|tab| tab.id() == active)
     }
@@ -176,7 +177,7 @@ impl Extensions {
             "highlighted": is_active,
             "selected": is_active,
             "pinned": is_pinned,
-            "audible": false,
+            "audible": capture::is_audible(tab.id()),
             "mutedInfo": { "muted": false },
             "discarded": asleep.is_some(),
             "autoDiscardable": true,
@@ -594,11 +595,12 @@ impl Installed {
                         .map_err(|error| format!("Invalid url pattern '{text}': {error}"))?;
                     patterns.push(pattern);
                 }
+                let current = extensions.current_window();
+                let mut tabs = extensions.describe_tabs(extension);
+                self.set_popups_apart(extensions, &mut tabs, details);
                 answer(
-                    extensions
-                        .describe_tabs(extension)
-                        .into_iter()
-                        .filter(|tab| is_wanted(tab, details, extensions.current_window()))
+                    tabs.into_iter()
+                        .filter(|tab| is_wanted(tab, details, current))
                         .filter(|tab| {
                             patterns.is_empty()
                                 || tab["url"]
@@ -738,6 +740,33 @@ impl Installed {
         .ok_or_else(|| format!("Invalid url: \"{text}\"."))
     }
 
+    /// What an extension opens as a small window is a tab here. For `chrome.tabs.query` it is still
+    /// in a window of its own, so the tab that was active before it still is in the other one.
+    fn set_popups_apart(&self, extensions: &Extensions, tabs: &mut Vec<Value>, query: &Value) {
+        let popups = self.popup_tabs.borrow();
+        let popups: Vec<(u64, u64)> = (popups.iter())
+            .map(|(popup, below)| (extensions.tab_id(*popup), *below))
+            .collect();
+        let below = |tab: &Value| {
+            let is_same = |(popup, _): &&(u64, u64)| tab["id"] == *popup;
+            popups.iter().find(is_same).map(|(_, below)| *below)
+        };
+        let names_window = ["currentWindow", "lastFocusedWindow", "windowId"];
+        if names_window.iter().all(|name| query[name].is_null()) {
+            let is_active = |tab: &&Value| tab["active"] == true;
+            let shown: Vec<_> = tabs.iter().filter(is_active).filter_map(below).collect();
+            for tab in tabs.iter_mut() {
+                if shown.iter().any(|id| tab["id"] == *id) {
+                    tab["active"] = json!(true);
+                    tab["highlighted"] = json!(true);
+                }
+            }
+        }
+        if let Some(ty) = query["windowType"].as_str() {
+            tabs.retain(|tab| ty == if below(tab).is_some() { "popup" } else { "normal" });
+        }
+    }
+
     fn call_windows(&self, extensions: &Extensions, name: &str, args: &[Value]) -> Answer {
         let details = args.iter().rfind(|arg| arg.is_object());
         let details = details.unwrap_or(&Value::Null);
@@ -779,8 +808,19 @@ impl Installed {
                     url => url,
                 };
                 let url = self.address(url)?.unwrap_or_else(blank);
+                let is_popup = matches!(details["type"].as_str(), Some("popup" | "panel"));
+                let below = is_popup.then(|| {
+                    let tabs = extensions.describe_tabs(&self.extension);
+                    let is_below = |tab: &&Value| tab["windowId"] == current && tab["active"] == true;
+                    tabs.iter().find(is_below).and_then(|tab| tab["id"].as_u64())
+                });
                 let tab = extensions.open_tab(url, true)?;
                 self.window_tabs.borrow_mut().push((current, tab.id()));
+                if let Some(below) = below.flatten() {
+                    let mut popups = self.popup_tabs.borrow_mut();
+                    popups.retain(|(popup, _)| extensions.is_tab(*popup));
+                    popups.push((tab.id(), below));
+                }
                 let mut window = describe(current);
                 window["tabs"] = json!([extensions.describe_tab(&tab, &self.extension)]);
                 answer(window)
@@ -1009,7 +1049,9 @@ fn clear_data(extensions: &Extensions, options: &Value, kinds: &Value) -> Answer
     storage.set(StorageType::Cookies, is_wanted(&["cookies"]));
     storage.set(StorageType::Local, is_wanted(&["localStorage"]));
     let has_databases = is_wanted(&["indexedDB"]);
-    if since.is_some() && sites.is_none() && (has_databases || !storage.is_empty()) {
+    let (has_workers, has_caches) = (is_wanted(&["serviceWorkers"]), is_wanted(&["cacheStorage"]));
+    let is_kept = has_databases || has_workers || has_caches || !storage.is_empty();
+    if since.is_some() && sites.is_none() && is_kept {
         return Err(
             "Sanderling does not know how old cookies and the data of sites are. \
                     It can remove all of them, or those of some origins."
@@ -1036,19 +1078,27 @@ fn clear_data(extensions: &Extensions, options: &Value, kinds: &Value) -> Answer
             }
         }
     }
+    let origins = options["origins"].as_array().map(|origins| {
+        let origins = origins
+            .iter()
+            .filter_map(|origin| Url::parse(origin.as_str()?).ok());
+        Sites::Origins(
+            origins
+                .map(|url| url.origin().ascii_serialization())
+                .collect(),
+        )
+    });
+    let origins = origins.unwrap_or(Sites::All);
     let mut is_done = true;
+    // First, as workers could fill the rest again.
+    if has_workers {
+        data.forget_service_workers(&origins);
+    }
+    if has_caches {
+        is_done &= data.forget_caches(&origins);
+    }
     if has_databases {
-        let origins = options["origins"].as_array().map(|origins| {
-            let origins = origins
-                .iter()
-                .filter_map(|origin| Url::parse(origin.as_str()?).ok());
-            Sites::Origins(
-                origins
-                    .map(|url| url.origin().ascii_serialization())
-                    .collect(),
-            )
-        });
-        is_done = data.forget_databases(&origins.unwrap_or(Sites::All));
+        is_done &= data.forget_databases(&origins);
     }
     if is_wanted(&["cache"]) {
         environment.servo.network_manager().clear_cache();
@@ -1081,8 +1131,7 @@ fn clear_data(extensions: &Extensions, options: &Value, kinds: &Value) -> Answer
     if !is_done {
         return Err("Some databases are in use and could not be removed.".into());
     }
-    // Sanderling keeps nothing of the other kinds: no passwords and no texts of forms, and sites
-    // have no service workers with their caches.
+    // Sanderling keeps nothing of the other kinds: no passwords and no texts of forms.
     Ok(None)
 }
 
@@ -1114,7 +1163,8 @@ fn is_wanted(tab: &Value, query: &Value, current_window: u64) -> bool {
             }
             // -2 is for the current window.
             "windowId" if *wanted == -2 => tab["windowId"] == current_window,
-            "windowType" => wanted == "normal",
+            // Checked by `set_popups_apart`.
+            "windowType" => true,
             // Checked by the caller, because it can be a pattern.
             "url" => true,
             "muted" => wanted == false,

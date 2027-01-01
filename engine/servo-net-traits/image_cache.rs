@@ -63,8 +63,8 @@ pub struct VectorImage {
     /// size of its `viewBox`, of which only the aspect ratio matters.
     pub has_width: bool,
     pub has_height: bool,
-    /// Whether it has an aspect ratio.
-    pub has_ratio: bool,
+    /// Its width divided by its height, if it has an aspect ratio.
+    pub ratio: Option<f32>,
 }
 
 impl Image {
@@ -301,6 +301,15 @@ pub trait ImageCache: Sync + Send {
 
     /// Clear the image cache.
     fn clear(&self);
+
+    /// Sanderling: draws an SVG file for a canvas right away. `box_size` is the size of the drawing in
+    /// CSS pixels, and `size` how many pixels the result has. They come premultiplied, with red first.
+    fn draw_vector_image(
+        &self,
+        image_id: VectorImageId,
+        box_size: (f32, f32),
+        size: DeviceIntSize,
+    ) -> Option<Vec<u8>>;
 
     /// Sanderling: takes new contents of inline `<svg>` elements, and draws those that the page
     /// shows already. The answers are in the same order.

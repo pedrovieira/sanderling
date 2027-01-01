@@ -11,8 +11,6 @@ on:
 
 permissions:
   contents: read
-  # For signing: lets Microsoft know which repository and branch asks.
-  id-token: write
 
 concurrency:
   group: package-${{ github.ref }}-${{ inputs.version }}-${{ inputs.version && github.sha }}
@@ -20,6 +18,10 @@ concurrency:
 
 jobs:
   package:
+    permissions:
+      contents: read
+      # For signing: lets Microsoft know which repository and branch asks.
+      id-token: write
     runs-on: windows-2022
     timeout-minutes: 240
     env:

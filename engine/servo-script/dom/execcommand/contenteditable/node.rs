@@ -2473,14 +2473,22 @@ impl Node {
         //
         // Only in the case that a `<br>` is followed by nothing (whitespace or no nodes) leading immediately
         // to a block node, it is considered collapsed.
-        let editing_host = self.editing_host_of().expect("Must always be editable");
-        let root = self
+        // Sanderling: there is no editing host for a line break right after or before one.
+        let editing_host = self.editing_host_of();
+        let Some(root) = self
             .block_node_of(cx)
             // It could be that all ancestors up to and including the editing host are all inline. In that case
             // we should only consider up to the editing host, as it acts as the bounding box for considering
             // whether something is collapsed.
-            .filter(|block_node| editing_host.is_ancestor_of(block_node))
-            .unwrap_or(editing_host);
+            .filter(|block_node| {
+                editing_host
+                    .as_ref()
+                    .is_none_or(|editing_host| editing_host.is_ancestor_of(block_node))
+            })
+            .or_else(|| editing_host.clone())
+        else {
+            return false;
+        };
 
         for following in self.following_nodes(&root, ShadowIncluding::No) {
             if let Some(text) = following.downcast::<Text>() {

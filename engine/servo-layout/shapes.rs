@@ -7,7 +7,8 @@
 
 use std::f64::consts::SQRT_2;
 
-use kurbo::{Arc, BezPath, PathEl, Point, SvgArc, Vec2};
+use kurbo::{Affine, Arc, BezPath, PathEl, Point, SvgArc, Vec2};
+use layout_api::DrawnClipPath;
 use malloc_size_of_derive::MallocSizeOf;
 use style::values::computed::basic_shape::{BasicShape, PathOrShapeFunction};
 use style::values::computed::{CSSPixelLength, LengthPercentage};
@@ -16,7 +17,7 @@ use style::values::generics::basic_shape::{
     CoordinatePair, FillRule, GenericShapeCommand,
 };
 use webrender_api::BorderRadius;
-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutVector2D};
+use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
 
 /// How far the straight lines may be from a curve, in CSS pixels.
 const TOLERANCE: f64 = 0.05;
@@ -28,72 +29,121 @@ pub(crate) struct Outline {
     pub(crate) is_even_odd: bool,
 }
 
+/// The path of a `polygon()`, `path()` or `shape()`, from the upper left corner of the reference box.
+pub(crate) fn path_of_shape(
+    shape: &BasicShape,
+    reference: LayoutRect,
+    zoom: f32,
+) -> Option<(BezPath, FillRule)> {
+    let width = CSSPixelLength::new(reference.width());
+    let height = CSSPixelLength::new(reference.height());
+    let diagonal = (reference.width() as f64).hypot(reference.height() as f64) / SQRT_2;
+    let along_x = |length: &LengthPercentage| length.resolve(width).px() as f64;
+    let along_y = |length: &LengthPercentage| length.resolve(height).px() as f64;
+    let (path, fill) = match shape {
+        BasicShape::Polygon(polygon) => {
+            let mut points = polygon
+                .coordinates
+                .iter()
+                .map(|point| Point::new(along_x(&point.0), along_y(&point.1)));
+            let mut path = BezPath::new();
+            path.move_to(points.next()?);
+            points.for_each(|point| path.line_to(point));
+            (path, polygon.fill)
+        },
+        BasicShape::PathOrShape(PathOrShapeFunction::Path(path)) => {
+            let zoom = zoom as f64;
+            let number = |number: &f32| *number as f64 * zoom;
+            let mut pen = Pen::default();
+            for command in path.commands() {
+                pen.draw(
+                    command,
+                    &Units {
+                        along_x: &number,
+                        along_y: &number,
+                        place_x: &number,
+                        place_y: &number,
+                        place: &|place| {
+                            Point::new(number(&place.horizontal), number(&place.vertical))
+                        },
+                        radius: &number,
+                        degrees: &|angle| *angle as f64,
+                    },
+                );
+            }
+            (pen.path, path.fill)
+        },
+        BasicShape::PathOrShape(PathOrShapeFunction::Shape(shape)) => {
+            let mut pen = Pen::default();
+            for command in shape.commands() {
+                pen.draw(
+                    command,
+                    &Units {
+                        along_x: &along_x,
+                        along_y: &along_y,
+                        place_x: &along_x,
+                        place_y: &along_y,
+                        place: &|place| {
+                            Point::new(along_x(&place.horizontal), along_y(&place.vertical))
+                        },
+                        radius: &|length| {
+                            length.resolve(CSSPixelLength::new(diagonal as f32)).px() as f64
+                        },
+                        degrees: &|angle| angle.degrees() as f64,
+                    },
+                );
+            }
+            (pen.path, shape.fill)
+        },
+        BasicShape::Rect(_) | BasicShape::Circle(_) | BasicShape::Ellipse(_) => return None,
+    };
+    Some((path, fill))
+}
+
+/// A rectangle with round corners, clockwise. It begins at the lower end of the first corner, or at
+/// the other end on the upper edge.
+pub(crate) fn rounded_rect_path(
+    rect: LayoutRect,
+    radii: &BorderRadius,
+    begins_on_top: bool,
+) -> BezPath {
+    let (left, top) = (rect.min.x as f64, rect.min.y as f64);
+    let (right, bottom) = (rect.max.x as f64, rect.max.y as f64);
+    let vector = |radius: LayoutSize| Vec2::new(radius.width as f64, radius.height as f64);
+    let (one, two) = (vector(radii.top_left), vector(radii.top_right));
+    let (three, four) = (vector(radii.bottom_right), vector(radii.bottom_left));
+    let mut corners = [
+        (Point::new(left + one.x, top + one.y), one, 180f64),
+        (Point::new(right - two.x, top + two.y), two, 270.),
+        (Point::new(right - three.x, bottom - three.y), three, 0.),
+        (Point::new(left + four.x, bottom - four.y), four, 90.),
+    ];
+    let mut path = BezPath::new();
+    if begins_on_top {
+        path.move_to((left + one.x, top));
+        corners.rotate_left(1);
+    }
+    for (center, radii, quarter) in corners {
+        let quarter = quarter.to_radians();
+        let start = center + Vec2::new(radii.x * quarter.cos(), radii.y * quarter.sin());
+        if path.elements().is_empty() {
+            path.move_to(start);
+        } else {
+            path.line_to(start);
+        }
+        if radii.x > 0. && radii.y > 0. {
+            let arc = Arc::new(center, radii, quarter, 90f64.to_radians(), 0.);
+            arc.to_cubic_beziers(TOLERANCE, |one, two, end| path.curve_to(one, two, end));
+        }
+    }
+    path
+}
+
 impl Outline {
     /// The outline of a `polygon()`, `path()` or `shape()` in a reference box. `zoom` counts for
     /// `path()`, whose numbers have no units.
     pub(crate) fn of_shape(shape: &BasicShape, reference: LayoutRect, zoom: f32) -> Option<Self> {
-        let width = CSSPixelLength::new(reference.width());
-        let height = CSSPixelLength::new(reference.height());
-        let diagonal = (reference.width() as f64).hypot(reference.height() as f64) / SQRT_2;
-        let along_x = |length: &LengthPercentage| length.resolve(width).px() as f64;
-        let along_y = |length: &LengthPercentage| length.resolve(height).px() as f64;
-        let (path, fill) = match shape {
-            BasicShape::Polygon(polygon) => {
-                let mut points = polygon
-                    .coordinates
-                    .iter()
-                    .map(|point| Point::new(along_x(&point.0), along_y(&point.1)));
-                let mut path = BezPath::new();
-                path.move_to(points.next()?);
-                points.for_each(|point| path.line_to(point));
-                (path, polygon.fill)
-            },
-            BasicShape::PathOrShape(PathOrShapeFunction::Path(path)) => {
-                let zoom = zoom as f64;
-                let number = |number: &f32| *number as f64 * zoom;
-                let mut pen = Pen::default();
-                for command in path.commands() {
-                    pen.draw(
-                        command,
-                        &Units {
-                            along_x: &number,
-                            along_y: &number,
-                            place_x: &number,
-                            place_y: &number,
-                            place: &|place| {
-                                Point::new(number(&place.horizontal), number(&place.vertical))
-                            },
-                            radius: &number,
-                            degrees: &|angle| *angle as f64,
-                        },
-                    );
-                }
-                (pen.path, path.fill)
-            },
-            BasicShape::PathOrShape(PathOrShapeFunction::Shape(shape)) => {
-                let mut pen = Pen::default();
-                for command in shape.commands() {
-                    pen.draw(
-                        command,
-                        &Units {
-                            along_x: &along_x,
-                            along_y: &along_y,
-                            place_x: &along_x,
-                            place_y: &along_y,
-                            place: &|place| {
-                                Point::new(along_x(&place.horizontal), along_y(&place.vertical))
-                            },
-                            radius: &|length| {
-                                length.resolve(CSSPixelLength::new(diagonal as f32)).px() as f64
-                            },
-                            degrees: &|angle| angle.degrees() as f64,
-                        },
-                    );
-                }
-                (pen.path, shape.fill)
-            },
-            BasicShape::Rect(_) | BasicShape::Circle(_) | BasicShape::Ellipse(_) => return None,
-        };
+        let (path, fill) = path_of_shape(shape, reference, zoom)?;
         Some(Self::flatten(
             path,
             reference.min.to_vector(),
@@ -101,61 +151,23 @@ impl Outline {
         ))
     }
 
+    /// What a `<clipPath>` leaves of a box in this place.
+    pub(crate) fn of_clip_path(clip_path: &DrawnClipPath, reference: LayoutRect, zoom: f32) -> Self {
+        let scale = if clip_path.is_relative {
+            Affine::scale_non_uniform(reference.width() as f64, reference.height() as f64)
+        } else {
+            Affine::scale(zoom as f64)
+        };
+        Self::flatten(
+            scale * clip_path.outline.clone(),
+            reference.min.to_vector(),
+            clip_path.is_even_odd,
+        )
+    }
+
     /// The outline of a rectangle with round corners.
     pub(crate) fn of_rounded_rect(rect: LayoutRect, radii: &BorderRadius) -> Self {
-        let mut path = BezPath::new();
-        let (left, top) = (rect.min.x as f64, rect.min.y as f64);
-        let (right, bottom) = (rect.max.x as f64, rect.max.y as f64);
-        let mut corner = |x: f64, y: f64, width: f32, height: f32, quarter: f64| {
-            let center = Point::new(x, y);
-            let radii = Vec2::new(width as f64, height as f64);
-            let arc = Arc::new(center, radii, quarter.to_radians(), 90f64.to_radians(), 0.);
-            let start = center +
-                Vec2::new(
-                    radii.x * quarter.to_radians().cos(),
-                    radii.y * quarter.to_radians().sin(),
-                );
-            if path.elements().is_empty() {
-                path.move_to(start);
-            } else {
-                path.line_to(start);
-            }
-            if width > 0. && height > 0. {
-                arc.to_cubic_beziers(TOLERANCE, |one, two, end| path.curve_to(one, two, end));
-            }
-        };
-        let radius = radii.top_left;
-        corner(
-            left + radius.width as f64,
-            top + radius.height as f64,
-            radius.width,
-            radius.height,
-            180.,
-        );
-        let radius = radii.top_right;
-        corner(
-            right - radius.width as f64,
-            top + radius.height as f64,
-            radius.width,
-            radius.height,
-            270.,
-        );
-        let radius = radii.bottom_right;
-        corner(
-            right - radius.width as f64,
-            bottom - radius.height as f64,
-            radius.width,
-            radius.height,
-            0.,
-        );
-        let radius = radii.bottom_left;
-        corner(
-            left + radius.width as f64,
-            bottom - radius.height as f64,
-            radius.width,
-            radius.height,
-            90.,
-        );
+        let path = rounded_rect_path(rect, radii, false);
         Self::flatten(path, LayoutVector2D::zero(), false)
     }
 

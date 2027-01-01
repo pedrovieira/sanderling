@@ -31,6 +31,7 @@ use stylo_atoms::Atom;
 use servo_url::outside::leads_outside;
 use stylo_dom::ElementState;
 
+use crate::dom::navigation::navigation::NavigateSource;
 use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
@@ -117,6 +118,10 @@ pub(crate) struct HTMLFormElement {
 
     /// <https://html.spec.whatwg.org/multipage/#planned-navigation>
     planned_navigation: Cell<usize>,
+    /// Added for Sanderling: what the event of the planned navigation says about it.
+    planned_by_user: Cell<bool>,
+    planned_submitter: MutNullableDom<Element>,
+    planned_data: MutNullableDom<FormData>,
 
     /// <https://html.spec.whatwg.org/multipage/#attr-form-rel>
     #[no_trace]
@@ -145,6 +150,9 @@ impl HTMLFormElement {
             firing_submission_events: Cell::new(false),
             rel_list: Default::default(),
             planned_navigation: Default::default(),
+            planned_by_user: Default::default(),
+            planned_submitter: Default::default(),
+            planned_data: Default::default(),
             relations: Cell::new(LinkRelations::empty()),
         }
     }
@@ -814,6 +822,50 @@ impl HTMLFormElement {
             .set_state(cx.no_gc(), ElementState::INVALID, is_any_invalid);
     }
 
+    /// Added for Sanderling: step 11 of <https://html.spec.whatwg.org/multipage/#form-submission-algorithm>
+    fn close_dialog_around(&self, cx: &mut JSContext, submitter: FormSubmitterElement) {
+        // Step 11.1. If form does not have an ancestor dialog element, then return.
+        // Step 11.2. Let subject be form's nearest ancestor dialog element.
+        let Some(subject) = self
+            .upcast::<Node>()
+            .ancestors()
+            .find_map(DomRoot::downcast::<HTMLDialogElement>)
+        else {
+            return;
+        };
+
+        // Step 11.3. Let result be null.
+        // Step 11.4. If submitter is an input element whose type attribute is in the Image Button
+        // state, then let (x, y) be the selected coordinate, and set result to "x,y".
+        let coordinate = match submitter {
+            FormSubmitterElement::Input(input) => match *input.input_type() {
+                InputType::Image(ref image) => Some(image.selected_coordinate()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let result = if let Some(coordinate) = coordinate {
+            Some(DOMString::from(format!(
+                "{},{}",
+                coordinate.x, coordinate.y
+            )))
+        } else {
+            // Step 11.5. Otherwise, if submitter is a submit button, then set result to submitter's
+            // optional value.
+            let element = match submitter {
+                FormSubmitterElement::Input(input) => Some(input.upcast::<Element>()),
+                FormSubmitterElement::Button(button) => Some(button.upcast::<Element>()),
+                FormSubmitterElement::Form(_) => None,
+            };
+            element.and_then(|element| {
+                element.get_nullable_string_attribute(&local_name!("value"))
+            })
+        };
+
+        // Step 11.6. Close the dialog subject with result and null.
+        subject.close_the_dialog(cx, result, None);
+    }
+
     /// [Form submission](https://html.spec.whatwg.org/multipage/#concept-form-submit)
     pub(crate) fn submit(
         &self,
@@ -917,49 +969,8 @@ impl HTMLFormElement {
         // Step 10. Let method be the submitter element's method.
         let method = submitter.method();
         // Step 11. If method is dialog, then:
-        //
-        // Added for Sanderling.
-        if matches!(method, FormMethod::Dialog) {
-            // Step 11.1. If form does not have an ancestor dialog element, then return.
-            // Step 11.2. Let subject be form's nearest ancestor dialog element.
-            let Some(subject) = self
-                .upcast::<Node>()
-                .ancestors()
-                .find_map(DomRoot::downcast::<HTMLDialogElement>)
-            else {
-                return;
-            };
-            // Step 11.3. Let result be null.
-            // Step 11.4. If submitter is an input element whose type attribute is in the Image
-            // Button state, then let result be its selected coordinate.
-            // Step 11.5. Otherwise, if submitter is a submit button, then set result to
-            // submitter's optional value.
-            let (result, source) = match submitter {
-                FormSubmitterElement::Input(input) => {
-                    let result = match &*input.input_type() {
-                        InputType::Image(image) => {
-                            let place = image.selected_coordinate();
-                            Some(DOMString::from(format!("{},{}", place.x, place.y)))
-                        },
-                        _ => input
-                            .upcast::<Element>()
-                            .get_attribute_string_value(&local_name!("value"))
-                            .map(DOMString::from),
-                    };
-                    (result, Some(DomRoot::from_ref(input.upcast::<Element>())))
-                },
-                FormSubmitterElement::Button(button) => (
-                    button
-                        .upcast::<Element>()
-                        .get_attribute_string_value(&local_name!("value"))
-                        .map(DOMString::from),
-                    Some(DomRoot::from_ref(button.upcast::<Element>())),
-                ),
-                FormSubmitterElement::Form(_) => (None, None),
-            };
-            // Step 11.6. Close the dialog subject with result and submitter.
-            subject.close_the_dialog(cx, result, source);
-            // Step 11.7. Return.
+        if method == FormMethod::Dialog {
+            self.close_dialog_around(cx, submitter);
             return;
         }
 
@@ -1058,6 +1069,24 @@ impl HTMLFormElement {
         ) {
             return;
         }
+
+        // Added for Sanderling: for the Navigation API of the page, if it uses that.
+        let hears_of_it = target_document
+            .as_ref()
+            .is_some_and(|document| document.window().existing_navigation().is_some());
+        let is_from_user = submit_method_flag == SubmittedFrom::NotFromForm &&
+            doc.window().has_transient_activation();
+        self.planned_by_user.set(is_from_user);
+        let submitting_element = match &submitter {
+            FormSubmitterElement::Form(form) => Some(form.upcast::<Element>()),
+            FormSubmitterElement::Input(input) => Some(input.upcast::<Element>()),
+            FormSubmitterElement::Button(button) => Some(button.upcast::<Element>()),
+        };
+        self.planned_submitter
+            .set(submitting_element.filter(|_| hears_of_it));
+        let data = (hears_of_it && method == FormMethod::Post)
+            .then(|| FormData::new(cx, Some(form_data.clone()), &self.global()));
+        self.planned_data.set(data.as_deref());
 
         // Step 26. Select the appropriate row in the table below based on scheme as given by the first cell of each row.
         // Then, select the appropriate cell on that row based on method as given in the first cell of each column.
@@ -1317,12 +1346,19 @@ impl HTMLFormElement {
             }
 
             // 4.2 Navigate targetNavigable to url
+            let form = form.root();
+            let (submitter, form_data) = (form.planned_submitter.take(), form.planned_data.take());
             navigate(
                 cx,
                 &window.root(),
                 history_handling,
                 false,
                 load_data,
+                NavigateSource {
+                    is_user: form.planned_by_user.get(),
+                    element: submitter.as_deref(),
+                    form_data: form_data.as_deref(),
+                },
             )
         });
 
@@ -1450,7 +1486,7 @@ impl HTMLFormElement {
                     HTMLElementTypeId::HTMLInputElement => {
                         let input = child.downcast::<HTMLInputElement>().unwrap();
                         let (ref mut form_datums, should_continue) =
-                            input.form_datums(submitter, encoding);
+                            input.form_datums(cx, submitter, encoding);
                         data_set.append(form_datums);
                         if should_continue {
                             continue;
@@ -1511,7 +1547,7 @@ impl HTMLFormElement {
             {
                 // Step: 5.11.2 Let dir be the string "ltr" if the directionality of the element is 'ltr',
                 // and "rtl" otherwise (i.e., when the directionality of the element is 'rtl').
-                let dir = DOMString::from(child_element.directionality());
+                let dir = DOMString::from_static(child_element.directionality());
 
                 // Step: 5.11.3 Create an entry with dirname and dir, and append it to entry list.
                 data_set.push(FormDatum {
@@ -1584,6 +1620,7 @@ impl HTMLFormElement {
             .upcast::<EventTarget>()
             .fire_bubbling_cancelable_event(cx, atom!("reset"));
         if !reset {
+            self.marked_for_reset.set(false);
             return;
         }
 
@@ -1725,13 +1762,13 @@ impl From<FormDatum> for FormDatumUnrooted {
     }
 }
 
-#[derive(JSTraceable, MallocSizeOf)]
+#[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(crate) enum FormDatumValue {
     File(DomRoot<File>),
     String(DOMString),
 }
 
-#[derive(JSTraceable, MallocSizeOf)]
+#[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(crate) struct FormDatum {
     pub(crate) ty: DOMString,
     pub(crate) name: DOMString,
@@ -1754,7 +1791,7 @@ pub(crate) enum FormEncType {
     MultipartFormData,
 }
 
-#[derive(Clone, Copy, MallocSizeOf)]
+#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
 pub(crate) enum FormMethod {
     Get,
     Post,

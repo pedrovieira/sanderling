@@ -27,18 +27,23 @@ use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use script_bindings::cell::DomRefCell;
 use script_bindings::error::Fallible;
 use servo_media::player::video::VideoFrame;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
-use crate::dom::bindings::codegen::Bindings::HTMLVideoElementBinding::HTMLVideoElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLVideoElementBinding::{
+    HTMLVideoElementMethods, VideoFrameCallbackMetadata, VideoFrameRequestCallback,
+};
+use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{DomRoot, LayoutDom};
+use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::csp::{GlobalCspReporting, Violation};
-use crate::dom::document::Document;
+use crate::dom::document::{AnimationFrameCallback, Document};
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::globalscope::GlobalScope;
@@ -70,6 +75,12 @@ pub(crate) struct HTMLVideoElement {
     /// A copy of the last frame
     #[no_trace]
     last_frame: DomRefCell<Option<VideoFrame>>,
+    /// <https://wicg.github.io/video-rvfc/#video-frame-request-callback-list>
+    frame_callbacks: DomRefCell<Vec<(u32, TracedCallback<VideoFrameRequestCallback>)>>,
+    frame_callback_id: Cell<u32>,
+    /// When the picture came that they will be called for, if there is one.
+    #[no_trace]
+    picture_shown: Cell<Option<CrossProcessInstant>>,
     #[cfg(feature = "webgpu")]
     #[conditional_malloc_size_of]
     /// Planar texture for WebGPU
@@ -90,6 +101,9 @@ impl HTMLVideoElement {
             generation_id: Cell::new(0),
             load_blocker: Default::default(),
             last_frame: Default::default(),
+            frame_callbacks: Default::default(),
+            frame_callback_id: Default::default(),
+            picture_shown: Default::default(),
             #[cfg(feature = "webgpu")]
             planar_texture: DomRefCell::new(None),
         }
@@ -135,6 +149,46 @@ impl HTMLVideoElement {
 
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
         true
+    }
+
+    /// Another picture has come.
+    pub(crate) fn picture_shown(&self) {
+        if self.frame_callbacks.borrow().is_empty() {
+            return;
+        }
+        if self.picture_shown.replace(Some(CrossProcessInstant::now())).is_none() {
+            let callback = AnimationFrameCallback::VideoFrame { video: Dom::from_ref(self) };
+            self.owner_document().request_animation_frame(callback);
+        }
+    }
+
+    /// <https://wicg.github.io/video-rvfc/#video-rvfc-procedures>
+    pub(crate) fn run_frame_callbacks(&self, cx: &mut JSContext, now: f64) {
+        let Some(shown) = self.picture_shown.take() else {
+            return;
+        };
+        let (presented_frames, media_time) = self.htmlmediaelement.shown();
+        let time = self.global().performance(cx).to_dom_high_res_time_stamp(shown);
+        // One may take back another, and those that are added wait for the next picture.
+        let ids: Vec<u32> = self.frame_callbacks.borrow().iter().map(|(id, _)| *id).collect();
+        for id in ids {
+            let mut callbacks = self.frame_callbacks.borrow_mut();
+            let Some(index) = callbacks.iter().position(|(other, _)| *other == id) else {
+                continue;
+            };
+            let callback = callbacks.remove(index).1.root(cx);
+            drop(callbacks);
+            let metadata = VideoFrameCallbackMetadata {
+                presentationTime: time,
+                expectedDisplayTime: Finite::wrap(now),
+                width: self.video_width.get().unwrap_or(0),
+                height: self.video_height.get().unwrap_or(0),
+                mediaTime: Finite::wrap(media_time),
+                presentedFrames: presented_frames,
+                processingDuration: None,
+            };
+            let _ = callback.Call__(cx, Finite::wrap(now), &metadata, ExceptionHandling::Report);
+        }
     }
 
     /// Gets the copy of the video frame at the current playback position,
@@ -436,6 +490,22 @@ impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
     fn GetVideoPlaybackQuality(&self, cx: &mut JSContext) -> DomRoot<VideoPlaybackQuality> {
         let (total, dropped) = self.htmlmediaelement.frame_counts();
         VideoPlaybackQuality::new(cx, &self.owner_window(), total, dropped)
+    }
+
+    /// <https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-requestvideoframecallback>
+    fn RequestVideoFrameCallback(
+        &self,
+        callback: RootedCallback<VideoFrameRequestCallback>,
+    ) -> u32 {
+        let id = self.frame_callback_id.get().wrapping_add(1);
+        self.frame_callback_id.set(id);
+        self.frame_callbacks.borrow_mut().push((id, callback.to_traced()));
+        id
+    }
+
+    /// <https://wicg.github.io/video-rvfc/#dom-htmlvideoelement-cancelvideoframecallback>
+    fn CancelVideoFrameCallback(&self, handle: u32) {
+        self.frame_callbacks.borrow_mut().retain(|(id, _)| *id != handle);
     }
 
     // For testing purposes only. This is not an event from

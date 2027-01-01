@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use app_units::Au;
 use fonts::{
     FallbackFontSelectionOptions, FontContext, FontDescriptor, FontFamilyDescriptor,
-    FontSearchScope, FontTemplateRefMethods, fallback_font_families,
+    FontIdentifier, FontSearchScope, FontTemplateRefMethods, fallback_font_families,
 };
 use icu_locale_core::subtags::Language;
 use net_traits::image_cache::FontResolver;
@@ -213,11 +213,31 @@ impl SvgFontResolver {
         });
         // Sanderling: without any of its fonts, text shows in the browser's own font. The drawing
         // library would leave it out.
-        let default_family = FontFamilyDescriptor::new(
+        // It can't read some fonts of the system either, so others follow.
+        let named = |name: &str| {
+            SingleFontFamily::FamilyName(FamilyName {
+                name: name.into(),
+                syntax: FontFamilyNameSyntax::Quoted,
+            })
+        };
+        let last_families = [
             SingleFontFamily::Generic(GenericFontFamily::None),
-            FontSearchScope::Local,
-        );
-        for family_descriptor in families.chain([default_family]) {
+            named("Times New Roman"),
+            SingleFontFamily::Generic(GenericFontFamily::SansSerif),
+            named("Arial"),
+        ]
+        .into_iter()
+        .chain(
+            fallback_font_families(FallbackFontSelectionOptions::new(
+                'a',
+                None,
+                Language::UNKNOWN,
+            ))
+            .into_iter()
+            .map(named),
+        )
+        .map(|family| FontFamilyDescriptor::new(family, FontSearchScope::Local));
+        for family_descriptor in families.chain(last_families) {
             let templates = self
                 .context
                 .matching_templates(&font_descriptor, &family_descriptor);
@@ -240,8 +260,18 @@ impl SvgFontResolver {
             };
 
             let Ok(data_and_index) = font_ref.font_data_and_index() else {
+                log::warn!("Cannot read a font for a drawing: {family_descriptor:?}");
                 continue;
             };
+            // The drawing library needs outlines. The system can also draw letters without them.
+            if matches!(*font_ref.identifier(), FontIdentifier::Local(_)) &&
+                font_ref
+                    .glyph_index('a')
+                    .is_some_and(|glyph| !font_ref.has_outline(glyph))
+            {
+                log::warn!("A font for a drawing has no outlines: {family_descriptor:?}");
+                continue;
+            }
             let file: FontFile = (
                 Arc::new(data_and_index.data.clone()),
                 data_and_index.index as usize,
@@ -250,7 +280,7 @@ impl SvgFontResolver {
             if is_split {
                 self.split_families.lock().unwrap().insert(
                     address(&*file.0, file.1),
-                    (font_descriptor.clone(), family_descriptor),
+                    (font_descriptor.clone(), family_descriptor.clone()),
                 );
             }
             let mut cache = self.cache.lock().unwrap();
@@ -264,7 +294,10 @@ impl SvgFontResolver {
                     }
                     return Some(id);
                 },
-                Ok(None) => continue,
+                Ok(None) => {
+                    log::warn!("Cannot use a font for a drawing: {family_descriptor:?}");
+                    continue;
+                },
                 Err(()) => {
                     drop(cache);
                     id_in_foreign_database(&file, database)
@@ -364,6 +397,7 @@ fn font_to_fontdescriptor(font: &Font) -> FontDescriptor {
         variation_settings,
         synthesis_weight: FontSynthesis::Auto,
         optical_sizing: FontOpticalSizing::Auto,
+        size_adjust: None,
     }
 }
 
@@ -377,6 +411,7 @@ fn fallback_descriptor() -> FontDescriptor {
         variation_settings: vec![],
         synthesis_weight: FontSynthesis::Auto,
         optical_sizing: FontOpticalSizing::Auto,
+        size_adjust: None,
     }
 }
 

@@ -43,7 +43,7 @@ use net_traits::fetch::headers::get_value_from_header_list;
 use net_traits::http_status::HttpStatus;
 use net_traits::page_redirects::{self, PageRedirect};
 use net_traits::policy_container::{EmbedderPolicyValue, RequestPolicyContainer};
-use net_traits::cookie_context::CookieContext;
+use net_traits::cookie_context::{CookieContext, PassedOn};
 use net_traits::pub_domains::{is_same_site, reg_suffix};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination, Initiator,
@@ -108,6 +108,7 @@ use crate::http_cache::{
     invalidate_cached_resources, is_early_page, refresh,
 };
 use crate::page_order::wait_for_more_important_files;
+use crate::service_workers;
 use crate::proxy::{self, Routes, Server};
 use crate::inspector;
 use crate::request_filter::{self, Action, Stage};
@@ -1042,58 +1043,19 @@ pub(crate) async fn http_fetch(
     // This is a new async fetch, reset the channel we are waiting on
     *done_chan = None;
     // Step 1. Let request be fetchParams’s request.
-    let request = &mut fetch_params.request;
 
     // Step 2. Let response and internalResponse be null.
     let mut response: Option<Response> = None;
 
-    // Step 3. If request’s service-workers mode is "all", then
-    if request.service_workers_mode == ServiceWorkersMode::All {
-        // Note: Most of these steps can't be implemented and don't make sense to
-        // implement until we have and implementation of "handle fetch" that is called
-        // below.
-        //
-        // Step 3.1. Let requestForServiceWorker be a clone of request.
-        // Step 3.2. If requestForServiceWorker’s body is non-null, then:
-        // Step 3.2.1. Let transformStream be a new TransformStream.
-        // Step 3.2.2. Let transformAlgorithm given chunk be these steps:
-        // Step 3.2.2.1. If fetchParams is canceled, then abort these steps.
-        // Step 3.2.2.2. If chunk is not a Uint8Array object, then terminate fetchParams’s
-        // controller.
-        // Step 3.2.2.3. Otherwise, enqueue chunk in transformStream. The user agent may
-        // split the chunk into implementation-defined practical sizes and enqueue each of
-        // them. The user agent also may concatenate the chunks into an
-        // implementation-defined practical size and enqueue it.
-        // Step 3.2.3. Set up transformStream with transformAlgorithm set to transformAlgorithm.
-        // Step 3.2.4. Set requestForServiceWorker’s body’s stream to the result of
-        // requestForServiceWorker’s body’s stream piped through transformStream.
-        // Step 3.3. Let serviceWorkerStartTime be the coarsened shared current time given
-        // fetchParams’s cross-origin isolated capability.
-        // Step 3.4. Let fetchResponse be the result of invoking handle fetch for
-        // requestForServiceWorker, with fetchParams’s controller and fetchParams’s
-        // cross-origin isolated capability. [HTML] [SW]
-        // Step 3.5. If fetchResponse is a response:
-        // Step 3.5.1. Set response to fetchResponse.
-        // Step 3.5.2. Set fetchParams’s timing info’s final service worker start time
-        // to serviceWorkerStartTime.
-        // Step 3.5.3. Set fetchParams’s timing info’s service worker timing info to
-        // response’s service worker timing info.
-        // Step 3.5.4. If request’s body is non-null, then cancel request’s body with undefined.
-        // Step 3.5.5. Set internalResponse to response, if response is not a filtered
-        // response; otherwise to response’s internal response.
-        // Step 3.5.6. Run the WebDriver BiDi response started steps with request and
-        // response.
-        // Step 3.5.7. If one of the following is true
-        //  - response’s type is "error"
-        //  - request’s mode is "same-origin" and response’s type is "cors"
-        //  - request’s mode is not "no-cors" and response’s type is "opaque"
-        //  - request’s redirect mode is not "manual" and response’s type is "opaqueredirect"
-        //  - request’s redirect mode is not "follow" and response’s URL list has more than one item
-        // then return a network error.
-        // Step 3.6. Otherwise, if fetchResponse is a service worker timing info, then
-        // set fetchParams’s timing info’s service worker timing info to
-        // fetchResponse.
+    // Step 3. If request’s service-workers mode is "all", then ask the worker that controls the
+    // page. Also for the scripts of workers themselves, which are stored.
+    if let Some(answer) = service_workers::handle(fetch_params, done_chan, context).await {
+        if answer.is_network_error() {
+            return answer;
+        }
+        response = Some(answer);
     }
+    let request = &mut fetch_params.request;
 
     // Step 4. If response is null, then:
     if response.is_none() {
@@ -1159,6 +1121,7 @@ pub(crate) async fn http_fetch(
             fetch_params.timing_info.inner().mark_timing_check_failed();
         }
         fetch_result.return_internal = false;
+        service_workers::look_at_page(&fetch_params.request, &fetch_result);
         response = Some(fetch_result);
     }
 
@@ -1176,7 +1139,8 @@ pub(crate) async fn http_fetch(
             cross_origin_resource_policy_check(
                 &request.origin,
                 client.policy_container.embedder_policy.value,
-                &response,
+                // Sanderling: one from a service worker hides its headers and address.
+                response.actual_response(),
                 ForNavigation::No,
             ) == CrossOriginResourcePolicy::Blocked
         })
@@ -3370,7 +3334,7 @@ fn is_no_store_cache(headers: &HeaderMap) -> bool {
 }
 
 /// <https://fetch.spec.whatwg.org/#redirect-status>
-fn is_redirect_status(status: StatusCode) -> bool {
+pub(crate) fn is_redirect_status(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::MOVED_PERMANENTLY |
@@ -3423,7 +3387,7 @@ pub fn serialize_origin(origin: &ImmutableOrigin) -> headers::Origin {
     clippy::collapsible_match,
     reason = "The current way follows the spec more closely"
 )]
-fn append_a_request_origin_header(request: &mut Request) {
+pub(crate) fn append_a_request_origin_header(request: &mut Request) {
     // Step 1. Assert: request’s origin is not "client".
     let Origin::Origin(request_origin) = &request.origin else {
         panic!("origin cannot be \"client\" at this point in time");
@@ -3475,7 +3439,24 @@ fn append_a_request_origin_header(request: &mut Request) {
 
         // Step 4.2. Append (`Origin`, serializedOrigin) to request’s header list.
         request.headers.typed_insert(serialized_origin);
+        // Sanderling: the one that has opened the page, not the worker.
+        if let Some(passed_on) = passed_on(request) &&
+            let Some(origin) = &passed_on.origin
+        {
+            let origin = HeaderValue::from_bytes(origin);
+            let origin = origin.unwrap_or(HeaderValue::from_static("null"));
+            request.headers.insert(header::ORIGIN, origin);
+        }
     }
+}
+
+/// Added for Sanderling: what is known of the page whose request a service worker passes on. A page's
+/// process could make it up, so it only counts for the server of its own origin.
+fn passed_on(request: &Request) -> Option<PassedOn> {
+    let is_own = matches!(&request.origin, Origin::Origin(own) if
+        request.url_list.iter().all(|url| url.origin() == *own));
+    let passed_on = request.passed_on.as_ref()?;
+    (is_own && request.mode == RequestMode::SameOrigin).then(|| (**passed_on).clone())
 }
 
 /// <https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-append-the-fetch-metadata-headers-for-a-request>
@@ -3565,14 +3546,17 @@ fn set_the_sec_fetch_mode_header(r: &mut Request) {
 
     // Step 2. Let header be a Structured Header whose value is a token.
     // Step 3. Set header’s value to r’s mode.
-    let header = &r.mode;
+    let header = match passed_on(r) {
+        Some(_) => &RequestMode::Navigate,
+        None => &r.mode,
+    };
 
     // Step 4. Set a structured field value `Sec-Fetch-Mode`/header in r’s header list.
     r.headers.typed_insert(SecFetchMode::from(header));
 }
 
 /// <https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-site>
-fn set_the_sec_fetch_site_header(r: &mut Request) {
+pub(crate) fn set_the_sec_fetch_site_header(r: &mut Request) {
     // The webappsec spec seems to have a similar issue as
     // https://github.com/whatwg/fetch/issues/1773
     let Origin::Origin(request_origin) = &r.origin else {
@@ -3621,6 +3605,11 @@ fn set_the_sec_fetch_site_header(r: &mut Request) {
 
     // Step 6. Set a structured field value `Sec-Fetch-Site`/header in r’s header list.
     r.headers.typed_insert(header);
+    if let Some(site) = passed_on(r).and_then(|passed_on| passed_on.site) &&
+        let Ok(site) = HeaderValue::from_bytes(&site)
+    {
+        r.headers.insert("sec-fetch-site", site);
+    }
 }
 
 /// <https://w3c.github.io/webappsec-fetch-metadata/#abstract-opdef-set-user>

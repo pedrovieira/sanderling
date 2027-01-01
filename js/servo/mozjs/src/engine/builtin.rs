@@ -265,7 +265,13 @@ pub(crate) unsafe fn ExecuteRegExpNoStatics(
     let which = if test { Builtin::RegExpTest } else { Builtin::RegExpExec };
     let regexp = to_object(*reobj.ptr).into();
     let Some(v) = cx.call_builtin(which, regexp, &[text]) else { return false };
-    *rval.ptr = from_value(v);
+    // SpiderMonkey says null when nothing matches, also when it is only asked whether something does.
+    let result = from_value(v);
+    *rval.ptr = if test && result.is_boolean() && !result.to_boolean() {
+        crate::sys::jsval::NullValue()
+    } else {
+        result
+    };
     let last = cx.scope().get_named(to_object(*reobj.ptr).into(), "lastIndex");
     let Some(last) = cx.checked(last) else { return false };
     *indexp = last.as_number().unwrap_or(0.0) as usize;

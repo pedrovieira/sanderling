@@ -95,7 +95,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSender;
 use servo_base::id::{
     BrowsingContextId, HistoryStateId, PipelineId, PipelineNamespace, ScriptEventLoopId,
-    ServiceWorkerId, WebViewId, WorkerId,
+    WebViewId, WorkerId,
 };
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 use servo_base::{Epoch, generic_channel};
@@ -103,15 +103,17 @@ use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::opts::{self, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
+use servo_constellation_traits::navigation_entries::NavigationEntryId;
 #[cfg(feature = "devtools")]
 use servo_constellation_traits::{
     HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
 };
+use servo_constellation_traits::service_workers::NewServiceWorker;
 use servo_constellation_traits::{
     LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
     ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
-    ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
-    WindowSizeType,
+    ScrollStateUpdate, StructuredSerializedData, TargetSnapshotParams, WindowSizeType,
+    WorkerGlobalScopeInit,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
@@ -126,6 +128,7 @@ use style::thread_state::{self, ThreadState};
 use stylo_atoms::Atom;
 use timers::{TimerEventRequest, TimerId, TimerScheduler};
 use url::{Position, Url};
+use uuid::Uuid;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::{WebGPUDevice, WebGPUMsg};
 
@@ -138,7 +141,8 @@ use crate::dom::bindings::conversions::{
     ConversionResult, FromJSValConvertible, StringificationBehavior,
 };
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::refcounted::{LivePromiseReferences, Trusted};
+use crate::dom::bindings::refcounted::LivePromiseReferences;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::{CspReporting, GlobalCspReporting, Violation};
@@ -149,9 +153,12 @@ use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument, visited};
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmliframeelement::{HTMLIFrameElement, IframeContext, ProcessingMode};
+use crate::dom::navigation::navigation::Outcome;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::servoparser::{ParserContext, ServoParser};
 #[cfg(feature = "devtools")]
 use crate::dom::types::DebuggerGlobalScope;
@@ -221,6 +228,10 @@ const NEXT_PICTURE_LIMIT: Duration = Duration::from_millis(12);
 
 /// Added for Sanderling: the longest such time, unless a rendering takes more than half of it.
 const LONGEST_PAUSE_BETWEEN_RENDERINGS: Duration = Duration::from_millis(200);
+
+/// Added for Sanderling: how long nobody looks at a page before [`ScriptThread::rest_while_hidden`].
+/// Who goes back and forth between two tabs should not wait for either.
+const REST_AFTER: Duration = Duration::from_secs(10);
 
 /// Added for Sanderling: how many pages and frames can close before their memory is given back. Each
 /// keeps some hundred KiB to some MiB, much of it out of sight of the JavaScript engine.
@@ -531,6 +542,13 @@ pub struct ScriptThread {
     /// Added for Sanderling: how many pages and frames were closed since the last garbage collection
     /// by [`Self::keep_memory_low`].
     closed_pages: Cell<usize>,
+    /// Added for Sanderling: when all pages of this thread were hidden, for [`Self::rest_while_hidden`].
+    hidden_since: Cell<Option<Instant>>,
+    /// Added for Sanderling: set when it is time for [`Self::rest_while_hidden`].
+    needs_rest: Arc<AtomicBool>,
+    /// Added for Sanderling: whether nobody has seen the pages since [`Self::rest_while_hidden`]
+    /// collected their garbage. It is only left to set the memory aside then.
+    has_rested: Cell<bool>,
     /// Added for Sanderling: whether many pages had gone away before the last collection. What was
     /// still on its way then can have kept some of them.
     has_to_look_again: Cell<bool>,
@@ -1299,6 +1317,9 @@ impl ScriptThread {
                     last_memory_check: Default::default(),
                     memory_after_collection: Cell::new(usize::MAX),
                     closed_pages: Default::default(),
+                    hidden_since: Default::default(),
+                    needs_rest: Default::default(),
+                    has_rested: Default::default(),
                     has_to_look_again: Default::default(),
                     next_collection: Default::default(),
                     next_idle_collection: Default::default(),
@@ -1402,17 +1423,102 @@ impl ScriptThread {
         // Many pages only start to build themselves then. With nothing to compare with, this looks
         // at least twice, and waits for longer if scripts are still busy.
         self.schedule_tidy_up(0, Duration::from_secs(1));
+        // A tab that opens behind the others is never told that it is hidden.
+        self.note_whether_hidden();
+    }
+
+    /// Added for Sanderling: to be called when a page may have been hidden or shown.
+    fn note_whether_hidden(&self) {
+        let is_hidden = self.is_hidden();
+        if !is_hidden {
+            self.hidden_since.set(None);
+            self.has_rested.set(false);
+        } else if self.hidden_since.get().is_none() {
+            self.hidden_since.set(Some(Instant::now()));
+            self.schedule_rest(REST_AFTER);
+        }
+    }
+
+    /// Whether there are pages, and nobody sees any of them.
+    fn is_hidden(&self) -> bool {
+        let documents = self.documents.borrow();
+        let mut documents = documents.iter().peekable();
+        documents.peek().is_some() && documents.all(|(_, document)| document.is_tab_hidden())
+    }
+
+    fn schedule_rest(&self, delay: Duration) {
+        let needs_rest = self.needs_rest.clone();
+        self.schedule_timer(TimerEventRequest {
+            callback: Box::new(move || needs_rest.store(true, Ordering::Relaxed)),
+            duration: delay,
+        });
+    }
+
+    /// Added for Sanderling: people keep many tabs open and look at one of them. When all pages of
+    /// this thread have been hidden for a while, they keep what cannot be made again. Compiled code
+    /// can: a function that still runs is compiled when it is called next. What is left is set
+    /// aside, so that the system can use the room until the page needs it. A page that can be heard
+    /// or is in a call goes on as it is.
+    fn rest_while_hidden(&self, cx: &mut JSContext) {
+        const LOOK_AGAIN: Duration = Duration::from_secs(10);
+        /// A timer can be a little early.
+        const EARLY: Duration = Duration::from_millis(100);
+
+        if !self.needs_rest.swap(false, Ordering::Relaxed) || !self.is_hidden() {
+            return;
+        }
+        let since = self.hidden_since.get();
+        if since.is_none_or(|since| since.elapsed() + EARLY < REST_AFTER) {
+            // They were shown and hidden again meanwhile. There is another timer for that.
+            return;
+        }
+        if self.is_settling.get() ||
+            self.is_loading_a_page() ||
+            self.documents
+                .borrow()
+                .iter()
+                .any(|(_, document)| {
+                    document.plays_sound() || document.window().calls().is_connected()
+                })
+        {
+            self.schedule_rest(LOOK_AGAIN);
+            return;
+        }
+        if !self.has_rested.replace(true) {
+            for (_, document) in self.documents.borrow().iter() {
+                document.window().image_cache().release_unused_images();
+            }
+            self.collect_garbage(cx, GCReason::MEM_PRESSURE);
+            return;
+        }
+        // Pages that somebody looks at may be in the same process otherwise.
+        if opts::get().multiprocess {
+            let _step = Step::new("setting memory aside");
+            servo_allocator::set_memory_aside();
+        }
     }
 
     /// Added for Sanderling: nearly all that scripts make while a page builds itself is still in
     /// use then, so collections would find little garbage and only hold up the page. The memory is
     /// tidied up afterwards in any case.
+    ///
+    /// A YouTube video makes about 250 MiB until it is there. With [`ROOM`] that takes three
+    /// collections of 30 to 50 ms, and one with [`MOST_ROOM`]. So a page gets more of it if the
+    /// computer has much memory that nobody uses. Of many pages that load at once, the later ones
+    /// find less.
     fn leave_room_while_loading(&self, cx: &mut JSContext) {
-        const ROOM: u32 = 96 << 20;
+        const ROOM: usize = 96 << 20;
+        const MOST_ROOM: usize = 192 << 20;
+        const SHARE: usize = 128;
 
         let needs_room = self.is_settling.get() || self.is_loading_a_page();
         if self.has_room.replace(needs_room) != needs_room {
-            let bytes = if needs_room { ROOM } else { 0 };
+            let bytes = if needs_room {
+                let unused = servo_allocator::unused_memory().unwrap_or(0);
+                (ROOM + unused / SHARE).min(MOST_ROOM) as u32
+            } else {
+                0
+            };
             // SAFETY: This only sets a number.
             unsafe { JS_SetGCParameter(cx, JSGCParamKey::JSGC_MAX_NURSERY_BYTES, bytes) };
         }
@@ -1497,6 +1603,8 @@ impl ScriptThread {
     /// much since the last time: extensions can work for seconds after their page has loaded.
     fn tidy_up_after_load(&self, cx: &mut JSContext) {
         const MUCH: u32 = 16 << 20;
+        /// A collection looks at everything, which has to come back for that if it was set aside.
+        const MUCH_AT_REST: u32 = 64 << 20;
         const BUSY: u32 = 2 << 20;
         const MOST_PUT_OFF: u8 = 8;
         const LITTLE: u32 = 128 << 10;
@@ -1509,7 +1617,12 @@ impl ScriptThread {
             return;
         }
         if !self.needs_tidy_up.swap(false, Ordering::Relaxed) {
-            if heap > self.tidied_heap.get().saturating_add(MUCH) &&
+            let much = if self.has_rested.get() {
+                MUCH_AT_REST
+            } else {
+                MUCH
+            };
+            if heap > self.tidied_heap.get().saturating_add(much) &&
                 !self.would_collecting_stop_a_game()
             {
                 self.schedule_tidy_up(heap, SOON);
@@ -1565,7 +1678,7 @@ impl ScriptThread {
             return;
         }
         self.times_put_off.set(0);
-        self.collect_garbage(cx);
+        self.collect_garbage(cx, GCReason::API);
         if !is_second_look {
             // Scripts can have been in the middle of something, and let go of what they held then
             // without making much that is new. An extension that unpacks its lists does this.
@@ -1636,7 +1749,7 @@ impl ScriptThread {
         {
             return;
         }
-        self.collect_garbage(cx);
+        self.collect_garbage(cx, GCReason::API);
     }
 
     /// Added for Sanderling: the JavaScript engine collects garbage once scripts have made enough,
@@ -1732,14 +1845,17 @@ impl ScriptThread {
         })
     }
 
-    /// Collects all garbage and gives the memory back to the system.
-    fn collect_garbage(&self, cx: &mut JSContext) {
+    /// Collects all garbage and gives the memory back to the system. With `MEM_PRESSURE`, no compiled
+    /// code stays.
+    fn collect_garbage(&self, cx: &mut JSContext, reason: GCReason) {
         let _step = Step::new("garbage collection for memory");
         const COLLECT_AFTER: Duration = Duration::from_secs(5);
         /// On slow computers, the frames that go away meanwhile would keep their memory for
         /// minutes otherwise.
         const LONGEST_WAIT: Duration = Duration::from_secs(15);
         const LONGEST_WAIT_WHILE_ANIMATING: Duration = Duration::from_secs(45);
+        /// Other threads give back their memory meanwhile.
+        const SET_ASIDE_AFTER: Duration = Duration::from_secs(1);
 
         if let Some((page, document)) = self.documents.borrow().iter().next() {
             let browser = &self.senders.pipeline_to_constellation_sender;
@@ -1750,7 +1866,7 @@ impl ScriptThread {
         self.collection_waits_since.set(None);
         self.is_settling.set(false);
         // SAFETY: This runs between tasks, as `ScriptThreadMessage::TriggerGarbageCollection` does.
-        unsafe { JS_GC(cx, GCReason::API) };
+        unsafe { JS_GC(cx, reason) };
         self.last_collection_took.set(started.elapsed());
         // SAFETY: As above.
         self.tidied_heap
@@ -1778,6 +1894,9 @@ impl ScriptThread {
         self.has_collected.set(false);
         self.memory_after_collection
             .set(servo_allocator::process_memory().unwrap_or(usize::MAX));
+        if self.has_rested.get() {
+            self.schedule_rest(SET_ASIDE_AFTER);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-rendering>
@@ -2321,6 +2440,7 @@ impl ScriptThread {
         self.leave_room_while_loading(cx);
         self.tidy_up_after_load(cx);
         self.keep_memory_low(cx);
+        self.rest_while_hidden(cx);
         self.maybe_fulfill_font_ready_promises(cx);
         self.maybe_resolve_pending_screenshot_readiness_requests(cx);
 
@@ -2676,43 +2796,56 @@ impl ScriptThread {
         value
     }
 
-    /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
-    fn handle_update_service_worker_state(
-        &self,
-        pipeline_id: PipelineId,
-        state: ServiceWorkerState,
-        worker_id: ServiceWorkerId,
-    ) {
-        let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
-            log::warn!(
-                "Received update sw worker state for unknown pipeline: {:?}",
-                pipeline_id
-            );
-            return;
+    /// Added for Sanderling: starts a service worker. There may be no page in this process.
+    fn run_service_worker(&self, new: NewServiceWorker) {
+        let font_context = Arc::new(FontContext::new(
+            self.system_font_service.clone(),
+            self.paint_api.clone(),
+            self.resource_threads.clone(),
+        ));
+        let image_cache = self.image_cache_factory.create(
+            new.webview,
+            new.pipeline,
+            &self.paint_api,
+            Arc::new(SvgFontResolver::new(font_context.clone())),
+        );
+        let init = WorkerGlobalScopeInit {
+            resource_threads: self.resource_threads.clone(),
+            storage_threads: self.storage_threads.clone(),
+            mem_profiler_chan: self.senders.memory_profiler_sender.clone(),
+            time_profiler_chan: self.senders.time_profiler_sender.clone(),
+            #[cfg(feature = "devtools")]
+            to_devtools_sender: None,
+            #[cfg(feature = "devtools")]
+            from_devtools_sender: None,
+            script_to_constellation_chan: self.senders.pipeline_to_constellation_sender.clone(),
+            script_to_embedder_chan: self.senders.pipeline_to_embedder_sender.clone(),
+            worker_id: WorkerId(Uuid::new_v4()),
+            animation_frame_provider_supported: false,
+            pipeline_id: new.pipeline,
+            origin: new.origin.clone(),
+            frame_place: Some(new.frame_place.clone()),
+            // Only pages of secure contexts can register one.
+            inherited_secure_context: Some(true),
+            inherited_upgrade_insecure_navigations_set: Default::default(),
+            unminify_js: self.unminify_js,
+            #[cfg(feature = "webgl")]
+            webgl_chan: self.webgl_chan.as_ref().map(|chan| chan.channel()),
+            online: new.is_online,
         };
-
-        let trusted_global = Trusted::new(&*global);
-
-        // Step 4: For each settingsObject of settingsObjects queue a task on settingsObject’s responsible event loop
-        // in the DOM manipulation task source to run the following steps.
-        let task = task!(update_sw_state: move |cx| {
-            trusted_global.root().update_service_worker_state(cx, state, worker_id);
-        });
-        global
-            .task_manager()
-            .dom_manipulation_task_source()
-            .queue(task);
+        ServiceWorkerGlobalScope::run(
+            new,
+            init,
+            image_cache,
+            #[cfg(feature = "webgpu")]
+            self.gpu_id_hub.clone(),
+            font_context,
+        );
     }
 
     fn handle_msg_from_constellation(&self, cx: &mut JSContext, msg: ScriptThreadMessage) {
         match msg {
-            ScriptThreadMessage::UpdateServiceWorkerState {
-                pipeline_id,
-                state,
-                worker_id,
-            } => {
-                self.handle_update_service_worker_state(pipeline_id, state, worker_id);
-            },
+            ScriptThreadMessage::RunServiceWorker(new) => self.run_service_worker(*new),
             ScriptThreadMessage::StopDelayingLoadEventsMode(pipeline_id) => {
                 self.handle_stop_delaying_load_events_mode(pipeline_id)
             },
@@ -2800,8 +2933,19 @@ impl ScriptThread {
                 new_pipeline_id,
                 reason,
             ),
-            ScriptThreadMessage::UpdateHistoryState(pipeline_id, history_state_id, url) => {
-                self.handle_update_history_state_msg(cx, pipeline_id, history_state_id, url)
+            ScriptThreadMessage::UpdateHistoryState(pipeline_id, state_id, url, entry_id) => self
+                .handle_update_history_state_msg(cx, pipeline_id, state_id, url, entry_id),
+            ScriptThreadMessage::NavigationEntriesLost(pipeline_id) => {
+                let window = self.documents.borrow().find_window(pipeline_id);
+                if let Some(navigation) = window.and_then(|window| window.existing_navigation()) {
+                    navigation.reload_entries(cx);
+                }
+            },
+            ScriptThreadMessage::LeavesByTraversal(pipeline_id, url, entry_id) => {
+                let window = self.documents.borrow().find_window(pipeline_id);
+                if let Some(navigation) = window.and_then(|window| window.existing_navigation()) {
+                    navigation.fire_for_traversal(cx, None, url, entry_id);
+                }
             },
             ScriptThreadMessage::RemoveHistoryStates(pipeline_id, history_states) => {
                 self.handle_remove_history_states(cx, pipeline_id, history_states)
@@ -3923,6 +4067,7 @@ impl ScriptThread {
         {
             load.is_hidden = is_hidden;
         }
+        self.note_whether_hidden();
     }
 
     /// Handles activity change message
@@ -4208,8 +4353,12 @@ impl ScriptThread {
         }
         // If the constellation does not know of the old document either, it still means the one
         // before that.
+        let Some(first) = stopped.first() else {
+            // Listeners for its unloading have opened yet another page there, or taken it away.
+            return;
+        };
         let mut stopped_early = self.stopped_early.borrow_mut();
-        let stopped = stopped_early.remove(&stopped[0]).unwrap_or(stopped);
+        let stopped = stopped_early.remove(first).unwrap_or(stopped);
         stopped_early.insert(pipeline_id, stopped);
     }
 
@@ -4254,6 +4403,20 @@ impl ScriptThread {
             return;
         };
 
+        // Added for Sanderling: a page that was kept has no more load to end, but the one around it
+        // waits for that. Other browsers load pages of frames again.
+        if reason == UpdatePipelineIdReason::Traversal &&
+            (self.documents.borrow().find_document(new_pipeline_id))
+                .is_none_or(|document| document.ReadyState() == DocumentReadyState::Complete)
+        {
+            let frame = Trusted::new(&*frame_element);
+            (frame_element.owner_global().task_manager())
+                .dom_manipulation_task_source()
+                .queue(task!(frame_shows_kept_page: move |cx| {
+                    frame.root().upcast::<EventTarget>().fire_event(cx, atom!("load"));
+                }));
+        }
+
         let Some(window) = self.documents.borrow().find_window(new_pipeline_id) else {
             return;
         };
@@ -4280,11 +4443,25 @@ impl ScriptThread {
         pipeline_id: PipelineId,
         history_state_id: Option<HistoryStateId>,
         url: ServoUrl,
+        entry_id: Option<NavigationEntryId>,
     ) {
         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
             return warn!("update history state after pipeline {pipeline_id} closed.",);
         };
-        window.History(cx).activate_state(cx, history_state_id, url);
+        // Added for Sanderling: the page hears of it before, and may do it by itself.
+        if let Some(navigation) = window.existing_navigation() &&
+            let Some(entry_id) = entry_id &&
+            navigation.fire_for_traversal(cx, history_state_id, url.clone(), entry_id) !=
+                Outcome::GoesOn
+        {
+            return;
+        }
+        window
+            .History(cx)
+            .activate_state(cx, history_state_id, url, entry_id);
+        if let Some(navigation) = window.existing_navigation() {
+            navigation.finish_traversal(cx);
+        }
     }
 
     fn handle_remove_history_states(
@@ -4948,6 +5125,17 @@ impl ScriptThread {
             document.start_in_hidden_tab();
         }
         document.set_parent_place(incomplete.load_data.parent_place);
+        let policies = metadata.headers.as_deref().map(|headers| {
+            let policies = headers.get_all("permissions-policy").iter();
+            // What is not text makes the whole of it void.
+            let policies: Vec<_> = policies.map(|value| value.to_str().unwrap_or("?=")).collect();
+            policies.join(", ")
+        });
+        document.set_features(
+            incomplete.load_data.frame_features,
+            incomplete.parent_info.is_some(),
+            policies.as_deref().unwrap_or_default(),
+        );
         document.set_scroll_to(incomplete.load_data.scroll_to);
 
         let referrer_policy = metadata

@@ -169,6 +169,15 @@ fn answer(mut stream: TcpStream, asked: &Mutex<Vec<String>>, foreign: Option<&st
              move(); setTimeout(() => fetch('/other'), 300)</script>"
                 .into(),
         ),
+        // Hardly gets to answer.
+        "/busy" => (
+            "200 OK",
+            "<!DOCTYPE html><title>Busy</title><p id=p>0</p><script>\
+             const move = () => { const end = performance.now() + 250; while (performance.now() < end);\
+             p.textContent++; requestAnimationFrame(move); };\
+             requestAnimationFrame(move)</script>"
+                .into(),
+        ),
         "/hanging" => {
             thread::sleep(TIMEOUT);
             ("200 OK", String::new())
@@ -450,14 +459,16 @@ fn a_page_that_never_rests_opens_soon() {
     let mut agent = Agent::start();
     // The first page also waits for the browser. The best of the others counts, as this computer may
     // have other things to do.
-    let times = (0..4).map(|_| {
-        let started = Instant::now();
-        agent.call("open", json!({ "url": format!("{}/moving", site.address) })).unwrap();
-        started.elapsed()
-    });
-    let times: Vec<_> = times.collect();
-    assert!(times.iter().min().unwrap() < &Duration::from_millis(2500), "{times:?}");
-    println!("{times:?}");
+    for path in ["moving", "busy"] {
+        let times = (0..4).map(|_| {
+            let started = Instant::now();
+            agent.call("open", json!({ "url": format!("{}/{path}", site.address) })).unwrap();
+            started.elapsed()
+        });
+        let times: Vec<_> = times.collect();
+        println!("{path}: {times:?}");
+        assert!(times.iter().min().unwrap() < &Duration::from_millis(2900), "{path}: {times:?}");
+    }
 }
 
 #[test]

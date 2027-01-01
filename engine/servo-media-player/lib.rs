@@ -146,6 +146,10 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
     fn set_video_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
+    /// Sanderling: how many frames were shown, and the time of the last one in the film.
+    fn shown(&self) -> (u32, f64) {
+        (0, 0.)
+    }
     /// Sanderling: how many frames were due so far, and how many of them came too late.
     fn frame_counts(&self) -> (u32, u32) {
         (0, 0)

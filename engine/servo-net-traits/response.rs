@@ -381,11 +381,14 @@ impl Response {
                         ResponseType::Default => unreachable!(),
                         ResponseType::Error(ref network_err) => Err(network_err.clone()),
                         ResponseType::Opaque => Ok(FetchMetadata::Filtered {
-                            filtered: FilteredMetadata::Opaque,
+                            filtered: FilteredMetadata::Opaque { held: None },
                             unsafe_: unsafe_metadata,
                         }),
                         ResponseType::OpaqueRedirect => Ok(FetchMetadata::Filtered {
-                            filtered: FilteredMetadata::OpaqueRedirect(url.clone()),
+                            filtered: FilteredMetadata::OpaqueRedirect {
+                                url: url.clone(),
+                                held: None,
+                            },
                             unsafe_: unsafe_metadata,
                         }),
                     }

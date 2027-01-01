@@ -35,6 +35,31 @@ impl LineBreaker {
         }
     }
 
+    /// Sanderling: finds the breaks inside of a part of the text once more, with other rules. This
+    /// has to come before the first of these breaks is used.
+    pub(crate) fn replace_breaks_inside(
+        &mut self,
+        string: &str,
+        range: Range<Utf8CodeUnits>,
+        options: LineBreakOptions<'_>,
+    ) {
+        // What is around the part decides about its first and last break, but this is only about
+        // those between.
+        let breaks: Vec<_> = LineSegmenter::new_auto(options)
+            .segment_str(&string[Utf8CodeUnits::to_usize_range(&range)])
+            .skip(1)
+            .map(|offset| range.start + Utf8CodeUnits(offset as u32))
+            .filter(|offset| *offset < range.end)
+            .collect();
+        let start = self
+            .linebreaks
+            .partition_point(|offset| *offset <= range.start);
+        let end = self
+            .linebreaks
+            .partition_point(|offset| *offset < range.end);
+        self.linebreaks.splice(start..end.max(start), breaks);
+    }
+
     pub(crate) fn advance_to_linebreaks_in_range(
         &mut self,
         text_range: Range<Utf8CodeUnits>,

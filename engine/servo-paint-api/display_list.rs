@@ -247,6 +247,10 @@ pub struct ScrollableNodeInfo {
     /// lock policy at pan-start.
     pub touch_action: TouchAction,
 
+    /// Sanderling: whether scrolling along x and along y stays with this node once it is at its end
+    /// (`overscroll-behavior`), instead of going on to what is around it.
+    pub keeps_scrolling: (bool, bool),
+
     /// The current offset of this scroll node.
     pub offset: LayoutVector2D,
 
@@ -564,14 +568,28 @@ impl ScrollTree {
     pub fn scroll_node_or_ancestor_inner(
         &mut self,
         scroll_node_id: ScrollTreeNodeId,
-        scroll_location: ScrollLocation,
+        scroll_location: &mut ScrollLocation,
         context: ScrollType,
     ) -> Option<(ExternalScrollId, LayoutVector2D)> {
         let parent = {
             let node = &mut self.get_node_mut(scroll_node_id);
-            let result = node.scroll(scroll_location, context);
+            let result = node.scroll(*scroll_location, context);
             if result.is_some() {
                 return result;
+            }
+            // Sanderling: `overscroll-behavior`.
+            if let SpatialTreeNodeInfo::Scroll(info) = &node.info &&
+                let ScrollLocation::Delta(delta) = scroll_location
+            {
+                if info.keeps_scrolling.0 {
+                    delta.x = 0.;
+                }
+                if info.keeps_scrolling.1 {
+                    delta.y = 0.;
+                }
+                if *delta == LayoutVector2D::zero() {
+                    return None;
+                }
             }
             node.parent
         };
@@ -621,12 +639,12 @@ impl ScrollTree {
     pub fn scroll_node_or_ancestor(
         &mut self,
         external_id: ExternalScrollId,
-        scroll_location: ScrollLocation,
+        mut scroll_location: ScrollLocation,
         context: ScrollType,
     ) -> Option<(ExternalScrollId, LayoutVector2D)> {
         let scroll_node_id = self.node_with_external_scroll_node_id(external_id)?;
         let mut result =
-            self.scroll_node_or_ancestor_inner(scroll_node_id, scroll_location, context);
+            self.scroll_node_or_ancestor_inner(scroll_node_id, &mut scroll_location, context);
         if result.is_none() {
             // Added for Sanderling: what has a fixed position isn't below the page's own scroll node
             // in this tree. Without this, the page stood still while the mouse was over a box that
@@ -634,7 +652,7 @@ impl ScrollTree {
             result = self
                 .node_with_external_scroll_node_id(ExternalScrollId(0, external_id.1))
                 .and_then(|root| {
-                    self.scroll_node_or_ancestor_inner(root, scroll_location, context)
+                    self.scroll_node_or_ancestor_inner(root, &mut scroll_location, context)
                 });
         }
         if result.is_some() {
@@ -1148,6 +1166,7 @@ impl PaintDisplayListInfo {
                 ),
                 scroll_sensitivity: viewport_scroll_sensitivity,
                 touch_action: TouchAction::Auto,
+                keeps_scrolling: (false, false),
                 offset: LayoutVector2D::zero(),
                 offset_changed: Cell::new(false),
             }),

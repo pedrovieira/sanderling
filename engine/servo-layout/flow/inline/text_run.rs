@@ -81,6 +81,28 @@ impl FontAndScriptInfo {
         }
     }
 
+    /// Sanderling: the same, but in another direction.
+    pub(crate) fn with_bidi_level(&self, bidi_level: Level) -> Self {
+        Self {
+            script: self.script,
+            font_info: Arc::new(FontInfo {
+                bidi_level,
+                ..(*self.font_info).clone()
+            }),
+        }
+    }
+
+    /// Sanderling: the same for the marks of `text-emphasis`.
+    pub(crate) fn for_emphasis_mark(font: FontRef, language: Atom) -> Self {
+        Self {
+            script: Script::Common,
+            font_info: Arc::new(FontInfo {
+                language,
+                ..FontInfo::simple_for_font(font)
+            }),
+        }
+    }
+
     /// Sanderling: the same for an ellipsis, which goes to the end of a line in the direction
     /// `bidi_level`.
     pub(crate) fn for_ellipsis(font: FontRef, bidi_level: Level) -> Self {
@@ -758,6 +780,8 @@ impl TextRun {
             }
             return;
         }
+
+        ifc.emphasis = self.emphasis(ifc);
 
         // If we are following replaced content, we should have a soft wrap opportunity, unless the
         // first character of this `TextRun` prevents that soft wrap opportunity. If we see such a

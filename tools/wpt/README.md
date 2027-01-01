@@ -9,7 +9,7 @@ This program is only for tests. The browser's own WebDriver is `sanderling --web
 ```sh
 git clone --depth 1 https://github.com/web-platform-tests/wpt && cd wpt
 python3 -m venv ../venv && . ../venv/bin/activate
-pip install -r tools/wptrunner/requirements.txt -r tools/wptrunner/requirements_servo.txt -r tools/requirements_tests.txt
+pip install -r tools/wptrunner/requirements.txt -r tools/requirements_tests.txt
 pip install SANDERLING/tools/wpt/product
 ./wpt make-hosts-file | sudo tee -a /etc/hosts
 ./wpt manifest
@@ -25,7 +25,7 @@ cargo build --release -p sanderling-wpt
 PROCESSES=4 tools/wpt/run.sh WPT-FOLDER RESULT-FOLDER --test-types testharness -- css/cssom-view dom
 ```
 
-`RESULT-FOLDER` gets `report.json`, in the format of [wpt.fyi](https://wpt.fyi), and `raw.log` with one line per event. `SANDERLING_WPT` names another program, to compare two versions.
+`RESULT-FOLDER` gets `report.json`, in the format of [wpt.fyi](https://wpt.fyi), and `raw.log` with one line per event. `SANDERLING_WPT` names another program, to compare two versions. `--binary-arg=--pref --binary-arg=NAME` before `--` switches on a preference that the browser still has off, such as `dom_serviceworker_enabled`.
 
 ## Reading the results
 

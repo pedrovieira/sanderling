@@ -199,7 +199,12 @@ function general() {
     ...defaultBrowser(),
     card(choice("search", "Search engine", "For words typed in the address bar.", engines)),
     heading("When Sanderling starts"),
-    card(toggle("reopen_tabs", "Open the tabs of last time again")),
+    card(
+      toggle("reopen_tabs", "Open the tabs of last time again"),
+      ...(state.reopen_tabs
+        ? [toggle("start_asleep", "Leave all of them asleep", "Each loads once you choose it. Sanderling starts with a new tab.")]
+        : []),
+    ),
     space(),
     list(
       "start_pages",
@@ -437,6 +442,20 @@ function privacy() {
       "Other sites cannot reach this computer, your router or your printer.",
       "example.com",
     ),
+    space(),
+    list(
+      "camera_allowed_on",
+      "Sites that may use your camera",
+      "Other sites have to ask each time. A red sign shows while one uses it.",
+      "example.com",
+    ),
+    space(),
+    list(
+      "microphone_allowed_on",
+      "Sites that may use your microphone",
+      "Other sites have to ask each time.",
+      "example.com",
+    ),
   );
   return parts;
 }
@@ -589,7 +608,7 @@ function otherExtension(item, profile, browser) {
 
 function performance() {
   const minutes = (count) => (count === 1 ? "1 minute" : `${Math.round(count * 10) / 10} minutes`);
-  const times = [5, 10, 30, 60].map((count) => [minutes(count), count]);
+  const times = [1, 3, 5, 10, 30, 60].map((count) => [minutes(count), count]);
   const all = withNow("sleep_after_minutes", [...times, ["Never", 0]], minutes);
   return [
     card(
@@ -607,6 +626,11 @@ function performance() {
           + "It is let go after an hour, or sooner if memory gets short. Google sees it as a visit.",
       ),
       toggle("webgl", "3D graphics (WebGL)", "Counts from the next start."),
+      toggle(
+        "hardware_decoding",
+        "Play videos on the graphics card",
+        "Saves power. Turn it off if videos look wrong. Counts from the next video.",
+      ),
     ),
   ];
 }

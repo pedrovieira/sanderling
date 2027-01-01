@@ -47,6 +47,8 @@ interface HTMLSelectElement : HTMLElement {
   undefined setCustomValidity(DOMString error);
 
   readonly attribute NodeList labels;
+
+  [Throws] undefined showPicker();
 };
 
 // Added for Sanderling: attributes that had been left out.

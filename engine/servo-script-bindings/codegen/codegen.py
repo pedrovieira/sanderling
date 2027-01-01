@@ -1217,10 +1217,9 @@ def getJSToNativeConversionInfo(
     if type.isEnum():
         assert not isEnforceRange and not isClamp
 
-        if type.nullable():
-            raise TypeError("We don't support nullable enumerated arguments yet")
+        # Changed for Sanderling: they can also be null. Servo did not know that.
         # pyrefly: ignore  # missing-attribute
-        enum = type.inner.identifier.name
+        enum = type.unroll().inner.identifier.name
         if invalidEnumValueFatal:
             handleInvalidEnumValueCode = failureCode or f"throw_type_error(cx, error.as_ref()); {exceptionCode}"
         else:
@@ -1228,12 +1227,19 @@ def getJSToNativeConversionInfo(
 
         template = fromJSValTemplate("()", handleInvalidEnumValueCode, exceptionCode)
 
-        if defaultValue is not None:
+        if defaultValue is None:
+            default = None
+        elif isinstance(defaultValue, IDLNullValue):
+            assert type.nullable()
+            default = "None"
+        else:
             assert defaultValue.type.tag() == IDLType.Tags.domstring
             default = f"{enum}::{getEnumValueName(defaultValue.value)}"
-        else:
-            default = None
+            if type.nullable():
+                default = f"Some({default})"
 
+        if type.nullable():
+            enum = f"Option<{enum}>"
         return handleOptional(template, CGGeneric(enum), default)
 
     if type.isCallback():
@@ -3082,6 +3088,8 @@ def DomTypes(
                 valuetype = fixupInterfaceTypeReferences(
                     getRetvalDeclarationForType(iterableDecl.valueType, descriptor).define()
                 )
+                # This file imports nothing of the engine.
+                valuetype = valuetype.replace("*mut JSObject", "*mut js::jsapi::JSObject")
                 traits += [f"crate::like::Maplike<Key={keytype}, Value={valuetype}>"]
             if iterableDecl.isSetlike():
                 keytype = fixupInterfaceTypeReferences(
@@ -4963,7 +4971,8 @@ class CGMethodPromiseWrapper(CGAbstractExternMethod):
             let cx = &mut cx;
             return exception_to_promise(cx, (*args).rval());
             """,
-                methodName=self.method.identifier.name,
+                # Sanderling: also right for keywords, as `match` is a method of caches.
+                methodName=CGDictionary.makeMemberName(self.method.identifier.name),
                 args=", ".join(arg.name for arg in self.args),
             )
         )

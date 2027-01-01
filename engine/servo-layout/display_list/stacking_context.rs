@@ -9,6 +9,7 @@ use std::sync::Arc;
 use app_units::Au;
 use embedder_traits::ViewportDetails;
 use euclid::{Point2D, Rect, SideOffsets2D, Size2D, Vector2D};
+use layout_api::ClipPaths;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::{
     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
@@ -29,11 +30,13 @@ use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::computed::angle::Angle;
-use style::values::computed::{ClipRectOrAuto, Length, TextDecorationLine};
+use style::values::computed::{ClipRectOrAuto, Length, TextDecorationLine, TransformBox};
 use style::values::generics::box_::{OverflowClipMarginBox, Perspective};
 use style::values::generics::transform::{
     self, GenericRotate, GenericScale, GenericTranslate, get_normalized_vector_and_angle,
 };
+use style::values::specified::OverscrollBehavior;
+use style::values::specified::box_::DisplayInside;
 use style_traits::CSSPixel;
 use webrender_api::units::{LayoutPoint, LayoutRect, LayoutTransform, LayoutVector2D};
 use webrender_api::{self as wr, BorderRadius};
@@ -55,6 +58,7 @@ use crate::geom::{
     AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
     PhysicalVec,
 };
+use crate::motion::{self, PathBoxes};
 use crate::style_ext::{ComputedValuesExt, TransformExt};
 
 #[derive(Clone)]
@@ -83,6 +87,13 @@ pub(crate) struct ContainingBlock {
 
     /// Whether current containing block established a scroll frame.
     established_scroll_frame: bool,
+
+    /// Sanderling: the edges that `offset-path` goes along.
+    path_boxes: PathBoxes,
+
+    /// Sanderling: the area that sticky boxes stay in. For inline boxes, that is the content area of
+    /// the block around the lines, and for the parts of a table the whole table.
+    sticky_rect: PhysicalRect<Au>,
 }
 
 impl ContainingBlock {
@@ -94,13 +105,21 @@ impl ContainingBlock {
         accumulated_reference_frame_offset: PhysicalVec<Au>,
         established_scroll_frame: bool,
     ) -> Self {
+        let edges = rect.to_webrender();
         ContainingBlock {
+            path_boxes: PathBoxes {
+                border: edges,
+                padding: edges,
+                content: edges,
+                radii: BorderRadius::zero(),
+            },
             scroll_node_id,
             scroll_frame_size,
             clip_id,
             rect,
             accumulated_reference_frame_offset,
             established_scroll_frame,
+            sticky_rect: rect,
         }
     }
 
@@ -261,6 +280,7 @@ impl StackingContextTree {
         pipeline_id: wr::PipelineId,
         top_layer_contents: TopLayerContents<'_>,
         first_reflow: bool,
+        clip_paths: ClipPaths,
         layout_generation: u64,
         prev_scroll_nodes_cap: usize,
         prev_clips_cap: usize,
@@ -298,6 +318,15 @@ impl StackingContextTree {
         }
 
         let root_scroll_node_id = paint_info.root_scroll_node_id;
+        // Sanderling: in a frame, the root element says whether the page around it scrolls on.
+        if let Some(root) = fragment_tree.root_box_fragment() &&
+            let SpatialTreeNodeInfo::Scroll(info) = &mut paint_info
+                .scroll_tree
+                .get_node_mut(root_scroll_node_id)
+                .info
+        {
+            info.keeps_scrolling = keeps_scrolling(&root.style());
+        }
         let cb_for_non_fixed_descendants = ContainingBlock::new(
             fragment_tree.initial_containing_block,
             root_scroll_node_id,
@@ -332,7 +361,11 @@ impl StackingContextTree {
             // building the tree.
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
-            clip_store: StackingContextTreeClipStore(Vec::with_capacity(prev_clips_cap)),
+            clip_store: StackingContextTreeClipStore {
+                clip_paths,
+                clips: Vec::with_capacity(prev_clips_cap),
+                wanted_clip_paths: Default::default(),
+            },
             hidden_at: Default::default(),
             container_timing_enabled: pref!(container_timing_enabled),
             may_have_repaired_styles: false,
@@ -397,6 +430,7 @@ impl StackingContextTree {
         clip_rect: LayoutRect,
         scroll_sensitivity: AxesScrollSensitivity,
         touch_action: TouchAction,
+        keeps_scrolling: (bool, bool),
     ) -> ScrollTreeNodeId {
         self.paint_info.scroll_tree.add_scroll_tree_node(
             Some(parent_scroll_node_id),
@@ -406,6 +440,7 @@ impl StackingContextTree {
                 clip_rect,
                 scroll_sensitivity,
                 touch_action,
+                keeps_scrolling,
                 offset: LayoutVector2D::zero(),
                 offset_changed: Cell::new(false),
             }),
@@ -504,6 +539,15 @@ pub(crate) struct FragmentTextDecoration {
     pub style: TextDecorationStyle,
     pub thickness: TextDecorationThickness,
     pub underline_offset: AuOrAuto,
+}
+
+/// Sanderling: whether scrolling stays with the box of this style, in x and in y.
+fn keeps_scrolling(style: &ComputedValues) -> (bool, bool) {
+    let style = style.get_box();
+    (
+        style.overscroll_behavior_x != OverscrollBehavior::Auto,
+        style.overscroll_behavior_y != OverscrollBehavior::Auto,
+    )
 }
 
 /// Resolve the `text-underline-offset` against the used font-size of the element
@@ -844,6 +888,20 @@ impl BoxFragment {
         }
 
         self.clear_stacking_context_tree_traversal_data();
+
+        // Sanderling: this is not painted, so nobody gets to know the stacking context that it is in.
+        // The places are still needed.
+        let mut nowhere;
+        let parent_stacking_context = if self
+            .base
+            .flags
+            .contains(FragmentFlags::HIDDEN_FOR_ANCHORS)
+        {
+            nowhere = StackingContext::root(containing_block.scroll_node_id);
+            &mut nowhere
+        } else {
+            parent_stacking_context
+        };
         self.build_stacking_context_tree_maybe_creating_reference_frames(
             sf,
             stacking_context_tree,
@@ -866,7 +924,7 @@ impl BoxFragment {
         let reference_frame_data = if !sf.contains(BoxStyleFlags::HAS_EFFECTIVE_TRANSFORM) {
             None
         } else {
-            self.transform_reference_frame_data_if_necessary(&containing_block.rect)
+            self.transform_reference_frame_data_if_necessary(containing_block)
         };
         let Some(reference_frame_data) = reference_frame_data else {
             return self.build_stacking_context_tree_maybe_creating_stacking_context(
@@ -921,7 +979,7 @@ impl BoxFragment {
         // properties will be replaced before recursing into children.
         assert!(sf.contains(BoxStyleFlags::CB_FOR_ALL));
         let reference_frame_offset = reference_frame_data.origin.to_vector();
-        let adjusted_containing_block = ContainingBlock::new(
+        let mut adjusted_containing_block = ContainingBlock::new(
             containing_block.rect.translate(-reference_frame_offset),
             new_spatial_id,
             None,
@@ -929,6 +987,8 @@ impl BoxFragment {
             containing_block.accumulated_reference_frame_offset + reference_frame_offset,
             false,
         );
+        adjusted_containing_block.sticky_rect =
+            containing_block.sticky_rect.translate(-reference_frame_offset);
         let new_containing_block_info =
             containing_block_info.new_for_non_absolute_descendants(&adjusted_containing_block);
 
@@ -980,9 +1040,8 @@ impl BoxFragment {
         let spatial_id = with_style.build_sticky_frame_if_necessary(
             stacking_context_tree,
             containing_block.scroll_node_id,
-            &containing_block.rect,
+            containing_block,
             &new_scroll_frame_size,
-            containing_block.established_scroll_frame,
         );
 
         let clip_id = if sf.intersects(BoxStyleFlags::IS_ABS_POS | BoxStyleFlags::IS_FIXED_POS) {
@@ -1143,7 +1202,7 @@ impl BoxFragment {
         let content_rect = self
             .content_rect()
             .translate(containing_block.rect.origin.to_vector());
-        let containing_block_for_descendants = ContainingBlock::new(
+        let mut containing_block_for_descendants = ContainingBlock::new(
             content_rect,
             new_scroll_node_id,
             new_scroll_frame_size,
@@ -1151,6 +1210,28 @@ impl BoxFragment {
             containing_block.accumulated_reference_frame_offset,
             established_scroll_frame,
         );
+        let origin = containing_block.rect.origin.to_vector();
+        let style = self.style();
+        let is_part_of_table = matches!(
+            style.get_box().display.inside(),
+            DisplayInside::TableRow |
+                DisplayInside::TableRowGroup |
+                DisplayInside::TableHeaderGroup |
+                DisplayInside::TableFooterGroup
+        );
+        // The contents of a sticky row move with it, and would leave the table if they could move the
+        // same distance once more.
+        let moves_itself = style.get_box().position == ComputedPosition::Sticky;
+        if !moves_itself && (is_part_of_table || sf.contains(BoxStyleFlags::IS_INLINE_BOX)) {
+            containing_block_for_descendants.sticky_rect = containing_block.sticky_rect;
+        }
+        let boxes = &mut containing_block_for_descendants.path_boxes;
+        boxes.border = self.border_rect().translate(origin).to_webrender();
+        boxes.padding = self.padding_rect().translate(origin).to_webrender();
+        if !boxes.border.is_empty() {
+            boxes.radii = self.with_style().border_radius();
+        }
+        drop(style);
 
         // Create a new `ContainingBlockInfo` for descendants depending on
         // whether or not this fragment establishes a containing block for
@@ -1183,7 +1264,6 @@ impl BoxFragment {
 }
 
 impl BoxFragmentWithStyle<'_> {
-
     fn build_perspective_frame_if_necessary(
         &self,
         stacking_context_tree: &mut StackingContextTree,
@@ -1392,6 +1472,7 @@ impl BoxFragmentWithStyle<'_> {
             scroll_frame_rect,
             sensitivity,
             touch_action,
+            keeps_scrolling(&style),
         );
 
         Some(OverflowFrameData {
@@ -1407,10 +1488,10 @@ impl BoxFragmentWithStyle<'_> {
         &self,
         stacking_context_tree: &mut StackingContextTree,
         parent_scroll_node_id: ScrollTreeNodeId,
-        containing_block_rect: &PhysicalRect<Au>,
+        containing_block: &ContainingBlock,
         scroll_frame_size: &Option<LayoutSize>,
-        established_scroll_frame: bool,
     ) -> Option<ScrollTreeNodeId> {
+        let containing_block_rect = &containing_block.rect;
         let style = self.style();
         if style.get_box().position != ComputedPosition::Sticky {
             return None;
@@ -1430,8 +1511,13 @@ impl BoxFragmentWithStyle<'_> {
         // Percentages sticky positions offsets are resovled against the size of the
         // nearest scroll frame instead of the containing block like for other types
         // of positioning.
-        let scroll_frame_height = Au::from_f32_px(scroll_frame_size_for_resolve.height);
-        let scroll_frame_width = Au::from_f32_px(scroll_frame_size_for_resolve.width);
+        let mut scroll_frame_height = Au::from_f32_px(scroll_frame_size_for_resolve.height);
+        let mut scroll_frame_width = Au::from_f32_px(scroll_frame_size_for_resolve.width);
+        // Sanderling: without the padding of that, if it is at hand.
+        if containing_block.established_scroll_frame {
+            scroll_frame_height = containing_block_rect.size.height;
+            scroll_frame_width = containing_block_rect.size.width;
+        }
         let offsets = style.physical_box_offsets();
         let offsets = PhysicalSides::<AuOrAuto>::new(
             offsets.top.map(|v| v.to_used_value(scroll_frame_height)),
@@ -1472,13 +1558,28 @@ impl BoxFragmentWithStyle<'_> {
         // We implement this by enforcing a minimum negative offset and a maximum positive offset.
         // The logic below is a simplified (but equivalent) version of the description above.
         let border_rect = self.border_rect();
+        // Changed for Sanderling: the area to stay in is not always that of the parent.
+        let mut border_rect_in_boundary = border_rect
+            .translate(containing_block_rect.origin - containing_block.sticky_rect.origin);
+        let mut padding = PhysicalSides::<Au>::default();
         let computed_margin = style.physical_margin();
         let parent_scroll_node = stacking_context_tree
             .paint_info
             .scroll_tree
             .get_node(parent_scroll_node_id);
         let sticky_offset_boundary = match parent_scroll_node.info {
-            SpatialTreeNodeInfo::Scroll(ref scrollable_node_info) if established_scroll_frame => {
+            SpatialTreeNodeInfo::Scroll(ref scrollable_node_info)
+                if containing_block.established_scroll_frame =>
+            {
+                // The area that can be scrolled to starts and ends at the edges of the padding.
+                let padding_box = &containing_block.path_boxes.padding;
+                padding = PhysicalSides::new(
+                    containing_block_rect.min_y() - Au::from_f32_px(padding_box.min.y),
+                    Au::from_f32_px(padding_box.max.x) - containing_block_rect.max_x(),
+                    Au::from_f32_px(padding_box.max.y) - containing_block_rect.max_y(),
+                    containing_block_rect.min_x() - Au::from_f32_px(padding_box.min.x),
+                );
+                border_rect_in_boundary = border_rect;
                 let content_rect = &scrollable_node_info.content_rect;
                 &PhysicalRect::new(
                     PhysicalPoint::new(
@@ -1491,16 +1592,15 @@ impl BoxFragmentWithStyle<'_> {
                     ),
                 )
             },
-            _ => containing_block_rect,
+            _ => &containing_block.sticky_rect,
         };
         // Signed distance between each side of the border box to the corresponding side of the
-        // containing block. Note that |border_rect| is already in the coordinate system of the
         // containing block.
         let distance_from_border_box_to_cb = PhysicalSides::new(
-            border_rect.min_y(),
-            sticky_offset_boundary.width() - border_rect.max_x(),
-            sticky_offset_boundary.height() - border_rect.max_y(),
-            border_rect.min_x(),
+            border_rect_in_boundary.min_y(),
+            sticky_offset_boundary.width() - padding.horizontal() - border_rect_in_boundary.max_x(),
+            sticky_offset_boundary.height() - padding.vertical() - border_rect_in_boundary.max_y(),
+            border_rect_in_boundary.min_x(),
         );
         // Shrinks the signed distance by the margin, producing a limit on how much we can shift
         // the sticky positioned box without forcing the margin to move outside of the containing
@@ -1571,15 +1671,16 @@ impl BoxFragment {
     /// building it.
     fn transform_reference_frame_data_if_necessary(
         &self,
-        containing_block_rect: &PhysicalRect<Au>,
+        containing_block: &ContainingBlock,
     ) -> Option<ReferenceFrameData> {
         if !self.style().has_effective_transform(self.base.flags) {
             return None;
         }
 
         let relative_border_rect = self.border_rect();
-        let border_rect = relative_border_rect.translate(containing_block_rect.origin.to_vector());
-        let transform = self.calculate_transform_matrix(&border_rect)?;
+        let border_rect = relative_border_rect.translate(containing_block.rect.origin.to_vector());
+        let boxes = &containing_block.path_boxes;
+        let transform = self.calculate_transform_matrix(&border_rect, Some(boxes))?;
         Some(ReferenceFrameData {
             origin: border_rect.origin,
             transform,
@@ -1596,10 +1697,20 @@ impl BoxFragment {
     pub fn calculate_transform_matrix(
         &self,
         border_rect: &Rect<Au, CSSPixel>,
+        path_boxes: Option<&PathBoxes>,
     ) -> Option<LayoutTransform> {
         let style = self.style();
         let list = &style.get_box().transform;
-        let length_rect = au_rect_to_length_rect(border_rect);
+        // Changed for Sanderling: `transform-box`. For boxes of CSS there are only two of them.
+        let (offset, reference) = match style.get_box().transform_box {
+            TransformBox::ContentBox | TransformBox::FillBox => {
+                let content = self.content_rect();
+                let offset = content.origin - self.border_rect().origin;
+                (offset, Rect::new(border_rect.origin + offset, content.size))
+            },
+            _ => (Vector2D::zero(), *border_rect),
+        };
+        let length_rect = au_rect_to_length_rect(&reference);
         // https://drafts.csswg.org/css-transforms-2/#individual-transforms
         let rotate = match style.get_rotate() {
             GenericRotate::Rotate(angle) => (0., 0., 1., *angle),
@@ -1627,21 +1738,29 @@ impl BoxFragment {
         let transform_base = list
             .to_transform_3d_matrix(Some(&length_rect.to_untyped()))
             .ok()?;
-        let transform = LayoutTransform::from_untyped(&transform_base.0)
-            .then_rotate(rotate.0, rotate.1, rotate.2, angle)
-            .then_scale(scale.0, scale.1, scale.2)
-            .then(&translation);
-
         let transform_origin = &style.get_box().transform_origin;
         let transform_origin_x = transform_origin
             .horizontal
-            .to_used_value(border_rect.size.width)
-            .to_f32_px();
+            .to_used_value(reference.size.width)
+            .to_f32_px() +
+            offset.x.to_f32_px();
         let transform_origin_y = transform_origin
             .vertical
-            .to_used_value(border_rect.size.height)
-            .to_f32_px();
+            .to_used_value(reference.size.height)
+            .to_f32_px() +
+            offset.y.to_f32_px();
         let transform_origin_z = transform_origin.depth.px();
+
+        // Changed for Sanderling: boxes on a path, and Servo turned them before it scaled them.
+        let mut transform = LayoutTransform::from_untyped(&transform_base.0);
+        let origin = LayoutPoint::new(transform_origin_x, transform_origin_y);
+        if let Some(along_path) = motion::transform(&style, border_rect, origin, path_boxes) {
+            transform = transform.then(&along_path);
+        }
+        let transform = transform
+            .then_scale(scale.0, scale.1, scale.2)
+            .then_rotate(rotate.0, rotate.1, rotate.2, angle)
+            .then(&translation);
 
         Some(transform.change_basis(transform_origin_x, transform_origin_y, transform_origin_z))
     }

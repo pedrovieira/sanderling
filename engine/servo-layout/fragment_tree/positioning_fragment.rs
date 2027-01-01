@@ -100,6 +100,21 @@ impl PositioningFragment {
         )
     }
 
+    /// Added for Sanderling: for children that already know where they are in `rect`.
+    pub(crate) fn new_around(
+        style: ServoArc<ComputedValues>,
+        rect: PhysicalRect<Au>,
+        children: Vec<Fragment>,
+    ) -> Arc<Self> {
+        Self::new_with_base_fragment_info(
+            BaseFragmentInfo::anonymous(),
+            style,
+            rect,
+            children,
+            false, /* is_line_box */
+        )
+    }
+
     pub fn new_empty(
         base_fragment_info: BaseFragmentInfo,
         rect: PhysicalRect<Au>,

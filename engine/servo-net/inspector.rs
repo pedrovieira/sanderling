@@ -335,6 +335,19 @@ pub fn frame_of(tab: WebViewId) -> String {
     format!("{:?}", BrowsingContextId::from(tab))
 }
 
+/// The name and the kind of a request that is under way, as the news have them.
+pub fn about(request: &Request) -> Option<(Arc<str>, Kind)> {
+    let mut state = state();
+    state.reveal(request.id);
+    let record = state.records.get(&request.id)?;
+    Some((record.name.clone(), record.kind))
+}
+
+/// The headers as texts.
+pub fn headers_of(headers: &HeaderMap) -> Headers {
+    list(headers)
+}
+
 // What is kept.
 
 enum Kept {

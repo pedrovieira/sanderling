@@ -24,6 +24,7 @@ use net_traits::opener_policy::{self, Decision, NewPlace, OpenerPolicy, Question
 use net_traits::page_policies::{self, PagePolicy};
 use net_traits::policy_container::{EmbedderPolicy, PolicyContainer};
 use net_traits::request::{
+    create_request_body_with_bytes,
     CredentialsMode, Destination, Initiator,
     InsecureRequestsPolicy, InternalRequest, Origin, ParserMetadata, RedirectMode, Referrer,
     Request, RequestBody, RequestId, RequestMode, ResponseTainting, UpgradeInsecureNavigations,
@@ -802,9 +803,26 @@ pub async fn main_fetch(
     };
     let mut action = verdict.action;
     if response.is_none() && matches!(action, Action::Continue) {
-        action = request_filter::tell(Stage::BeforeRequest, request, |_| {})
-            .await
-            .action;
+        let body = request_filter::body_for_watcher(request).await;
+        let reply = request_filter::tell(Stage::BeforeRequest, request, |moment| {
+            moment.body = body.as_deref();
+        })
+        .await;
+        action = reply.action;
+        if let Some(change) = reply.change {
+            if let Some(method) = change.method {
+                request.method = method;
+            }
+            if let Some(body) = change.body {
+                request.body = Some(create_request_body_with_bytes(body));
+            }
+            if let Some(url) = change.url {
+                request.url_list.pop();
+                request.url_list.push(UrlWithBlobClaim::from_url_without_having_claimed_blob(url));
+                // Not everything may be asked for, whoever wants it.
+                action = request_filter::check(request).action;
+            }
+        }
     }
     match action {
         Action::Continue => {},
@@ -827,6 +845,17 @@ pub async fn main_fetch(
         },
         Action::Block => {
             response = Some(Response::network_error(request_filter::blocked()));
+        },
+        Action::Fail(reason) => {
+            response = Some(Response::network_error(NetworkError::ResourceLoadError(reason)));
+        },
+        Action::Answer(written) => {
+            let timing = fetch_params.timing_info.inner().clone();
+            let mut answer = Response::new(request.current_url(), timing);
+            answer.status = HttpStatus::new(written.status, written.status_text);
+            answer.headers = written.headers;
+            *answer.body.lock() = ResponseBody::Done(written.body);
+            response = Some(answer);
         },
         Action::Empty => {
             let (kind, body) = request_filter::empty(request.destination);

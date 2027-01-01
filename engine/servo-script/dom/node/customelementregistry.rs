@@ -1125,6 +1125,9 @@ pub(crate) fn upgrade_element(
             // and we don't need two reactions.
         }
 
+        // Added for Sanderling: the list of a <fieldset> around it has one more, too.
+        element.upcast::<Node>().rev_version(cx.no_gc());
+
         element.update_read_write_state_from_readonly_attribute(cx.no_gc());
 
         // Step 9.2: If element is disabled, then enqueue a custom element callback reaction

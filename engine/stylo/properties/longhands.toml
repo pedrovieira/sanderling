@@ -129,9 +129,9 @@ affects = "layout"
 type = "ColorOrAuto"
 initial = "generics::color::ColorOrAuto::Auto"
 struct = "inherited_ui"
-engine = "gecko"
 spec = "https://drafts.csswg.org/css-ui-4/#widget-accent"
 ignored_when_colors_disabled = true
+servo_restyle_damage = "repaint"
 affects = "paint"
 
 [align-content]
@@ -183,6 +183,7 @@ struct = "box"
 servo_pref = "layout.css.anchor-positioning.enabled"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-anchor-position-1/#propdef-anchor-name"
+servo_restyle_damage = "rebuild_box"
 affects = ""
 
 [anchor-scope]
@@ -192,6 +193,7 @@ struct = "box"
 servo_pref = "layout.css.anchor-positioning.enabled"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-anchor-position-1/#propdef-scope"
+servo_restyle_damage = "rebuild_box"
 affects = ""
 
 [animation-delay]
@@ -1428,10 +1430,9 @@ affects = "layout"
 type = "PositionOrAuto"
 initial = "computed::PositionOrAuto::auto()"
 struct = "box"
-engine = "gecko"
 flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
 spec = "https://drafts.fxtf.org/motion-1/#offset-anchor-property"
-servo_restyle_damage = "rebuild_box"
+servo_restyle_damage = "recalculate_overflow"
 boxed = true
 affects = "overflow"
 
@@ -1439,17 +1440,15 @@ affects = "overflow"
 type = "LengthPercentage"
 initial = "computed::LengthPercentage::zero()"
 struct = "box"
-engine = "gecko"
 flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
 spec = "https://drafts.fxtf.org/motion-1/#offset-distance-property"
-servo_restyle_damage = "rebuild_box"
+servo_restyle_damage = "recalculate_overflow"
 affects = "overflow"
 
 [offset-path]
 type = "OffsetPath"
 initial = "computed::OffsetPath::none()"
 struct = "box"
-servo_pref = "layout.css.motion-path.enabled"
 flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
 spec = "https://drafts.fxtf.org/motion-1/#offset-path-property"
 servo_restyle_damage = "rebuild_box"
@@ -1459,10 +1458,9 @@ affects = "overflow"
 type = "OffsetPosition"
 initial = "computed::OffsetPosition::normal()"
 struct = "box"
-engine = "gecko"
 flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
 spec = "https://drafts.fxtf.org/motion-1/#offset-position-property"
-servo_restyle_damage = "rebuild_box"
+servo_restyle_damage = "recalculate_overflow"
 boxed = true
 affects = "overflow"
 
@@ -1470,10 +1468,9 @@ affects = "overflow"
 type = "OffsetRotate"
 initial = "computed::OffsetRotate::auto()"
 struct = "box"
-engine = "gecko"
 flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
 spec = "https://drafts.fxtf.org/motion-1/#offset-rotate-property"
-servo_restyle_damage = "rebuild_box"
+servo_restyle_damage = "recalculate_overflow"
 affects = "overflow"
 
 [opacity]
@@ -1726,6 +1723,7 @@ servo_pref = "layout.css.anchor-positioning.enabled"
 animation_type = "discrete"
 rule_types_allowed = ["style", "keyframe", "position-try"]
 spec = "https://drafts.csswg.org/css-anchor-position-1/#propdef-position-anchor"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [position-area]
@@ -1736,6 +1734,7 @@ animation_type = "discrete"
 rule_types_allowed = ["style", "keyframe", "position-try"]
 servo_pref = "layout.css.anchor-positioning.enabled"
 spec = "https://drafts.csswg.org/css-anchor-position-1/#typedef-position-area"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [position-try-fallbacks]
@@ -1745,6 +1744,7 @@ struct = "position"
 animation_type = "discrete"
 servo_pref = "layout.css.anchor-positioning.enabled"
 spec = "https://drafts.csswg.org/css-anchor-position-1/#position-try-fallbacks"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [position-try-order]
@@ -1754,15 +1754,17 @@ struct = "position"
 servo_pref = "layout.css.anchor-positioning.enabled"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-anchor-position-1/#position-try-order-property"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [position-visibility]
 type = "PositionVisibility"
-initial = "computed::PositionVisibility::ANCHORS_VISIBLE"
+initial = "computed::PositionVisibility::ANCHOR_VISIBLE"
 struct = "position"
 servo_pref = "layout.css.anchor-positioning.enabled"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-anchor-position-1/#propdef-position-visibility"
+servo_restyle_damage = "rebuild_box"
 affects = "layout"
 
 [print-color-adjust]
@@ -2569,6 +2571,7 @@ servo_pref = "layout.css.ruby.enabled"
 spec = "https://drafts.csswg.org/css-ruby/#ruby-position-property"
 animation_type = "discrete"
 affects = "layout"
+servo_restyle_damage = "rebuild_box"
 
 [tab-size]
 type = "NonNegativeLengthOrNumber"
@@ -2625,10 +2628,10 @@ affects = "layout"
 type = "TextDecorationSkipInk"
 initial = "computed::TextDecorationSkipInk::Auto"
 struct = "inherited_text"
-engine = "gecko"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-ink-property"
 affects = "overflow"
+servo_restyle_damage = "repaint"
 
 [text-emphasis-color]
 type = "Color"
@@ -2647,6 +2650,7 @@ servo_pref = "layout.css.text-emphasis.enabled"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-position"
 affects = "layout"
+servo_restyle_damage = "rebuild_box"
 
 [text-emphasis-style]
 type = "TextEmphasisStyle"
@@ -2656,6 +2660,7 @@ servo_pref = "layout.css.text-emphasis.enabled"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-style"
 affects = "overflow"
+servo_restyle_damage = "rebuild_box"
 
 [text-underline-offset]
 type = "LengthPercentageOrAuto"
@@ -3695,6 +3700,17 @@ gecko_ffi_name = "mTopLayer"
 type = "TopLayer"
 initial = "computed::TopLayer::None"
 
+[-servo-native-widget]
+struct = "box"
+engine = "servo"
+spec = "Internal (not web-exposed)"
+animation_type = "none"
+enabled_in = "ua"
+servo_restyle_damage = "repaint"
+affects = "paint"
+type = "NativeWidget"
+initial = "computed::NativeWidget::None"
+
 [-servo-top-layer]
 struct = "box"
 engine = "servo"
@@ -3975,6 +3991,14 @@ gecko_ffi_name = "mTextSizeAdjust"
 aliases = ["-webkit-text-size-adjust"]
 type = "TextSizeAdjust"
 initial = "computed::TextSizeAdjust::Auto"
+
+[interpolate-size]
+struct = "inherited_text"
+spec = "https://drafts.csswg.org/css-values-5/#interpolate-size"
+animation_type = "discrete"
+affects = ""
+type = "InterpolateSize"
+initial = "computed::InterpolateSize::NumericOnly"
 
 [ruby-align]
 struct = "inherited_text"

@@ -20,12 +20,13 @@ use euclid::default::{Point2D, Rect, Size2D};
 use html5ever::{LocalName, local_name, ns};
 use icu_locale_core::subtags::Language;
 use js::context::JSContext;
+use kurbo::Affine;
 use percent_encoding::percent_decode_str;
 use resvg::usvg;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use style::color::{AbsoluteColor, ColorFlags, ColorSpace};
 use style::computed_values::mix_blend_mode::T as MixBlendMode;
-use style::properties::{ComputedValues, LonghandId, PropertyId};
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId, PropertyId};
 use style::values::computed::url::{ComputedUrl, UrlOrNone};
 use style::values::computed::{
     CSSPixelLength, Color, FillRule, LengthPercentage, SVGPaint, StrokeLinecap, StrokeLinejoin,
@@ -49,6 +50,7 @@ use crate::dom::characterdata::CharacterData;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::element::Element;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::svg::geometry::matrix_of_attribute;
 use crate::dom::svg::svganimationelement::MOTION;
 use crate::dom::svg::svgelement::{SVGElement, SVGValues, drawn_attribute};
 use crate::dom::svg::svgimageelement::SVGImageElement;
@@ -179,6 +181,8 @@ pub(crate) fn serialize(cx: &mut JSContext, svg: &Element) -> String {
         ..Default::default()
     };
     writer.root = DomRoot::downcast(DomRoot::from_ref(svg));
+    writer.sized = writer.root.clone();
+    writer.viewport = writer.root.as_ref().and_then(|svg| svg.view_box_size());
     writer.element(svg, None, 0);
 
     // What the drawing refers to in other places of the page, and what that refers to.
@@ -241,8 +245,11 @@ struct Writer {
     ids: FxHashSet<String>,
     /// The ids that are referred to.
     wanted: Vec<String>,
-    /// The size of the innermost `<svg>` in its own units.
-    viewport: (f32, f32),
+    /// The size of the innermost `<svg>` in its own units. Nothing if that is the size of the box
+    /// of the outermost, which is only looked up if something depends on it.
+    viewport: Option<(f32, f32)>,
+    /// The element with that box.
+    sized: Option<DomRoot<SVGSVGElement>>,
     /// Whether this only finds out how much space the outermost element needs.
     is_measuring: bool,
     /// Whether only the size of text counts, so that text that is not to be seen has one too.
@@ -282,11 +289,9 @@ impl Writer {
         self.style_buf.clear();
         let mut written = WrittenAttrs::empty();
         // The box that percentages of the transforms refer to.
-        let viewport = std::mem::take(&mut self.viewport);
-        self.viewport = match element.downcast::<SVGSVGElement>() {
-            Some(svg) => svg.view_box_size().unwrap_or(viewport),
-            None => viewport,
-        };
+        let viewport = self.viewport;
+        let svg = element.downcast::<SVGSVGElement>();
+        let view_box = svg.and_then(|svg| svg.view_box_size());
         let is_measured = std::mem::take(&mut self.is_measuring);
         let animated = element
             .downcast::<SVGElement>()
@@ -306,6 +311,12 @@ impl Writer {
         }
         if !has_transform {
             self.write_animated_transform(element, &animated, &mut written);
+        }
+        // The transform of an `<svg>` itself is about the units around it.
+        if view_box.is_some() {
+            self.viewport = view_box;
+        } else if svg.is_some() && !is_root {
+            self.viewport = self.nested_viewport(element);
         }
         // Attributes that only an animation sets.
         for (name, value) in &animated.0 {
@@ -356,7 +367,10 @@ impl Writer {
             if is_root && matches!(name, "width" | "height" | "preserveAspectRatio" | "x" | "y") {
                 continue;
             }
-            if has_transform && matches!(name, "transform" | "transform-origin") {
+            // The library is not as strict with commas.
+            if has_transform && matches!(name, "transform" | "transform-origin") ||
+                name == "transform" && has_comma_too_many(value)
+            {
                 continue;
             }
             if name == "style" {
@@ -499,11 +513,16 @@ impl Writer {
         depth: usize,
         animated: &SVGValues,
     ) -> bool {
-        let bounds = || {
-            let (x, y, width, height) = self.bounds(element, depth);
+        let attribute = || {
+            let value = drawn_attribute(element, &LocalName::from("transform"))?;
+            Some(matrix_of_attribute(&value))
+        };
+        let bounds = |stroke| {
+            let (x, y, width, height) = self.bounds(element, depth, stroke);
             Rect::new(Point2D::new(x, y), Size2D::new(width, height))
         };
-        let Some([a, b, c, d, e, f]) = css_transform(style, self.viewport, bounds) else {
+        let viewport = || self.viewport_size();
+        let Some([a, b, c, d, e, f]) = css_transform(style, attribute, viewport, bounds) else {
             return false;
         };
         let motion = animated.get(MOTION).unwrap_or_default();
@@ -512,6 +531,42 @@ impl Writer {
             " transform=\"{motion} matrix({a} {b} {c} {d} {e} {f})\""
         );
         true
+    }
+
+    fn viewport_size(&self) -> (f32, f32) {
+        self.viewport
+            .or_else(|| Some(self.sized.as_ref()?.drawn_box_size()))
+            .unwrap_or_default()
+    }
+
+    /// The size of an `<svg>` inside of another one, without a `viewBox`.
+    fn nested_viewport(&self, element: &Element) -> Option<(f32, f32)> {
+        let length = |name: &str| {
+            let value = drawn_attribute(element, &LocalName::from(name))?;
+            let value = value.trim();
+            match value.strip_suffix('%') {
+                Some(value) => value.parse::<f32>().ok().map(|part| (part / 100., true)),
+                None => {
+                    let value = value.strip_suffix("px").unwrap_or(value);
+                    value.parse::<f32>().ok().map(|length| (length, false))
+                },
+            }
+            .filter(|(length, _)| length.is_finite())
+        };
+        let (width, height) = (length("width"), length("height"));
+        if width.is_none() && height.is_none() {
+            return self.viewport;
+        }
+        let around = match (width, height) {
+            (Some((_, false)), Some((_, false))) => (0., 0.),
+            _ => self.viewport_size(),
+        };
+        let resolve = |length: Option<(f32, bool)>, around: f32| match length {
+            Some((part, true)) => part * around,
+            Some((length, false)) => length,
+            None => around,
+        };
+        Some((resolve(width, around.0), resolve(height, around.1)))
     }
 
     /// Writes the way that `<animateMotion>` moves an element, together with its own transform.
@@ -532,8 +587,9 @@ impl Writer {
         written.insert(WrittenAttrs::TRANSFORM);
     }
 
-    /// The space that an element takes up without its own transform: x, y, width, height.
-    fn bounds(&self, element: &Element, depth: usize) -> (f32, f32, f32, f32) {
+    /// The space that an element takes up without its own transform: x, y, width, height. If
+    /// `stroke` is given, with strokes, which are that wide at the element itself.
+    fn bounds(&self, element: &Element, depth: usize, stroke: Option<f32>) -> (f32, f32, f32, f32) {
         let number = |name: &LocalName| {
             drawn_attribute(element, name).and_then(|value| value.trim().parse::<f32>().ok())
         };
@@ -559,20 +615,24 @@ impl Writer {
                 }),
             _ => None,
         };
-        if let Some(bounds) = simple {
-            return bounds;
+        if let Some((x, y, width, height)) = simple {
+            let around = stroke.unwrap_or(0.) / 2.;
+            let more = 2. * around;
+            return (x - around, y - around, width + more, height + more);
         }
 
         // The drawing library knows about the others.
         let mut writer = Writer {
             is_measuring: true,
             viewport: self.viewport,
+            sized: self.sized.clone(),
             ..Default::default()
         };
         writer.element(element, None, depth.max(1));
         let hash = {
             let mut hasher = FxHasher::default();
             writer.xml.hash(&mut hasher);
+            stroke.is_some().hash(&mut hasher);
             hasher.finish()
         };
         BOUNDS.with_borrow_mut(|known| {
@@ -583,7 +643,7 @@ impl Writer {
                 let mut options = usvg::Options::default();
                 // Pictures count with their own size.
                 options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-                measure(&writer.xml, &options).unwrap_or_default()
+                measure(&writer.xml, &options, stroke.is_some()).unwrap_or_default()
             })
         })
     }
@@ -634,25 +694,53 @@ fn want_urls(wanted: &mut Vec<String>, value: &str) {
     }
 }
 
-/// The matrix of the transform that stylesheets give to an element, if there is one. `viewport` is
-/// the size of the `<svg>` around it, and `bounds` the space that the element takes up without it.
+/// The matrix that transforms an element, if it is not just what its attribute `transform` says,
+/// which is `attribute`. `viewport` is the size of the `<svg>` around it, and `bounds` the space
+/// that the element takes up without the transform. If it gets the width of the strokes, they count
+/// too.
 pub(crate) fn css_transform(
     style: &ComputedValues,
-    viewport: (f32, f32),
-    bounds: impl FnOnce() -> Rect<f32>,
+    attribute: impl FnOnce() -> Option<Affine>,
+    viewport: impl FnOnce() -> (f32, f32),
+    bounds: impl FnOnce(Option<f32>) -> Rect<f32>,
 ) -> Option<[f32; 6]> {
     let style_box = style.get_box();
     let list = &style_box.transform;
-    if list.0.is_empty() &&
-        style_box.translate == GenericTranslate::None &&
-        style_box.rotate == GenericRotate::None &&
-        style_box.scale == GenericScale::None
-    {
-        return None;
+    let origin = &style_box.transform_origin;
+    let has_own_properties = style_box.translate != GenericTranslate::None ||
+        style_box.rotate != GenericRotate::None ||
+        style_box.scale != GenericScale::None;
+    let mut attribute_matrix = None;
+    if list.0.is_empty() {
+        let is_zero = |length: &LengthPercentage| {
+            length.to_length().is_some_and(|length| length.px() == 0.)
+        };
+        let has_origin = !is_zero(&origin.horizontal) || !is_zero(&origin.vertical);
+        if !has_own_properties && !has_origin {
+            return None;
+        }
+        attribute_matrix = attribute().filter(|matrix| *matrix != Affine::IDENTITY);
+        if !has_own_properties && attribute_matrix.is_none() {
+            return None;
+        }
     }
+
     let bounds = match style_box.transform_box {
-        TransformBox::ViewBox => Rect::from_size(Size2D::new(viewport.0, viewport.1)),
-        _ => bounds(),
+        TransformBox::ViewBox => {
+            let has_percentages = origin.horizontal.to_length().is_none() ||
+                origin.vertical.to_length().is_none() ||
+                matches!(&style_box.translate, GenericTranslate::Translate(x, y, _)
+                    if x.to_length().is_none() || y.to_length().is_none()) ||
+                list.to_transform_3d_matrix(None).is_err();
+            let (width, height) = if has_percentages {
+                viewport()
+            } else {
+                Default::default()
+            };
+            Rect::from_size(Size2D::new(width, height))
+        },
+        TransformBox::ContentBox | TransformBox::FillBox => bounds(None),
+        TransformBox::BorderBox | TransformBox::StrokeBox => bounds(stroke_width(style)),
     };
     let (x, y, width, height) = (
         bounds.origin.x,
@@ -665,6 +753,10 @@ pub(crate) fn css_transform(
         euclid::Size2D::new(CSSPixelLength::new(width), CSSPixelLength::new(height)),
     );
     let (mut matrix, _) = list.to_transform_3d_matrix(Some(&reference)).ok()?;
+    if let Some(attribute) = attribute_matrix {
+        let [a, b, c, d, e, f] = attribute.as_coeffs().map(|number| number as f32);
+        matrix = euclid::Transform3D::new_2d(a, b, c, d, e, f);
+    }
     if let GenericScale::Scale(x, y, _) = &style_box.scale {
         matrix = matrix.then_scale(*x, *y, 1.);
     }
@@ -678,7 +770,6 @@ pub(crate) fn css_transform(
             0.,
         ));
     }
-    let origin = &style_box.transform_origin;
     let origin_x = x + origin.horizontal.resolve(CSSPixelLength::new(width)).px();
     let origin_y = y + origin.vertical.resolve(CSSPixelLength::new(height)).px();
     let matrix = matrix
@@ -687,6 +778,28 @@ pub(crate) fn css_transform(
     Some([
         matrix.m11, matrix.m12, matrix.m21, matrix.m22, matrix.m41, matrix.m42,
     ])
+}
+
+/// How wide the strokes are that belong to the stroke box of an element. Nothing if they don't
+/// count, as they are as wide as they are on the screen.
+fn stroke_width(style: &ComputedValues) -> Option<f32> {
+    let text = |id| style.computed_value_to_string(PropertyDeclarationId::Longhand(id));
+    if text(LonghandId::VectorEffect).contains("non-scaling-stroke") {
+        return None;
+    }
+    if matches!(style.get_inherited_svg().stroke.kind, SVGPaintKind::None) {
+        return Some(0.);
+    }
+    let width = text(LonghandId::StrokeWidth);
+    let width = width.strip_suffix("px").unwrap_or(&width).parse();
+    Some(width.unwrap_or(0.))
+}
+
+/// Whether an attribute `transform` is wrong because of a comma behind the last number.
+pub(crate) fn has_comma_too_many(value: &str) -> bool {
+    value
+        .split(')')
+        .any(|before| before.trim_ascii_end().ends_with(',') && before.contains('('))
 }
 
 /// The space that a text element takes up in its own units: x, y, width, height. If `characters`
@@ -729,7 +842,7 @@ pub(crate) fn text_bounds(
         }
     }
     let options = element.owner_window().image_cache().inline_svg_options();
-    measure(&writer.xml, &options)
+    measure(&writer.xml, &options, false)
 }
 
 /// Sanderling: exact legacy sRGB check without `AbsoluteColor::PartialEq`, which ignores
@@ -1127,6 +1240,13 @@ fn write_text_style(out: &mut String, style: Option<&ComputedValues>) {
     }
 }
 
+/// The id after the `#` in a computed `url()`, as it is in the attribute `id`. In the URL, most
+/// characters that are not ASCII are percent-encoded; ids made by React have some.
+pub(super) fn id_in_url(url: &str) -> Option<String> {
+    let (_, id) = url.trim_end_matches(['"', '\'', ')']).rsplit_once('#')?;
+    Some(percent_decode_str(id).decode_utf8_lossy().into_owned())
+}
+
 /// Sanderling: extracts the `#fragment` directly from a `ComputedUrl` without serializing
 /// `url(...)` into an intermediate `String`. In the URL, most non-ASCII characters are
 /// percent-encoded; ids made by React have some.
@@ -1417,14 +1537,22 @@ thread_local! {
 
 const MAX_BOUNDS: usize = 1000;
 
-fn measure(element: &str, options: &usvg::Options) -> Option<(f32, f32, f32, f32)> {
+fn measure(
+    element: &str,
+    options: &usvg::Options,
+    with_strokes: bool,
+) -> Option<(f32, f32, f32, f32)> {
     let xml = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" \
          xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 1 1\">{element}</svg>"
     );
     let bounds = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let tree = usvg::Tree::from_str(&xml, options).ok()?;
-        tree.root().abs_bounding_box()
+        if with_strokes {
+            tree.root().abs_stroke_bounding_box()
+        } else {
+            tree.root().abs_bounding_box()
+        }
     }));
     bounds
         .ok()

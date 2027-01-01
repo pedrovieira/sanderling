@@ -44,11 +44,11 @@ SENT_IN = {
 # Functions that answer as if all went well, but do nothing. Nothing finds these but reading the code.
 EMPTY = {
     "identity": {"clearAllCachedAuthTokens", "getAccounts", "getProfileUserInfo", "removeCachedAuthToken"},
+    "management": {"getPermissionWarningsById", "getPermissionWarningsByManifest"},
     "tabs": {"setZoomSettings"},
     "browsingData": {
-        *("removeAppcache", "removeCacheStorage", "removeDownloads", "removeFileSystems"),
-        *("removeFormData", "removeIndexedDB", "removePasswords", "removePluginData"),
-        *("removeServiceWorkers", "removeWebSQL"),
+        *("removeAppcache", "removeFileSystems", "removeFormData"),
+        *("removePasswords", "removePluginData", "removeWebSQL"),
     },
 }
 

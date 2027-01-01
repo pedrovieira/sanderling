@@ -18,8 +18,12 @@ use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayOutside;
 use unicode_bidi::{BidiInfo, Level};
+use unicode_script::Script;
 
-use super::inline_box::{InlineBoxContainerState, InlineBoxIdentifier, InlineBoxTreePathToken};
+use super::annotations::EmphasisMark;
+use super::inline_box::{
+    InlineBoxContainerState, InlineBoxIdentifier, InlineBoxTreePathToken, WaitingAbsolutes,
+};
 use super::{InlineFormattingContextLayout, LineBlockSizes, line_height};
 use crate::cell::ArcRefCell;
 use crate::containing_block::ContainingBlock;
@@ -54,6 +58,8 @@ bitflags! {
         /// The containing block's inline-end padding, border, and margin of this inline
         /// box were encoutered when processing this piece of the box.
         const HAD_INLINE_END_PBM = 1 << 3;
+        /// Sanderling: nothing of the inline box comes after this line.
+        const IS_LAST = 1 << 4;
     }
 }
 
@@ -163,6 +169,9 @@ pub(super) struct LineItemLayout<'layout_data, 'layout> {
     /// Whether this line contains only a block-level box.
     for_block_level: bool,
 
+    /// Sanderling: where the block-level box on this line ends, in the inline formatting context.
+    block_level_end: Option<LogicalVec2<Au>>,
+
     /// The cumulative relative offset of all the current inline boxes due to relative positioning.
     cumulative_relative_offset: LogicalVec2<Au>,
 }
@@ -193,6 +202,7 @@ impl LineItemLayout<'_, '_> {
             justification_adjustment,
             is_phantom_line,
             for_block_level,
+            block_level_end: None,
             cumulative_relative_offset: LogicalVec2::zero(),
         }
         .layout(line_items)
@@ -228,11 +238,12 @@ impl LineItemLayout<'_, '_> {
     /// BiDi levels.
     ///
     /// Returns the line contents from inline-start to inline-end.
-    fn reorder_line_items_for_bidi(&self, line_items: Vec<LineItem>) -> Vec<LineItem> {
+    fn reorder_line_items_for_bidi(&self, mut line_items: Vec<LineItem>) -> Vec<LineItem> {
         let is_left_to_right = self.containing_block().style.writing_mode.is_bidi_ltr();
         if !self.layout.ifc.has_right_to_left_content && is_left_to_right {
             return line_items;
         }
+        reset_level_of_trailing_white_space(&mut line_items, is_left_to_right);
 
         // Sanderling: the edges of an inline box have no level of their own. They go to where the
         // first and the last piece of its contents are on this line. In the line they stand around
@@ -370,6 +381,9 @@ impl LineItemLayout<'_, '_> {
                     }
                 },
                 LineItem::InlineEndBoxPaddingBorderMargin(state) => {
+                    self.current_state
+                        .flags
+                        .insert(LineLayoutInlineContainerFlags::IS_LAST);
                     if !state.writing_direction_reversed {
                         self.current_state
                             .flags
@@ -380,7 +394,9 @@ impl LineItemLayout<'_, '_> {
                 LineItem::Atomic(_, atomic) => self.layout_atomic(atomic),
                 LineItem::AbsolutelyPositioned(_, absolute) => self.layout_absolute(absolute),
                 LineItem::Float(_, float) => self.layout_float(float),
-                LineItem::BlockLevel(_, block_level) => self.layout_block_level(block_level),
+                LineItem::BlockLevel(_, block_level, positioning_context) => {
+                    self.layout_block_level(block_level, positioning_context)
+                },
                 LineItem::Tab { advance, .. } => self.layout_tab(advance),
             }
         }
@@ -547,7 +563,50 @@ impl LineItemLayout<'_, '_> {
             fragment.base.flags.insert(FragmentFlags::DO_NOT_PAINT);
         }
 
-        match inner_state.positioning_context_or_start_offset_in_parent {
+        // Sanderling: the containing block of absolutely positioned boxes reaches from the first
+        // fragment to the last one, unless there is only one.
+        let is_last = inner_state
+            .flags
+            .contains(LineLayoutInlineContainerFlags::IS_LAST);
+        let mut positioning = inner_state.positioning_context_or_start_offset_in_parent;
+        if let Some(inline_containing_block) = &inline_box_state.containing_block &&
+            let Either::Left(positioning_context) = &mut positioning
+        {
+            let mut inline_containing_block = inline_containing_block.borrow_mut();
+            let fragment_start = LogicalVec2 {
+                inline: inner_state.parent_offset.inline,
+                block: inner_state.parent_offset.block + self.line_metrics.block_offset,
+            };
+            let is_first = inline_containing_block.start.is_none();
+            if is_first {
+                inline_containing_block.start = Some(LogicalVec2 {
+                    inline: fragment_start.inline - padding.inline_start,
+                    block: fragment_start.block - padding.block_start,
+                });
+            }
+            if self.for_block_level {
+                if let Some(end) = self.block_level_end {
+                    inline_containing_block.end = end;
+                }
+            } else if is_first || !self.is_phantom_line {
+                inline_containing_block.end = LogicalVec2 {
+                    inline: fragment_start.inline +
+                        content_rect.size.inline +
+                        padding.inline_end,
+                    block: fragment_start.block + content_rect.size.block + padding.block_end,
+                };
+            }
+            if !(is_first && is_last) && !positioning_context.is_empty() {
+                inline_containing_block.waiting.push(WaitingAbsolutes {
+                    positioning_context: std::mem::take(positioning_context),
+                    fragment_start,
+                    fragment_size: content_rect.size,
+                    relative_offset: self.cumulative_relative_offset + inner_state.relative_offset,
+                });
+            }
+        }
+
+        match positioning {
             Either::Left(mut positioning_context) => {
                 positioning_context
                     .layout_collected_children(self.layout.layout_context, &mut fragment);
@@ -670,6 +729,16 @@ impl LineItemLayout<'_, '_> {
                     justification_adjustment: self.justification_adjustment,
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
+                    emphasis: text_item.emphasis,
+                    is_east_asian: matches!(
+                        text_item.info.script,
+                        Script::Han |
+                            Script::Hiragana |
+                            Script::Katakana |
+                            Script::Hangul |
+                            Script::Bopomofo |
+                            Script::Yi
+                    ),
                 })),
                 content_rect,
             ));
@@ -691,7 +760,7 @@ impl LineItemLayout<'_, '_> {
             );
 
             let mut atomic_offset = LogicalVec2 {
-                inline: self.current_state.inline_advance +
+                inline: self.current_state.inline_advance - atomic.inline_shift +
                     padding_border_margin_sides.inline_start,
                 block: block_start - self.current_state.parent_offset.block +
                     padding_border_margin_sides.block_start,
@@ -818,7 +887,51 @@ impl LineItemLayout<'_, '_> {
             .push(float.fragment.map_fragment(Fragment::Float));
     }
 
-    fn layout_block_level(&mut self, mut block_level: FragmentAndLogicalRect) {
+    fn layout_block_level(
+        &mut self,
+        mut block_level: FragmentAndLogicalRect,
+        positioning_context: Option<PositioningContext>,
+    ) {
+        // Sanderling: the boxes that belong to an inline box around the block.
+        if let Some(mut positioning_context) = positioning_context {
+            let writing_mode = self.containing_block().style.writing_mode;
+            if let Some(fragment) = block_level.fragment.retrieve_box_fragment() {
+                let sides = LogicalSides::from_physical(
+                    &(fragment.padding() + fragment.border()),
+                    writing_mode,
+                );
+                let margin = LogicalSides::from_physical(&fragment.margin(), writing_mode);
+                let rect = &block_level.logical_rect;
+                let block_size = rect.size.block + sides.block_sum();
+                if block_size > Au::zero() {
+                    self.block_level_end = Some(LogicalVec2 {
+                        inline: rect.start_corner.inline +
+                            rect.size.inline +
+                            sides.inline_end +
+                            margin.inline_end,
+                        block: rect.start_corner.block + rect.size.block + sides.block_end,
+                    });
+                }
+            }
+            positioning_context.adjust_static_position_of_hoisted_fragments(
+                &LogicalRect {
+                    start_corner: LogicalVec2 {
+                        inline: -self.current_state.parent_offset.inline,
+                        block: -self.current_state.parent_offset.block -
+                            self.line_metrics.block_offset,
+                    },
+                    size: LogicalVec2 {
+                        inline: self.containing_block().inline_size(),
+                        block: Au::zero(),
+                    },
+                },
+                writing_mode,
+                PositioningContextLength::zero(),
+            );
+            self.current_positioning_context_mut()
+                .append(positioning_context);
+        }
+
         let content_rect = &mut block_level.logical_rect;
         // Block-level boxes are always placed at the logical origin of the line.
         content_rect.start_corner.inline -= self.current_state.parent_offset.inline;
@@ -845,7 +958,13 @@ pub(super) enum LineItem {
     Atomic(Option<InlineBoxIdentifier>, AtomicLineItem),
     AbsolutelyPositioned(Option<InlineBoxIdentifier>, AbsolutelyPositionedLineItem),
     Float(Option<InlineBoxIdentifier>, FloatLineItem),
-    BlockLevel(Option<InlineBoxIdentifier>, FragmentAndLogicalRect),
+    /// Sanderling: the [`PositioningContext`] is there if an inline box around the block-level box
+    /// is a containing block for absolutely positioned boxes.
+    BlockLevel(
+        Option<InlineBoxIdentifier>,
+        FragmentAndLogicalRect,
+        Option<PositioningContext>,
+    ),
     Tab {
         inline_box_identifier: Option<InlineBoxIdentifier>,
         advance: Au,
@@ -862,7 +981,7 @@ impl LineItem {
         )
     }
 
-    fn inline_box_identifier(&self) -> Option<InlineBoxIdentifier> {
+    pub(super) fn inline_box_identifier(&self) -> Option<InlineBoxIdentifier> {
         match self {
             LineItem::InlineStartBoxPaddingBorderMargin(state) => Some(state.identifier),
             LineItem::InlineEndBoxPaddingBorderMargin(state) => Some(state.identifier),
@@ -870,7 +989,7 @@ impl LineItem {
             LineItem::Atomic(identifier, _) => *identifier,
             LineItem::AbsolutelyPositioned(identifier, _) => *identifier,
             LineItem::Float(identifier, _) => *identifier,
-            LineItem::BlockLevel(identifier, _) => *identifier,
+            LineItem::BlockLevel(identifier, ..) => *identifier,
             LineItem::Tab {
                 inline_box_identifier,
                 ..
@@ -892,6 +1011,43 @@ impl LineItem {
     }
 }
 
+/// Sanderling: white space at the end of a line goes to the end of the line, whatever the direction
+/// of the text before it.
+///
+/// <https://www.unicode.org/reports/tr9/#L1>
+fn reset_level_of_trailing_white_space(line_items: &mut Vec<LineItem>, is_left_to_right: bool) {
+    let level = match is_left_to_right {
+        true => Level::ltr(),
+        false => Level::rtl(),
+    };
+    let mut index = line_items.len();
+    while index > 0 {
+        index -= 1;
+        match &mut line_items[index] {
+            LineItem::InlineStartBoxPaddingBorderMargin(_) |
+            LineItem::InlineEndBoxPaddingBorderMargin(_) |
+            LineItem::Float(..) |
+            LineItem::AbsolutelyPositioned(..) => {},
+            LineItem::Atomic(..) | LineItem::BlockLevel(..) => return,
+            LineItem::Tab { bidi_level, .. } => *bidi_level = level,
+            LineItem::TextRun(_, text_run) if text_run.is_white_space() => {
+                text_run.info = text_run.info.with_bidi_level(level);
+            },
+            LineItem::TextRun(identifier, text_run) => {
+                if text_run.info.font_info.bidi_level == level {
+                    return;
+                }
+                if let Some(mut white_space) = text_run.split_off_trailing_white_space() {
+                    white_space.info = white_space.info.with_bidi_level(level);
+                    let item = LineItem::TextRun(*identifier, white_space);
+                    line_items.insert(index + 1, item);
+                }
+                return;
+            },
+        }
+    }
+}
+
 pub(super) struct TextRunLineItem {
     pub text_fragment_run_data: Arc<SharedTextRunData>,
     pub info: FontAndScriptInfo,
@@ -903,9 +1059,49 @@ pub(super) struct TextRunLineItem {
     /// Whether or not this [`TextFragment`] is an empty fragment added for the
     /// benefit of placing a text cursor on an otherwise empty editable line.
     pub is_empty_for_text_cursor: bool,
+    /// Sanderling: the marks of `text-emphasis`.
+    pub emphasis: Option<Arc<EmphasisMark>>,
 }
 
 impl TextRunLineItem {
+    /// Sanderling: splits off the white space at the end, if there is any and something else is
+    /// before it.
+    fn split_off_trailing_white_space(&mut self) -> Option<Self> {
+        let mut text = Vec::new();
+        while let Some(last) = self.text.last_mut() {
+            if !last.has_non_hangable_non_removable_content() {
+                text.extend(self.text.pop());
+                continue;
+            }
+            text.extend(last.split_off_trailing_white_space());
+            break;
+        }
+        if text.is_empty() {
+            return None;
+        }
+        text.reverse();
+        let mut range = self.character_range_in_dom_node.clone();
+        for slice in &text {
+            self.character_range_in_dom_node.end -= slice.character_count();
+        }
+        range.start = self.character_range_in_dom_node.end;
+        Some(Self {
+            text_fragment_run_data: self.text_fragment_run_data.clone(),
+            info: self.info.clone(),
+            base_fragment_info: self.base_fragment_info,
+            text,
+            character_range_in_dom_node: range,
+            is_empty_for_text_cursor: false,
+            emphasis: None,
+        })
+    }
+
+    fn is_white_space(&self) -> bool {
+        self.text
+            .iter()
+            .all(|slice| !slice.has_non_hangable_non_removable_content())
+    }
+
     /// Sanderling: coalesce `other` into `self` when both represent adjacent LTR slices of the
     /// same text run with identical fragment metadata, font, and script. RTL runs are left
     /// separate because `BidiInfo::reorder_visual` reverses odd-level runs at the `LineItem`
@@ -913,6 +1109,8 @@ impl TextRunLineItem {
     pub(crate) fn try_merge(&mut self, other: &mut Self) -> bool {
         if self.is_empty_for_text_cursor ||
             other.is_empty_for_text_cursor ||
+            self.emphasis.is_some() ||
+            other.emphasis.is_some() ||
             !self.info.font_info.bidi_level.is_ltr() ||
             !Arc::ptr_eq(&self.text_fragment_run_data, &other.text_fragment_run_data) ||
             self.base_fragment_info.tag != other.base_fragment_info.tag ||
@@ -1009,6 +1207,9 @@ pub(super) struct AtomicLineItem {
 
     /// The offset of the baseline inside this item.
     pub baseline_offset_in_item: Au,
+
+    /// Sanderling: how far an `<rt>` is moved back, to be over its base.
+    pub inline_shift: Au,
 
     /// The BiDi level of this [`AtomicLineItem`] to enable reordering.
     pub bidi_level: Level,

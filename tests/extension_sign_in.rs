@@ -46,6 +46,18 @@ const BACKGROUND: &str = r#"
     });
 "#;
 
+/// What a page finds that opens as small as the one of the extension's button.
+const SMALL: &str = r#"
+    const sizes = () => [innerWidth, innerHeight, document.documentElement.clientWidth].join();
+    const first = sizes();
+    const blob = (text) => URL.createObjectURL(new Blob([text], { type: "text/javascript" }));
+    const work = (text) => new Promise((done) => {
+        const worker = new Worker(blob(text));
+        worker.onmessage = ({ data }) => done(data);
+        worker.onerror = () => done("no worker");
+    });
+"#;
+
 /// Gives the address of a site. It answers each request with its path, and `/go?ADDRESS` sends the
 /// browser to that address.
 fn serve() -> String {
@@ -284,6 +296,12 @@ fn sites_send_the_browser_back_to_an_extension() {
         ("manifest.json", manifest.to_string().as_str()),
         ("page.html", "<!DOCTYPE html><script src=page.js></script>"),
         ("page.js", &script),
+        (
+            "small.html",
+            "<!DOCTYPE html><style>body { margin: 0; min-width: 210px; height: 120px }</style>
+             <body><script src=small.js></script>",
+        ),
+        ("small.js", SMALL),
         ("background.js", BACKGROUND),
     ] {
         fs::write(folder.join(name), text).unwrap();
@@ -392,6 +410,16 @@ fn sites_send_the_browser_back_to_an_extension() {
     assert_eq!(count(), 2);
     let again = browser.text(&own, "failure(chrome.windows.remove(1))");
     assert!(again.contains("only close windows"), "{again}");
+    // A small window is a tab here, but the tab below it is still the active one of its window.
+    let popup = "(async () => {
+        const { id } = await chrome.windows.create({ url: SITE + 'window', type: 'popup' });
+        const many = async (query) => (await chrome.tabs.query({ active: true, ...query })).length;
+        const found = [await many({}), await many({ windowType: 'normal' }),
+            await many({ windowType: 'popup' }), await many({ currentWindow: true })];
+        await chrome.windows.remove(id);
+        return [...found, await many({})];
+    })()";
+    assert_eq!(browser.text(&own, popup), "2,1,1,1,1");
     let highlight = "chrome.tabs.highlight({ tabs: [0] })";
     assert_eq!(browser.text(&own, highlight), "undefined");
     assert_eq!(tabs.active(), Some(web.id()));
@@ -471,6 +499,34 @@ fn sites_send_the_browser_back_to_an_extension() {
     let remove = "chrome.browsingData.removeIndexedDB({ since: 0 })";
     assert_eq!(browser.text(&own, remove), "undefined");
     assert_eq!(browser.text(&web, names), "");
+    let names = "caches.keys().then((all) => all.join())";
+    assert_eq!(
+        browser.text(&web, "caches.open('kept').then(() => 'made')"),
+        "made"
+    );
+    let other = "chrome.browsingData.removeCacheStorage({ origins: ['https://other.example'] })";
+    assert_eq!(browser.text(&own, other), "undefined");
+    assert_eq!(browser.text(&web, names), "kept");
+    let remove = "chrome.browsingData.remove({}, { cacheStorage: true, serviceWorkers: true })";
+    assert_eq!(browser.text(&own, remove), "undefined");
+    assert_eq!(browser.text(&web, names), "");
+
+    // The page of a button has the size of its content as soon as it asks. After it has grown it
+    // sees the real one.
+    own.resize(PhysicalSize::new(25, 25));
+    browser.open(&own, &format!("chrome-extension://{id}/small.html"));
+    assert_eq!(browser.text(&own, "first"), "210,120,210");
+    own.resize(PhysicalSize::new(260, 250));
+    browser.wait_until("the real size", || {
+        browser.text(&own, "sizes()") == "260,250,260"
+    });
+    // Workers can come from blobs, but no other scripts, as in Chrome.
+    assert_eq!(browser.text(&own, "work('postMessage(7)')"), "7");
+    let other = "work(`try { importScripts('${blob('1')}'); postMessage('ran') }
+        catch { postMessage('refused') }`)";
+    assert_eq!(browser.text(&own, other), "refused");
+    let code = "work(`try { eval('1'); postMessage('ran') } catch { postMessage('refused') }`)";
+    assert_eq!(browser.text(&own, code), "refused");
 
     extensions.stop();
     drop(browser);

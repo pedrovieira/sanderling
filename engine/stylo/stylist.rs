@@ -1511,9 +1511,8 @@ impl Stylist {
             }
             inputs
         };
-        crate::style_resolver::with_default_parent_styles(
-            element,
-            |parent_style, layout_parent_style| {
+        let cascade =
+            |parent_style: Option<&ComputedValues>, layout_parent_style: Option<&ComputedValues>| {
                 Some(self.cascade_style_and_visited(
                     Some(element),
                     pseudo.as_ref(),
@@ -1527,8 +1526,16 @@ impl Stylist {
                     &mut RuleCacheConditions::default(),
                     &mut TreeCountingCaches::default(),
                 ))
-            },
-        )
+            };
+        // Added for Sanderling: here, pseudo-elements come with the element that they belong to, which
+        // is their parent.
+        #[cfg(feature = "servo")]
+        if style.pseudo().is_some() {
+            let data = element.borrow_data()?;
+            let parent_style: &ComputedValues = data.styles.primary();
+            return cascade(Some(parent_style), Some(parent_style));
+        }
+        crate::style_resolver::with_default_parent_styles(element, cascade)
     }
 
     /// Computes a style using the given CascadeInputs.  This can be used to

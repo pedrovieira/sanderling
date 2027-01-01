@@ -87,9 +87,9 @@ pub(crate) fn throw_dom_exception(cx: &mut JSContext, global: &GlobalScope, resu
             throw_range_error(cx, &message);
         },
 
-        Err(JsEngineError::JSFailed) => {
-            assert!(JS_IsExceptionPending(cx));
-        },
+        // Changed for Sanderling: a script that was stopped, such as that of a worker after
+        // `terminate()`, leaves no exception. Nothing of it runs any more.
+        Err(JsEngineError::JSFailed) => {},
     }
 }
 
@@ -317,6 +317,7 @@ impl ErrorInfo {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#extract-error>
+    #[expect(unsafe_code)]
     pub(crate) fn from_value(cx: &mut JSContext, value: HandleValue) -> ErrorInfo {
         if value.is_object() {
             rooted!(&in(cx) let object = value.to_object());
@@ -348,6 +349,18 @@ impl ErrorInfo {
                 }
             },
         }
+    }
+}
+
+/// Added for Sanderling: what `String(value)` gives. Nothing if that fails.
+#[expect(unsafe_code)]
+pub(crate) fn text_of_error(cx: &mut JSContext, value: HandleValue) -> Option<String> {
+    match USVString::from_jsval(cx, value, ()) {
+        Ok(ConversionResult::Success(USVString(text))) => Some(text),
+        _ => {
+            unsafe { JS_ClearPendingException(cx) };
+            None
+        },
     }
 }
 
@@ -433,8 +446,11 @@ impl ErrorToJsval for Error {
             _ => assert!(!JS_IsExceptionPending(cx)),
         }
         throw_dom_exception(cx, global, self);
+        // Changed for Sanderling: see `throw_dom_exception`.
+        if !JS_IsExceptionPending(cx) {
+            return;
+        }
         unsafe {
-            assert!(JS_IsExceptionPending(cx));
             assert!(JS_GetPendingException(cx, rval));
             JS_ClearPendingException(cx);
         }

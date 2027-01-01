@@ -6,6 +6,8 @@
 
 pub mod apart;
 pub mod async_runtime;
+/// Added for Sanderling.
+pub mod calls;
 pub mod connector;
 pub mod cookie_access;
 pub mod cookie;
@@ -34,6 +36,7 @@ pub mod request_filter;
 pub mod request_interceptor;
 pub mod resource_thread;
 pub mod saved_cookies;
+pub(crate) mod service_workers;
 pub mod subresource_integrity;
 pub mod written_pages;
 #[cfg(feature = "test-util")]

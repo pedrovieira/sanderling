@@ -35,9 +35,11 @@ table{width:100%;border-collapse:collapse;font-size:15px}th{text-align:left;font
 @media(max-width:700px){summary{grid-template-columns:minmax(0,1fr) auto}.cells{grid-column:1/-1;grid-row:2}.num.use{grid-column:1/-1;text-align:left}thead{display:none}tr{display:block;padding:10px 0;border-bottom:1px solid var(--line)}td{display:block;border:0;padding:1px 0}td:first-child{font-weight:600}}
 </style>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Outfit:wght@600&display=swap">
+<!--HEAD-->
 </head>
 <body>
 <header class="band top"><div>
+<!--NAV-->
 <h1 id="title"></h1>
 <div class="facts" id="facts"></div>
 </div></header>
@@ -58,6 +60,7 @@ table{width:100%;border-collapse:collapse;font-size:15px}th{text-align:left;font
 <section class="band"><div class="head"><h2>What this does not say</h2>
 <p>"There" means that the function exists and does something. It can still do less than in Chromium. Parts of the API that only ChromeOS has, or that Chromium does not document, are left out. So is chrome.userScripts, which Chromium hides until the user allows it, and which Sanderling has.</p></div></section>
 </main>
+<!--FOOTER-->
 <script>
 {
 const data = /*DATA*/;
@@ -76,10 +79,10 @@ $("title").textContent = `Sanderling has ${there} of the ${everything.length} fu
 $("version").textContent = data.compared_with.replace(" for Testing", "").trim();
 const fact = (big, text) => $("facts").append(make("div", {}, make("div", { className: "big", textContent: big }), text));
 const judged = data.extensions.filter((it) => /^(Works|Works in part|Does not work)$/.test(it.verdict));
-const works = judged.filter((it) => it.verdict !== "Does not work").length;
+const works = judged.filter((it) => it.verdict === "Works").length;
 fact(part, "more are there, but do less than in Chromium");
 fact(parts.filter((it) => it.there === it.all.length).length, `of ${parts.length} parts of the API are complete`);
-fact(`${works} of ${judged.length}`, "popular extensions that could be judged work, at least in part");
+fact(`${works} of ${judged.length}`, "popular extensions that could be judged did their job in the test");
 $("api").append(...parts.map(({ name, all, there, use }) => {
   const order = ["there", "silent", "fixed", "empty", "missing"];
   const sorted = [...all].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state));

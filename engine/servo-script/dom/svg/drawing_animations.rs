@@ -112,7 +112,7 @@ impl DrawingAnimations {
             let mut pending_news = self.pending_news.borrow_mut();
             pending_news.push((Dom::from_ref(&*element), news));
             if news == News::Begin && element.repetition() > 0. {
-                pending_news.push((Dom::from_ref(&*element), News::Repeat));
+                pending_news.push((Dom::from_ref(&*element), News::SkippedRepeat));
             }
         }
     }
@@ -233,14 +233,17 @@ impl DrawingAnimations {
         all_news.extend(news);
         for (element, news) in all_news {
             let name = match news {
-                News::Begin => "beginEvent",
-                News::End => "endEvent",
-                News::Repeat => "repeatEvent",
+                News::Begin => Some("beginEvent"),
+                News::End => Some("endEvent"),
+                News::Repeat => Some("repeatEvent"),
+                News::SkippedRepeat => None,
             };
-            element
-                .upcast::<EventTarget>()
-                .fire_event(cx, Atom::from(name));
-            if news == News::Repeat {
+            if let Some(name) = name {
+                element
+                    .upcast::<EventTarget>()
+                    .fire_event(cx, Atom::from(name));
+            }
+            if matches!(news, News::Repeat | News::SkippedRepeat) {
                 // Others can wait for a certain one.
                 let name = Atom::from(format!("repeat({})", element.repetition()));
                 self.hear_of_event(cx, element.upcast(), &name, false);

@@ -60,6 +60,7 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{ChildrenMutation, CloneChildrenFlag, Node, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
+use crate::dom::svg::svgscriptelement::{SVGScriptElement, script_address};
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::window::Window;
@@ -122,6 +123,12 @@ pub(crate) struct HTMLScriptElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-script-result>
     result: DomRefCell<Option<TracedScriptResult>>,
+
+    /// Sanderling: the `<script>` of an SVG that this one runs, see `svgscriptelement.rs`. Then
+    /// this element is in no tree, and has no text and no attributes of its own.
+    stands_for: MutNullableDom<Element>,
+    /// Whether that one was in the text of the page. The parser does not wait for it in HTML.
+    was_in_markup: Cell<bool>,
 }
 
 impl HTMLScriptElement {
@@ -145,7 +152,42 @@ impl HTMLScriptElement {
             blocking: Default::default(),
             marked_as_render_blocking: Default::default(),
             result: DomRefCell::new(None),
+            stands_for: Default::default(),
+            was_in_markup: Default::default(),
         }
+    }
+
+    pub(crate) fn stand_for(&self, script: &SVGScriptElement) {
+        self.stands_for.set(Some(script.upcast()));
+    }
+
+    /// The element with the text and the attributes, which gets the events.
+    fn source_element(&self) -> DomRoot<Element> {
+        self.stands_for
+            .get()
+            .unwrap_or_else(|| DomRoot::from_ref(self.upcast()))
+    }
+
+    /// The address of the script, if it has one. An empty one counts too.
+    fn source_address(&self) -> Option<String> {
+        let element = self.source_element();
+        if self.stands_for.get().is_some() {
+            return script_address(&element);
+        }
+        element.get_attribute_string_value(&local_name!("src"))
+    }
+
+    pub(crate) fn already_started(&self) -> bool {
+        self.already_started.get()
+    }
+
+    /// The parser has already gone on, so this runs like an ordered script that was added.
+    pub(crate) fn run_beside_parser(&self, cx: &mut JSContext) {
+        self.parser_inserted.set(false);
+        self.non_blocking.set(false);
+        self.was_in_markup.set(true);
+        self.set_initial_script_text();
+        self.prepare(cx, None);
     }
 
     pub(crate) fn new(
@@ -184,7 +226,7 @@ impl HTMLScriptElement {
     ///
     /// <https://html.spec.whatwg.org/multipage/#prepare-the-script-element>
     fn get_script_kind(&self, script_type: ScriptType) -> ExternalScriptKind {
-        let element = self.upcast::<Element>();
+        let element = &*self.source_element();
 
         if element.has_attribute(&local_name!("async")) || self.non_blocking.get() {
             ExternalScriptKind::Asap
@@ -509,7 +551,7 @@ impl FetchResponseListener for ClassicContext {
         violations: Vec<Violation>,
     ) {
         let elem = self.elem.root();
-        global.report_csp_violations(cx, violations, Some(elem.upcast()), None);
+        global.report_csp_violations(cx, violations, Some(&elem.source_element()), None);
     }
 
     fn process_content_length(&mut self, _request_id: RequestId, size: usize) {
@@ -520,7 +562,7 @@ impl FetchResponseListener for ClassicContext {
 impl ResourceTimingListener for ClassicContext {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
         let initiator_type =
-            InitiatorType::LocalName(self.elem.root().upcast::<Element>().local_name().clone());
+            InitiatorType::LocalName(self.elem.root().source_element().local_name().clone());
         (initiator_type, self.url.url())
     }
 }
@@ -561,7 +603,7 @@ fn fetch_a_classic_script(
     character_encoding: &'static Encoding,
 ) {
     // Step 1, 2.
-    let doc = script.owner_document();
+    let doc = script.source_element().owner_document();
     let global = script.global();
     let referrer = global.get_referrer();
     let request = script_fetch_request(
@@ -604,8 +646,12 @@ impl HTMLScriptElement {
             let result = TrustedScript::get_trusted_type_compliant_string(
                 cx,
                 &self.owner_global(),
-                self.Text(),
-                "HTMLScriptElement text",
+                TrustedScriptOrString::String(self.text()),
+                if self.stands_for.get().is_some() {
+                    "SVGScriptElement text"
+                } else {
+                    "HTMLScriptElement text"
+                },
             )?;
             *self.script_text.safe_borrow_mut(cx.no_gc()) = result.traced();
         }
@@ -627,7 +673,7 @@ impl HTMLScriptElement {
         if self.has_render_blocking_attribute() {
             return true;
         }
-        let element = self.upcast::<Element>();
+        let element = &*self.source_element();
         // https://html.spec.whatwg.org/multipage/#script-processing-model:implicitly-potentially-render-blocking
         // > A script element el is implicitly potentially render-blocking if el's type is "classic",
         // > el is parser-inserted, and el does not have an async or defer attribute.
@@ -660,7 +706,7 @@ impl HTMLScriptElement {
 
         // Step 4.
         // If parser document is non-null and el does not have an async attribute, then set el's force async to true.
-        let element = self.upcast::<Element>();
+        let element = &*self.source_element();
         let asynch = element.has_attribute(&local_name!("async"));
         // Note: confusingly, this is done if the element does *not* have an "async" attribute.
         if was_parser_inserted && !asynch {
@@ -674,13 +720,15 @@ impl HTMLScriptElement {
         }
         // Step 5a. Let source text be el’s script text value.
         let text: Cow<'_, str> = Cow::Owned(String::from(self.script_text.borrow().str()));
+        let address = self.source_address();
+        let has_address = address.is_some();
         // Step 6. If el has no src attribute, and source text is the empty string, then return.
-        if text.is_empty() && !element.has_attribute(&local_name!("src")) {
+        if text.is_empty() && !has_address {
             return;
         }
 
         // Step 7. If el is not connected, then return.
-        if !self.upcast::<Node>().is_connected() {
+        if !self.source_element().is_connected() {
             return;
         }
 
@@ -701,7 +749,7 @@ impl HTMLScriptElement {
         self.already_started.set(true);
 
         // Step 15. Set el's preparation-time document to its node document.
-        let doc = self.owner_document();
+        let doc = self.source_element().owner_document();
         self.preparation_time_document.set(Some(&doc));
 
         // Step 16.
@@ -724,7 +772,7 @@ impl HTMLScriptElement {
         let global = &doc.global();
 
         // Step 19. CSP.
-        if !element.has_attribute(&local_name!("src")) &&
+        if !has_address &&
             global.call_on_csp_list(|csp_list| {
                 csp_list.should_elements_inline_type_behavior_be_blocked(
                     cx,
@@ -741,7 +789,7 @@ impl HTMLScriptElement {
         }
 
         // Sanderling: the ad blocker has filters for some.
-        if !element.has_attribute(&local_name!("src")) && doc.window().is_script_blocked(&text) {
+        if !has_address && doc.window().is_script_blocked(&text) {
             return;
         }
 
@@ -804,7 +852,7 @@ impl HTMLScriptElement {
 
         // Step 28. Let parser metadata be "parser-inserted" if el is parser-inserted,
         // and "not-parser-inserted" otherwise.
-        let parser_metadata = if self.parser_inserted.get() {
+        let parser_metadata = if self.parser_inserted.get() || self.was_in_markup.get() {
             ParserMetadata::ParserInserted
         } else {
             ParserMetadata::NotParserInserted
@@ -838,7 +886,7 @@ impl HTMLScriptElement {
 
         // Step 31. If el has a src content attribute, then:
         // Step 31.2. Let src be the value of el's src attribute.
-        if let Some(src) = element.get_attribute_string_value(&local_name!("src")) {
+        if let Some(src) = address {
             // Step 31.1. If el's type is "importmap".
             if script_type == ScriptType::ImportMap {
                 // then queue an element task on the DOM manipulation task source
@@ -1064,7 +1112,7 @@ impl HTMLScriptElement {
     /// <https://html.spec.whatwg.org/multipage/#execute-the-script-element>
     pub(crate) fn execute(&self, cx: &mut JSContext, result: ScriptResult) {
         // Step 1. Let document be el's node document.
-        let doc = self.owner_document();
+        let doc = self.source_element().owner_document();
 
         // Step 2. If el's preparation-time document is not equal to document, then return.
         if *doc != *self.preparation_time_document.get().unwrap() {
@@ -1080,7 +1128,7 @@ impl HTMLScriptElement {
         let script = match result {
             // Step 4. If el's result is null, then fire an event named error at el, and return.
             Err(_) => {
-                self.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+                self.source_element().upcast::<EventTarget>().fire_event(cx, atom!("error"));
                 return;
             },
 
@@ -1092,22 +1140,21 @@ impl HTMLScriptElement {
         // ignore-destructive-writes counter.
         let neutralized_doc =
             if self.from_an_external_file.get() || matches!(script, Script::Module(_)) {
-                let doc = self.owner_document();
+                let doc = self.source_element().owner_document();
                 doc.incr_ignore_destructive_writes_counter();
                 Some(doc)
             } else {
                 None
             };
 
-        let document = self.owner_document();
+        let document = self.source_element().owner_document();
         let _note = recording::note(Kind::Script, || {
-            let source = self.upcast::<Element>().get_string_attribute(&local_name!("src"));
-            let source = match source.is_empty() {
-                true => document.url().to_string(),
-                false => document.base_url().join(&source.str()).map_or_else(
-                    |_| source.to_string(),
-                    |url| url.to_string(),
-                ),
+            let source = match self.source_address().filter(|source| !source.is_empty()) {
+                None => document.url().to_string(),
+                Some(source) => document
+                    .base_url()
+                    .join(&source)
+                    .map_or_else(|_| source.clone(), |url| url.to_string()),
             };
             ("script".into(), source)
         });
@@ -1119,10 +1166,10 @@ impl HTMLScriptElement {
 
                 // Step 6."classic".2. If el's root is not a shadow root,
                 // then set document's currentScript attribute to el. Otherwise, set it to null.
-                if self.upcast::<Node>().is_in_a_shadow_tree() {
+                if self.source_element().upcast::<Node>().is_in_a_shadow_tree() {
                     document.set_current_script(None)
                 } else {
-                    document.set_current_script(Some(self))
+                    document.set_current_script(Some(&self.source_element()))
                 }
 
                 // Step 6."classic".3. Run the classic script given by el's result.
@@ -1158,7 +1205,7 @@ impl HTMLScriptElement {
 
         // Step 8. If el's from an external file is true, then fire an event named load at el.
         if self.from_an_external_file.get() {
-            self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+            self.source_element().upcast::<EventTarget>().fire_event(cx, atom!("load"));
         }
     }
 
@@ -1166,12 +1213,12 @@ impl HTMLScriptElement {
         self.owner_global()
             .task_manager()
             .dom_manipulation_task_source()
-            .queue_simple_event(self.upcast(), atom!("error"));
+            .queue_simple_event(self.source_element().upcast(), atom!("error"));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#prepare-a-script> Steps 8-12.
     fn script_type(&self) -> Option<ScriptType> {
-        let element = self.upcast::<Element>();
+        let element = &*self.source_element();
 
         let type_attr = element.get_attribute_string_ref(&local_name!("type"));
         let language_attr = element.get_attribute_string_ref(&local_name!("language"));
@@ -1244,6 +1291,9 @@ impl HTMLScriptElement {
     }
 
     fn text(&self) -> DOMString {
+        if let Some(element) = self.stands_for.get() {
+            return element.upcast::<Node>().child_text_content();
+        }
         match self.Text() {
             TrustedScriptOrString::String(value) => value,
             TrustedScriptOrString::TrustedScript(trusted_script) => {

@@ -2268,6 +2268,45 @@ pub enum TopLayer {
     Auto,
 }
 
+/// Sanderling: which form control layout draws itself, unless the page turns that off with
+/// `appearance: none`. Set by UA sheets.
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    FromPrimitive,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum NativeWidget {
+    None,
+    Checkbox,
+    CheckboxDisabled,
+    CheckboxChecked,
+    CheckboxCheckedDisabled,
+    CheckboxMixed,
+    CheckboxMixedDisabled,
+    Radio,
+    RadioDisabled,
+    RadioChecked,
+    RadioCheckedDisabled,
+    /// A part of a control that has the color of `accent-color`.
+    Accent,
+}
+
 /// https://drafts.csswg.org/cssom-view/#propdef-scroll-behavior
 #[allow(missing_docs)]
 #[derive(

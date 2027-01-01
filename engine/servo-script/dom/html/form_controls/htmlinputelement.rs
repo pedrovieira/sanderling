@@ -29,12 +29,12 @@ use script_bindings::domstring::{TracedDOMString, parse_floating_point_number};
 use script_bindings::traits::DomEventTrait;
 use servo_base::generic_channel::GenericSender;
 use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
+use servo_constellation_traits::BlobImpl;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::str::split_commas;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
 use time::OffsetDateTime;
-use unicode_bidi::{BidiClass, bidi_class};
 use webdriver::error::ErrorStatus;
 use xml5ever::ns;
 
@@ -50,16 +50,19 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, N
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::document::Document;
 use crate::dom::document_embedder_controls::ControlElement;
 use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::directionality::is_text_right_to_left;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::event::event::{EventBubbles, EventCancelable, EventComposed};
 use crate::dom::eventtarget::EventTarget;
+use crate::dom::file::File;
 use crate::dom::filelist::FileList;
 use crate::dom::filesystementry::FileSystemEntry;
 use crate::dom::html::form_controls::input_type::radio_input_type::perform_radio_group_validation;
@@ -71,9 +74,10 @@ use crate::dom::html::form_controls::text_input::{KeyReaction, Lines, TextInput}
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{
-    FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement, SubmittedFrom,
+    FormControl, FormDatum, FormDatumValue, FormSubmitterElement, HTMLFormElement,
 };
 use crate::dom::input_type::radio_input_type::radio_group_iter_unrooted;
+use crate::dom::input_type::step::{StepRounding, add_steps, is_on_step, round_to_step};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
@@ -230,34 +234,22 @@ impl HTMLInputElement {
         )
     }
 
-    pub(crate) fn auto_directionality(&self) -> Option<String> {
-        match *self.input_type() {
-            InputType::Text(_) | InputType::Search(_) | InputType::Url(_) | InputType::Email(_) => {
-                let value: String = String::from(self.Value());
-                Some(HTMLInputElement::directionality_from_value(&value))
-            },
-            _ => None,
-        }
+    /// Sanderling: for `dir=auto`. The value of a checkbox, for example, does not count.
+    pub(crate) fn is_value_right_to_left(&self) -> bool {
+        self.is_auto_directionality_form_associated_element() &&
+            is_text_right_to_left(&self.Value().str()).unwrap_or(false)
     }
 
-    pub(crate) fn directionality_from_value(value: &str) -> String {
-        if HTMLInputElement::is_first_strong_character_rtl(value) {
-            "rtl".to_owned()
-        } else {
-            "ltr".to_owned()
-        }
+    pub(crate) fn is_telephone_field(&self) -> bool {
+        matches!(*self.input_type(), InputType::Tel(_))
     }
 
-    fn is_first_strong_character_rtl(value: &str) -> bool {
-        for ch in value.chars() {
-            return match bidi_class(ch) {
-                BidiClass::L => false,
-                BidiClass::AL => true,
-                BidiClass::R => true,
-                _ => continue,
-            };
+    /// Sanderling: most fields have the direction of their parent, whatever is in them.
+    fn update_direction_after_change(&self, no_gc: &NoGC) {
+        let element = self.upcast::<Element>();
+        if element.state().intersects(ElementState::DIR_STATES) || self.is_telephone_field() {
+            element.update_own_direction(no_gc);
         }
-        false
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-value>
@@ -548,11 +540,7 @@ impl HTMLInputElement {
     pub(crate) fn stepped_minimum(&self) -> Option<f64> {
         match (self.minimum(), self.allowed_value_step()) {
             (Some(min), Some(allowed_step)) => {
-                let step_base = self.step_base();
-                // how many steps is min from step_base?
-                let nsteps = (min - step_base) / allowed_step;
-                // count that many integer steps, rounded +, from step_base
-                Some(step_base + (allowed_step * nsteps.ceil()))
+                Some(round_to_step(min, self.step_base(), allowed_step, StepRounding::Up))
             },
             (_, _) => None,
         }
@@ -563,11 +551,7 @@ impl HTMLInputElement {
     pub(crate) fn stepped_maximum(&self) -> Option<f64> {
         match (self.maximum(), self.allowed_value_step()) {
             (Some(max), Some(allowed_step)) => {
-                let step_base = self.step_base();
-                // how many steps is max from step_base?
-                let nsteps = (max - step_base) / allowed_step;
-                // count that many integer steps, rounded -, from step_base
-                Some(step_base + (allowed_step * nsteps.floor()))
+                Some(round_to_step(max, self.step_base(), allowed_step, StepRounding::Down))
             },
             (_, _) => None,
         }
@@ -722,24 +706,12 @@ impl HTMLInputElement {
         // then set value to the nearest value that, when subtracted from the step base, is an integral multiple
         // of the allowed value step, and that is less than value if the method invoked was the stepDown() method,
         // and more than value otherwise.
-        //
-        // Changed for Sanderling: 0.3 is three times 0.1, also for numbers with a limited precision.
-        let intervals = (value - step_base) / allowed_value_step;
-        if (intervals - intervals.round()).abs() > 1e-7 {
-            value = match dir {
-                StepDirection::Down =>
-                // step down a fractional step to be on a step multiple
-                {
-                    let intervals_from_base = ((value - step_base) / allowed_value_step).floor();
-                    intervals_from_base * allowed_value_step + step_base
-                },
-                StepDirection::Up =>
-                // step up a fractional step to be on a step multiple
-                {
-                    let intervals_from_base = ((value - step_base) / allowed_value_step).ceil();
-                    intervals_from_base * allowed_value_step + step_base
-                },
+        if !is_on_step(value, step_base, allowed_value_step) {
+            let rounding = match dir {
+                StepDirection::Down => StepRounding::Down,
+                StepDirection::Up => StepRounding::Up,
             };
+            value = round_to_step(value, step_base, allowed_value_step, rounding);
         }
         // Otherwise (value subtracted from the step base is an integral multiple of the allowed value step):
         else {
@@ -747,10 +719,11 @@ impl HTMLInputElement {
             // Step 7.2 Let delta be the allowed value step multiplied by n.
             // Step 7.3 If the method invoked was the stepDown() method, negate delta.
             // Step 7.4 Let value be the result of adding delta to value.
-            value += match dir {
-                StepDirection::Down => -f64::from(n) * allowed_value_step,
-                StepDirection::Up => f64::from(n) * allowed_value_step,
+            let count = match dir {
+                StepDirection::Down => -f64::from(n),
+                StepDirection::Up => f64::from(n),
             };
+            value = add_steps(value, count, allowed_value_step);
         }
 
         // Step 8. If the element has a minimum, and value is less than that minimum, then set value to the smallest
@@ -975,11 +948,7 @@ impl HTMLInputElement {
 
         // https://html.spec.whatwg.org/multipage/#the-step-attribute%3Asuffering-from-a-step-mismatch
         if let Some(step) = self.allowed_value_step() {
-            // TODO: Spec has some issues here, see https://github.com/whatwg/html/issues/5207.
-            // Chrome and Firefox parse values as decimals to get exact results,
-            // we probably should too.
-            let diff = (self.step_base() - value_as_number) % step / value_as_number;
-            if diff.abs() > 1e-12 {
+            if !is_on_step(value_as_number, self.step_base(), step) {
                 failed_flags.insert(ValidationFlags::STEP_MISMATCH);
             }
         }
@@ -1314,6 +1283,7 @@ impl TextControlElement for HTMLInputElement {
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
         *self.internal_value.safe_borrow_mut(cx.no_gc()) =
             self.text_input.borrow().get_content().traced();
+        self.update_direction_after_change(cx.no_gc());
         self.update_placeholder_shown_state(cx.no_gc());
         self.upcast::<Node>()
             .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
@@ -1536,6 +1506,9 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     /// <https://html.spec.whatwg.org/multipage/#dom-input-valueasdate>
     #[expect(unsafe_code)]
     fn GetValueAsDate(&self, cx: &mut JSContext, mut return_value: MutableHandleObject) {
+        if !self.does_value_as_date_apply() {
+            return;
+        }
         if let Some(date_time) = self
             .input_type()
             .as_specific()
@@ -1973,6 +1946,7 @@ impl HTMLInputElement {
     /// Steps range from 5.1 to 5.10 (specific to HTMLInputElement)
     pub(crate) fn form_datums(
         &self,
+        cx: &mut JSContext,
         submitter: Option<FormSubmitterElement>,
         encoding: Option<&'static Encoding>,
     ) -> (Vec<FormDatum>, bool) {
@@ -2068,15 +2042,23 @@ impl HTMLInputElement {
                 // Step 5.2-5.7
                 let name = self.Name();
 
-                match self.GetFiles() {
+                match self.GetFiles().filter(|files| files.Length() > 0) {
                     // Step 5.8.1: If there are no selected files, then create an entry with name and a new File object with an empty name, application/octet-stream as type, and an empty body, and append it to entry list.
                     None => {
+                        let file = File::new(
+                            cx,
+                            &self.global(),
+                            BlobImpl::new_from_bytes(
+                                vec![],
+                                "application/octet-stream".to_owned(),
+                            ),
+                            DOMString::new(),
+                            None,
+                        );
                         datums.push(FormDatum {
-                            // XXX(izgzhen): Spec says 'application/octet-stream' as the type,
-                            // but this is _type_ of element rather than content right?
                             ty,
                             name,
-                            value: FormDatumValue::String(DOMString::new()),
+                            value: FormDatumValue::File(file),
                         })
                     },
                     // Step 5.8.2: Otherwise, for each file in selected files, create an entry with name and a File object representing the file, and append it to entry list.
@@ -2392,6 +2374,7 @@ impl HTMLInputElement {
         self.upcast::<Node>()
             .note_for_accessibility(AccessibilityDamage::Node);
         self.maybe_update_shared_selection();
+        self.update_direction_after_change(cx.no_gc());
         self.update_related_validity_states(cx);
         if self.upcast::<Node>().is_connected() {
             if self.upcast::<Element>().is_shadow_host() {
@@ -2634,6 +2617,8 @@ impl VirtualMethods for HTMLInputElement {
             local_name!("size") => {
                 let size = mutation.new_value(attr).map(|value| value.as_uint());
                 self.size.set(size.unwrap_or(DEFAULT_INPUT_SIZE));
+                // So we can recalculate the preferred width.
+                self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
             },
             local_name!("type") => {
                 let element = self.upcast::<Element>();

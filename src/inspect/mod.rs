@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use servo::user_contents::{UserScriptRunAt, UserScriptWorld};
 use servo::{
-    StringRequest, UserContentManager, UserScript, WebView, WebViewId, WorldDocumentId,
+    PipelineId, StringRequest, UserContentManager, UserScript, WebView, WebViewId, WorldDocumentId,
     WorldMessage,
 };
 
@@ -518,6 +518,11 @@ impl Inspector {
     pub fn frame_for(&self, tab: WebViewId, params: &Value) -> Option<String> {
         let id = self.document_for(tab, params).ok()??;
         self.documents.borrow().get(&id)?.frame.clone()
+    }
+
+    /// The frame that a document is in.
+    pub fn frame_of(&self, document: PipelineId) -> Option<String> {
+        self.documents.borrow().get(&WorldDocumentId(document))?.frame.clone()
     }
 
     /// The worlds that scripts can run in, for `Runtime.executionContextCreated`.

@@ -116,7 +116,7 @@ impl NaturalSizes {
         if let Image::Vector(image) = image {
             sizes.width = sizes.width.filter(|_| image.has_width);
             sizes.height = sizes.height.filter(|_| image.has_height);
-            sizes.ratio = sizes.ratio.filter(|_| image.has_ratio);
+            sizes.ratio = image.ratio;
         }
         sizes
     }

@@ -129,8 +129,7 @@ mod from_script {
     impl LogTarget for servo_constellation_traits::ScriptToConstellationMessage {
         fn log_target(&self) -> &'static str {
             match self {
-                Self::ServiceWorkerStateUpdateDone(..) => target!("ServiceWorkerStateUpdateDone"),
-                Self::ServiceWorkerAlgorithm(..) => target!("ServiceWorkerAlgorithm"),
+                Self::ServiceWorker(..) => target!("ServiceWorker"),
                 Self::CompleteMessagePortTransfer(..) => target!("CompleteMessagePortTransfer"),
                 Self::MessagePortTransferResult(..) => target!("MessagePortTransferResult"),
                 Self::NewMessagePort(..) => target!("NewMessagePort"),
@@ -190,6 +189,9 @@ mod from_script {
                 Self::TraverseHistory(..) => target!("TraverseHistory"),
                 Self::PushHistoryState(..) => target!("PushHistoryState"),
                 Self::ReplaceHistoryState(..) => target!("ReplaceHistoryState"),
+                Self::GetNavigationEntries(..) => target!("GetNavigationEntries"),
+                Self::SetNavigationState(..) => target!("SetNavigationState"),
+                Self::TraverseToNavigationEntry(..) => target!("TraverseToNavigationEntry"),
                 Self::StoreMachineCode(..) => target!("StoreMachineCode"),
                 Self::GetMachineCode(..) => target!("GetMachineCode"),
                 Self::JointSessionHistoryLength(..) => target!("JointSessionHistoryLength"),
@@ -205,7 +207,6 @@ mod from_script {
                 Self::DiscardDocument => target!("DiscardDocument"),
                 Self::DiscardTopLevelBrowsingContext => target!("DiscardTopLevelBrowsingContext"),
                 Self::PipelineExited => target!("PipelineExited"),
-                Self::ForwardDOMMessage(..) => target!("ForwardDOMMessage"),
                 Self::MediaSessionEvent(..) => target!("MediaSessionEvent"),
                 #[cfg(feature = "webgpu")]
                 Self::RequestAdapter(..) => target!("RequestAdapter"),

@@ -24,7 +24,8 @@ mod process_manager;
 #[cfg(feature = "multiprocess")]
 mod sandboxing;
 mod screenshot_readiness_request;
-mod serviceworker;
+mod service_worker_disk;
+mod service_workers;
 mod session_history;
 #[cfg(feature = "multiprocess")]
 mod style_settings;

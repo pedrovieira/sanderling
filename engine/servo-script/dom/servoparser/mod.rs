@@ -94,6 +94,7 @@ use crate::dom::reporting::reportingendpoint::ReportingEndpoint;
 use crate::dom::security::csp::CspReporting;
 use crate::dom::security::xframeoptions::check_a_navigation_response_adherence_to_x_frame_options;
 use crate::dom::shadowroot::IsUserAgentWidget;
+use crate::dom::svg::svgscriptelement::SVGScriptElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
@@ -959,8 +960,15 @@ impl ServoParser {
             if self.script_nesting_level.get() == 0 {
                 ScriptThread::render_while_parsing(cx, &self.document);
             }
-            let script = match feed(cx, &self.tokenizer) {
+            let result = feed(cx, &self.tokenizer);
+            self.run_finished_svg_scripts(cx);
+            if self.aborted.get() {
+                return;
+            }
+            let script = match result {
                 TokenizerResult::Done => return,
+                // Only if one of those wrote into the document that it had opened itself.
+                TokenizerResult::Script(_) if self.suspended.get() => return,
                 TokenizerResult::EncodingIndicator(_) => continue,
                 TokenizerResult::Script(script) => script,
             };
@@ -992,6 +1000,29 @@ impl ServoParser {
                 return;
             }
         }
+    }
+
+    /// Sanderling: runs the scripts in inline `<svg>` elements. The parser does not stop at their
+    /// ends, so this comes a little late for them, but still before any later script of HTML. They
+    /// cannot write into the document, as nobody knows any more where they were.
+    fn run_finished_svg_scripts(&self, cx: &mut JSContext) {
+        let scripts = self.document.take_finished_svg_scripts();
+        if scripts.is_empty() {
+            return;
+        }
+        let script_nesting_level = self.script_nesting_level.replace(0);
+        self.document.incr_ignore_destructive_writes_counter();
+        for script in scripts {
+            if self.aborted.get() {
+                break;
+            }
+            if is_execution_stack_empty() {
+                self.document.window().perform_a_microtask_checkpoint(cx);
+            }
+            script.run_after_parsing(cx);
+        }
+        self.document.decr_ignore_destructive_writes_counter();
+        self.script_nesting_level.set(script_nesting_level);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#abort-a-parser>
@@ -1056,6 +1087,7 @@ impl ServoParser {
         // TODO
         // Step 2. Set the insertion point to undefined.
         self.tokenizer.end(cx);
+        self.run_finished_svg_scripts(cx);
         self.replace_unreadable_xml(cx);
         // Step 3. Update the current document readiness to "interactive".
         self.document
@@ -2098,6 +2130,12 @@ fn insert(
         },
         NodeOrText::AppendText(t) => {
             // https://html.spec.whatwg.org/multipage/#insert-a-character
+            // > If the adjusted insertion location is in a Document node, then return.
+            //
+            // Sanderling: the page can have taken away the root element.
+            if parent.is::<Document>() {
+                return;
+            }
             let text = reference_child
                 .and_then(Node::GetPreviousSibling)
                 .or_else(|| parent.GetLastChild())
@@ -2127,6 +2165,9 @@ pub(crate) struct Sink {
     /// an element ends that is not HTML, so it is over once something else comes. Without this,
     /// the stylesheet would be read again after each of its lines.
     open_svg_style: MutNullableDom<SVGStyleElement>,
+    /// Sanderling: the same for the `<script>` of an SVG in an HTML page. It runs when the parser
+    /// takes its next break, see `ServoParser::run_finished_svg_scripts`.
+    open_svg_script: MutNullableDom<SVGScriptElement>,
     parsing_algorithm: ParsingAlgorithm,
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
@@ -2147,6 +2188,9 @@ impl Sink {
     fn close_svg_style(&self, cx: &mut JSContext) {
         if let Some(style) = self.open_svg_style.take() {
             style.style_block().popped(cx, style.upcast());
+        }
+        if let Some(script) = self.open_svg_script.take() {
+            self.document.add_finished_svg_script(&script);
         }
     }
 }
@@ -2227,6 +2271,14 @@ impl TreeSink for Sink {
         if let Some(style) = element.downcast::<SVGStyleElement>() {
             style.style_block().set_open();
             self.open_svg_style.set(Some(style));
+        }
+        if let Some(script) = element.downcast::<SVGScriptElement>() {
+            if self.parsing_algorithm == ParsingAlgorithm::Fragment {
+                // As for the scripts of HTML in `innerHTML`.
+                script.forget(cx);
+            } else if self.document.is_html_document() {
+                self.open_svg_script.set(Some(script));
+            }
         }
         Dom::from_ref(element.upcast())
     }
@@ -2338,9 +2390,13 @@ impl TreeSink for Sink {
 
         // Text that is not for it.
         if matches!(child, NodeOrText::AppendText(_)) &&
-            self.open_svg_style
+            (self
+                .open_svg_style
                 .get()
-                .is_some_and(|style| *style.upcast::<Node>() != **parent)
+                .is_some_and(|style| *style.upcast::<Node>() != **parent) ||
+                self.open_svg_script
+                    .get()
+                    .is_some_and(|script| *script.upcast::<Node>() != **parent))
         {
             self.close_svg_style(cx);
         }
@@ -2388,9 +2444,9 @@ impl TreeSink for Sink {
             Some(DOMString::from(String::from(system_id))),
             doc,
         );
-        doc.upcast::<Node>()
-            .AppendChild(cx, doctype.upcast())
-            .expect("Appending failed");
+        // Sanderling: a page that writes can have put a doctype or an element there before, and then
+        // this one is left out.
+        let _ = doc.upcast::<Node>().AppendChild(cx, doctype.upcast());
     }
 
     #[expect(unsafe_code)]

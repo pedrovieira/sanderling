@@ -31,7 +31,7 @@ use style::data::{ElementDataMut, ElementDataRef};
 use style::dom::{LayoutIterator, TDocument, TElement, TNode, TShadowRoot};
 use style::properties::{ComputedValues, PropertyDeclarationBlock};
 use style::selector_parser::{
-    AttrValue as SelectorAttrValue, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
+    AttrValue as SelectorAttrValue, HorizontalDirection, Lang, NonTSPseudoClass, PseudoElement, RestyleDamage,
     SelectorImpl, extended_filtering,
 };
 use style::shared_lock::Locked as StyleLocked;
@@ -846,6 +846,13 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
             },
 
             NonTSPseudoClass::CustomState(ref state) => self.has_custom_state(&state.0),
+            // Sanderling: Servo does not have this. See dom/element/directionality.rs.
+            NonTSPseudoClass::Dir(ref direction) => direction
+                .as_horizontal_direction()
+                .is_some_and(|direction| {
+                    (direction == HorizontalDirection::Rtl) ==
+                        self.element.is_right_to_left_for_layout()
+                }),
             NonTSPseudoClass::Lang(ref lang) => self.match_element_lang(None, lang),
 
             NonTSPseudoClass::ServoNonZeroBorder => !matches!(

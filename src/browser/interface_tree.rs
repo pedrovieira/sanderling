@@ -484,6 +484,11 @@ impl Browser {
                 None => "Update".into(),
             },
             Target::Downloads => "Downloads".into(),
+            Target::Capture => {
+                let sign = self.capturing.sign.as_ref();
+                sign.map_or_else(String::new, |sign| sign.text().to_owned())
+            }
+            Target::StopCapture => "Stop camera, microphone and screen sharing".into(),
             Target::Extension(index) => {
                 let button = self.buttons.get(index);
                 button.map_or_else(String::new, |button| button.title.clone())

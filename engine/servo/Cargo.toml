@@ -225,6 +225,9 @@ name = "webview"
 path = "tests/webview.rs"
 
 # Added for Sanderling.
+[dependencies.sanderling-calls]
+path = "../../calls"
+
 [dependencies.sanderling-passkeys]
 path = "../../passkeys"
 

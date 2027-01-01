@@ -94,6 +94,14 @@ impl CharacterData {
         {
             let mutation = ChildrenMutation::ChangeText;
             vtable_for(&parent_node).children_changed(cx, &mutation);
+            // Sanderling: the parent does not know which of its texts this was.
+            if node
+                .owner_doc_unrooted(cx.no_gc())
+                .directions()
+                .has_auto_elements()
+            {
+                node.note_slot_text_changed_for_direction(cx.no_gc());
+            }
         }
     }
 

@@ -25,6 +25,7 @@ use servo::protocol_handler::{
 use url::Url;
 
 use super::downloads;
+use super::files::Files;
 use super::manifest::{CLIPBOARD_READ, Extension, fill_in_messages, resolve};
 use super::moving;
 use super::requests::Fetched;
@@ -38,6 +39,8 @@ pub const SCHEME: &str = "chrome-extension";
 const FETCH_PATH: &str = "_sanderling/fetch";
 /// Where they save files through.
 const DOWNLOAD_PATH: &str = "_sanderling/download";
+/// And where they keep files for themselves.
+const FILES_PATH: &str = "_sanderling/files";
 
 /// The least that pages of newer extensions forbid, whatever their manifest says: scripts that are
 /// not among the extension's files, and code from strings. Chrome does not install an extension that
@@ -52,6 +55,7 @@ pub struct Served {
     rules: Arc<Rules>,
     entries: Arc<RwLock<HashMap<String, Arc<Entry>>>>,
     downloads: Arc<OnceLock<Downloads>>,
+    files: Files,
     /// The pages that write the data of extensions from other browsers, by id.
     moving: Arc<RwLock<HashMap<String, Arc<moving::Page>>>>,
 }
@@ -63,11 +67,12 @@ struct Entry {
 }
 
 impl Served {
-    pub fn new(rules: Arc<Rules>) -> Self {
+    pub fn new(rules: Arc<Rules>, files: Files) -> Self {
         Self {
             rules,
             entries: Arc::default(),
             downloads: Arc::default(),
+            files,
             moving: Arc::default(),
         }
     }
@@ -86,6 +91,12 @@ impl Served {
         known.unwrap_or_else(PoisonError::into_inner).remove(id);
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         entries.remove(id);
+        drop(entries);
+        self.files.forget(id);
+    }
+
+    pub(super) fn files(&self) -> Files {
+        self.files.clone()
     }
 
     /// What an extension may do with the clipboard at any time.
@@ -222,6 +233,17 @@ impl ProtocolHandler for Served {
             });
         }
 
+        if path == FILES_PATH {
+            if !is_own_page {
+                return Box::pin(ready(failure("web pages may not use these files")));
+            }
+            let wish = percent_decode_str(url.query().unwrap_or_default()).decode_utf8_lossy();
+            let wish = wish.into_owned();
+            return Box::pin(async move {
+                self.files.answer(&entry.extension.id, wish, request, url).await
+            });
+        }
+
         let is_own_page = is_own_page || is_from_sandboxed_page(request, &entry.extension.id);
         if !is_own_page && !entry.is_accessible(&path, request) {
             return Box::pin(ready(failure("web pages may not load this file")));
@@ -250,6 +272,30 @@ impl ProtocolHandler for Served {
     }
 
     /// The checks above take the place of the usual ones for other origins.
+    fn is_fetchable(&self) -> bool {
+        true
+    }
+
+    fn is_secure(&self) -> bool {
+        true
+    }
+}
+
+impl ProtocolHandler for Files {
+    fn load<'a>(
+        &'a self,
+        request: &'a mut Request,
+        _: &mut DoneChannel,
+        _: &FetchContext,
+    ) -> Pin<Box<dyn Future<Output = Response> + Send + 'a>> {
+        let url = request.current_url();
+        Box::pin(async move {
+            let response = self.serve(request, url).await;
+            response.unwrap_or_else(|| failure("there is no such file for this page"))
+        })
+    }
+
+    /// Only the extension itself has them.
     fn is_fetchable(&self) -> bool {
         true
     }
@@ -303,6 +349,9 @@ impl Entry {
             &extension.content_security_policy
         };
         let mut policy = with_own_address(policy, &extension.id);
+        if !is_sandboxed {
+            policy = with_workers(&policy, &extension.id);
+        }
         if self.background_html(path).is_some() {
             policy = with_nonce(&policy, &self.nonce);
         }
@@ -316,7 +365,8 @@ impl Entry {
         }
         // In addition to the extension's own policy. What one of them forbids is forbidden.
         if extension.manifest_version > 2 && !is_sandboxed {
-            let mut least = with_own_address(LEAST_POLICY, &extension.id);
+            let least = with_own_address(LEAST_POLICY, &extension.id);
+            let mut least = with_workers(&least, &extension.id);
             if self.background_html(path).is_some() {
                 least = with_nonce(&least, &self.nonce);
             }
@@ -402,7 +452,7 @@ fn is_nested(request: &Request) -> bool {
         .is_some_and(|client| client.is_nested_browsing_context)
 }
 
-fn is_from_extension(request: &Request, id: &str) -> bool {
+pub(super) fn is_from_extension(request: &Request, id: &str) -> bool {
     match &request.origin {
         Origin::Origin(origin) => {
             origin.scheme() == Some(SCHEME)
@@ -467,13 +517,32 @@ fn with_own_address(policy: &str, id: &str) -> String {
         .join(" ")
 }
 
+fn sources_of<'a>(policy: &'a str, wanted: &str) -> Option<&'a str> {
+    policy.split(';').find_map(|directive| {
+        let (name, sources) = directive.trim().split_once(char::is_whitespace)?;
+        name.eq_ignore_ascii_case(wanted).then_some(sources)
+    })
+}
+
+/// Pages that may run the extension's own scripts may also start workers from blobs, as in Chrome.
+/// WPS PDF reads files in one. Those get the page's policy, which keeps other scripts out of them.
+fn with_workers(policy: &str, id: &str) -> String {
+    let sources_of = |wanted| sources_of(policy, wanted);
+    let own = format!("{SCHEME}://{id}");
+    match sources_of("script-src").or_else(|| sources_of("default-src")) {
+        Some(sources)
+            if sources_of("worker-src").is_none()
+                && sources_of("child-src").is_none()
+                && sources.split_whitespace().any(|source| source == own) =>
+        {
+            format!("{policy}; worker-src {sources} blob:")
+        }
+        _ => policy.to_owned(),
+    }
+}
+
 fn with_nonce(policy: &str, nonce: &str) -> String {
-    let sources_of = |wanted: &str| {
-        policy.split(';').find_map(|directive| {
-            let (name, sources) = directive.trim().split_once(char::is_whitespace)?;
-            name.eq_ignore_ascii_case(wanted).then_some(sources)
-        })
-    };
+    let sources_of = |wanted| sources_of(policy, wanted);
     // Without rules of their own, scripts follow those for everything.
     if sources_of("script-src").is_none()
         && let Some(sources) = sources_of("default-src")
@@ -591,6 +660,22 @@ mod tests {
             with_own_address("script-src 'self'; style-src 'self' x", "abc"),
             "script-src chrome-extension://abc; style-src chrome-extension://abc x"
         );
+    }
+
+    #[test]
+    fn workers_can_come_from_blobs() {
+        let own = "script-src chrome-extension://abc x";
+        assert_eq!(
+            with_workers(own, "abc"),
+            format!("{own}; worker-src chrome-extension://abc x blob:")
+        );
+        for policy in [
+            "script-src https://a.example",
+            "script-src chrome-extension://abc; worker-src chrome-extension://abc",
+            "default-src 'none'",
+        ] {
+            assert_eq!(with_workers(policy, "abc"), policy);
+        }
     }
 
     #[test]

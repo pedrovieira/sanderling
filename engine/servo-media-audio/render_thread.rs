@@ -27,6 +27,7 @@ use crate::media_stream_source_node::MediaStreamSourceNode;
 use crate::offline_sink::OfflineAudioSink;
 use crate::oscillator_node::OscillatorNode;
 use crate::panner_node::PannerNode;
+use crate::script_processor_node::ScriptProcessorNode;
 use crate::sink::{AudioSink, AudioSinkError};
 use crate::stereo_panner::StereoPannerNode;
 use crate::wave_shaper_node::WaveShaperNode;
@@ -222,7 +223,12 @@ impl AudioRenderThread {
         let mut needs_listener = false;
         let mut is_dest = false;
         let node: Box<dyn AudioNodeEngine> = match node_type {
-            AudioNodeInit::AnalyserNode(sender) => Box::new(AnalyserNode::new(sender, ch)),
+            AudioNodeInit::AnalyserNode(sender) => {
+                // Sanderling: it hears what it is given also if it leads nowhere, as the meters
+                // of microphones do.
+                is_dest = true;
+                Box::new(AnalyserNode::new(sender, ch))
+            },
             AudioNodeInit::AudioBufferSourceNode(options) => {
                 Box::new(AudioBufferSourceNode::new(options, ch))
             },
@@ -261,6 +267,9 @@ impl AudioRenderThread {
                     (self.sink_factory)().unwrap(),
                     ch,
                 ))
+            },
+            AudioNodeInit::ScriptProcessorNode(options) => {
+                Box::new(ScriptProcessorNode::new(options, ch))
             },
             AudioNodeInit::ChannelSplitterNode => Box::new(ChannelSplitterNode::new(ch)),
             AudioNodeInit::WaveShaperNode(options) => Box::new(WaveShaperNode::new(options, ch)),

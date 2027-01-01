@@ -169,6 +169,11 @@ impl ConstellationWebView {
     }
 
     /// Whether or not the [`ConstellationWebView`] is hidden.
+    /// Added for Sanderling: whether the user has this webview before them.
+    pub(crate) fn is_in_front(&self) -> bool {
+        self.has_system_focus
+    }
+
     pub(crate) fn hidden(&self) -> bool {
         self.hidden
     }

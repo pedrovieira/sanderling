@@ -11,7 +11,9 @@ mod bookmarks;
 mod calls;
 mod companions;
 mod cookies;
+mod desktop_capture;
 mod downloads;
+mod files;
 mod history;
 mod identity;
 mod idle;
@@ -33,6 +35,7 @@ mod scripting;
 mod session;
 mod side_panel;
 mod storage;
+mod tab_capture;
 mod updating;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -68,6 +71,7 @@ pub use self::bookmarks::{BookmarkChange, BookmarkItem};
 use self::companions::Companions;
 use self::cookies::CookieChanges;
 use self::identity::SignIn;
+pub use self::desktop_capture::CaptureChoice;
 pub use self::library::{Candidate, InstallQuestion, Opener};
 use self::library::{Library, short_name};
 pub use self::manifest::Extension;
@@ -270,6 +274,9 @@ pub struct Extensions {
     unfinished: RefCell<Vec<String>>,
     moved: RefCell<Vec<Moved>>,
     waker: RefCell<Option<Arc<dyn EventLoopWaker>>>,
+    /// The tabs whose sound some extension has, and when that was looked up.
+    captured: RefCell<HashSet<WebViewId>>,
+    captures_seen: Cell<u64>,
     /// Those that have a newer version in place, by id. True means that they need not be idle.
     waiting_updates: RefCell<HashMap<String, bool>>,
 }
@@ -336,6 +343,8 @@ struct Installed {
     side_panel: RefCell<side_panel::Settings>,
     /// What it has opened with `chrome.windows.create`, each with the window that it is in.
     window_tabs: RefCell<Vec<(u64, WebViewId)>>,
+    /// Those of them that would be small windows in Chrome, and the tab that was active before.
+    popup_tabs: RefCell<Vec<(WebViewId, u64)>>,
     /// Where its content scripts run.
     world: UserScriptWorld,
     /// For the scripts that `api.js` adds to the background page.
@@ -551,13 +560,14 @@ impl Extensions {
     /// `storage_folder`.
     pub fn new(storage_folder: PathBuf, language: String) -> Self {
         let rules = Arc::<Rules>::default();
+        let files = files::Files::new(storage_folder.clone());
         Self {
             language,
             storage_folder,
             loaded: RefCell::new(Rc::new([])),
             changes: Cell::default(),
             library: RefCell::default(),
-            served: Served::new(rules.clone()),
+            served: Served::new(rules.clone(), files),
             environment: RefCell::default(),
             tab_ids: RefCell::default(),
             last_tab_id: Cell::default(),
@@ -579,6 +589,8 @@ impl Extensions {
             unfinished: RefCell::default(),
             moved: RefCell::default(),
             waker: RefCell::default(),
+            captured: RefCell::default(),
+            captures_seen: Cell::default(),
             waiting_updates: RefCell::default(),
             proxy_choices: RefCell::default(),
             panels: RefCell::default(),
@@ -732,6 +744,9 @@ impl Extensions {
         if protocols.register(SCHEME, self.served.clone()).is_err() {
             unreachable!("the scheme is allowed and there is no other handler");
         }
+        if protocols.register(files::FILES_SCHEME, self.served.files()).is_err() {
+            unreachable!("the scheme is allowed and there is no other handler");
+        }
         protocols
     }
 
@@ -757,6 +772,8 @@ impl Extensions {
     pub fn set_waker(&self, waker: Arc<dyn EventLoopWaker>) {
         self.cookie_changes.set_waker(waker.clone());
         *self.waker.borrow_mut() = Some(waker.clone());
+        let for_captures = waker.clone();
+        sanderling_media::capture::set_waker(Box::new(move || for_captures.wake()));
         self.rules.returns.set_waker(waker.clone());
         self.rules.web_requests.set_waker(waker);
     }
@@ -811,6 +828,7 @@ impl Extensions {
         self.pass_on_proxies();
         self.pass_on_tabs();
         self.pass_on_history();
+        self.pass_on_captures();
         self.update_idle();
         let now = Instant::now();
         let startup_at = self.startup_at.get().filter(|startup_at| {
@@ -1392,6 +1410,8 @@ impl Extensions {
                 let wish = match &question.wish {
                     Wish::Access { access, .. } => permissions::describe(access),
                     Wish::Program(program) => self.describe_program(&installed, program),
+                    // Has a window of its own.
+                    Wish::Capture(_) => return None,
                 };
                 Some((question.id, short_name(&installed.extension.name), wish))
             })
@@ -1424,6 +1444,7 @@ impl Extensions {
                 }
                 return;
             }
+            Wish::Capture(_) => return,
         };
         let Some(installed) = installed else {
             return request.failure("The extension is gone.".into());
@@ -1479,6 +1500,9 @@ impl Extensions {
         }
         if !extension.may_call("offscreen") {
             installed.close_offscreen(self);
+        }
+        if !extension.may_call("tabCapture") && !extension.may_call("desktopCapture") {
+            installed.stop_capture();
         }
         if !extension.may_call("identity") {
             self.end_sign_ins_of(&extension.id);
@@ -1709,6 +1733,7 @@ impl Installed {
             menus: RefCell::new(menus),
             side_panel: RefCell::new(side_panel::Settings::new(folder)),
             window_tabs: RefCell::default(),
+            popup_tabs: RefCell::default(),
             notifications: RefCell::default(),
             idle: RefCell::default(),
             companions: RefCell::new(Companions::open(folder)),
@@ -2101,6 +2126,23 @@ impl Installed {
                 if let Some(name) = api.strip_prefix("offscreen.") {
                     let details = args.first().unwrap_or(&Value::Null);
                     return self.call_offscreen(extensions, name, details, request);
+                }
+                // The second one needs no permission, as the user is always asked.
+                if let "desktopCapture.choose" | "mediaDevices.choose" = &*api {
+                    let details = args.first().unwrap_or(&Value::Null);
+                    return extensions.ask_for_capture(self, details, request);
+                }
+                if api == "desktopCapture.cancel" {
+                    let number = args.first().and_then(Value::as_u64).unwrap_or_default();
+                    extensions.cancel_capture(self, number);
+                    return request.success("{}".into());
+                }
+                if let Some(name) = api.strip_prefix("tabCapture.") {
+                    let details = args.first().unwrap_or(&Value::Null);
+                    return match self.call_tab_capture(extensions, name, details) {
+                        Ok(value) => request.success(json!({ "value": value }).to_string()),
+                        Err(error) => request.failure(error),
+                    };
                 }
                 if api == "tabs.captureVisibleTab" {
                     return extensions.capture(&self.extension, &args, request);

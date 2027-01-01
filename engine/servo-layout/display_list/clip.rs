@@ -5,10 +5,13 @@
 use std::cell::LazyCell;
 
 use app_units::Au;
+use layout_api::ClipPaths;
 use malloc_size_of_derive::MallocSizeOf;
+use rustc_hash::FxHashSet;
 use servo_base::id::ScrollTreeNodeId;
 use style::values::computed::basic_shape::{BasicShape, ClipPath, ShapeOutside};
 use style::values::computed::position::Position;
+use style::values::computed::url::ComputedUrl;
 use style::values::computed::{Length, LengthPercentage};
 use style::values::generics::basic_shape::{GenericShapeRadius, ShapeBox, ShapeGeometryBox};
 use style::values::generics::position::GenericPositionOrAuto;
@@ -76,11 +79,18 @@ impl Clip {
 /// These are later turned into WebRender clips and clip chains during WebRender display
 /// list construction.
 #[derive(Clone, Default, MallocSizeOf)]
-pub(crate) struct StackingContextTreeClipStore(pub Vec<Clip>);
+pub(crate) struct StackingContextTreeClipStore {
+    pub(crate) clips: Vec<Clip>,
+    /// Sanderling: the outlines of the `<clipPath>` elements that the script thread has looked at.
+    #[ignore_malloc_size_of = "Shared with the layout"]
+    pub(crate) clip_paths: ClipPaths,
+    /// The ids of those that are used.
+    pub(crate) wanted_clip_paths: FxHashSet<String>,
+}
 
 impl StackingContextTreeClipStore {
     pub(super) fn get(&self, clip_id: ClipId) -> &Clip {
-        &self.0[clip_id.0]
+        &self.clips[clip_id.0]
     }
 
     pub(crate) fn add(
@@ -90,8 +100,8 @@ impl StackingContextTreeClipStore {
         parent_scroll_node_id: ScrollTreeNodeId,
         parent_clip_id: ClipId,
     ) -> ClipId {
-        let id = ClipId(self.0.len());
-        self.0.push(Clip {
+        let id = ClipId(self.clips.len());
+        self.clips.push(Clip {
             id,
             radii,
             rect,
@@ -101,6 +111,35 @@ impl StackingContextTreeClipStore {
             outline: None,
         });
         id
+    }
+
+    fn add_outline(
+        &mut self,
+        outline: Outline,
+        parent_scroll_node_id: ScrollTreeNodeId,
+        parent_clip_id: ClipId,
+    ) -> ClipId {
+        let rect = outline.as_rect();
+        let id = self.add(
+            BorderRadius::zero(),
+            rect.unwrap_or_else(|| outline.bounds()),
+            parent_scroll_node_id,
+            parent_clip_id,
+        );
+        if rect.is_none() && !outline.lines.is_empty() {
+            self.clips[id.0].outline = Some(outline);
+        }
+        id
+    }
+
+    /// The id in `clip-path: url(#id)`, as it is written there. Elements in other files are not supported.
+    fn id_of_clip_path(url: &ComputedUrl) -> Option<String> {
+        let url = url.url()?;
+        // `#id` in a stylesheet has the address of that sheet here.
+        if url.path().ends_with(".svg") {
+            return None;
+        }
+        url.fragment().filter(|id| !id.is_empty()).map(str::to_owned)
     }
 
     /// Sanderling: adds the mask of a box, if it has one. What the mask is made of is only looked
@@ -119,7 +158,7 @@ impl StackingContextTreeClipStore {
             parent_scroll_node_id,
             parent_clip_id,
         );
-        self.0[id.0].mask = Some(mask);
+        self.clips[id.0].mask = Some(mask);
         id
     }
 
@@ -131,6 +170,15 @@ impl StackingContextTreeClipStore {
         box_fragment: &BoxFragmentWithStyle<'_>,
         containing_block_origin: PhysicalPoint<Au>,
     ) -> Option<ClipId> {
+        if let ClipPath::Url(url) = clip_path {
+            let id = Self::id_of_clip_path(url)?;
+            let clip_path = self.clip_paths.get(&id).cloned();
+            self.wanted_clip_paths.insert(id);
+            let reference = BuilderForBoxFragment::new(box_fragment, containing_block_origin);
+            let zoom = box_fragment.style().effective_zoom.value();
+            let outline = Outline::of_clip_path(&clip_path?, reference.border_rect, zoom);
+            return Some(self.add_outline(outline, parent_scroll_node_id, parent_clip_chain_id));
+        }
         let geometry_box = match clip_path {
             ClipPath::Shape(_, ShapeGeometryBox::ShapeBox(shape_box)) => *shape_box,
             ClipPath::Shape(_, ShapeGeometryBox::ElementDependent) => ShapeBox::BorderBox,
@@ -149,17 +197,7 @@ impl StackingContextTreeClipStore {
                 BasicShape::Polygon(_) | BasicShape::PathOrShape(_) => {
                     let zoom = box_fragment.style().effective_zoom.value();
                     let outline = Outline::of_shape(shape, layout_rect, zoom)?;
-                    let rect = outline.as_rect();
-                    let id = self.add(
-                        BorderRadius::zero(),
-                        rect.unwrap_or_else(|| outline.bounds()),
-                        parent_scroll_node_id,
-                        parent_clip_chain_id,
-                    );
-                    if rect.is_none() && !outline.lines.is_empty() {
-                        self.0[id.0].outline = Some(outline);
-                    }
-                    Some(id)
+                    Some(self.add_outline(outline, parent_scroll_node_id, parent_clip_chain_id))
                 },
             }
         } else {
@@ -247,7 +285,7 @@ fn inner_radii(radii: BorderRadius, outer: LayoutRect, inner: LayoutRect) -> Bor
 }
 
 /// The corners and the rectangle of an `inset()`, `circle()` or `ellipse()`.
-fn rounded_rect_of_shape(
+pub(crate) fn rounded_rect_of_shape(
     shape: &BasicShape,
     layout_box: LayoutRect,
 ) -> Option<(BorderRadius, LayoutRect)> {

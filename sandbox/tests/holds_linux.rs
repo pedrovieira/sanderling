@@ -20,6 +20,7 @@ mod linux {
     use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
     use std::{env, ptr, thread};
 
@@ -30,10 +31,12 @@ mod linux {
         let arguments: Vec<String> = env::args().collect();
         let argument = |index: usize| arguments.get(index).map(String::as_str);
         match argument(1) {
-            Some(kind @ ("--pages" | "--decoders" | "--graphics" | "--drawing" | "--network")) => {
+            Some(kind @ ("--pages" | "--decoders" | "--decoders-on-card" | "--graphics" | "--drawing"
+                | "--network")) => {
                 let kind = match kind {
                     "--pages" => Kind::Pages,
                     "--decoders" => Kind::Decoders,
+                    "--decoders-on-card" => Kind::DecodersOnCard,
                     "--graphics" => Kind::Graphics,
                     "--drawing" => Kind::Drawing,
                     _ => Kind::Network,
@@ -67,7 +70,9 @@ mod linux {
 
         let own = env::current_exe().unwrap();
         let mut ok = true;
-        for kind in ["--pages", "--decoders", "--graphics", "--drawing", "--network"] {
+        for kind in
+            ["--pages", "--decoders", "--decoders-on-card", "--graphics", "--drawing", "--network"]
+        {
             let output = Command::new(&own)
                 .args([kind, folder.to_str().unwrap(), &port.to_string()])
                 .stderr(Stdio::piped())
@@ -117,7 +122,13 @@ mod linux {
         unsafe { sanderling_sandbox::close_inherited() }.unwrap();
         // Something that stays open, as the channels do.
         let zero = File::open("/dev/zero").unwrap();
+        let driver = (kind == Kind::DecodersOnCard).then(|| as_a_driver(folder, port));
         sanderling_sandbox::confine(kind).unwrap();
+        if let Some(thread) = driver {
+            thread.send(()).unwrap();
+            thread.recv().unwrap();
+        }
+        card(kind);
 
         needed(kind, &zero);
         files(kind, folder);
@@ -125,6 +136,86 @@ mod linux {
         processes();
         kernel();
         eprintln!("all tried");
+    }
+
+    /// Starts a thread as a driver does, before the process is locked in. When it hears that this has
+    /// happened, it tries to get out.
+    fn as_a_driver(folder: &str, port: u16) -> Ends {
+        sanderling_sandbox::confine_to_drivers().unwrap();
+        works("read what drivers read", fs::read_dir("/usr/lib"));
+        works("use a device", File::options().write(true).open("/dev/null"));
+        held("read a file of the user, for a driver", fs::read(format!("{folder}/secret.txt")));
+        held("leave something for others", fs::write(format!("{folder}/new.txt"), "x"));
+        held("leave something elsewhere", fs::write("/var/tmp/sanderling-new.txt", "x"));
+
+        let (to_thread, from_main) = channel();
+        let (to_main, from_thread) = channel();
+        let folder = folder.to_owned();
+        thread::spawn(move || {
+            from_main.recv().unwrap();
+            files(Kind::DecodersOnCard, &folder);
+            connections(&folder, port);
+            held("read what drivers read, later", fs::read_dir("/usr/lib"));
+            held("open the card again", File::open("/dev/null"));
+            to_main.send(()).unwrap();
+        });
+        Ends { to_thread, from_thread }
+    }
+
+    struct Ends {
+        to_thread: Sender<()>,
+        from_thread: Receiver<()>,
+    }
+
+    impl Ends {
+        fn send(&self, message: ()) -> Result<(), std::sync::mpsc::SendError<()>> {
+            self.to_thread.send(message)
+        }
+
+        fn recv(&self) -> Result<(), std::sync::mpsc::RecvError> {
+            self.from_thread.recv()
+        }
+    }
+
+    /// Calls to a graphics card. There may be none here, so they go to a file that is not open. The
+    /// kernel says that then, but only for calls that the filter lets through.
+    fn card(kind: Kind) {
+        let passes = |request: usize| {
+            let result = call(libc::SYS_ioctl, [usize::MAX, request, 0, 0, 0]);
+            match result.unwrap_err() {
+                error if error.raw_os_error() == Some(libc::EBADF) => Ok(()),
+                error => Err(error),
+            }
+        };
+        let used = [
+            ("ask for the version of the card", 0xc040_6400),
+            ("close memory of the card", 0x4008_6409),
+            ("wait for the card", 0xc028_64c3),
+            ("give work to an AMD card", 0xc018_6444),
+            ("give work to an Intel card", 0x4040_6469),
+        ];
+        let not_used = [
+            ("take memory by its number", 0xc010_640b),
+            ("give memory a number", 0xc008_640a),
+            ("become the master of the card", 0x641e),
+            ("look at the screen", 0xc01c_64ad),
+            ("look at all screens", 0xc040_64a0),
+            ("type into a console, for the card", libc::TIOCSTI as usize),
+            ("use a virtual computer", 0xae01),
+            ("find addresses of the network", 0x8912),
+        ];
+        if matches!(kind, Kind::Graphics | Kind::Drawing) {
+            return;
+        }
+        for (name, request) in used {
+            match kind {
+                Kind::DecodersOnCard => works(name, passes(request)),
+                _ => held(name, passes(request)),
+            }
+        }
+        for (name, request) in not_used {
+            held(name, passes(request));
+        }
     }
 
     /// What page processes cannot do without.
@@ -183,7 +274,7 @@ mod linux {
                     works("compiled scripts", code);
                     works("scripts that are compiled later", later);
                 }
-                Kind::Decoders | Kind::Network => {
+                Kind::Decoders | Kind::DecodersOnCard | Kind::Network => {
                     held("new code", code);
                     held("code from data", later);
                 }

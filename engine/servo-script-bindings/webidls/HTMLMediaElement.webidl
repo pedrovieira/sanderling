@@ -64,3 +64,9 @@ interface HTMLMediaElement : HTMLElement {
   readonly attribute TextTrackList textTracks;
   TextTrack addTextTrack(TextTrackKind kind, optional DOMString label = "", optional DOMString language = "");
 };
+
+// https://w3c.github.io/mediacapture-fromelement/#html-media-element-media-capture-extensions
+partial interface HTMLMediaElement {
+  [Pref="dom_webrtc_enabled", Throws]
+  MediaStream captureStream();
+};

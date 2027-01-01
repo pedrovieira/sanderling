@@ -142,11 +142,15 @@ impl Browser {
         loop {
             let now = view.page_title().unwrap_or_default();
             if now == title && view.load_status() == LoadStatus::Complete {
-                return;
+                break;
             }
             assert!(Instant::now() < deadline, "{title:?} expected, but {now:?}");
             self.servo.spin_event_loop();
             thread::sleep(Duration::from_millis(1));
+        }
+        // The page counts as loaded a moment later, once its load event is over.
+        while self.run(view, "String(performance.getEntriesByType('navigation').length > 0)") != "true" {
+            assert!(Instant::now() < deadline, "{title:?} does not finish");
         }
     }
 

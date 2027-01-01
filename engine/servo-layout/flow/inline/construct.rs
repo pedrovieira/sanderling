@@ -16,9 +16,12 @@ use style::computed_values::direction::T as Direction;
 use style::computed_values::unicode_bidi::T as UnicodeBidi;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::NodeInfo;
+use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::str::char_is_whitespace;
 use unicode_bidi::Level;
 use unicode_categories::UnicodeCategories;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::text_run::TextRun;
 use super::{
@@ -35,7 +38,9 @@ use crate::flow::inline::text_run::SharedTextRunData;
 use crate::flow::inline::text_transform::{OffsetMap, TextTransformationIterator};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::positioned::AbsolutelyPositionedBox;
-use crate::style_ext::ComputedValuesExt;
+use crate::style_ext::{
+    ComputedValuesExt, Display, DisplayGeneratingBox, DisplayInside, DisplayOutside,
+};
 
 #[derive(Default)]
 pub(crate) struct InlineFormattingContextBuilder {
@@ -349,15 +354,15 @@ impl InlineFormattingContextBuilder {
             return false;
         }
 
-        let Some(first_letter_info) =
-            container_info.with_pseudo_element(layout_context, PseudoElement::FirstLetter)
-        else {
+        let Some(first_letter_info) = first_letter_info(container_info, layout_context) else {
             self.push_text(text, info, selection);
             return false;
         };
 
         let first_letter_range = first_letter_range(&text[..]);
         if first_letter_range.is_empty() {
+            // Changed for Sanderling: this text was left out.
+            self.push_text(text, info, selection);
             return false;
         }
 
@@ -567,11 +572,73 @@ impl InlineFormattingContextBuilder {
     }
 }
 
+/// Sanderling: the style of the first letter in `container`. If that is the first thing in another
+/// block, it can also come from there.
+///
+/// <https://drafts.csswg.org/css-pseudo/#first-text-line>
+fn first_letter_info<'dom>(
+    container: &NodeAndStyleInfo<'dom>,
+    layout_context: &LayoutContext,
+) -> Option<NodeAndStyleInfo<'dom>> {
+    let is_block = |style: &ComputedValues| {
+        matches!(
+            Display::from(style.get_box().display),
+            Display::GeneratingBox(DisplayGeneratingBox::OutsideInside {
+                outside: DisplayOutside::Block,
+                inside: DisplayInside::Flow { .. } | DisplayInside::FlowRoot { .. },
+            })
+        )
+    };
+    let is_in_flow = |style: &ComputedValues| {
+        !style.get_box().position.is_absolutely_positioned() && !style.get_box().float.is_floating()
+    };
+
+    let mut info = container.clone();
+    loop {
+        let first_letter = info.with_pseudo_element(layout_context, PseudoElement::FirstLetter);
+        if first_letter.is_some() {
+            return first_letter;
+        }
+        if !is_block(&info.style) || !is_in_flow(&info.style) {
+            return None;
+        }
+        // Only the styles of the ancestors are read, which are ready before layout begins.
+        #[expect(unsafe_code)]
+        let parent = unsafe { info.node.dangerous_flat_tree_parent() }.filter(|it| it.is_element())?;
+        for sibling in parent.flat_tree_children() {
+            if sibling == info.node {
+                break;
+            }
+            let is_seen = if sibling.is_text_node() {
+                !sibling.text_content().chars().all(char_is_whitespace)
+            } else if sibling.is_element() {
+                let style = sibling.style(&layout_context.style_context);
+                !style.get_box().display.is_none() && is_in_flow(&style)
+            } else {
+                false
+            };
+            if is_seen {
+                return None;
+            }
+        }
+        let style = parent.style(&layout_context.style_context);
+        let parent = NodeAndStyleInfo::new(parent, style);
+        let before = parent.with_pseudo_element(layout_context, PseudoElement::Before);
+        if !is_block(&parent.style) || before.is_some() {
+            return None;
+        }
+        info = parent;
+    }
+}
+
 /// Computes the range of the first letter.
 ///
 /// The range includes any preceding punctuation and white space, and any trailing punctuation. Any
 /// non-punctuation following the letter/number/symbol of first-letter ends the range. Intervening
 /// spaces within trailing punctuation are not supported yet.
+///
+/// Changed for Sanderling: accents, and the letters that Indic scripts join to one, belong to the first
+/// letter. If there is only punctuation, as from `content: open-quote`, that is the first letter.
 ///
 /// If the resulting range is empty, no compatible first-letter text was found.
 ///
@@ -591,21 +658,35 @@ fn first_letter_range(text: &str) -> Range<usize> {
 
     let mut start = 0;
     let mut state = State::Start;
+    let mut punctuation_end = 0;
+    let mut letter_end = 0;
+    let end_of_letter = |index: usize| {
+        let length = text[index..].graphemes(true).next().map_or(0, str::len);
+        index + length
+    };
     for (index, character) in text.char_indices() {
+        if index < letter_end {
+            continue;
+        }
         match &mut state {
             State::Start => {
                 if character.is_letter() || character.is_number() || character.is_symbol() {
                     start = index;
+                    letter_end = end_of_letter(index);
                     state = State::Lns;
                 } else if character.is_punctuation() {
                     start = index;
+                    punctuation_end = index + character.len_utf8();
                     state = State::PrecedingPunctuation
                 }
             },
             State::PrecedingPunctuation => {
                 if character.is_letter() || character.is_number() || character.is_symbol() {
+                    letter_end = end_of_letter(index);
                     state = State::Lns;
-                } else if !character.is_separator_space() && !character.is_punctuation() {
+                } else if character.is_punctuation() {
+                    punctuation_end = index + character.len_utf8();
+                } else if !character.is_separator_space() {
                     return 0..0;
                 }
             },
@@ -637,7 +718,8 @@ fn first_letter_range(text: &str) -> Range<usize> {
     }
 
     match state {
-        State::Start | State::PrecedingPunctuation => 0..0,
+        State::Start => 0..0,
+        State::PrecedingPunctuation => start..punctuation_end,
         State::Lns | State::TrailingPunctuation => start..text.len(),
     }
 }
@@ -658,10 +740,14 @@ mod tests {
         assert_first_letter_eq("  ", "");
 
         // Spaces and punctuation only
-        assert_first_letter_eq("(", "");
-        assert_first_letter_eq(" (", "");
-        assert_first_letter_eq("( ", "");
-        assert_first_letter_eq("()", "");
+        assert_first_letter_eq("(", "(");
+        assert_first_letter_eq(" (", "(");
+        assert_first_letter_eq("( ", "(");
+        assert_first_letter_eq("()", "()");
+
+        // Several characters that are one letter
+        assert_first_letter_eq("e\u{301}t", "e\u{301}");
+        assert_first_letter_eq("\u{938}\u{94D}\u{925}\u{932}", "\u{938}\u{94D}\u{925}");
 
         // Invalid chars
         assert_first_letter_eq("\u{0903}", "");

@@ -17,6 +17,7 @@ use style::selector_parser::RestyleDamage;
 use style::traversal::{DomTraversal, recalc_style_at};
 
 use crate::BoxTree;
+use crate::anchor_positioning::uses_anchors;
 use crate::container_queries::{children_await_layout, has_to_await_layout, note_containers};
 use crate::context::LayoutContext;
 use crate::dom::{DOMLayoutData, NodeExt};
@@ -211,6 +212,10 @@ where
             dangerous_style_element,
             element_data.styles.get_primary().map(|style| &**style),
         );
+
+        self.context
+            .anchoring
+            .note_damage(node.opaque(), element_data.damage);
 
         if !self.is_style_only {
             let is_moving = element_data.damage == RestyleDamage::RECALCULATE_OVERFLOW;
@@ -416,6 +421,8 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     if is_display_none {
         if !element_damage.is_empty() {
             layout_context.fades.note_damage(node.opaque());
+            let styles = &element.element_data().styles;
+            layout_context.fades.note_place(node, styles, element_damage);
         }
         node.unset_all_boxes();
         return element_damage | damage_from_parent;
@@ -427,6 +434,8 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         element_damage = LayoutDamage::empty();
     } else if !element_damage.is_empty() {
         layout_context.fades.note_damage(node.opaque());
+        let styles = &element.element_data().styles;
+        layout_context.fades.note_place(node, styles, element_damage);
     }
 
     let mut damage_set = ElementDamageSet {
@@ -562,7 +571,7 @@ impl<'a> ElementDamageSet<'a> {
             layout_roots.truncate(self.incoming_layout_root_count);
         };
 
-        let action = self.box_damage_action();
+        let action = self.box_damage_action(layout_context);
         let will_rebuild_box = action.rebuilds_box();
         let damage_for_parent = match action {
             BoxDamageAction::TryRebuild => {
@@ -721,7 +730,7 @@ impl<'a> ElementDamageSet<'a> {
         damage_for_parent
     }
 
-    fn box_damage_action(&self) -> BoxDamageAction<'a> {
+    fn box_damage_action(&self, layout_context: &LayoutContext<'_>) -> BoxDamageAction<'a> {
         // When a parent box is going to be reconstructed, that overrides everything else.
         if self
             .from_parent
@@ -739,6 +748,9 @@ impl<'a> ElementDamageSet<'a> {
 
         if element_and_children_damage.contains(LayoutDamage::Relayout) &&
             !self.from_parent.contains(LayoutDamage::Relayout) &&
+            // Sanderling: something elsewhere may be anchored to what is in here.
+            !layout_context.anchoring.has_anchored_boxes &&
+            !uses_anchors(&self.node.style(&layout_context.style_context)) &&
             let Ok(layout_root) = LayoutRoot::try_from(self.node) &&
             layout_root.can_collect_with_element_damage(self.on_element)
         {

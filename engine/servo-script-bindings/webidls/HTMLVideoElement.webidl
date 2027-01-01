@@ -28,3 +28,21 @@ partial interface HTMLVideoElement {
 partial interface HTMLVideoElement {
   [CEReactions] attribute boolean playsInline;
 };
+
+// https://wicg.github.io/video-rvfc/
+dictionary VideoFrameCallbackMetadata {
+  required DOMHighResTimeStamp presentationTime;
+  required DOMHighResTimeStamp expectedDisplayTime;
+  required unsigned long width;
+  required unsigned long height;
+  required double mediaTime;
+  required unsigned long presentedFrames;
+  double processingDuration;
+};
+
+callback VideoFrameRequestCallback = undefined(DOMHighResTimeStamp now, VideoFrameCallbackMetadata metadata);
+
+partial interface HTMLVideoElement {
+  unsigned long requestVideoFrameCallback(VideoFrameRequestCallback callback);
+  undefined cancelVideoFrameCallback(unsigned long handle);
+};

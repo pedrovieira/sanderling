@@ -7,7 +7,6 @@ use std::str::FromStr;
 
 use content_security_policy::{Policy, PolicyDisposition, PolicySource};
 use dom_struct::dom_struct;
-use embedder_traits::Theme;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
@@ -16,6 +15,7 @@ use paint_api::viewport_description::ViewportDescription;
 use script_bindings::dom::UnrootedDom;
 use servo_config::pref;
 use style::str::HTML_SPACE_CHARACTERS;
+use style::values::specified::color::ColorScheme;
 
 use crate::dom::bindings::codegen::Bindings::HTMLMetaElementBinding::HTMLMetaElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
@@ -164,9 +164,12 @@ impl HTMLMetaElement {
     /// <https://html.spec.whatwg.org/multipage/#meta-color-scheme>
     fn obtain_page_supported_color_schemes(&self, cx: &mut JSContext) {
         let doc = self.owner_document();
+        if !doc.has_browsing_context() {
+            return;
+        }
         // Step 1. Let candidate elements be the list of all meta elements
         // that meet the following criteria, in tree order:
-        let new_theme = doc
+        let color_schemes = doc
             .upcast::<Node>()
             // Do not traverse shadow trees for optimization, which also implies:
             // > the element is in a document tree;
@@ -190,18 +193,12 @@ impl HTMLMetaElement {
                 // component values given the value of element's content attribute.
                 // Step 2.2. If parsed is a valid CSS 'color-scheme' property value,
                 // then return parsed.
-                // TODO: Allow for more different themes than the ones that embedders can set
-                if content.eq_ignore_ascii_case("dark") {
-                    Some(Theme::Dark)
-                } else if content.eq_ignore_ascii_case("light") {
-                    Some(Theme::Light)
-                } else {
-                    // Step 3. Return null.
-                    None
-                }
+                // Step 3. Return null.
+                ColorScheme::parse_page_color_schemes(&content)
             });
 
-        doc.set_theme(new_theme);
+        doc.window()
+            .set_page_color_schemes(color_schemes.unwrap_or_default());
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-meta-http-equiv-content-security-policy>

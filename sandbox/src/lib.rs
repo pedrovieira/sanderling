@@ -14,6 +14,8 @@
 #![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 
 #[cfg(windows)]
+mod drivers;
+#[cfg(windows)]
 mod launch;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -25,9 +27,11 @@ mod outside;
 mod socket;
 
 #[cfg(windows)]
+pub use drivers::open_vulkan_drivers;
+#[cfg(windows)]
 pub use launch::{Child, Policy, spawn};
 #[cfg(target_os = "linux")]
-pub use linux::{Kind, close_inherited, confine};
+pub use linux::{Kind, close_inherited, confine, confine_to_drivers};
 #[cfg(target_os = "macos")]
 pub use macos::{Child, Kind, confine, spawn};
 #[cfg(windows)]

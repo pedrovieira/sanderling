@@ -334,6 +334,15 @@ impl DocumentFocusHandler {
         *self.focused_area.borrow_mut() = new_focusable_area;
     }
 
+    /// Show or hide the focus ring of the focused element, whatever moved the focus there.
+    pub(crate) fn indicate_focus(&self, no_gc: &NoGC, visible: bool) {
+        if let Some(element) = self.focused_area.borrow().element() &&
+            !element.is::<HTMLIFrameElement>()
+        {
+            element.set_focusring_state(no_gc, visible);
+        }
+    }
+
     /// Get the last sequence number sent to the constellation.
     ///
     /// Received focus-related messages with sequence numbers less than the one
@@ -439,6 +448,10 @@ impl DocumentFocusHandler {
         new_focus_target: &FocusableArea,
         focus_trigger: FocusTrigger,
     ) {
+        // Added for Sanderling: then the end of a navigation leaves the focus there.
+        if let Some(navigation) = self.window.existing_navigation() {
+            navigation.note_focus_change(true);
+        }
         rooted!(&in(cx) let new_focus_chain = new_focus_target.focus_chain());
         rooted!(&in(cx) let old_focus_chain = self.current_focus_chain());
 
@@ -846,19 +859,9 @@ impl DocumentFocusHandler {
         // document's origin is not same origin with target's origin, then return.
         //
         // Pages of other processes are always of another origin.
-        let window_proxy = self.window.window_proxy();
-        let mut top = document;
-        let mut next = window_proxy.parent();
-        while let Some(ancestor) = next {
-            let Some(document) = ancestor.document() else {
-                return;
-            };
-            if !document.origin().same_origin(&*top.origin()) {
-                return;
-            }
-            top = document;
-            next = ancestor.parent();
-        }
+        let Some(top) = self.top_document_of_same_origin() else {
+            return;
+        };
         // Step 6. Let topDocument be target's node navigable's top-level traversable's active
         // document.
         let handler = top.focus_handler();
@@ -952,6 +955,31 @@ impl DocumentFocusHandler {
         }
     }
 
+    /// Added for Sanderling: the topmost document, if all documents around this one are of its origin.
+    fn top_document_of_same_origin(&self) -> Option<DomRoot<Document>> {
+        let mut top = self.window.Document();
+        let window_proxy = self.window.window_proxy();
+        let mut next = window_proxy.parent();
+        while let Some(ancestor) = next {
+            let document = ancestor.document()?;
+            if !document.origin().same_origin(&*top.origin()) {
+                return None;
+            }
+            top = document;
+            next = ancestor.parent();
+        }
+        Some(top)
+    }
+
+    /// Added for Sanderling: a dialog or popover has chosen what gets the focus, so that no element
+    /// with `autofocus` takes it any more. The last steps of
+    /// <https://html.spec.whatwg.org/multipage/#dialog-focusing-steps>
+    pub(crate) fn finish_autofocus_of_page(&self) {
+        if let Some(top) = self.top_document_of_same_origin() {
+            top.focus_handler().finish_autofocus();
+        }
+    }
+
     fn finish_autofocus(&self) {
         self.autofocus_candidates.borrow_mut().clear();
         self.is_autofocus_processed.set(true);
@@ -976,7 +1004,13 @@ impl DocumentFocusHandler {
         if focused.is_connected() {
             self.set_sequential_focus_navigation_starting_point(focused.upcast());
         }
+        // The page has not asked for this change.
+        let navigation = self.window.existing_navigation();
+        let had_changed = navigation.as_ref().map(|navigation| navigation.note_focus_change(false));
         self.focus(cx, &FocusableArea::Viewport, FocusTrigger::Script);
+        if let (Some(navigation), Some(had_changed)) = (navigation, had_changed) {
+            navigation.note_focus_change(had_changed);
+        }
     }
 
     pub(crate) fn set_sequential_focus_navigation_starting_point(&self, node: &Node) {

@@ -331,7 +331,7 @@ impl Document {
     fn scrolling_box_of(&self, cx: &mut JSContext, target: &EventTarget) -> Option<ScrollingBox> {
         match target.downcast::<Element>() {
             Some(element) => element.scrolling_box(cx, ScrollContainerQueryFlags::Inclusive),
-            None => Some(self.viewport_scrolling_box(cx, ScrollContainerQueryFlags::Inclusive)),
+            None => self.viewport_scrolling_box(cx, ScrollContainerQueryFlags::Inclusive),
         }
         .filter(|found| found.event_target() == target)
     }

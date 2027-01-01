@@ -542,7 +542,8 @@ impl Follower {
         let mut state = lock(&self.state);
         let is_current =
             matches!(&state.helper, Some(helper) if helper.number == self.number);
-        if is_current && !has_ended {
+        // When the browser ends, its channels close first, and `Desk::run` ends the process.
+        if is_current && !has_ended && !generic_channel::is_ending() {
             error!("The process with WebGL has ended on its own");
             state.crashes += 1;
             let helper = state.helper.take();

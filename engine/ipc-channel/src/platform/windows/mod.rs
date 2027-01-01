@@ -23,7 +23,7 @@ use std::{
     ops::{Deref, DerefMut, RangeFrom},
     os::windows::io::AsRawHandle,
     ptr, slice,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     thread,
     time::Duration,
 };
@@ -1273,20 +1273,13 @@ impl OsIpcReceiver {
 
 }
 
-#[derive(Debug)]
+/// Sanderling: copies share the handle, as they do on other systems. Each had one of its own, and
+/// some things of which a page has thousands hold a copy.
+#[derive(Clone, Debug)]
 pub struct OsIpcSender {
-    handle: WinHandle,
+    handle: Arc<WinHandle>,
     /// Otherwise it is something of the system on its way, and nothing is ever written to it.
     is_pipe: bool,
-}
-
-impl Clone for OsIpcSender {
-    fn clone(&self) -> OsIpcSender {
-        OsIpcSender {
-            handle: dup_handle(&self.handle).unwrap(),
-            is_pipe: self.is_pipe,
-        }
-    }
 }
 
 impl OsIpcSender {
@@ -1301,7 +1294,7 @@ impl OsIpcSender {
 
     fn from_handle(handle: WinHandle) -> OsIpcSender {
         OsIpcSender {
-            handle,
+            handle: Arc::new(handle),
             is_pipe: true,
         }
     }
@@ -1309,7 +1302,7 @@ impl OsIpcSender {
     pub(crate) fn from_owned(handle: std::os::windows::io::OwnedHandle) -> OsIpcSender {
         let handle = std::os::windows::io::IntoRawHandle::into_raw_handle(handle);
         OsIpcSender {
-            handle: WinHandle::new(HANDLE(handle)),
+            handle: Arc::new(WinHandle::new(HANDLE(handle))),
             is_pipe: false,
         }
     }
@@ -1319,10 +1312,12 @@ impl OsIpcSender {
         if self.is_pipe || !self.handle.is_valid() {
             return None;
         }
+        let handle = match Arc::try_unwrap(self.handle) {
+            Ok(handle) => handle,
+            Err(shared) => dup_handle(&shared).ok()?,
+        };
         // SAFETY: it is open, and nothing else has it.
-        Some(unsafe {
-            std::os::windows::io::FromRawHandle::from_raw_handle(self.handle.into_raw().0)
-        })
+        Some(unsafe { std::os::windows::io::FromRawHandle::from_raw_handle(handle.into_raw().0) })
     }
 
     /// Connect to a pipe server.
@@ -1379,7 +1374,10 @@ impl OsIpcSender {
         };
         for port in ports {
             handles.push(match port {
-                OsIpcChannel::Sender(sender) => sender.handle,
+                OsIpcChannel::Sender(sender) => match Arc::try_unwrap(sender.handle) {
+                    Ok(handle) => handle,
+                    Err(shared) => dup_handle(&shared)?,
+                },
                 OsIpcChannel::Receiver(receiver) => receiver.into_handle()?,
             });
         }
@@ -2152,7 +2150,7 @@ impl OsOpaqueIpcChannel {
 
     pub fn to_sender(&mut self) -> OsIpcSender {
         OsIpcSender {
-            handle: self.handle.take(),
+            handle: Arc::new(self.handle.take()),
             is_pipe: self.is_pipe,
         }
     }

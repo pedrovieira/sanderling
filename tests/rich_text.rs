@@ -303,4 +303,15 @@ fn rich_text_can_be_edited() {
     browser.type_text("y");
     assert_eq!(html("own"), "<p>XY</p>");
     assert!(browser.caret(25, 162, 24).is_some());
+
+    // Enter where there is nothing yet, and lines end as in the text.
+    browser.evaluate(
+        "document.body.insertAdjacentHTML('beforeend',
+            '<div><span id=line contenteditable style=\"white-space: pre-wrap\"></span></div>'),
+        line.focus()",
+    );
+    browser.press(NamedKey::Enter);
+    browser.type_text("a");
+    let line = browser.evaluate("JSON.stringify(line.textContent)");
+    assert!(line.starts_with(r#""\na"#), "{line}");
 }

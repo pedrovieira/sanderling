@@ -151,6 +151,7 @@ No extension is included. [You add the ones you want](docs/guide.md#extensions),
 | ✅ | Tabs at the top or at the side | Drag them, shrink the list to icons, Ctrl+Tab to the last one you used |
 | ✅ | Sleeping tabs | Unused tabs give their memory back |
 | ✅ | Video and sound | YouTube included |
+| 🧪 | Camera, microphone, screen sharing and calls | [A page has to ask, and a sign shows while it films or listens](docs/guide.md#cameras-microphones-and-screens). New, and not yet tried with many devices and sites |
 | ✅ | Moving in | Brings bookmarks, history and settings from Chrome or Brave, and sign-ins if you want |
 | ✅ | Printing and PDF | With a preview of the sheets |
 | ✅ | The basics | Bookmarks, downloads, uploads, search on the page, zoom, your tabs back after a crash |

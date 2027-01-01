@@ -67,7 +67,6 @@ use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
 use crate::dom::html::htmlframesetelement::HTMLFrameSetElement;
 use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmllabelelement::HTMLLabelElement;
-use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::html::interactive::htmldialogelement::HTMLDialogElement;
 use crate::dom::html::internals::elementinternals::ElementInternals;
 use crate::dom::html::typing_hints;
@@ -150,7 +149,14 @@ impl HTMLElement {
         prefix: Option<Prefix>,
         document: &Document,
     ) -> HTMLElement {
-        HTMLElement {
+        // Sanderling: this one has a direction of its own from the start, see `directionality.rs`.
+        let is_bdi = tag_name == local_name!("bdi");
+        let state = if is_bdi {
+            state | ElementState::LTR | ElementState::HAS_DIR_ATTR_LIKE_AUTO
+        } else {
+            state
+        };
+        let html_element = HTMLElement {
             element: Element::new_inherited_with_state(
                 state,
                 tag_name,
@@ -160,7 +166,13 @@ impl HTMLElement {
             ),
             style_decl: Default::default(),
             dataset: Default::default(),
+        };
+        if is_bdi {
+            html_element
+                .upcast::<Node>()
+                .set_flag(NodeFlags::DIRECTION_IS_STALE, true);
         }
+        html_element
     }
 
     pub(crate) fn new(
@@ -573,21 +585,29 @@ impl HTMLElement {
         cleanup_showing_steps();
 
         // Step 26. Queue a popover toggle event task given element, "closed", "open", and source.
-        self.queue_a_popover_toggle_event_task("closed", "open", source);
+        self.queue_a_popover_toggle_event_task(cx.no_gc(), "closed", "open", source);
         Ok(())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#queue-a-popover-toggle-event-task>
     fn queue_a_popover_toggle_event_task(
         &self,
+        no_gc: &NoGC,
         old_state: &'static str,
         new_state: &'static str,
         source: Option<&HTMLElement>,
     ) {
-        // TODO: Step 1. If element's popover toggle task tracker is not null, then:
-        // TODO: Step 1.1. Set oldState to element's popover toggle task tracker's old state.
-        // TODO: Step 1.2. Remove element's popover toggle task tracker's task from its task queue.
-        // TODO: Step 1.3. Set element's popover toggle task tracker to null.
+        // Step 1. If element's popover toggle task tracker is not null, then:
+        // Step 1.1. Set oldState to element's popover toggle task tracker's old state.
+        // Step 1.2. Remove element's popover toggle task tracker's task from its task queue.
+        // Step 1.3. Set element's popover toggle task tracker to null.
+        // Step 3. Set element's popover toggle task tracker to a struct with task set to the
+        // just-queued task and old state set to oldState.
+        let (number, old_state) = self
+            .upcast::<Element>()
+            .ensure_rare_data(no_gc)
+            .popover_toggle_task_tracker
+            .track(old_state);
 
         // Step 2. Queue an element task given the DOM manipulation task source and element to run
         // the following steps:
@@ -599,6 +619,16 @@ impl HTMLElement {
             .queue(task!(fire_popover_toggle_event: move |cx| {
                 let this = this.root();
                 let source = trusted_source.map(|source| source.root());
+
+                // Step 2.2. Set element's popover toggle task tracker to null.
+                if !this
+                    .upcast::<Element>()
+                    .ensure_rare_data(cx.no_gc())
+                    .popover_toggle_task_tracker
+                    .finish(number)
+                {
+                    return;
+                }
 
                 // Step 2.1. Fire an event named toggle at element, using ToggleEvent, with the
                 // oldState attribute initialized to oldState, the newState attribute initialized to
@@ -614,12 +644,7 @@ impl HTMLElement {
                     source.as_deref(),
                 );
                 event.upcast::<Event>().fire(cx, this.upcast::<EventTarget>());
-
-                // TODO: Step 2.2. Set element's popover toggle task tracker to null.
             }));
-
-        // TODO: Step 3. Set element's popover toggle task tracker to a struct with task set to the
-        // just-queued task and old state set to oldState.
     }
 
     /// <https://html.spec.whatwg.org/multipage/#hide-popover-algorithm>
@@ -822,7 +847,7 @@ impl HTMLElement {
         // Step 18. If fireEvents is true, then queue a popover toggle event task given element,
         // "open", "closed", and source.
         if fire_events {
-            self.queue_a_popover_toggle_event_task("open", "closed", source);
+            self.queue_a_popover_toggle_event_task(cx.no_gc(), "open", "closed", source);
         }
 
         // Step 19. Let previouslyFocusedElement be element's previously focused element.
@@ -894,12 +919,10 @@ impl HTMLElement {
             .focus_handler()
             .focus(cx, control, FocusTrigger::Script);
 
-        // TODO: Step 7. Let topDocument be the active document of control's node document's
-        // node navigable's top-level traversable.
-        // TODO: Step 8. If control's node document's origin is not the same as the origin of
-        // topDocument, then return.
-        // TODO: Step 9. Empty topDocument's autofocus candidates.
-        // TODO: Step 10. Set topDocument's autofocus processed flag to true.
+        // Steps 7 to 10.
+        self.owner_document()
+            .focus_handler()
+            .finish_autofocus_of_page();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#check-popover-validity>
@@ -910,7 +933,14 @@ impl HTMLElement {
     ) -> Fallible<bool> {
         // Step 1. If element's popover attribute is in the No Popover state, then throw a
         // "NotSupportedError" DOMException.
-        if self.popover_state() == NoPopover {
+        //
+        // Changed for Sanderling: one that still shows can be hidden, or it would stay open when
+        // its attribute goes away.
+        if self.popover_state() == NoPopover &&
+            !self
+                .upcast::<Element>()
+                .popover_visibility_state_showing()
+        {
             return Err(Error::NotSupported(Some(
                 "Element does not have a popover attribute.".into(),
             )));
@@ -1563,7 +1593,14 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
         // > 3. If options["focusVisible"] is true, or does not exist but in an
         // >    implementation-defined  way the user agent determines it would be best to do so,
-        // >    then indicate focus. TODO: Implement this.
+        // >    then indicate focus.
+        //
+        // The case where it does not exist is handled when the focus changes.
+        if let Some(focus_visible) = options.focusVisible {
+            self.owner_document()
+                .focus_handler()
+                .indicate_focus(cx.no_gc(), focus_visible);
+        }
 
         // > 4. If options["preventScroll"] is false, then scroll a target into view given this,
         // >    "auto", "center", and "center".
@@ -1574,7 +1611,7 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
             };
             self.upcast::<Element>().scroll_into_view_with_options(
                 cx,
-                ScrollBehavior::Smooth,
+                ScrollBehavior::Auto,
                 scroll_axis,
                 scroll_axis,
                 None,
@@ -2172,48 +2209,6 @@ impl HTMLElement {
             .count() as u32
     }
 
-    // https://html.spec.whatwg.org/multipage/#the-directionality.
-    // returns Some if can infer direction by itself or from child nodes
-    // returns None if requires to go up to parent
-    pub(crate) fn directionality(&self) -> Option<String> {
-        let element_direction = &self.Dir();
-
-        if element_direction == "ltr" {
-            return Some("ltr".to_owned());
-        }
-
-        if element_direction == "rtl" {
-            return Some("rtl".to_owned());
-        }
-
-        if let Some(input) = self.downcast::<HTMLInputElement>() &&
-            matches!(*input.input_type(), InputType::Tel(_))
-        {
-            return Some("ltr".to_owned());
-        }
-
-        if element_direction == "auto" {
-            if let Some(directionality) = self
-                .downcast::<HTMLInputElement>()
-                .and_then(|input| input.auto_directionality())
-            {
-                return Some(directionality);
-            }
-
-            if let Some(area) = self.downcast::<HTMLTextAreaElement>() {
-                return Some(area.auto_directionality());
-            }
-        }
-
-        // TODO(NeverHappened): Implement condition
-        // If the element's dir attribute is in the auto state OR
-        // If the element is a bdi element and the dir attribute is not in a defined state
-        // (i.e. it is not present or has an invalid value)
-        // Requires bdi element implementation (https://html.spec.whatwg.org/multipage/#the-bdi-element)
-
-        None
-    }
-
     /// <https://html.spec.whatwg.org/multipage/#the-summary-element:activation-behaviour>
     pub(crate) fn summary_activation_behavior(&self, cx: &mut js::context::JSContext) {
         debug_assert!(self.as_element().local_name() == &local_name!("summary"));
@@ -2447,6 +2442,9 @@ impl VirtualMethods for HTMLElement {
             (&local_name!("accesskey"), ..) => {
                 self.update_assigned_access_key();
             },
+            (&local_name!("dir"), ..) => {
+                element.update_own_direction(cx.no_gc());
+            },
             // https://html.spec.whatwg.org/multipage/#the-popover-attribute
             (&local_name!("popover"), mutation) => {
                 // > If element's popover visibility state is in the showing state and oldValue and
@@ -2524,6 +2522,7 @@ impl VirtualMethods for HTMLElement {
             super_type.bind_to_tree(cx, context);
         }
         self.element.invalidate_disabled_state(cx);
+        self.element.bind_direction_to_tree(cx.no_gc());
         if self.element.has_attribute(&local_name!("accesskey")) {
             self.update_assigned_access_key();
         }
@@ -2539,6 +2538,7 @@ impl VirtualMethods for HTMLElement {
             super_type.unbind_from_tree(cx, context);
         }
         self.element.invalidate_disabled_state(cx);
+        self.element.unbind_direction_from_tree(cx.no_gc());
         if self.as_element().has_attribute(&local_name!("accesskey")) {
             self.owner_document()
                 .event_handler()
@@ -2606,6 +2606,7 @@ impl VirtualMethods for HTMLElement {
         }
 
         self.element.invalidate_disabled_state(cx);
+        self.element.note_direction_is_stale(cx.no_gc());
     }
 }
 
@@ -2623,8 +2624,17 @@ impl Activatable for HTMLElement {
         &self,
         cx: &mut js::context::JSContext,
         _event: &Event,
-        _target: &EventTarget,
+        target: &EventTarget,
     ) {
+        // Sanderling: a label is for clicks itself, also if it has no control.
+        if target.downcast::<Node>().is_some_and(|target| {
+            target
+                .inclusive_ancestors(ShadowIncluding::No)
+                .take_while(|node| &**node != self.upcast::<Node>())
+                .any(|node| node.is::<HTMLLabelElement>())
+        }) {
+            return;
+        }
         self.summary_activation_behavior(cx);
     }
 }

@@ -5,4 +5,6 @@
 // Added for Sanderling. https://svgwg.org/specs/animations/#InterfaceSVGMPathElement
 [Exposed=Window]
 interface SVGMPathElement : SVGElement {
+  // From SVGURIReference.
+  [SameObject] readonly attribute SVGAnimatedString href;
 };

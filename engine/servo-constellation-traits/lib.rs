@@ -10,6 +10,8 @@
 
 mod from_script_message;
 mod structured_data;
+pub mod navigation_entries;
+pub mod service_workers;
 pub mod web_locks;
 
 use std::collections::VecDeque;

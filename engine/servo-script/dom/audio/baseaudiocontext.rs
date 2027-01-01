@@ -39,7 +39,7 @@ use servo_media::audio::context::{
 };
 use servo_media::audio::decoder::AudioDecoderCallbacksBuilder;
 use servo_media::audio::graph::NodeId;
-use servo_media::{ClientContextId, ServoMedia};
+use servo_media::ServoMedia;
 use uuid::Uuid;
 
 use crate::conversions::Convert;
@@ -65,6 +65,7 @@ use crate::dom::audio::periodicwave::PeriodicWave;
 use crate::dom::audio::stereopannernode::StereoPannerNode;
 use crate::dom::bindings::buffer_source::HeapBufferSource;
 use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
+use crate::dom::audio::scriptprocessornode::ScriptProcessorNode;
 use crate::dom::bindings::codegen::Bindings::AnalyserNodeBinding::AnalyserOptions;
 use crate::dom::bindings::codegen::Bindings::AudioBufferSourceNodeBinding::AudioBufferSourceOptions;
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
@@ -155,7 +156,7 @@ impl BaseAudioContext {
         };
 
         let client_context_id =
-            ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
+            sanderling_media::context_of(pipeline_id);
         let audio_context_impl = ServoMedia::get()
             .create_audio_context(&client_context_id, options.convert())
             .map_err(|_| Error::NotSupported(Some("Failed to create audio context".into())))?;
@@ -276,6 +277,11 @@ impl BaseAudioContext {
     /// Control thread processing state
     pub(crate) fn control_thread_state(&self) -> ProcessingState {
         self.audio_context_impl.lock().unwrap().state()
+    }
+
+    /// Added for Sanderling.
+    pub(crate) fn is_running(&self) -> bool {
+        self.control_thread_state() == ProcessingState::Running
     }
 
     /// Set audio context state
@@ -492,6 +498,17 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         options.imag = Some(imag);
         options.parent = constraints_copy;
         PeriodicWave::Constructor(cx, self.global().as_window(), None, self, &options)
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createscriptprocessor>
+    fn CreateScriptProcessor(
+        &self,
+        cx: &mut JSContext,
+        buffer_size: u32,
+        inputs: u32,
+        outputs: u32,
+    ) -> Fallible<DomRoot<ScriptProcessorNode>> {
+        ScriptProcessorNode::new(cx, self.global().as_window(), self, buffer_size, inputs, outputs)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createanalyser>

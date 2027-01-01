@@ -8,6 +8,7 @@
 //! painted.
 
 mod accessibility;
+mod anchor_positioning;
 mod cell;
 mod container_queries;
 mod containing_block;
@@ -17,6 +18,7 @@ mod disposal;
 mod dom;
 mod dom_traversal;
 mod fades;
+mod motion;
 mod moves;
 mod flexbox;
 pub mod flow;

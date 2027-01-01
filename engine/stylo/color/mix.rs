@@ -175,7 +175,14 @@ pub fn mix_many(
     // - legacy srgb when every mixed color used legacy syntax.
     let finalize = |result: AbsoluteColor| -> AbsoluteColor {
         if flags.contains(ColorMixFlags::RESULT_IN_MODERN_SYNTAX) {
-            if result.is_legacy_syntax() {
+            if matches!(result.color_space, ColorSpace::Hsl | ColorSpace::Hwb)
+                && result.flags.intersects(ColorFlags::NONE_FLAGS)
+            {
+                // Added for Sanderling: only hsl() and hwb() can say what is missing.
+                let mut result = result;
+                result.flags.remove(ColorFlags::IS_LEGACY_SRGB);
+                result
+            } else if result.is_legacy_syntax() {
                 // If the result *MUST* be in modern syntax, then make sure it is in a color space
                 // that allows the modern syntax. So hsl and hwb will be converted to srgb.
                 let mut srgb = result.to_color_space(ColorSpace::Srgb);
@@ -404,7 +411,9 @@ fn mix_with_weights(
     result
 }
 
-fn convert_for_mix(color: &AbsoluteColor, color_space: ColorSpace) -> AbsoluteColor {
+/// Converts a color, where missing components stay missing if there is something like them in the
+/// other color space. <https://drafts.csswg.org/css-color-4/#interpolation-missing>
+pub(super) fn convert_for_mix(color: &AbsoluteColor, color_space: ColorSpace) -> AbsoluteColor {
     let mut converted = color.to_color_space(color_space);
     converted.carry_forward_analogous_missing_components(color);
     converted

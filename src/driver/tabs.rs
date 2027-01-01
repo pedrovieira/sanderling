@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use euclid::{Point2D, Rect, Scale, Size2D};
+use net::request_filter::{set_request_filter, set_watched_stages};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use servo::{
@@ -35,7 +36,8 @@ use url::Url;
 use winit::dpi::{LogicalSize, PhysicalSize};
 
 use super::Options;
-use crate::agent::{Clipboard, Front, Machine, Rules, Shown, Start, take_output};
+use super::routes::{self, Paused, Routes};
+use crate::agent::{Clipboard, Front, Machine, REQUEST_STAGES, Rules, Shown, Start, take_output};
 use crate::inspect::{self, Answer, Client, Failure, Inspector};
 
 /// A page could go on for ever.
@@ -96,6 +98,10 @@ pub fn run_tabs(options: Options) -> Result<(), Box<dyn Error>> {
     }
     .run()?;
     let is_over = Arc::new(AtomicBool::new(false));
+    let (sender, paused) = std::sync::mpsc::channel();
+    let routes = Arc::new(Routes::new(machine.requests.clone(), sender, waker.clone_box()));
+    set_request_filter(Some(routes.clone()));
+    set_watched_stages(REQUEST_STAGES.into_iter().chain(routes::STAGES));
     let (sender, calls) = crossbeam_channel::unbounded();
     {
         let (is_over, waker) = (is_over.clone(), waker.clone());
@@ -116,6 +122,8 @@ pub fn run_tabs(options: Options) -> Result<(), Box<dyn Error>> {
         name,
         scale: Cell::new(machine.scale),
         size: Cell::new(None),
+        routes,
+        paused,
         machine,
         clipboard: Rc::default(),
         allows_files: options.allow_files,
@@ -246,6 +254,9 @@ enum Step {
 }
 
 struct Tabs {
+    routes: Arc<Routes>,
+    /// The requests that wait for programs.
+    paused: std::sync::mpsc::Receiver<Paused>,
     name: String,
     machine: Machine,
     scale: Cell<f32>,
@@ -398,6 +409,7 @@ impl Tabs {
         tab.inspector.tab_closed(id);
         self.sessions.borrow_mut().retain(|_, session| session.tab != id);
         self.machine.requests.page_closed(id);
+        self.routes.close(id);
         self.event(None, "Target.targetDestroyed", json!({ "targetId": tab.target }));
         self.leaving.borrow_mut().extend(closed);
         if self.selected.get() == Some(id) {
@@ -518,6 +530,15 @@ impl Tabs {
                 self.tell_more(&tab, &event.method, &event.params);
             }
             self.tell_of(&tab);
+        }
+        for mut paused in self.paused.try_iter() {
+            let Some(tab) = self.find(paused.tab) else { continue };
+            let frame = match paused.page {
+                Some(page) => tab.inspector.frame_of(page),
+                None => Some(tab.target.clone()),
+            };
+            paused.params["frameId"] = json!(frame.unwrap_or_default());
+            self.event(Some(&paused.session), paused.event, paused.params);
         }
     }
 
@@ -831,6 +852,7 @@ impl Tabs {
                 let left = self.sessions.borrow_mut().remove(name);
                 if let Some(tab) = left.and_then(|session| self.find(session.tab)) {
                     self.let_go(&tab, |hold| drop(hold.sessions.remove(name)));
+                    self.routes.leave(tab.page.id(), name);
                 }
                 nothing()
             }
@@ -902,8 +924,8 @@ impl Tabs {
             return Some(Err(Failure::new("Target crashed")));
         }
         let session = asker.session.as_deref().unwrap_or_default();
-        if method == "Fetch.enable" {
-            return Some(Err(not_yet("changing the requests of a page")));
+        if let Some(name) = method.strip_prefix("Fetch.") {
+            return Some(self.routes.call(id, session, name, &params));
         }
         if let Some((domain, "enable")) = method.split_once('.') {
             let is_new = self.change_session(session, |it| it.domains.insert(domain.into()));
@@ -979,8 +1001,7 @@ impl Tabs {
             "DOM.setFileInputFiles" => return self.set_files(tab, asker, params),
             "Network.setCacheDisabled" => {}
             "Network.setExtraHTTPHeaders" => {
-                let has_some = params["headers"].as_object().is_some_and(|headers| !headers.is_empty());
-                return Some(if has_some { Err(not_yet("extra headers")) } else { nothing() });
+                return Some(self.routes.set_headers(id, &params["headers"]));
             }
             "Network.setCookies" | "Storage.setCookies" => {
                 self.obey(asker.clone(), "Storage.setCookies", params);
@@ -994,7 +1015,8 @@ impl Tabs {
             | "Network.overrideNetworkState" => {
                 let is_offline = is_set(&params, "offline")
                     || params["matchedNetworkConditions"][0]["offline"] == true;
-                return Some(if is_offline { Err(not_yet("working offline")) } else { nothing() });
+                self.routes.set_offline(id, is_offline);
+                return Some(nothing());
             }
             "Security.setIgnoreCertificateErrors" => {
                 return Some(if is_set(&params, "ignore") {

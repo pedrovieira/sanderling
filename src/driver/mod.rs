@@ -12,6 +12,7 @@
 //! and no files unless `--allow-files` was given.
 
 mod protocol;
+mod routes;
 mod session;
 mod tabs;
 

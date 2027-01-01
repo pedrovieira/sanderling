@@ -19,7 +19,7 @@ use crate::dom::bindings::codegen::Bindings::SVGAnimationElementBinding::SVGAnim
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
@@ -106,6 +106,8 @@ pub(crate) enum News {
     Begin,
     End,
     Repeat,
+    /// A jump in time has skipped a repetition. Only other animations hear of that.
+    SkippedRepeat,
 }
 
 #[derive(Default)]
@@ -126,6 +128,8 @@ struct State {
     has_begun: bool,
     repetition: f64,
 }
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
+use crate::dom::svg::svgstringlist::SVGStringList;
 
 #[dom_struct]
 pub(crate) struct SVGAnimationElement {
@@ -133,6 +137,9 @@ pub(crate) struct SVGAnimationElement {
     #[no_trace]
     #[ignore_malloc_size_of = "A few numbers"]
     state: RefCell<State>,
+    href: MutNullableDom<SVGAnimatedString>,
+    required_extensions: MutNullableDom<SVGStringList>,
+    system_language: MutNullableDom<SVGStringList>,
 }
 
 impl SVGAnimationElement {
@@ -149,6 +156,9 @@ impl SVGAnimationElement {
                 document,
             ),
             state: Default::default(),
+            href: Default::default(),
+            required_extensions: Default::default(),
+            system_language: Default::default(),
         }
     }
 
@@ -647,6 +657,24 @@ fn motion(
 }
 
 impl SVGAnimationElementMethods<crate::DomTypeHolder> for SVGAnimationElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimationElement__href>
+    fn Href(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.href
+            .or_init(|| SVGAnimatedString::new(cx, self.upcast(), local_name!("href")))
+    }
+
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimationElement__requiredExtensions>
+    fn RequiredExtensions(&self, cx: &mut JSContext) -> DomRoot<SVGStringList> {
+        self.required_extensions
+            .or_init(|| SVGStringList::new(cx, self.upcast(), LocalName::from("requiredExtensions"), false))
+    }
+
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGAnimationElement__systemLanguage>
+    fn SystemLanguage(&self, cx: &mut JSContext) -> DomRoot<SVGStringList> {
+        self.system_language
+            .or_init(|| SVGStringList::new(cx, self.upcast(), LocalName::from("systemLanguage"), true))
+    }
+
     /// <https://svgwg.org/specs/animations/#__svg__SVGAnimationElement__targetElement>
     fn GetTargetElement(&self, cx: &mut JSContext) -> Option<DomRoot<SVGElement>> {
         self.target(cx)

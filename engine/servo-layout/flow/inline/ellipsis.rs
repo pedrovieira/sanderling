@@ -322,6 +322,7 @@ impl InlineFormattingContextLayout<'_> {
                 text: vec![ellipsis],
                 character_range_in_dom_node: Utf32CodeUnits(0)..Utf32CodeUnits(0),
                 is_empty_for_text_cursor: false,
+                emphasis: None,
             },
         ));
         true

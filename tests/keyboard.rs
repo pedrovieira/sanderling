@@ -330,8 +330,27 @@ six seven eight nine ten eleven</textarea>",
                 ("ArrowDown", "a five\nsix 0"),
                 ("ArrowDown", "a six 0"),
                 ("Shift+End", "a six 20"),
-                ("Control+Home", "a one 0"),
             ],
+        ),
+        case(
+            "the ends of a text",
+            "<textarea id=a>one two\nthree four</textarea>",
+            "[a.selectionStart, a.selectionEnd]",
+            if cfg!(target_os = "macos") {
+                &[
+                    ("Tab Meta+ArrowDown", "a 18 18"),
+                    ("Control+a", "a 8 8"),
+                    ("Control+e", "a 18 18"),
+                    ("Meta+ArrowUp", "a 0 0"),
+                ]
+            } else {
+                &[
+                    ("Tab Control+End", "a 18 18"),
+                    ("Home", "a 8 8"),
+                    ("End", "a 18 18"),
+                    ("Control+Home", "a 0 0"),
+                ]
+            },
         ),
         case(
             "editable element",
@@ -446,6 +465,7 @@ impl Browser {
         let modifiers = parts.into_iter().map(|part| match part {
             "Alt" => Modifiers::ALT,
             "Control" => Modifiers::CONTROL,
+            "Meta" => Modifiers::META,
             _ => Modifiers::SHIFT,
         });
         let modifiers = modifiers.collect();

@@ -29,9 +29,10 @@ use style::computed_values::visibility::T as Visibility;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::servo::selector_parser::PseudoElement;
-use style::values::computed::TextDecorationLine;
+use style::values::computed::{NativeWidget, TextDecorationLine};
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
+use style::values::computed::motion::OffsetPath;
 use style::values::generics::box_::Perspective;
 use style::values::generics::transform::{GenericRotate, GenericScale, GenericTranslate};
 use style::values::specified::{WillChangeBits, box_ as stylo};
@@ -49,7 +50,7 @@ use crate::geom::{
     AuOrAuto, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides,
     SyncPhysicalRectAu,
 };
-use crate::style_ext::{ComputedValuesExt, OverflowDirection, PaddingBorderMargin};
+use crate::style_ext::{ComputedValuesExt, OverflowDirection, PaddingBorderMargin, is_inline_ruby};
 use crate::table::SpecificTableGridInfo;
 use crate::taffy::SpecificTaffyGridInfo;
 
@@ -440,7 +441,7 @@ impl BoxFragment {
         let position = box_style.position;
         let display = box_style.display;
 
-        let is_inline_box = (display.is_inline_flow() &&
+        let is_inline_box = ((display.is_inline_flow() || is_inline_ruby(display)) &&
             !flags.intersects(
                 FragmentFlags::IS_REPLACED |
                     FragmentFlags::IS_WIDGET |
@@ -448,7 +449,10 @@ impl BoxFragment {
             )) ||
             matches!(style.pseudo(), Some(PseudoElement::FirstLetter));
 
-        let is_atomic_inline = display.outside() == stylo::DisplayOutside::Inline &&
+        let is_atomic_inline = matches!(
+            display.outside(),
+            stylo::DisplayOutside::Inline | stylo::DisplayOutside::InternalRuby
+        ) &&
             !is_inline_box &&
             !flags.intersects(FragmentFlags::IS_FLEX_OR_GRID_ITEM);
 
@@ -456,7 +460,8 @@ impl BoxFragment {
         let has_transform_style = !box_style.transform.0.is_empty() ||
             box_style.scale != GenericScale::None ||
             box_style.rotate != GenericRotate::None ||
-            box_style.translate != GenericTranslate::None;
+            box_style.translate != GenericTranslate::None ||
+            box_style.offset_path != OffsetPath::None;
         let has_perspective_style = box_style.perspective != Perspective::None;
         let has_transform_or_perspective_style = has_transform_style || has_perspective_style;
 
@@ -622,6 +627,7 @@ impl BoxFragment {
                 };
             (has_backdrop_filter && !is_root) ||
                 has_non_root_bg ||
+                box_style._servo_native_widget != NativeWidget::None ||
                 has_box_shadow ||
                 (!has_any_collapsed_borders && self.sides.border != PhysicalSides::zero()) ||
                 (scrolls_via_input &&
@@ -1082,6 +1088,13 @@ impl BoxFragment {
         )
     }
 
+    pub(crate) fn is_table_cell_with_collapsed_borders(&self) -> bool {
+        matches!(
+            self.specific_layout_info().as_deref(),
+            Some(SpecificLayoutInfo::TableCellWithCollapsedBorders)
+        )
+    }
+
     pub(crate) fn spatial_tree_node(&self) -> Option<ScrollTreeNodeId> {
         self.spatial_tree_node.get()
     }
@@ -1251,7 +1264,7 @@ impl<'a> BoxFragmentWithStyle<'a> {
         //
         // TODO(stevennovaryo): We are supposed to handle perspective transform and 3d
         // contexts, but it is yet to happen.
-        self.calculate_transform_matrix(&self.border_rect())
+        self.calculate_transform_matrix(&self.border_rect(), None)
             .and_then(|transform| {
                 transform.outer_transformed_rect(&overflow.to_webrender().to_rect())
             })
@@ -1396,4 +1409,27 @@ impl<'a> BoxFragmentWithStyle<'a> {
             _ => false,
         }
     }
+}
+
+/// Changed for Sanderling: see [`BoxFragmentWithStyle::clip_wholly_unreachable_scrollable_overflow`].
+/// `style` is that of the scroll container.
+pub(crate) fn reachable_overflow(
+    style: &ComputedValues,
+    scrollable_overflow_from_child: PhysicalRect<Au>,
+    clipping_rect: PhysicalRect<Au>,
+) -> PhysicalRect<Au> {
+    // From <https://drafts.csswg.org/css-overflow/#unreachable-scrollable-overflow-region>:
+    // > Unless otherwise adjusted (e.g. by content alignment [css-align-3]), the area
+    // > beyond the scroll origin in either axis is considered the unreachable scrollable
+    // > overflow region: content rendered here is not accessible to the reader, see § 2.2
+    // > Scrollable Overflow. A scroll container is said to be scrolled to its scroll
+    // > origin when its scroll origin coincides with the corresponding corner of its
+    // > scrollport. This scroll position, the scroll origin position, usually, but not
+    // > always, coincides with the initial scroll position.
+    let scrolling_direction = style.overflow_direction();
+    let clipping_box = BoxFragmentWithStyle::unreachable_scrollable_overflow_clipping_box(
+        &scrolling_direction,
+        clipping_rect,
+    );
+    BoxFragmentWithStyle::clip_to_reachable_box(scrollable_overflow_from_child, &clipping_box)
 }

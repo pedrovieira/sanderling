@@ -1003,8 +1003,12 @@ fn invoke_js_timer(
     global: &GlobalScope,
     timers: &JsTimers,
 ) {
-    // step 9.2 can be ignored, because we proactively prevent execution
-    // of this task when its scheduled execution is canceled.
+    // Step 9.2. If id does not exist in global's map of setTimeout and setInterval IDs, then abort
+    // these steps.
+    // Timers that are due at the same time run together, and one can cancel the next.
+    if !timers.active_timers.borrow().contains_key(&data.handle) {
+        return;
+    }
 
     // prep for step ? in nested set_timeout_or_interval calls
     timers.nesting_level.set(data.nesting_level);

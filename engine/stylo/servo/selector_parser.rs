@@ -16,7 +16,7 @@ use crate::invalidation::element::element_wrapper::ElementSnapshot;
 use crate::properties::longhands::display::computed_value::T as Display;
 use crate::properties::{ComputedValues, PropertyFlags};
 use crate::selector_parser::AttrValue as SelectorAttrValue;
-use crate::selector_parser::{PseudoElementCascadeType, SelectorParser};
+use crate::selector_parser::{Direction, PseudoElementCascadeType, SelectorParser};
 use crate::values::{AtomIdent, AtomString};
 use crate::{Atom, CaseSensitivityExt, LocalName, Namespace, Prefix};
 use cssparser::{Parser as CssParser, ToCss, match_ignore_ascii_case, serialize_identifier};
@@ -26,7 +26,7 @@ use selectors::parser::SelectorParseErrorKind;
 use std::fmt;
 use std::mem;
 use std::ops::{Deref, DerefMut};
-use style_traits::{ParseError, StyleParseErrorKind};
+use style_traits::{CssWriter, ParseError, StyleParseErrorKind};
 
 /// A pseudo-element, both public and private.
 ///
@@ -420,6 +420,8 @@ pub enum NonTSPseudoClass {
     CustomState(CustomState),
     Default,
     Defined,
+    /// Sanderling: `:dir()`, which Servo does not have.
+    Dir(Direction),
     Disabled,
     Enabled,
     Focus,
@@ -505,6 +507,11 @@ impl ToCss for NonTSPseudoClass {
             },
             Self::Default => ":default",
             Self::Defined => ":defined",
+            Self::Dir(ref direction) => {
+                dest.write_str(":dir(")?;
+                style_traits::ToCss::to_css(direction, &mut CssWriter::new(dest))?;
+                return dest.write_char(')');
+            },
             Self::Disabled => ":disabled",
             Self::Enabled => ":enabled",
             Self::Focus => ":focus",
@@ -554,6 +561,7 @@ impl NonTSPseudoClass {
             Self::Checked => ElementState::CHECKED,
             Self::Default => ElementState::DEFAULT,
             Self::Defined => ElementState::DEFINED,
+            Self::Dir(ref direction) => direction.element_state(),
             Self::Disabled => ElementState::DISABLED,
             Self::Enabled => ElementState::ENABLED,
             Self::Focus => ElementState::FOCUS,
@@ -599,7 +607,9 @@ impl NonTSPseudoClass {
 
     /// Returns true if the given pseudoclass should trigger style sharing cache revalidation.
     pub fn needs_cache_revalidation(&self) -> bool {
-        self.state_flag().is_empty() && !matches!(self, Self::Horizontal | Self::Vertical)
+        // Sanderling: only an element with a direction of its own has it in its state.
+        matches!(self, Self::Dir(_))
+            || self.state_flag().is_empty() && !matches!(self, Self::Horizontal | Self::Vertical)
     }
 }
 
@@ -748,6 +758,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
         after_part: bool,
     ) -> Result<NonTSPseudoClass, ParseError> {
         let pseudo_class = match_ignore_ascii_case! { &name,
+            "dir" => NonTSPseudoClass::Dir(Direction::parse(parser)?),
             "lang" if !after_part => {
                 NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
             },

@@ -511,10 +511,10 @@
     return {};
   });
 
-  // The engine has no way to list the caches of a site, and pages do not get `caches`.
+  // Pages that came without encryption have no `caches`.
   storageMethod("CacheStorage.requestCacheNames", async () => {
     if (typeof globalThis.caches?.keys !== "function") {
-      throw new Error("Pages have no cache storage in this browser yet");
+      throw new Error("Only pages that came over an encrypted connection have cache storage");
     }
     const { origin } = location;
     const names = [...(await caches.keys())];

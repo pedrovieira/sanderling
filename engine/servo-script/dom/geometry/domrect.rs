@@ -23,13 +23,13 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::domrectreadonly::{DOMRectReadOnly, create_a_domrectreadonly_from_the_dictionary};
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::svg::svgsvgelement::SVGSVGElement;
+use crate::dom::svg::svgelement::SVGElement;
 
 #[dom_struct]
 pub(crate) struct DOMRect {
     rect: DOMRectReadOnly,
     /// Added for Sanderling: the drawing whose attribute `viewBox` this is.
-    view_box_of: MutNullableDom<SVGSVGElement>,
+    view_box_of: MutNullableDom<SVGElement>,
 }
 
 impl DOMRect {
@@ -40,7 +40,7 @@ impl DOMRect {
         }
     }
 
-    pub(crate) fn set_view_box_of(&self, element: &SVGSVGElement) {
+    pub(crate) fn set_view_box_of(&self, element: &SVGElement) {
         self.view_box_of.set(Some(element));
     }
 

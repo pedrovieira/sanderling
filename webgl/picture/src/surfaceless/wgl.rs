@@ -40,7 +40,8 @@ impl Context {
             }
             let old = std::mem::replace(&mut self.context, core);
             if wglMakeCurrent(self.surface, core) == 0 {
-                return Err(format!("wglMakeCurrent: {}", std::io::Error::last_os_error()));
+                let error = std::io::Error::last_os_error();
+                return Err(format!("wglMakeCurrent with OpenGL 3.2: {error}"));
             }
             wglDeleteContext(old);
         }
@@ -93,12 +94,18 @@ impl Context {
                 cColorBits: 32,
                 ..std::mem::zeroed()
             };
+            // Stays loaded. The program only loads it when it first uses it, and until then the
+            // functions here load it for as long as they run: the format would be gone after that.
+            LoadLibraryA(c"opengl32.dll".as_ptr().cast());
             let index = ChoosePixelFormat(this.surface, &format);
             if index == 0 || SetPixelFormat(this.surface, index, &format) == 0 {
                 return Err(failed("SetPixelFormat"));
             }
             this.context = wglCreateContext(this.surface);
-            if this.context.is_null() || wglMakeCurrent(this.surface, this.context) == 0 {
+            if this.context.is_null() {
+                return Err(failed("wglCreateContext"));
+            }
+            if wglMakeCurrent(this.surface, this.context) == 0 {
                 return Err(failed("wglMakeCurrent"));
             }
             this.use_core()?;

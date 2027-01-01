@@ -15,6 +15,7 @@ use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::computed::ContainerType;
 
+use crate::anchor_positioning::AnchoringState;
 use crate::containing_block::{
     ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock,
 };
@@ -24,7 +25,7 @@ use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
 use crate::dom_traversal::{Contents, NodeAndStyleInfo, NonReplacedContents};
 use crate::flexbox::FlexContainer;
 use crate::flow::inline::InlineFormattingContext;
-use crate::flow::{columns, BlockFormattingContext, ContentAlignment};
+use crate::flow::{BlockFormattingContext, ContentAlignment, columns};
 use crate::foreign_objects::ForeignObjects;
 use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
 use crate::geom::LogicalVec2;
@@ -58,6 +59,8 @@ pub(crate) struct IndependentFormattingContext {
     pub layout_root_layout_inputs: AtomicRefCell<Option<Box<LayoutRootInputs>>>,
     /// Sanderling: how laying this out alone has gone so far.
     pub layout_root_attempts: LayoutRootAttempts,
+    /// Added for Sanderling: how this was placed the last time, if it is anchored to something.
+    pub anchoring: AtomicRefCell<Option<Box<AnchoringState>>>,
 }
 
 #[derive(Debug, MallocSizeOf)]
@@ -140,6 +143,7 @@ impl IndependentFormattingContext {
             propagated_data,
             layout_root_layout_inputs: None.into(),
             layout_root_attempts: Default::default(),
+            anchoring: None.into(),
         }
     }
 
@@ -215,6 +219,7 @@ impl IndependentFormattingContext {
             propagated_data,
             layout_root_layout_inputs: None.into(),
             layout_root_attempts: Default::default(),
+            anchoring: None.into(),
         }
     }
 
@@ -347,7 +352,10 @@ impl IndependentFormattingContext {
             self.base
                 .inline_content_sizes(layout_context, constraint_space, &self.contents);
         // Sanderling
-        if matches!(self.contents, IndependentFormattingContextContents::Flow(..)) {
+        if matches!(
+            self.contents,
+            IndependentFormattingContextContents::Flow(..)
+        ) {
             result.sizes = columns::content_sizes(self.style(), result.sizes);
         }
         result
@@ -461,6 +469,23 @@ impl IndependentFormattingContext {
                 table.repair_style(context, new_style, &self.base)
             },
         }
+    }
+
+    /// Added for Sanderling: lays out with another style for a while, which differs only in sizes,
+    /// margins, insets and alignment. Returns the one that it had.
+    pub(crate) fn swap_style(&mut self, new_style: Arc<ComputedValues>) -> Arc<ComputedValues> {
+        match &mut self.contents {
+            IndependentFormattingContextContents::Flex(flex_container) => {
+                flex_container.repair_style(&new_style)
+            },
+            IndependentFormattingContextContents::Grid(taffy_container) => {
+                taffy_container.repair_style(&new_style)
+            },
+            IndependentFormattingContextContents::Table(table) => table.set_style(&new_style),
+            IndependentFormattingContextContents::Flow(_) |
+            IndependentFormattingContextContents::Replaced(..) => {},
+        }
+        std::mem::replace(&mut self.base.style, new_style)
     }
 
     #[inline]

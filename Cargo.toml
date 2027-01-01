@@ -44,6 +44,8 @@ harfrust = "0.15"
 http = "1"
 # Reuse Servo's HTTP stack for the optional loopback chat client.
 http-body-util = "0.1"
+# For what the pages of extensions send.
+ipc-channel = "0.23.2"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Takes accents off letters. The version that `url` uses.
@@ -62,6 +64,9 @@ regex = "1"
 rfd = "0.18"
 pollster = "1"
 rustc-hash = "2"
+# Cameras, microphones and screens.
+sanderling-capture = { path = "capture" }
+sanderling-media = { path = "media" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 # Only what a page needs. Developer tools, WebGPU and WebXR are left out until they are wanted, to
@@ -82,6 +87,9 @@ servo-allocator = { version = "=0.9.0", features = ["use-sanderling-memory"] }
 # The network part of the engine, so that extension pages can read from other sites.
 servo-net = "=0.9.0"
 servo-net-traits = "=0.9.0"
+servo-base = "=0.9.0"
+servo-embedder-traits = "=0.9.0"
+servo-url = "=0.9.0"
 sanderling-crypto = { path = "crypto" }
 sanderling-passkeys = { path = "passkeys" }
 # Files that keep records. Also reads the SQLite files of other browsers.
@@ -190,16 +198,13 @@ harness = false
 accesskit_consumer = "0.38"
 # For the ids of tabs.
 servo-base = "=0.9.0"
-# For tests/channels.rs.
-ipc-channel = "0.23.2"
 # For tests/compression.rs.
 futures = { version = "0.3", default-features = false, features = ["std"] }
 mzstd = { version = "0.2.19", default-features = false, features = ["compression", "std"] }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
-# For tests/media.rs and tests/drawing_pictures_apart.rs.
+# For tests/drawing_pictures_apart.rs.
 log = "0.4"
-sanderling-media = { path = "media" }
 # For tests/known_code.rs.
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 # For tests/images.rs.
@@ -207,8 +212,14 @@ servo-pixels = "=0.9.0"
 # For tests/crash.rs.
 servo-script-bindings = "=0.9.0"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# For tests/capture.rs, which uses the browser as a person does.
+x11rb = { version = "0.13", features = ["xtest"] }
+
 [workspace]
 members = [
+    "capture",
+    "calls",
     "crypto",
     "engine/font-glyphs",
     "installed-fonts",
@@ -229,10 +240,13 @@ members = [
 [patch.crates-io]
 # surfman 0.14.0, changed so that it does not flash a window on the main monitor at startup,
 # so that it works with Windows drivers that cannot share textures with Direct3D, so that WebGL
-# works on Windows, and so that it does not write into what macOS keeps about the program.
+# works on Windows, so that it does not write into what macOS keeps about the program, and so that
+# Windows drivers are not asked to switch to the context that is current already.
 surfman = { path = "vendor/surfman" }
 # 0.3.17 without its C code: a function for messages of the Wayland library, now in Rust.
 wayland-backend = { path = "vendor/wayland-backend" }
+# str0m 0.26.0 without its tests, changed so that empty messages of data channels arrive.
+str0m = { path = "vendor/str0m" }
 # regalloc2 0.15.4, which Cranelift uses, changed so that large functions compile sooner.
 regalloc2 = { path = "js/vendor/regalloc2" }
 # Servo 0.9.0, changed for extensions and speed. See engine/README.md.
@@ -344,6 +358,7 @@ ml-kem = { opt-level = 3 }
 moxcms = { opt-level = 3 }
 mozjs = { opt-level = 3 }
 mzstd = { opt-level = 3 }
+opus-pure = { opt-level = 3 }
 oxc_allocator = { opt-level = 3 }
 oxc_parser = { opt-level = 3 }
 p256 = { opt-level = 3 }
@@ -361,6 +376,7 @@ resvg = { opt-level = 3 }
 roxmltree = { opt-level = 3 }
 rustfft = { opt-level = 3 }
 ruzstd = { opt-level = 3 }
+sanderling-calls = { opt-level = 3 }
 sanderling-media = { opt-level = 3 }
 sanderling-memory = { opt-level = 3 }
 sanderling-picture = { opt-level = 3 }
@@ -382,6 +398,15 @@ simdutf8 = { opt-level = 3 }
 simplecss = { opt-level = 3 }
 skrifa = { opt-level = 3 }
 smallvec = { opt-level = 3 }
+sonora = { opt-level = 3 }
+sonora-aec3 = { opt-level = 3 }
+sonora-agc2 = { opt-level = 3 }
+sonora-common-audio = { opt-level = 3 }
+sonora-fft = { opt-level = 3 }
+sonora-ns = { opt-level = 3 }
+sonora-simd = { opt-level = 3 }
+str0m = { opt-level = 3 }
+str0m-proto = { opt-level = 3 }
 stylo = { opt-level = 3 }
 svgtypes = { opt-level = 3 }
 symphonia-bundle-mp3 = { opt-level = 3 }
@@ -394,6 +419,8 @@ tiny-skia-path = { opt-level = 3 }
 usvg = { opt-level = 3 }
 vello_common = { opt-level = 3 }
 vello_cpu = { opt-level = 3 }
+vp8-decoder = { opt-level = 3 }
+vp8-encoder = { opt-level = 3 }
 webrender = { opt-level = 3 }
 webrender_api = { opt-level = 3 }
 wr_glyph_rasterizer = { opt-level = 3 }

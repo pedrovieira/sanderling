@@ -466,7 +466,15 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing(composition_options.composition_operation);
-        let scale_up = dest.size.width > source.size.width || dest.size.height > source.size.height;
+        // Sanderling: with the transform, and not only for larger pictures, which left small ones
+        // jagged. Pictures that are only moved take the nearest pixels, also between two places:
+        // smoothing takes half as long again, and games move hundreds of pictures in each frame.
+        let is_moved_only = transform.m12 == 0. &&
+            transform.m21 == 0. &&
+            dest.size.width * transform.m11 == source.size.width &&
+            dest.size.height * transform.m22 == source.size.height &&
+            source.origin.x.fract() == 0. &&
+            source.origin.y.fract() == 0.;
         if composition_options.alpha != 1.0 {
             Arc::get_mut(&mut surface)
                 .expect("surface should be owned")
@@ -479,11 +487,10 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
                 sampler: peniko::ImageSampler {
                     x_extend: peniko::Extend::Pad,
                     y_extend: peniko::Extend::Pad,
-                    // we should only do bicubic when scaling up
-                    quality: if scale_up {
-                        filter.convert()
-                    } else {
+                    quality: if is_moved_only {
                         peniko::ImageQuality::Low
+                    } else {
+                        filter.convert()
                     },
                     alpha: 1.0,
                 },
@@ -492,7 +499,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
                 kurbo::Affine::translate((dest.origin.x, dest.origin.y)).pre_scale_non_uniform(
                     dest.size.width / source.size.width,
                     dest.size.height / source.size.height,
-                ),
+                ) * kurbo::Affine::translate((-source.origin.x, -source.origin.y)),
             );
             self_.ctx.fill_rect(&dest.into());
             self_.ctx.reset_paint_transform();
@@ -792,6 +799,9 @@ impl Convert<vello_cpu::PaintType> for FillOrStrokeStyle {
                 let end = kurbo::Point::new(style.x1, style.y1);
                 let mut gradient = peniko::Gradient::new_linear(start, end);
                 gradient.stops = style.stops.convert();
+                // Unlike in stylesheets.
+                gradient.interpolation_alpha_space =
+                    peniko::InterpolationAlphaSpace::Unpremultiplied;
                 vello_cpu::PaintType::Gradient(gradient)
             },
             ConicGradient(style) => {
@@ -802,6 +812,9 @@ impl Convert<vello_cpu::PaintType> for FillOrStrokeStyle {
                 // Directions before the first one belong to the end of the turn.
                 gradient.extend = peniko::Extend::Repeat;
                 gradient.stops = style.stops.convert();
+                // Unlike in stylesheets.
+                gradient.interpolation_alpha_space =
+                    peniko::InterpolationAlphaSpace::Unpremultiplied;
                 vello_cpu::PaintType::Gradient(gradient)
             },
             RadialGradient(style) => {
@@ -814,6 +827,9 @@ impl Convert<vello_cpu::PaintType> for FillOrStrokeStyle {
                     style.r1 as f32,
                 );
                 gradient.stops = style.stops.convert();
+                // Unlike in stylesheets.
+                gradient.interpolation_alpha_space =
+                    peniko::InterpolationAlphaSpace::Unpremultiplied;
                 vello_cpu::PaintType::Gradient(gradient)
             },
             Surface(surface_style) => {

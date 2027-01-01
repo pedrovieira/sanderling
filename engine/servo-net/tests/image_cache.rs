@@ -104,7 +104,7 @@ fn create_test_metadata(mime_type: Option<mime::Mime>) -> FetchMetadata {
     let mut metadata = Metadata::default(url);
     metadata.set_content_type(mime_type.as_ref());
     FetchMetadata::Filtered {
-        filtered: FilteredMetadata::Opaque,
+        filtered: FilteredMetadata::Opaque { held: None },
         unsafe_: metadata,
     }
 }

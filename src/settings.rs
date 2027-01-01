@@ -26,6 +26,9 @@ pub struct Settings {
     pub start_pages: Vec<Url>,
     /// Whether the tabs that were open when the browser closed open again when it starts.
     pub reopen_tabs: bool,
+    /// Whether none of these loads before it is chosen, not even the one that was in front. The
+    /// browser then starts with an empty tab beside them.
+    pub start_asleep: bool,
     /// Whether the browser is light or dark. None is as the system is.
     pub appearance: Option<Appearance>,
     /// Whether the window has the system's title bar, and not our own with the tabs in it. On
@@ -66,11 +69,18 @@ pub struct Settings {
     /// The sites that may reach this computer and the network around it, such as `example.com`.
     /// Other sites on the internet cannot.
     pub local_network_allowed_on: Vec<String>,
+    /// Sites that may use the camera without a question, as `capture::site` calls them.
+    pub camera_allowed_on: Vec<String>,
+    /// The same for the microphone.
+    pub microphone_allowed_on: Vec<String>,
     /// Whether the proxy counts that is set for the whole computer. None is yes. One that an
     /// extension has set counts in any case.
     pub system_proxy: Option<bool>,
     /// Whether pages can use WebGL. None is yes. For drivers that it does not work with.
     pub webgl: Option<bool>,
+    /// Whether the graphics card decodes videos if it can. None is yes. For drivers that make
+    /// mistakes.
+    pub hardware_decoding: Option<bool>,
     /// Whether code can be pasted into the console (F12). The user has to allow it once.
     pub console_pasting: bool,
     /// Whether pages run in a sandbox. None is yes. For computers where it does not
@@ -182,12 +192,13 @@ mod tests {
 
     #[test]
     fn keeps_what_it_understands() {
-        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "appearance": "dark", "of_a_newer_version": [1], "ad_blocking": false}"#;
+        let text = br#"{"zoom": 1.5, "webgl": "sometimes", "appearance": "dark", "of_a_newer_version": [1], "ad_blocking": false, "start_asleep": true}"#;
         let settings = Settings::read(text).unwrap();
         assert_eq!(settings.zoom, Some(1.5));
         assert_eq!(settings.webgl, None);
         assert_eq!(settings.appearance, Some(Appearance::Dark));
         assert_eq!(settings.ad_blocking, Some(false));
+        assert!(settings.start_asleep);
         assert!(Settings::read(b"{").is_err());
     }
 

@@ -14,14 +14,14 @@ use servo::{
     ClipboardDelegate, CreateNewWebViewRequest, DeviceIndependentIntRect, DeviceIntPoint,
     DeviceIntRect, DeviceIntSize, EmbedderControl, EventLoopWaker, GenericSender, InputEventId,
     InputEventResult, JSValue, NavigationRequest, NewWindowTypeHint, Opts, PermissionRequest,
-    Preferences, RenderingContext, ScreenGeometry, Servo, ServoBuilder, SimpleDialog,
+    PrefValue, Preferences, RenderingContext, ScreenGeometry, Servo, ServoBuilder, SimpleDialog,
     SoftwareRenderingContext, StringRequest, UrlRequest, WebDriverCommandMsg, WebDriverJSResult,
     WebDriverScriptCommand, WebDriverUserPrompt, WebDriverUserPromptAction, WebView,
     WebViewBuilder, WebViewDelegate, WebViewId,
 };
 
 const USAGE: &str = "usage: sanderling-wpt --webdriver=PORT [--certificate-path FILE] \
-                     [--host-file FILE] [--processes]";
+                     [--host-file FILE] [--processes] [--pref NAME]...";
 
 /// The size that the tests are written for.
 const SIZE: (u32, u32) = (800, 600);
@@ -40,6 +40,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut port = None;
+    // Preferences to switch on, for things that the browser does not have on yet.
+    let mut switched_on = Vec::new();
     let mut options = Opts {
         temporary_storage: true,
         // As in the browser: an error in one page does not end the others.
@@ -51,6 +53,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--certificate-path" => options.certificate_path = arguments.next(),
             "--host-file" => options.host_file = arguments.next().map(PathBuf::from),
             "--processes" => options.multiprocess = true,
+            "--pref" => {
+                let name = arguments.next().filter(|name| Preferences::exists(name));
+                switched_on.push(name.ok_or("there is no such preference")?);
+            }
             _ => {
                 let given = argument.strip_prefix("--webdriver=").ok_or(USAGE)?;
                 port = Some(given.parse()?);
@@ -75,7 +81,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (width, height) = SIZE;
     let context = SoftwareRenderingContext::new((width, height).into())
         .map_err(|error| format!("could not set up drawing: {error:?}"))?;
-    let preferences = Preferences {
+    let mut preferences = Preferences {
         // The tests go to hundreds of pages in one tab.
         session_history_max_length: 0,
         // Colored edges come and go with what is behind a text, and two pages that should look
@@ -83,6 +89,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         gfx_subpixel_text_antialiasing_enabled: false,
         ..sanderling::engine::preferences(true)
     };
+    for name in switched_on {
+        preferences.set_value(&name, PrefValue::Bool(true));
+    }
     let servo = ServoBuilder::default()
         .opts(options)
         .preferences(preferences.clone())

@@ -170,9 +170,11 @@ impl AudioContext {
         let listener = graph.listener_id();
 
         let (init_sender, init_receiver) = mpsc::channel();
+        let page = *client_context_id;
         Builder::new()
             .name("AudioRenderThread".to_owned())
             .spawn(move || {
+                B::thread_started(&page);
                 AudioRenderThread::start::<B>(
                     receiver,
                     sender_,

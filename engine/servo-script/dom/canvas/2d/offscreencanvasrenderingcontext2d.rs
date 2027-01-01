@@ -7,13 +7,16 @@ use euclid::default::Size2D;
 use js::context::{JSContext, NoGC};
 use pixels::Snapshot;
 use script_bindings::reflector::reflect_dom_object;
+use servo_base::Epoch;
 use servo_canvas_traits::canvas::CanvasCommand;
+use webrender_api::ImageKey;
 
 use crate::canvas_context::{CanvasContext, HTMLCanvasElementOrOffscreenCanvas};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
-    CanvasRenderingContext2DMethods, CanvasRenderingContext2DSettings, CanvasTextAlign,
-    CanvasFontKerning, CanvasTextBaseline, ImageSmoothingQuality,
+    CanvasDirection, CanvasFillRule, CanvasFontKerning, CanvasFontStretch, CanvasFontVariantCaps,
+    CanvasImageSource, CanvasLineCap, CanvasLineJoin, CanvasRenderingContext2DMethods,
+    CanvasRenderingContext2DSettings, CanvasTextAlign, CanvasTextBaseline, CanvasTextRendering,
+    ImageDataSettings, ImageSmoothingQuality,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::Bindings::OffscreenCanvasRenderingContext2DBinding::OffscreenCanvasRenderingContext2DMethods;
@@ -77,6 +80,14 @@ impl OffscreenCanvasRenderingContext2D {
     pub(crate) fn send_canvas_command_immediate(&self, msg: CanvasCommand) {
         self.context.send_canvas_command_immediate(msg)
     }
+
+    pub(crate) fn set_image_key(&self, image_key: ImageKey) {
+        self.context.set_image_key(image_key);
+    }
+
+    pub(crate) fn update_rendering(&self, canvas_epoch: Epoch) -> bool {
+        self.context.update_rendering(canvas_epoch)
+    }
 }
 
 impl CanvasContext for OffscreenCanvasRenderingContext2D {
@@ -106,7 +117,9 @@ impl CanvasContext for OffscreenCanvasRenderingContext2D {
         self.context.origin_is_clean()
     }
 
-    fn mark_as_dirty(&self) {}
+    fn mark_as_dirty(&self) {
+        self.context.mark_as_dirty()
+    }
 }
 
 impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
@@ -176,6 +189,46 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontkerning>
     fn SetFontKerning(&self, value: CanvasFontKerning) {
         self.context.SetFontKerning(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontstretch>
+    fn FontStretch(&self) -> CanvasFontStretch {
+        self.context.FontStretch()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontstretch>
+    fn SetFontStretch(&self, value: CanvasFontStretch) {
+        self.context.SetFontStretch(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontvariantcaps>
+    fn FontVariantCaps(&self) -> CanvasFontVariantCaps {
+        self.context.FontVariantCaps()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-fontvariantcaps>
+    fn SetFontVariantCaps(&self, value: CanvasFontVariantCaps) {
+        self.context.SetFontVariantCaps(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textrendering>
+    fn TextRendering(&self) -> CanvasTextRendering {
+        self.context.TextRendering()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textrendering>
+    fn SetTextRendering(&self, value: CanvasTextRendering) {
+        self.context.SetTextRendering(value)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lang>
+    fn Lang(&self) -> DOMString {
+        self.context.Lang()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-lang>
+    fn SetLang(&self, value: DOMString) {
+        self.context.SetLang(value)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-canvas-getcontextattributes>
@@ -496,8 +549,9 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
         cx: &mut JSContext,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
-        self.context.CreateImageData(cx, sw, sh)
+        self.context.CreateImageData(cx, sw, sh, settings)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createimagedata>
@@ -517,8 +571,9 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
         sy: i32,
         sw: i32,
         sh: i32,
+        settings: &ImageDataSettings,
     ) -> Fallible<DomRoot<ImageData>> {
-        self.context.GetImageData(cx, sx, sy, sw, sh)
+        self.context.GetImageData(cx, sx, sy, sw, sh, settings)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>

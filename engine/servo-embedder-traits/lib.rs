@@ -9,8 +9,10 @@
 //! is probably a better fit for the `servo_constellation_traits` crate.
 
 pub mod blocking_wheel;
+pub mod capture;
 pub mod debugging;
 pub mod extension_clipboard;
+pub mod frame_features;
 pub mod opacities;
 pub mod page_errors;
 pub mod page_filter;
@@ -45,7 +47,7 @@ use pixels::SharedRasterImage;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use servo_base::Epoch;
 use servo_base::generic_channel::{
-    GenericCallback, GenericSender, GenericSharedMemory, SendResult,
+    GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendResult,
 };
 use servo_base::id::{PipelineId, WebViewId};
 use servo_geometry::{DeviceIndependentIntRect, DeviceIndependentIntSize};
@@ -654,6 +656,41 @@ pub enum EmbedderMsg {
     CancelPasskey(WebViewId),
     /// Sanderling: whether this computer can keep passkeys itself, as with Windows Hello.
     HasOwnPasskeyDevice(WebViewId, GenericCallback<bool>),
+    /// Sanderling: a page wants to use a camera, a microphone or a screen. `ImmutableOrigin` is
+    /// that of the page. The answer may take as long as the user does.
+    Capture(
+        WebViewId,
+        ImmutableOrigin,
+        Box<capture::CaptureWish>,
+        GenericCallback<Result<Vec<capture::CapturedTrack>, capture::CaptureError>>,
+    ),
+    /// Sanderling: what `enumerateDevices()` tells a page of this origin.
+    CaptureDevices(
+        WebViewId,
+        ImmutableOrigin,
+        GenericCallback<Vec<capture::CaptureDevice>>,
+    ),
+    /// Sanderling: calls back whenever a device is plugged in or out, until that fails.
+    WatchCaptureDevices(WebViewId, ImmutableOrigin, GenericCallback<()>),
+    /// Sanderling: whether a page of this origin may use such a device: `None` if the user will
+    /// be asked.
+    CapturePermission(
+        WebViewId,
+        ImmutableOrigin,
+        capture::CaptureKind,
+        GenericSender<Option<bool>>,
+    ),
+    /// Sanderling: a page asked for a key system and was refused, or, with `true`, it has a film that
+    /// cannot be played without one. Each comes once for a page.
+    ProtectedMedia(WebViewId, bool),
+    /// Sanderling: a page of this origin wants to make calls (WebRTC). The browser process has the
+    /// sockets for that. It closes them when the page closes its end.
+    OpenCalls(
+        WebViewId,
+        ImmutableOrigin,
+        GenericReceiver<sanderling_calls::relay::ToRelay>,
+        GenericCallback<sanderling_calls::relay::FromRelay>,
+    ),
     /// Sanderling: a page has called `window.print()`.
     Print(WebViewId),
     /// Changes the cursor.

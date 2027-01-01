@@ -35,6 +35,13 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Opens pages of devices and computers in your network when you ask for them.</string>
+	<!-- macOS shows these when it asks. Sanderling has asked for the website by then. -->
+	<key>NSCameraUsageDescription</key>
+	<string>A website you allowed wants to use your camera.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>A website you allowed wants to use your microphone.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>A website you allowed wants to show your screen to others.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

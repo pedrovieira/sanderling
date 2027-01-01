@@ -7,6 +7,8 @@ use ipc_channel::ipc::{self, IpcReceiver, IpcSender};
 use sanderling_media::{Decoders, Job, serve_decoders};
 use servo_base::generic_channel::{self, GenericReceiver};
 
+#[cfg(target_os = "linux")]
+pub mod card;
 /// Shows what either process warns about.
 pub struct Warnings;
 
@@ -97,7 +99,17 @@ fn join(token: String) -> IpcReceiver<Jobs> {
     let (sender, receiver) = ipc::channel().unwrap();
     let browser = IpcSender::<IpcSender<Jobs>>::connect(token).unwrap();
     sanderling_media::prepare_decoders();
-    sanderling_sandbox::confine(sanderling_sandbox::Kind::Decoders).unwrap();
+    #[cfg(target_os = "linux")]
+    let kind = {
+        sanderling_sandbox::confine_to_drivers().unwrap();
+        match sanderling_media::prepare_card() {
+            true => sanderling_sandbox::Kind::DecodersOnCard,
+            false => sanderling_sandbox::Kind::Decoders,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let kind = sanderling_sandbox::Kind::Decoders;
+    sanderling_sandbox::confine(kind).unwrap();
     browser.send(sender).unwrap();
     receiver
 }

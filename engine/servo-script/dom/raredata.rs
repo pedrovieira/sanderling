@@ -28,6 +28,7 @@ use crate::dom::intersectionobserver::IntersectionObserverRegistration;
 use crate::dom::mutationobserver::RegisteredObserver;
 use crate::dom::nodelist::NodeList;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
+use crate::dom::toggleevent::ToggleTaskTracker;
 use crate::dom::types::Element;
 use crate::dom::window::LayoutValue;
 
@@ -115,6 +116,9 @@ pub(crate) struct ElementRareData {
 
     /// <https://html.spec.whatwg.org/multipage/#popover-trigger>
     pub(crate) popover_trigger: MutNullableDom<HTMLElement>,
+
+    /// <https://html.spec.whatwg.org/multipage/#popover-toggle-task-tracker>
+    pub(crate) popover_toggle_task_tracker: ToggleTaskTracker,
 
     /// <https://html.spec.whatwg.org/multipage/#popover-hiding>
     pub(crate) popover_hiding: bool,

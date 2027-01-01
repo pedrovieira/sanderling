@@ -5,11 +5,25 @@
 //! Common interfaces for Canvas Contexts
 
 use euclid::default::Size2D;
+use js::context::JSContext;
+use js::error::throw_type_error;
+use js::rust::HandleValue;
 use pixels::Snapshot;
 use script_bindings::root::{Dom, DomRoot};
+use servo_base::Epoch;
+#[cfg(feature = "webgl")]
+use servo_canvas_traits::webgl::GLContextAttributes;
 use webrender_api::ImageKey;
 
+#[cfg(feature = "webgl")]
+use crate::conversions::Convert;
+use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::CanvasRenderingContext2DSettings;
+use crate::dom::bindings::codegen::Bindings::ImageBitmapRenderingContextBinding::ImageBitmapRenderingContextSettings;
+#[cfg(feature = "webgl")]
+use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLContextAttributes;
 use crate::dom::bindings::codegen::UnionTypes::HTMLCanvasElementOrOffscreenCanvas as RootedHTMLCanvasElementOrOffscreenCanvas;
+use crate::dom::bindings::conversions::ConversionResult;
+use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::node::{Node, NodeTraits};
 #[cfg(feature = "webgpu")]
@@ -31,8 +45,13 @@ pub(crate) enum HTMLCanvasElementOrOffscreenCanvas {
 
 impl HTMLCanvasElementOrOffscreenCanvas {
     pub(crate) fn mark_as_dirty(&self) {
-        if let HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas) = self {
-            canvas.owner_document().mark_canvas_as_dirty(canvas);
+        match self {
+            HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas) => {
+                canvas.owner_document().mark_canvas_as_dirty(canvas);
+            },
+            HTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas) => {
+                canvas.mark_placeholder_as_dirty();
+            },
         }
     }
 }
@@ -66,6 +85,58 @@ impl From<&HTMLCanvasElementOrOffscreenCanvas> for RootedHTMLCanvasElementOrOffs
                 RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas.as_rooted())
             },
         }
+    }
+}
+
+/// Added for Sanderling: the options of `getContext()`, converted for the kind of context.
+/// <https://html.spec.whatwg.org/multipage/#dom-canvas-getcontext>
+pub(crate) enum ContextOptions {
+    Context2d(CanvasRenderingContext2DSettings),
+    BitmapRenderer,
+    #[cfg(feature = "webgl")]
+    WebGL(GLContextAttributes),
+    #[cfg(feature = "webgl")]
+    WebGL2(GLContextAttributes),
+}
+
+impl ContextOptions {
+    /// `None` if there is no such kind of context.
+    pub(crate) fn new(
+        cx: &mut JSContext,
+        id: &str,
+        options: HandleValue,
+    ) -> Fallible<Option<ContextOptions>> {
+        fn checked<T>(cx: &mut JSContext, result: Result<ConversionResult<T>, ()>) -> Fallible<T> {
+            match result {
+                Ok(ConversionResult::Success(options)) => return Ok(options),
+                Ok(ConversionResult::Failure(error)) => throw_type_error(cx, &error),
+                Err(()) => {},
+            }
+            Err(Error::JSFailed)
+        }
+
+        Ok(Some(match id {
+            "2d" => {
+                let settings = CanvasRenderingContext2DSettings::new(cx, options);
+                ContextOptions::Context2d(checked(cx, settings)?)
+            },
+            "bitmaprenderer" => {
+                let settings = ImageBitmapRenderingContextSettings::new(cx, options);
+                checked(cx, settings)?;
+                ContextOptions::BitmapRenderer
+            },
+            #[cfg(feature = "webgl")]
+            "webgl" | "experimental-webgl" => {
+                let attributes = WebGLContextAttributes::new(cx, options);
+                ContextOptions::WebGL(checked(cx, attributes)?.convert())
+            },
+            #[cfg(feature = "webgl")]
+            "webgl2" | "experimental-webgl2" => {
+                let attributes = WebGLContextAttributes::new(cx, options);
+                ContextOptions::WebGL2(checked(cx, attributes)?.convert())
+            },
+            _ => return Ok(None),
+        }))
     }
 }
 
@@ -109,9 +180,10 @@ pub(crate) trait CanvasContext {
             RootedHTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(canvas) => {
                 canvas.upcast::<Node>().is_connected()
             },
-            // FIXME(34628): Offscreen canvases should be considered offscreen if a placeholder is set.
             // <https://www.w3.org/TR/webgpu/#abstract-opdef-updating-the-rendering-of-a-webgpu-canvas>
-            RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(_) => false,
+            RootedHTMLCanvasElementOrOffscreenCanvas::OffscreenCanvas(canvas) => canvas
+                .placeholder()
+                .is_some_and(|canvas| canvas.upcast::<Node>().is_connected()),
         }
     }
 }
@@ -181,8 +253,10 @@ pub(crate) enum RenderingContext {
 impl RenderingContext {
     pub(crate) fn set_image_key(&self, image_key: ImageKey) {
         match self {
-            RenderingContext::Placeholder(_) => {
-                unreachable!("Should never set an `ImageKey` on a Placeholder")
+            RenderingContext::Placeholder(offscreen_canvas) => {
+                if let Some(context) = offscreen_canvas.context() {
+                    context.set_image_key(image_key);
+                }
             },
             RenderingContext::Context2d(context) => context.set_image_key(image_key),
             RenderingContext::BitmapRenderer(context) => context.set_image_key(image_key),
@@ -348,6 +422,35 @@ pub(crate) enum OffscreenRenderingContext {
     // #[cfg(feature = "webgpu")]
     // WebGPU(Dom<GPUCanvasContext>),
     Detached,
+}
+
+/// Added for Sanderling, as Servo showed nothing of an `OffscreenCanvas` in its placeholder.
+impl OffscreenRenderingContext {
+    fn set_image_key(&self, image_key: ImageKey) {
+        match self {
+            OffscreenRenderingContext::Context2d(context) => context.set_image_key(image_key),
+            OffscreenRenderingContext::BitmapRenderer(context) => context.set_image_key(image_key),
+            #[cfg(feature = "webgl")]
+            OffscreenRenderingContext::WebGL(context) => context.set_image_key(image_key),
+            #[cfg(feature = "webgl")]
+            OffscreenRenderingContext::WebGL2(context) => context.set_image_key(image_key),
+            OffscreenRenderingContext::Detached => {},
+        }
+    }
+
+    pub(crate) fn update_rendering(&self, epoch: Epoch) -> bool {
+        match self {
+            OffscreenRenderingContext::Context2d(context) => context.update_rendering(epoch),
+            OffscreenRenderingContext::BitmapRenderer(context) => context.update_rendering(epoch),
+            #[cfg(feature = "webgl")]
+            OffscreenRenderingContext::WebGL(context) => context.update_rendering(epoch),
+            #[cfg(feature = "webgl")]
+            OffscreenRenderingContext::WebGL2(context) => {
+                context.base_context().update_rendering(epoch)
+            },
+            OffscreenRenderingContext::Detached => false,
+        }
+    }
 }
 
 impl CanvasContext for OffscreenRenderingContext {

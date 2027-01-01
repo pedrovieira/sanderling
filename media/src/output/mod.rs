@@ -9,7 +9,10 @@ mod pulse;
 #[cfg(windows)]
 mod wasapi;
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use servo_base::id::PipelineId;
 
 use crate::remote;
 
@@ -33,15 +36,80 @@ pub struct Lost;
 /// How much is written ahead.
 pub const BUFFER: Duration = Duration::from_millis(200);
 
-pub fn open(rate: u32) -> Box<dyn Output> {
+/// For the sound of this page, if it is known.
+pub fn open(rate: u32, page: Option<PipelineId>) -> Box<dyn Output> {
     match remote::host() {
-        Some(host) => host.output(rate).unwrap_or_else(|| Box::new(Silent::new(rate))),
+        Some(host) => host.output(rate, page).unwrap_or_else(|| Box::new(Silent::new(rate))),
         None => open_here(rate),
     }
 }
 
+/// Gets the frames that are played, and how long it takes until the first of them is heard.
+type Heard = Box<dyn FnMut(&[[f32; 2]], Duration)>;
+
+struct Listening {
+    is_on: fn() -> bool,
+    start: fn(u32) -> Heard,
+}
+
+static LISTENING: OnceLock<Listening> = OnceLock::new();
+
+/// Lets someone hear all that this process plays from now on, as long as `is_on`. `start` is called
+/// for each output with its rate. This is for taking the echo out of microphones.
+pub fn listen_to_outputs(is_on: fn() -> bool, start: fn(u32) -> Heard) {
+    let _ = LISTENING.set(Listening { is_on, start });
+}
+
 /// The same in this process.
 pub fn open_here(rate: u32) -> Box<dyn Output> {
+    let output = open_device(rate);
+    match LISTENING.get() {
+        Some(listening) => {
+            Box::new(Overheard { output, is_on: listening.is_on, heard: (listening.start)(rate) })
+        },
+        None => output,
+    }
+}
+
+struct Overheard {
+    output: Box<dyn Output>,
+    is_on: fn() -> bool,
+    heard: Heard,
+}
+
+impl Output for Overheard {
+    fn room(&mut self) -> Result<usize, Lost> {
+        self.output.room()
+    }
+
+    fn write(&mut self, frames: &[[f32; 2]]) -> Result<(), Lost> {
+        // Asking for the delay costs a call of the system.
+        let delay = (self.is_on)().then(|| self.output.delay());
+        self.output.write(frames)?;
+        if let Some(delay) = delay {
+            (self.heard)(frames, delay);
+        }
+        Ok(())
+    }
+
+    fn delay(&mut self) -> Duration {
+        self.output.delay()
+    }
+
+    fn start(&mut self) {
+        self.output.start();
+    }
+
+    fn stop(&mut self) {
+        self.output.stop();
+    }
+
+    fn clear(&mut self) {
+        self.output.clear();
+    }
+}
+
+fn open_device(rate: u32) -> Box<dyn Output> {
     #[cfg(windows)]
     if let Some(output) = wasapi::open(rate) {
         return Box::new(output);
@@ -128,6 +196,23 @@ mod tests {
     use super::*;
     use crate::timer::Precise;
 
+    #[test]
+    fn overheard() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static IS_ON: AtomicBool = AtomicBool::new(false);
+        static HEARD: Mutex<Vec<(usize, Duration)>> = Mutex::new(Vec::new());
+        let mut output = Overheard {
+            output: Box::new(Silent::new(1000)),
+            is_on: || IS_ON.load(Ordering::Relaxed),
+            heard: Box::new(|frames, delay| HEARD.lock().unwrap().push((frames.len(), delay))),
+        };
+        output.write(&[[0.0; 2]; 50]).unwrap();
+        IS_ON.store(true, Ordering::Relaxed);
+        output.write(&[[0.0; 2]; 70]).unwrap();
+        assert_eq!(*HEARD.lock().unwrap(), [(70, Duration::from_millis(50))]);
+        assert_eq!(output.delay(), Duration::from_millis(120));
+    }
+
     /// With the device of this computer, or none. It plays silence.
     /// Says how punctual this computer is, for reading the results of other tests:
     /// `cargo test --release -p sanderling-media --lib timings -- --ignored --nocapture`
@@ -156,7 +241,7 @@ mod tests {
         const RATE: u32 = 48_000;
         for name in ["first", "second"] {
             let start = Instant::now();
-            let mut output = open(RATE);
+            let mut output = open(RATE, None);
             println!("{name} device opened after {:?}", start.elapsed());
             let room = output.room().unwrap();
             output.write(&vec![[0.0; 2]; room]).unwrap();
@@ -186,7 +271,7 @@ mod tests {
     #[test]
     fn goes_at_the_right_speed() {
         const RATE: u32 = 48_000;
-        let mut output = open(RATE);
+        let mut output = open(RATE, None);
         let mut written = 0;
         let mut started = None;
         while started.is_none_or(|start: Instant| start.elapsed() < Duration::from_millis(1500)) {

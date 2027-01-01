@@ -19,15 +19,18 @@ use style::properties::ComputedValues;
 use style::properties::longhands::backface_visibility::computed_value::T as BackfaceVisiblity;
 use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::properties::longhands::column_span::computed_value::T as ColumnSpan;
+use style::properties::longhands::flex_wrap::computed_value::T as FlexWrap;
 use style::servo::selector_parser::PseudoElement;
 use style::values::CSSFloat;
 use style::values::computed::basic_shape::ClipPath;
 use style::values::computed::image::Image as ComputedImageLayer;
+use style::values::computed::motion::OffsetPath;
 use style::values::computed::{
     BorderSideWidth, BorderStyle, Inset, ItemPlacement, LengthPercentage, Margin, SelfAlignment,
     TextWrapMode, TopLayer, WhiteSpaceCollapse,
 };
 use style::values::generics::box_::Perspective;
+use style::values::generics::length::CalcSizeBasis;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
 use style::values::generics::transform::{GenericRotate, GenericScale, GenericTranslate};
 use style::values::specified::align::AlignFlags;
@@ -214,6 +217,10 @@ pub(crate) struct AspectRatio {
     box_sizing_adjustment: LogicalVec2<Au>,
     /// The ratio itself (inline over block).
     i_over_b: CSSFloat,
+    /// Sanderling: whether the box becomes higher than the ratio says if its contents need that,
+    /// unless `min-height` says something else.
+    /// <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-minimum>
+    pub(crate) grows_with_contents: bool,
 }
 
 impl AspectRatio {
@@ -242,6 +249,7 @@ impl AspectRatio {
         Self {
             box_sizing_adjustment: LogicalVec2::zero(),
             i_over_b,
+            grows_with_contents: false,
         }
     }
 }
@@ -409,11 +417,10 @@ impl ComputedValuesExt for ComputedValues {
             match inset {
                 Inset::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
                 Inset::Auto => LengthPercentageOrAuto::Auto,
-                Inset::AnchorFunction(_) => unreachable!("anchor() should be disabled"),
-                Inset::AnchorSizeFunction(_) => unreachable!("anchor-size() should be disabled"),
-                Inset::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor() and anchor-size() should be disabled")
-                },
+                // Changed for Sanderling: `anchor_positioning` replaces these before the layout.
+                Inset::AnchorFunction(_) |
+                Inset::AnchorSizeFunction(_) |
+                Inset::AnchorContainingCalcFunction(_) => LengthPercentageOrAuto::Auto,
             }
         }
         let position = self.get_position();
@@ -529,10 +536,10 @@ impl ComputedValuesExt for ComputedValues {
         fn convert(inset: &Margin) -> LengthPercentageOrAuto<'_> {
             match inset {
                 Margin::LengthPercentage(v) => LengthPercentageOrAuto::LengthPercentage(v),
-                Margin::Auto => LengthPercentageOrAuto::Auto,
-                Margin::AnchorSizeFunction(_) | Margin::AnchorContainingCalcFunction(_) => {
-                    unreachable!("anchor-size() should be disabled")
-                },
+                // Changed for Sanderling: `anchor_positioning` replaces the last two.
+                Margin::Auto |
+                Margin::AnchorSizeFunction(_) |
+                Margin::AnchorContainingCalcFunction(_) => LengthPercentageOrAuto::Auto,
             }
         }
         let margin = self.get_margin();
@@ -552,7 +559,7 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     fn is_inline_box(&self, fragment_flags: FragmentFlags) -> bool {
-        (self.get_box().display.is_inline_flow() &&
+        ((self.get_box().display.is_inline_flow() || is_inline_ruby(self.get_box().display)) &&
             !fragment_flags.intersects(
                 FragmentFlags::IS_REPLACED |
                     FragmentFlags::IS_WIDGET |
@@ -562,7 +569,10 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     fn is_atomic_inline_level(&self, fragment_flags: FragmentFlags) -> bool {
-        self.get_box().display.outside() == stylo::DisplayOutside::Inline &&
+        matches!(
+            self.get_box().display.outside(),
+            stylo::DisplayOutside::Inline | stylo::DisplayOutside::InternalRuby
+        ) &&
             !self.is_inline_box(fragment_flags) &&
             !fragment_flags.intersects(FragmentFlags::IS_FLEX_OR_GRID_ITEM)
     }
@@ -591,7 +601,8 @@ impl ComputedValuesExt for ComputedValues {
         !self.get_box().transform.0.is_empty() ||
             self.get_box().scale != GenericScale::None ||
             self.get_box().rotate != GenericRotate::None ||
-            self.get_box().translate != GenericTranslate::None
+            self.get_box().translate != GenericTranslate::None ||
+            self.get_box().offset_path != OffsetPath::None
     }
 
     /// Returns true if this style has a transform or perspective property set, and
@@ -1031,7 +1042,13 @@ impl ComputedValuesExt for ComputedValues {
         padding_border_sums: &LogicalVec2<Au>,
     ) -> Option<AspectRatio> {
         if pref!(layout_css_aspect_ratio_enabled) {
-            self.preferred_aspect_ratio(None, padding_border_sums)
+            let mut ratio = self.preferred_aspect_ratio(None, padding_border_sums)?;
+            // Flex items that can go to another line or column do so instead.
+            let wraps = self.get_box().display.inside() == stylo::DisplayInside::Flex &&
+                self.get_position().flex_wrap != FlexWrap::NOWRAP;
+            ratio.grows_with_contents =
+                !wraps && !self.establishes_scroll_container(FragmentFlags::empty());
+            Some(ratio)
         } else {
             None
         }
@@ -1100,6 +1117,7 @@ impl ComputedValuesExt for ComputedValues {
                 Some(AspectRatio {
                     i_over_b: to_logical_ratio((preferred_ratio.0).0 / (preferred_ratio.1).0),
                     box_sizing_adjustment,
+                    grows_with_contents: false,
                 })
             },
         }
@@ -1247,7 +1265,7 @@ impl LayoutStyle<'_> {
         let box_size = style.box_size(writing_mode);
         let min_size = style.min_box_size(writing_mode);
         let max_size = style.max_box_size(writing_mode);
-        let preferred_size_computes_to_auto = box_size.map(|size| size.is_initial());
+        let preferred_size_computes_to_auto = box_size.map(|size| size.computes_to_auto());
 
         let depends_on_block_constraints = |size: &Size<LengthPercentage>| {
             match size {
@@ -1259,7 +1277,12 @@ impl LayoutStyle<'_> {
                 // stretch flex and grid items depending on the CSS Align properties, in that case
                 // the caller needs to take care of it.
                 Size::Stretch => true,
-                Size::Numeric(length_percentage) => length_percentage.has_percentage(),
+                Size::Numeric(length_percentage) | Size::StretchFunction(length_percentage) => {
+                    length_percentage.has_percentage()
+                },
+                Size::CalcSize { basis, offset, .. } => {
+                    *basis == CalcSizeBasis::Stretch || offset.has_percentage()
+                },
                 _ => false,
             }
         };
@@ -1299,15 +1322,37 @@ impl LayoutStyle<'_> {
             containing_block_size_or_zero.inline,
         );
 
-        let box_size = box_size.map_with(&containing_block_size, |size, basis| {
-            size.resolve_percentages_for_preferred(*basis)
-        });
+        let box_sizing = style.get_position().box_sizing;
+        let margin = pbm.margin.auto_is(Au::zero);
+        let margin_sums = margin.sum();
+        let resolve_stretch_functions = |sizes: LogicalVec2<Size<Au>>| LogicalVec2 {
+            inline: sizes.inline.resolve_stretch_function(
+                box_sizing,
+                margin_sums.inline,
+                pbm.padding_border_sums.inline,
+            ),
+            block: sizes.block.resolve_stretch_function(
+                box_sizing,
+                margin_sums.block,
+                pbm.padding_border_sums.block,
+            ),
+        };
+
+        let box_size = resolve_stretch_functions(
+            box_size.map_with(&containing_block_size, |size, basis| {
+                size.resolve_percentages_for_preferred(*basis)
+            }),
+        );
         let content_box_size = style.content_box_size_for_box_size(box_size, &pbm);
-        let min_size = min_size.percentages_relative_to_basis(&containing_block_size_or_zero);
+        let min_size = resolve_stretch_functions(
+            min_size.percentages_relative_to_basis(&containing_block_size_or_zero),
+        );
         let content_min_box_size = style.content_min_box_size_for_min_size(min_size, &pbm);
-        let max_size = max_size.map_with(&containing_block_size, |size, basis| {
-            size.resolve_percentages_for_max(*basis)
-        });
+        let max_size = resolve_stretch_functions(
+            max_size.map_with(&containing_block_size, |size, basis| {
+                size.resolve_percentages_for_max(*basis)
+            }),
+        );
         let content_max_box_size = style.content_max_box_size_for_max_size(max_size, &pbm);
         ContentBoxSizesAndPBM {
             content_box_sizes: LogicalVec2 {
@@ -1415,6 +1460,14 @@ impl LayoutStyle<'_> {
     }
 }
 
+/// Sanderling: these are laid out like ordinary inline boxes.
+pub(crate) fn is_inline_ruby(display: stylo::Display) -> bool {
+    matches!(
+        display,
+        stylo::Display::Ruby | stylo::Display::RubyBase | stylo::Display::RubyBaseContainer
+    )
+}
+
 impl From<stylo::Display> for Display {
     fn from(packed: stylo::Display) -> Self {
         let outside = packed.outside();
@@ -1447,7 +1500,8 @@ impl From<stylo::Display> for Display {
                 };
                 return Display::GeneratingBox(DisplayGeneratingBox::LayoutInternal(internal));
             },
-            stylo::DisplayOutside::InternalRuby => unreachable!("Should be disabled behind a pref"),
+            // Sanderling: see `flow::inline::annotations`.
+            stylo::DisplayOutside::InternalRuby => DisplayOutside::Inline,
             // This should not be a value of DisplayInside, but oh well
             // special-case display: contents because we still want it to work despite the early return
             stylo::DisplayOutside::None if inside == stylo::DisplayInside::Contents => {
@@ -1483,12 +1537,18 @@ impl From<stylo::Display> for Display {
             stylo::DisplayInside::TableRow |
             stylo::DisplayInside::TableCell => unreachable!("Internal DisplayInside found"),
 
-            stylo::DisplayInside::GridLanes |
             stylo::DisplayInside::Ruby |
             stylo::DisplayInside::RubyBase |
-            stylo::DisplayInside::RubyBaseContainer |
-            stylo::DisplayInside::RubyText |
-            stylo::DisplayInside::RubyTextContainer => {
+            stylo::DisplayInside::RubyBaseContainer => DisplayInside::Flow {
+                is_list_item: false,
+            },
+            stylo::DisplayInside::RubyText | stylo::DisplayInside::RubyTextContainer => {
+                DisplayInside::FlowRoot {
+                    is_list_item: false,
+                }
+            },
+
+            stylo::DisplayInside::GridLanes => {
                 unreachable!("Should be disabled behind a pref")
             },
         };

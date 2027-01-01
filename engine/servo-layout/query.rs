@@ -43,7 +43,7 @@ use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::stylist::RuleInclusion;
 use style::traversal::resolve_style;
 use style::values::computed::transform::Matrix3D;
-use style::values::computed::{Float, Size};
+use style::values::computed::{CSSPixelLength, Float, LengthPercentage, Size, TransformBox};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
@@ -51,6 +51,7 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_traits::{CSSPixel, ParsingMode, ToCss};
 use webrender_api::units::{LayoutPixel, LayoutVector2D};
 
+use crate::anchor_positioning::{UsedAnchoring, tree_around};
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
 use crate::dom::NodeExt;
@@ -318,7 +319,18 @@ pub fn process_resolved_style_request(
     };
     let node = layout_element.as_node();
 
-    let style = &*layout_element.style(context);
+    // Sanderling: a box with anchors can have got its place from `position-try-fallbacks`.
+    let style = layout_element.style(context);
+    let anchoring = style
+        .get_box()
+        .position
+        .is_absolutely_positioned()
+        .then(|| UsedAnchoring::of(node))
+        .flatten();
+    let style = match &anchoring {
+        Some(anchoring) => &anchoring.option_style,
+        None => &style,
+    };
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
@@ -329,6 +341,21 @@ pub fn process_resolved_style_request(
         },
     }
     .to_physical(style.writing_mode);
+    // The others have used values, or no `anchor-size()`.
+    let style = match &anchoring {
+        Some(anchoring)
+            if matches!(
+                longhand_id,
+                LonghandId::MinWidth |
+                    LonghandId::MinHeight |
+                    LonghandId::MaxWidth |
+                    LonghandId::MaxHeight
+            ) =>
+        {
+            &anchoring.used_style
+        },
+        _ => style,
+    };
 
     // From <https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value>
     let serialize_transform_value = |box_fragment: Option<&BoxFragment>| -> Result<String, ()> {
@@ -431,11 +458,17 @@ pub fn process_resolved_style_request(
                 longhand_id,
                 LonghandId::Top | LonghandId::Right | LonghandId::Bottom | LonghandId::Left,
             ) &&
-            let Some(insets) = box_fragment.resolved_insets_for_non_static(
-                node,
-                style,
-                initial_containing_block,
-            )
+            let Some(insets) = match &anchoring {
+                Some(anchoring) => Some(
+                    box_fragment
+                        .resolved_insets_in(&anchoring.used_style, anchoring.containing_block),
+                ),
+                None => box_fragment.resolved_insets_for_non_static(
+                    node,
+                    style,
+                    initial_containing_block,
+                ),
+            }
         {
             match longhand_id {
                 LonghandId::Top => return unzoomed_inset(insets.top).to_css_string(),
@@ -453,6 +486,47 @@ pub fn process_resolved_style_request(
             let Ok(string) = serialize_transform_value(Some(&box_fragment))
         {
             return string;
+        }
+
+        // Sanderling: the used value, as in other browsers.
+        // <https://drafts.csswg.org/css-transforms-1/#transform-origin-property>
+        if matches!(
+            longhand_id,
+            LonghandId::TransformOrigin | LonghandId::PerspectiveOrigin
+        ) && let Some(box_fragment) = fragment.retrieve_box_fragment() &&
+            !box_fragment
+                .ensure_style_flags()
+                .contains(BoxStyleFlags::IS_INLINE_BOX) &&
+            style.get_box().transform_box == TransformBox::ViewBox
+        {
+            let size = box_fragment.border_rect().size;
+            let resolve = |length: &LengthPercentage, basis: Au| {
+                CSSPixelLength::new(
+                    zoom.unzoom(length.resolve(CSSPixelLength::new(basis.to_f32_px())).px()),
+                )
+                .to_css_string()
+            };
+            let style_box = style.get_box();
+            if longhand_id == LonghandId::PerspectiveOrigin {
+                let origin = &style_box.perspective_origin;
+                return format!(
+                    "{} {}",
+                    resolve(&origin.horizontal, size.width),
+                    resolve(&origin.vertical, size.height)
+                );
+            }
+            let origin = &style_box.transform_origin;
+            let mut value = format!(
+                "{} {}",
+                resolve(&origin.horizontal, size.width),
+                resolve(&origin.vertical, size.height)
+            );
+            if origin.depth.px() != 0. {
+                value.push(' ');
+                value
+                    .push_str(&CSSPixelLength::new(zoom.unzoom(origin.depth.px())).to_css_string());
+            }
+            return value;
         }
 
         if !matches!(
@@ -714,10 +788,11 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         return None;
     }
 
+    // Changed for Sanderling: as in other browsers, nothing in the top layer has one.
     if fragment.retrieve_box_fragment().is_some_and(|fragment| {
         fragment
             .ensure_style_flags()
-            .contains(BoxStyleFlags::IS_FIXED_POS)
+            .intersects(BoxStyleFlags::IS_FIXED_POS | BoxStyleFlags::IN_TOP_LAYER)
     }) {
         return None;
     }
@@ -728,9 +803,27 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
     //  * It is the HTML body element.
     //  * The computed value of the position property of the element is static and the
     //    ancestor is one of the following HTML elements: td, th, or table.
-    let mut maybe_parent_node = unsafe { node.dangerous_dom_parent() };
+    //
+    // Changed for Sanderling: this goes on outside of a shadow tree, but does not give away what is
+    // in the shadow trees around. <https://drafts.csswg.org/cssom-view-1/#dom-htmlelement-offsetparent>
+    let is_in_sight = |ancestor: ServoLayoutNode<'_>| {
+        let Some(tree) = ancestor.as_element().and_then(tree_around) else {
+            return true;
+        };
+        let mut inner = node.as_element().and_then(tree_around);
+        while let Some(host) = inner {
+            if host == tree {
+                return true;
+            }
+            inner = unsafe { ServoLayoutNode::from_opaque(host) }
+                .as_element()
+                .and_then(tree_around);
+        }
+        false
+    };
+    let mut maybe_parent_node = unsafe { node.dangerous_flat_tree_parent() };
     while let Some(parent_node) = maybe_parent_node {
-        maybe_parent_node = unsafe { parent_node.dangerous_dom_parent() };
+        maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
 
         if let Some(parent_fragment) = parent_node.fragments_for_pseudo(None).first() {
             let Some(parent_fragment) = parent_fragment.retrieve_box_fragment() else {
@@ -740,7 +833,17 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
             let grandparent_fragment =
                 maybe_parent_node.and_then(|node| node.fragments_for_pseudo(None).first().cloned());
 
-            if parent_fragment.style().get_box().position != Position::Static {
+            // Changed for Sanderling: anything else that is a containing block, such as with a
+            // transform, counts as well. <https://drafts.csswg.org/cssom-view-1/#dom-htmlelement-offsetparent>
+            let style = parent_fragment.style().clone();
+            if style.get_box().position != Position::Static ||
+                style.establishes_containing_block_for_absolute_descendants(
+                    parent_fragment.base.flags,
+                )
+            {
+                if !is_in_sight(parent_node) {
+                    continue;
+                }
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
                     grandparent: grandparent_fragment,
@@ -751,7 +854,8 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
             if flags.intersects(
                 FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
                     FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
-            ) {
+            ) && is_in_sight(parent_node)
+            {
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
                     grandparent: grandparent_fragment,
@@ -1975,11 +2079,18 @@ impl BoxFragment {
         style: &ComputedValues,
         initial_containing_block: &PhysicalRect<Au>,
     ) -> Option<PhysicalSides<AuOrAuto>> {
-        let insets = style.physical_box_offsets();
         let containing_block_rect = containing_block_fragment(node, self)
             .map(|fragment| fragment.containing_block_rect_for_absolute(style))
             .unwrap_or(*initial_containing_block);
+        Some(self.resolved_insets_in(style, containing_block_rect))
+    }
 
+    fn resolved_insets_in(
+        &self,
+        style: &ComputedValues,
+        containing_block_rect: PhysicalRect<Au>,
+    ) -> PhysicalSides<AuOrAuto> {
+        let insets = style.physical_box_offsets();
         let margin_rect = self.margin_rect();
         let (top, bottom) = match (&insets.top, &insets.bottom) {
             (
@@ -2008,9 +2119,7 @@ impl BoxFragment {
             ),
         };
 
-        Some(au_or_auto_sides(PhysicalSides::new(
-            top, right, bottom, left,
-        )))
+        au_or_auto_sides(PhysicalSides::new(top, right, bottom, left))
     }
 }
 

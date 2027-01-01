@@ -14,7 +14,7 @@ use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use kurbo::Affine;
-use layout_api::SVGElementData;
+use layout_api::{BoxAreaType, SVGElementData};
 use net_traits::image_cache::{InlineSvgSource, SvgFit};
 use rustc_hash::FxHasher;
 use style::Atom;
@@ -27,7 +27,9 @@ use style_traits::ParsingMode;
 use uuid::Uuid;
 
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
@@ -44,13 +46,17 @@ use crate::dom::geometry::domrect::DOMRect;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{ChildrenMutation, Node, NodeDamage, NodeTraits, UnbindContext};
-use crate::dom::svg::geometry::TransformFunction;
+use crate::dom::svg::geometry::{TransformFunction, owner_svg};
 use crate::dom::svg::inline_svg;
+use crate::dom::svg::svgangle::SVGAngle;
 use crate::dom::svg::svganimatedlength::{SVGAnimatedLength, svg_length_attributes};
+use crate::dom::svg::svganimatedpreserveaspectratio::SVGAnimatedPreserveAspectRatio;
 use crate::dom::svg::svganimatedrect::SVGAnimatedRect;
 use crate::dom::svg::svganimationelement::outermost_svg;
 use crate::dom::svg::svgelement::drawn_attribute;
 use crate::dom::svg::svggraphicselement::{SVGGraphicsElement, new_matrix};
+use crate::dom::svg::svglength::{Length, SVGLength};
+use crate::dom::svg::svgnumber::SVGNumber;
 use crate::dom::svg::svgtransform::{SVGTransform, matrix_function};
 
 #[dom_struct]
@@ -67,14 +73,19 @@ pub(crate) struct SVGSVGElement {
     is_serialized: Cell<bool>,
     /// Whether it has changed, and the document draws it for the next frame.
     is_undrawn: Cell<bool>,
+    /// The size of the box that the drawing was made for, if it depends on that.
+    drawn_size: Cell<Option<(f32, f32)>>,
     /// A hash of what the image cache was told last.
     serialized_hash: Cell<Option<u64>>,
     view_box_object: MutNullableDom<SVGAnimatedRect>,
     /// When the clock of the drawing began, in seconds of the document's timeline. Only the clock
     /// of the outermost `<svg>` counts.
     clock_start: Cell<Option<f64>>,
+    current_scale: Cell<Option<f32>>,
+    current_translate: MutNullableDom<DOMPoint>,
     /// The time at which the clock stands still.
     paused_at: Cell<Option<f64>>,
+    preserve_aspect_ratio: MutNullableDom<SVGAnimatedPreserveAspectRatio>,
 }
 
 impl SVGSVGElement {
@@ -128,10 +139,14 @@ impl SVGSVGElement {
             viewbox_ratio: Default::default(),
             is_serialized: Default::default(),
             is_undrawn: Default::default(),
+            drawn_size: Default::default(),
             serialized_hash: Default::default(),
             view_box_object: Default::default(),
             clock_start: Default::default(),
+            current_scale: Default::default(),
+            current_translate: Default::default(),
             paused_at: Default::default(),
+            preserve_aspect_ratio: Default::default(),
         }
     }
 
@@ -214,6 +229,31 @@ impl SVGSVGElement {
         is_there
     }
 
+    /// The size of the box in the last layout.
+    fn box_size(&self) -> (f32, f32) {
+        self.owner_window()
+            .box_area_query_without_reflow(self.upcast(), BoxAreaType::Content, true)
+            .map(|content| (content.size.width.to_f32_px(), content.size.height.to_f32_px()))
+            .unwrap_or_default()
+    }
+
+    /// The same for something in the drawing that depends on it. It is made again if that changes.
+    pub(crate) fn drawn_box_size(&self) -> (f32, f32) {
+        let size = self.box_size();
+        if self.drawn_size.replace(Some(size)).is_none() {
+            self.owner_document().add_sized_inline_svg(self);
+        }
+        size
+    }
+
+    pub(crate) fn forget_drawn_size(&self) {
+        self.drawn_size.set(None);
+    }
+
+    pub(crate) fn has_another_size(&self) -> bool {
+        self.drawn_size.get() != Some(self.box_size())
+    }
+
     /// The fonts of the page have changed, so text in this can look different.
     pub(crate) fn fonts_changed(&self) {
         self.is_serialized.set(false);
@@ -232,13 +272,6 @@ impl SVGSVGElement {
 
     pub(crate) fn view_box(&self) -> Option<[f32; 4]> {
         let view_box = drawn_attribute(self.upcast(), &local_name!("viewBox"))?;
-        view_box_from_attribute(&view_box)
-    }
-
-    /// The same without what animations make of it.
-    pub(crate) fn own_view_box(&self) -> Option<[f32; 4]> {
-        let element = self.upcast::<Element>();
-        let view_box = element.get_attribute_string_value(&local_name!("viewBox"))?;
         view_box_from_attribute(&view_box)
     }
 
@@ -413,11 +446,59 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
 }
 
 impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGSVGElement__preserveAspectRatio>
+    fn PreserveAspectRatio(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedPreserveAspectRatio> {
+        self.preserve_aspect_ratio
+            .or_init(|| SVGAnimatedPreserveAspectRatio::new(cx, self.upcast()))
+    }
+
     svg_length_attributes! {
         X => x, Horizontal, "0";
         Y => y, Vertical, "0";
         Width => width, Horizontal, "100%";
         Height => height, Vertical, "100%";
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentScale>
+    // TODO: This and `currentTranslate` do not change the drawing.
+    fn CurrentScale(&self) -> Finite<f32> {
+        Finite::wrap(self.current_scale.get().unwrap_or(1.))
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentScale>
+    fn SetCurrentScale(&self, _: &mut JSContext, value: Finite<f32>) {
+        if owner_svg(self.upcast()).is_none() {
+            self.current_scale.set(Some(*value));
+        }
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__currentTranslate>
+    fn CurrentTranslate(&self, cx: &mut JSContext) -> DomRoot<DOMPoint> {
+        self.current_translate
+            .or_init(|| DOMPoint::new(cx, &self.global(), 0., 0., 0., 1.))
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__deselectAll>
+    fn DeselectAll(&self, cx: &mut JSContext) {
+        if let Some(selection) = self.owner_document().GetSelection(cx) {
+            selection.RemoveAllRanges(cx);
+        }
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGNumber>
+    fn CreateSVGNumber(&self, cx: &mut JSContext) -> DomRoot<SVGNumber> {
+        SVGNumber::new(cx, &self.owner_window(), 0.)
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGLength>
+    fn CreateSVGLength(&self, cx: &mut JSContext) -> DomRoot<SVGLength> {
+        let zero = Length::parse("0").expect("This is a length");
+        SVGLength::new_detached(cx, self.upcast(), zero)
+    }
+
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGAngle>
+    fn CreateSVGAngle(&self, cx: &mut JSContext) -> DomRoot<SVGAngle> {
+        SVGAngle::new(cx, self.upcast(), false, false)
     }
 
     /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__createSVGPoint>
@@ -522,7 +603,7 @@ impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGFitToViewBox__viewBox>
     fn ViewBox(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedRect> {
         self.view_box_object
-            .or_init(|| SVGAnimatedRect::new(cx, self))
+            .or_init(|| SVGAnimatedRect::new(cx, self.upcast()))
     }
 }
 

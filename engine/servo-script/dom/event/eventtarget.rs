@@ -69,6 +69,7 @@ use crate::dom::html::htmlformelement::FormControlElementHelpers;
 use crate::dom::indexeddb::idbdatabase::IDBDatabase;
 use crate::dom::indexeddb::idbrequest::IDBRequest;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
+use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::pointerevent::PointerEvent;
@@ -493,6 +494,9 @@ impl EventTarget {
         if let Some(interest) = self.interest_for_event_type(ty) {
             self.global().register_interest(interest);
         }
+        if let Some(track) = self.downcast::<MediaStreamTrack>() {
+            track.note_listener(ty);
+        }
     }
 
     /// Notify the global about a listener being removed for a given event type.
@@ -753,8 +757,16 @@ impl EventTarget {
             c"colno".as_ptr(),
             c"error".as_ptr(),
         ];
+        // Sanderling: SVG has another name for it. `event` works there as well, from the window.
+        const SVG_ARG_NAMES: &[*const c_char] = &[c"evt".as_ptr()];
         let is_error = ty == &atom!("error") && self.is::<Window>();
-        let args = if is_error { ERROR_ARG_NAMES } else { ARG_NAMES };
+        let args = if is_error {
+            ERROR_ARG_NAMES
+        } else if element.is_some_and(Element::is_svg_element) {
+            SVG_ARG_NAMES
+        } else {
+            ARG_NAMES
+        };
 
         let url = cformat!("{}", handler.url);
         let mut options = CompileOptionsWrapper::new(cx, url, handler.line as u32);

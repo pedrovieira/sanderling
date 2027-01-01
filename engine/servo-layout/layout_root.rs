@@ -30,7 +30,9 @@ use crate::fragment_tree::{
 use crate::geom::LogicalVec2;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
-use crate::sizing::{InlineContentSizesResult, LazySize, Size, SizeConstraint, Sizes};
+use crate::sizing::{
+    InlineContentSizesResult, LazySize, RatioDependentBlockSize, Size, SizeConstraint, Sizes,
+};
 use crate::style_ext::{AspectRatio, ComputedValuesExt};
 use crate::taffy::TaffyItemBoxInner;
 
@@ -64,7 +66,7 @@ pub(crate) enum InFlowBlockSizePolicy {
         sizes: Sizes,
         automatic_size: Size<Au>,
         stretch_size: Option<Au>,
-        ratio_dependent_block_size: Option<Au>,
+        ratio_dependent_block_size: Option<RatioDependentBlockSize>,
         old_content_block_size: Au,
         must_match_raw_content_block_size: bool,
     },

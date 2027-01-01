@@ -5,20 +5,24 @@
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
-use html5ever::{LocalName, Prefix};
+use html5ever::{LocalName, Prefix, local_name};
+use js::context::JSContext;
 use js::rust::HandleObject;
 use stylo_dom::ElementState;
 
+use crate::dom::bindings::codegen::Bindings::SVGMPathElementBinding::SVGMPathElementMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::document::Document;
 use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::svg::svgelement::SVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGMPathElement {
     svgelement: SVGElement,
+    href: MutNullableDom<SVGAnimatedString>,
 }
 
 impl SVGMPathElement {
@@ -34,6 +38,7 @@ impl SVGMPathElement {
                 prefix,
                 document,
             ),
+            href: Default::default(),
         }
     }
 
@@ -50,6 +55,14 @@ impl SVGMPathElement {
             document,
             proto,
         )
+    }
+}
+
+impl SVGMPathElementMethods<crate::DomTypeHolder> for SVGMPathElement {
+    /// <https://svgwg.org/svg2-draft/linking.html#__svg__SVGMPathElement__href>
+    fn Href(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.href
+            .or_init(|| SVGAnimatedString::new(cx, self.upcast(), local_name!("href")))
     }
 }
 

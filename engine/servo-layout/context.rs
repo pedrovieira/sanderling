@@ -33,6 +33,7 @@ use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
+use crate::anchor_positioning::AnchorContext;
 use crate::fades::Fades;
 use crate::numbering::CurrentNumbering;
 
@@ -73,6 +74,9 @@ const MAX_RESOLVED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const KEEP_RESOLVED_IMAGE_FOR: Duration = Duration::from_secs(10);
 
 pub(crate) struct LayoutContext<'a> {
+    /// Sanderling: for boxes that are anchored to others.
+    pub anchoring: AnchorContext,
+
     /// Sanderling: elements of which only the opacity changed.
     pub fades: Fades,
 

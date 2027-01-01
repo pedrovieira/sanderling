@@ -36,6 +36,9 @@ name = "embedder_traits"
 path = "lib.rs"
 
 # Added for Sanderling.
+[dependencies.sanderling-calls]
+path = "../../calls"
+
 [dependencies.sanderling-passkeys]
 path = "../../passkeys"
 

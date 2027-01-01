@@ -298,6 +298,54 @@ fn a_program_can_drive_pages() {
 }
 
 #[test]
+fn a_program_can_answer_requests() {
+    let site = serve();
+    let browser = Browser::start();
+    let mut program = browser.connect();
+    let tab = program.open(&Value::Null);
+    let pattern = json!({ "patterns": [{ "urlPattern": "*/own*" }] });
+    program.call(&tab, "Fetch.enable", pattern);
+    let base64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+
+    let open = program.send(&tab, "Page.navigate", json!({ "url": format!("{site}/own") }));
+    let paused = program.wait(&tab, "Fetch.requestPaused", |_| true);
+    assert_eq!(paused["request"]["url"], format!("{site}/own"));
+    assert_eq!(paused["resourceType"], "Document");
+    let params = json!({
+        "requestId": paused["requestId"], "responseCode": 200,
+        "responseHeaders": [{ "name": "Content-Type", "value": "text/html" }],
+        "body": base64("<!DOCTYPE html><title>Mine</title>"),
+    });
+    program.call(&tab, "Fetch.fulfillRequest", params.clone());
+    assert!(program.ask(&tab, "Fetch.fulfillRequest", params).is_err());
+    assert!(program.answer(open).unwrap()["errorText"].is_null());
+    assert_eq!(program.run(&tab, "document.title"), "Mine");
+
+    // What a request sends can be seen, and where it goes be changed.
+    program.run(&tab, "void (window.answer = fetch('/own/1', { method: 'POST', body: 'hello' }))");
+    let paused = program.wait(&tab, "Fetch.requestPaused", |_| true);
+    assert_eq!(paused["request"]["postData"], "hello");
+    let id = &paused["requestId"];
+    let params = json!({ "requestId": id, "url": format!("{site}/frame"), "method": "GET" });
+    program.call(&tab, "Fetch.continueRequest", params);
+    let text = program.run(&tab, "answer.then(answer => answer.text())");
+    assert!(text.as_str().unwrap().contains("In a frame"));
+
+    // Not to where cloud machines keep their keys.
+    program.run(&tab, "void (window.answer = fetch('/own/2').then(() => 'came', () => 'failed'))");
+    let paused = program.wait(&tab, "Fetch.requestPaused", |_| true);
+    let params = json!({ "requestId": paused["requestId"], "url": "http://169.254.169.254/latest" });
+    program.call(&tab, "Fetch.continueRequest", params);
+    assert_eq!(program.run(&tab, "answer"), "failed");
+
+    // Nobody waits for a program that has lost interest.
+    program.run(&tab, "void (window.answer = fetch('/own/3').then(answer => answer.status))");
+    program.wait(&tab, "Fetch.requestPaused", |_| true);
+    program.call(&tab, "Fetch.disable", json!({}));
+    assert_eq!(program.run(&tab, "answer"), 404);
+}
+
+#[test]
 fn contexts_know_nothing_of_each_other() {
     let site = serve();
     let browser = Browser::start();

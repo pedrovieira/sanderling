@@ -34,7 +34,7 @@ use crate::dom::element::Element;
 use crate::dom::htmloptgroupelement::HTMLOptGroupElement;
 use crate::dom::htmloptionelement::HTMLOptionElement;
 use crate::dom::node::{Node, NodeTraits};
-use crate::dom::types::CSSFontFaceDescriptors;
+use crate::dom::types::{CSSFontFaceDescriptors, CSSPositionTryRule};
 use crate::dom::window::Window;
 
 // http://dev.w3.org/csswg/cssom/#the-cssstyledeclaration-interface
@@ -170,6 +170,16 @@ impl CSSStyleOwner {
         }
     }
 
+    /// Sanderling: only some properties are valid in `@position-try`.
+    fn rule_type(&self) -> CssRuleType {
+        match self {
+            CSSStyleOwner::CSSRule(rule, _) if rule.is::<CSSPositionTryRule>() => {
+                CssRuleType::PositionTry
+            },
+            _ => CssRuleType::Style,
+        }
+    }
+
     fn window(&self) -> DomRoot<Window> {
         match *self {
             CSSStyleOwner::Null => {
@@ -298,6 +308,18 @@ impl CSSStyleDeclaration {
         }
     }
 
+    /// How many properties are set. This is not for computed styles.
+    pub(crate) fn declared_properties(&self) -> u32 {
+        self.owner.with_block(|pdb| pdb.declarations().len() as u32)
+    }
+
+    pub(crate) fn declared_property(&self, index: u32) -> Option<DOMString> {
+        self.owner.with_block(|pdb| {
+            let declaration = pdb.declarations().get(index as usize)?;
+            Some(DOMString::from(declaration.id().name()))
+        })
+    }
+
     pub(crate) fn update_property_declaration_block(
         &self,
         pdb: &Arc<Locked<PropertyDeclarationBlock>>,
@@ -390,6 +412,10 @@ impl CSSStyleDeclaration {
                 }
             },
         };
+        let rule_type = self.owner.rule_type();
+        if !id.allowed_in_rule(rule_type.into()) {
+            return Ok(());
+        }
         let base_url = UrlExtraData(self.owner.base_url().get_arc());
         self.owner.mutate_associated_block(cx, |pdb, changed| {
             // Step 3. If value is the empty string, invoke removeProperty()
@@ -423,7 +449,7 @@ impl CSSStyleDeclaration {
                 Some(window.css_error_reporter()),
                 ParsingMode::DEFAULT,
                 quirks_mode,
-                CssRuleType::Style,
+                rule_type,
             );
 
             // Step 6
@@ -485,6 +511,9 @@ enum PotentiallyParsedPropertyId {
 }
 
 impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
+    // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-_camel_cased_attribute
+    style::css_properties_accessors!(css_properties);
+
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-length>
     fn Length(&self, no_gc: &NoGC) -> u32 {
         if self.is_empty(no_gc) {
@@ -496,7 +525,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
             // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
             return ENABLED_LONGHAND_PROPERTIES.len() as u32;
         }
-        self.owner.with_block(|pdb| pdb.declarations().len() as u32)
+        self.declared_properties()
     }
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-item>
@@ -618,10 +647,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
             let longhand = ENABLED_LONGHAND_PROPERTIES.get(index as usize)?;
             return Some(DOMString::from(longhand.name()));
         }
-        self.owner.with_block(|pdb| {
-            let declaration = pdb.declarations().get(index as usize)?;
-            Some(DOMString::from(declaration.id().name()))
-        })
+        self.declared_property(index)
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-csstext>
@@ -649,6 +675,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         let window = self.owner.window();
         let quirks_mode = window.Document().quirks_mode();
         let base_url = UrlExtraData(self.owner.base_url().get_arc());
+        let rule_type = self.owner.rule_type();
         self.owner.mutate_associated_block(cx, |pdb, _changed| {
             // Step 3
             *pdb = parse_style_attribute(
@@ -656,13 +683,10 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
                 &base_url,
                 Some(window.css_error_reporter()),
                 quirks_mode,
-                CssRuleType::Style,
+                rule_type,
             );
         });
 
         Ok(())
     }
-
-    // https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-_camel_cased_attribute
-    style::css_properties_accessors!(css_properties);
 }

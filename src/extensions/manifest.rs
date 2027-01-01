@@ -27,7 +27,7 @@ const UNSUPPORTED_KEYS: [&str; 2] = ["devtools_page", "omnibox"];
 pub(super) const CLIPBOARD_READ: &str = "clipboardRead";
 
 /// Permissions for functions that Sanderling does not have yet.
-const UNSUPPORTED_PERMISSIONS: [&str; 3] = ["debugger", "desktopCapture", "tabCapture"];
+const UNSUPPORTED_PERMISSIONS: [&str; 1] = ["debugger"];
 
 pub struct Extension {
     pub manifest_version: u32,
@@ -60,6 +60,8 @@ pub struct Extension {
     active_tab: RwLock<Option<(WebViewId, String)>>,
     /// All tabs and sites that `active_tab` has had. Scripts may still be there.
     used_in: RwLock<HashSet<(WebViewId, String)>>,
+    /// The tabs and sites where the user has clicked something of its, if it may capture tabs.
+    clicked_in: RwLock<HashSet<(WebViewId, String)>>,
     /// The page that takes the place of a new tab.
     pub new_tab: Option<String>,
     /// The parts of the extension that will not work, for the person who loads it.
@@ -361,10 +363,8 @@ impl Extension {
     pub fn missing_parts(&self) -> String {
         let parts = self.unsupported.iter().map(|name| match name.as_str() {
             "debugger" => "controlling pages as a developer tool",
-            "desktopCapture" => "recording the screen",
             "devtools_page" => "developer tools",
             "omnibox" => "words of its own in the address bar",
-            "tabCapture" => "recording a tab",
             other => other,
         });
         parts.collect::<Vec<_>>().join(", ")
@@ -386,9 +386,10 @@ impl Extension {
         }
         let (namespace, name) = api.split_once('.').unwrap_or((api, ""));
         match namespace {
-            "alarms" | "bookmarks" | "browsingData" | "contextMenus" | "cookies" | "downloads"
+            "alarms" | "bookmarks" | "browsingData" | "contextMenus" | "cookies"
+            | "desktopCapture" | "downloads"
             | "fontSettings" | "history" | "identity" | "idle" | "management" | "notifications"
-            | "offscreen" | "proxy" | "search" | "sidePanel" | "topSites" | "userScripts"
+            | "offscreen" | "proxy" | "search" | "sidePanel" | "tabCapture" | "topSites" | "userScripts"
             | "webNavigation" | "webRequest" => self.has_permission(namespace),
             "declarativeNetRequest" => {
                 self.has_permission(namespace)
@@ -485,13 +486,27 @@ impl Extension {
         }
     }
 
+    /// Whether it may have the sound of this tab while this page is open there.
+    pub(super) fn may_capture(&self, tab: WebViewId, url: &Url) -> bool {
+        let clicked = (self.clicked_in.read()).unwrap_or_else(PoisonError::into_inner);
+        self.has_permission("tabCapture")
+            && clicked.contains(&(tab, url.origin().ascii_serialization()))
+    }
+
     /// The user has clicked something of the extension's while this page was open.
     pub(super) fn used_on(&self, tab: &WebView) {
-        if self.has_permission("activeTab")
-            && let Some(url) = tab.url()
-            && matches!(url.scheme(), "http" | "https")
-        {
-            let site = url.origin().ascii_serialization();
+        let url = tab.url();
+        let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) else {
+            return;
+        };
+        let site = url.origin().ascii_serialization();
+        if self.has_permission("tabCapture") {
+            let mut clicked = (self.clicked_in.write()).unwrap_or_else(PoisonError::into_inner);
+            // Until the tab goes to another site.
+            clicked.retain(|(id, _)| *id != tab.id());
+            clicked.insert((tab.id(), site.clone()));
+        }
+        if self.has_permission("activeTab") {
             let mut active = self
                 .active_tab
                 .write()
@@ -642,6 +657,7 @@ impl Extension {
             optional,
             granted: RwLock::default(),
             active_tab: RwLock::default(),
+            clicked_in: RwLock::default(),
             used_in: RwLock::default(),
             new_tab: manifest
                 .chrome_url_overrides

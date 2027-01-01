@@ -1,5 +1,7 @@
 // A program that opens windows, so that Windows does not give it a console.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// The page of settings gets them all in one `json!`.
+#![recursion_limit = "256"]
 
 mod address;
 mod agent;
@@ -8,6 +10,9 @@ mod appearance;
 mod bookmarks;
 mod browser;
 mod canvas;
+mod capture;
+mod capture_dialog;
+mod capture_sign;
 mod color_picker;
 #[cfg(windows)]
 mod console;
@@ -17,6 +22,7 @@ mod drawing;
 mod driver;
 mod editor;
 mod files;
+mod film_places;
 mod find_bar;
 mod focus_ring;
 mod frame;
@@ -43,8 +49,10 @@ mod popup;
 mod print_window;
 mod printing;
 mod private;
+mod question;
 mod running;
 mod saving;
+mod screen_chooser;
 mod sealing;
 mod session;
 mod settings;

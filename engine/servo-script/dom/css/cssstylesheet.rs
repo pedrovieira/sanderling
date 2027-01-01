@@ -363,9 +363,12 @@ impl CSSStyleSheet {
         }
 
         // Step 4. Set sheet’s CSS rules to rules.
-        // We reset our rule list, which will be initialized properly
-        // at the next getter access.
-        self.rule_list.set(None);
+        // Changed for Sanderling: the list stays the same object.
+        if let Some(rule_list) = self.rule_list.get() {
+            let guard = self.style_shared_lock.read();
+            let rules = sheet.contents(&guard).rules.clone();
+            rule_list.replace_rules(no_gc, rules, &guard);
+        }
 
         // Notify invalidation to update the styles immediately.
         self.notify_invalidations(no_gc);

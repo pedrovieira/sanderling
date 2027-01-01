@@ -1,12 +1,16 @@
 //! The open tabs, and what Servo tells us about their pages.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use embedder_traits::capture::CaptureKind;
 use euclid::Scale;
+use sanderling_capture::Access;
+use servo_url::ImmutableOrigin;
 use sanderling::ad_block::{AdBlocker, site};
 use sanderling::extensions::{self, Extensions, SCHEME};
 use net_traits::pub_domains::reg_suffix;
@@ -14,8 +18,8 @@ use sanderling::{crashes, memory};
 use sanderling::pop_ups::Gate;
 use servo::accesskit::TreeUpdate;
 use servo::{
-    AuthenticationRequest, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
-    EmbedderControlId, InputEventId, InputEventResult, JSValue, LoadStatus, MouseLeftViewportEvent,
+    AuthenticationRequest, CaptureDevicesRequest, CaptureRequest, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
+    EmbedderControlId, GenericCallback, InputEventId, InputEventResult, JSValue, LoadStatus, MouseLeftViewportEvent,
     NavigationRequest, OutsideLink, PasskeyRequest, RenderingContext, ScreenGeometry, Servo, StringRequest, Theme,
     UserContentManager, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     WindowRenderingContext, WorldDocumentId, WorldMessage,
@@ -26,6 +30,9 @@ use winit::dpi::PhysicalSize;
 
 use crate::ahead::{Ahead, Next};
 use crate::browser::{DragAnswer, accessible};
+use crate::capture::{self, Captures};
+use crate::capture_sign;
+use crate::film_places;
 use crate::full_screen_note;
 use crate::history;
 use crate::inspect::{self, Inspector};
@@ -42,6 +49,8 @@ use crate::window::Window;
 const OPENING_LIMIT: Duration = Duration::from_secs(5);
 /// How many blocked windows of a page can be opened from the menu.
 const MOST_BLOCKED: usize = 8;
+/// How many wishes for cameras and such a page can have before the browser looks at them.
+const MOST_REQUESTS: usize = 4;
 /// How long the strip shows that a clicked link is being followed without any answer from there.
 const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 /// The same while the page has not said yet whether the click leads anywhere. Many pages take a
@@ -50,6 +59,10 @@ const CLICK_LIMIT: Duration = Duration::from_millis(400);
 /// What a sleeping tab holds instead of its page. The engine then keeps only the address, the data
 /// of the session and what the page has put in its history. constellation.rs has the same address.
 const ASLEEP: &str = "about:blank#sanderling-asleep";
+/// How long a tab that nobody looks at stays awake at most when the computer is short of memory, and
+/// how often to look whether it is.
+const SLEEP_SOON: Duration = Duration::from_secs(60);
+const LOOK_FOR_ROOM: Duration = Duration::from_secs(30);
 /// How long after a page has gone or been left its memory is given back. That takes a moment, so it
 /// also waits until the user has done nothing for as long as `CALM`.
 const RELEASE_AFTER: Duration = Duration::from_secs(4);
@@ -61,23 +74,31 @@ const REST_AFTER: Duration = Duration::from_secs(3);
 const SETTLING: Duration = Duration::from_millis(500);
 /// While the page in view is loading, that would hold it up, so it waits up to this much longer.
 const RELEASE_LIMIT: Duration = Duration::from_secs(20);
-/// Answers with where a page is scrolled to, or with null if it has something that would be lost.
-const MAY_SLEEP: &str = r#"(() => {
+/// Answers with where a page is scrolled to and where its films are, or with null if it has something
+/// that would be lost. PLACES stands for [`film_places::PLACES`]. Is called with whether the browser knows of a press or a drop, see [`Tab::was_pressed`].
+const MAY_SLEEP: &str = r#"((wasPressed) => {
   const isEdited = (field) => {
     if (field.type === "hidden" || field.type === "submit" || field.type === "button") return false;
     if (field.type === "checkbox" || field.type === "radio") return field.checked !== field.defaultChecked;
     if (field.type === "file") return field.files.length > 0;
     return field.value !== field.defaultValue;
   };
-  const wouldLose = window.onbeforeunload || window.opener || document.designMode === "on" ||
-    [...document.querySelectorAll("input, textarea")].some(isEdited) ||
-    [...document.querySelectorAll("audio, video")].some((media) => !media.paused && !media.ended) ||
+  // Scripts change fields too, and many wait for `beforeunload` only to count visits. Without a click
+  // or a key there is nothing of the user's, and browsers do not ask before they leave such a page.
+  // The page does not know of clicks in frames of other sites, or of files that were dropped on it.
+  const isUsed = wasPressed || (navigator.userActivation?.hasBeenActive ?? true);
+  const wouldLose = window.opener || document.designMode === "on" ||
+    (isUsed && (window.onbeforeunload ||
+      [...document.querySelectorAll("input, textarea")].some(isEdited))) ||
     document.querySelector("[contenteditable]:focus");
-  return wouldLose ? null : [scrollX, scrollY];
-})()"#;
+  const isHeard = (media) => !media.paused && !media.ended && !media.muted && media.volume > 0;
+  if (wouldLose) return null;
+  return [...document.querySelectorAll("audio, video")].some(isHeard) ? "later" : [scrollX, scrollY, PLACES];
+})"#;
 /// How long a page has to stay before it counts as visited. Many only lead on to another.
 const VISIT_AFTER: Duration = Duration::from_secs(1);
-/// How long after that a page can change its title in the history. Some never stop.
+/// How long after that a page can change its title in the history. Some never stop. A page that
+/// builds itself with scripts does it once it has loaded.
 const SETTLED_AFTER: Duration = Duration::from_secs(30);
 /// Answers with the address, whether the page only says that it could not be loaded, the title, and
 /// what the page says about itself.
@@ -202,6 +223,31 @@ impl Sleep {
     }
 }
 
+/// When a tab that was left at `left_at` sleeps, and when to look again whether the computer has
+/// become short of memory.
+fn bedtime(
+    left_at: Instant,
+    sleep_after: Duration,
+    is_short: bool,
+    now: Instant,
+) -> (Instant, Instant) {
+    let soonest = left_at + sleep_after.min(SLEEP_SOON);
+    let sleeps_at = if is_short {
+        soonest
+    } else {
+        left_at + sleep_after
+    };
+    (sleeps_at, soonest.max(now + LOOK_FOR_ROOM))
+}
+
+impl Tab {
+    /// Whether the user has pressed something on the page that is there now, also in a frame, or has
+    /// dropped files on it.
+    fn was_pressed(&self) -> bool {
+        self.pressed_on.is_some() && self.pressed_on == self.url
+    }
+}
+
 /// Stays the same while the tabs move and others close.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TabId(u64);
@@ -217,6 +263,8 @@ pub struct Tab {
     /// What the user has given it by double clicks.
     color: Option<TabColor>,
     is_loading: bool,
+    /// When its page had loaded.
+    loaded_at: Option<Instant>,
     /// Whether another page is to come, whatever the one that is there does.
     is_leaving: bool,
     /// Why there is no page, if the sandbox does not work.
@@ -238,10 +286,13 @@ pub struct Tab {
     left_at: Option<Instant>,
     /// Whether the user has typed into the page, or it is connected to one in another tab.
     must_stay: bool,
-    /// Whether the page has changed its title since the tab was left, as those with messages do.
+    /// Whether the page has changed its title since the tab was left, as those with messages do. Its
+    /// first titles do not count.
     is_lively: bool,
     /// Where to scroll to once the page is back.
     scrolled_to: Option<(f64, f64)>,
+    /// Where the films of the page with this address were, see [`film_places`].
+    films: Option<(Url, String)>,
     /// The addresses in the page's history, and which of them it is at.
     history: (Vec<Url>, usize),
     /// When it came to something that is not in the user's history yet.
@@ -256,11 +307,14 @@ pub struct Tab {
     pressed_on: Option<Url>,
     /// What it wanted to open and may not.
     blocked: Blocked,
+    protected: Protected,
     /// The page that opened it, until the user does something in it.
     opener: Option<Opener>,
     /// Whether it has led to another app since the user last did something in it. It cannot do so
     /// again until then.
     has_led_to_app: bool,
+    /// The cameras, microphones and screens of its page.
+    captures: Captures,
 }
 
 /// An address that is for another app. The user has not agreed to it yet.
@@ -307,6 +361,11 @@ pub enum Seen {
 }
 
 impl Tab {
+    /// Where its page is, and not where it may be going.
+    fn page_url(&self) -> Option<Url> {
+        self.webview.as_ref()?.url()
+    }
+
     fn is_asking(&self) -> bool {
         self.is_leaving
             || (self.asking_until).is_some_and(|asking_until| Instant::now() < asking_until)
@@ -370,6 +429,8 @@ pub struct Tabs {
 
     /// Set when the strip shows something that has changed.
     pub is_changed: Cell<bool>,
+    /// What `sanderling_media::capture::changes` said last.
+    captures_seen: Cell<u64>,
     /// Set when another tab or page has taken the place of the one that was shown.
     pub is_switched: Cell<bool>,
     /// Set when there is something new to draw.
@@ -394,6 +455,12 @@ pub struct Tabs {
     pub sign_in_requests: RefCell<Vec<(WebViewId, AuthenticationRequest)>>,
     /// Passkeys that pages have asked for, and those they no longer want.
     pub passkey_news: RefCell<Vec<PasskeyNews>>,
+    /// Pages that want cameras, microphones or screens, with `Captures::page` of when they asked.
+    pub capture_requests: RefCell<Vec<(WebViewId, u64, CaptureRequest)>>,
+    /// The sites that always get them.
+    pub captures_allowed: RefCell<capture::Stored>,
+    /// Whether the strip says that one of the pages has something. Call `resize` after changing it.
+    pub shows_capture: Cell<bool>,
     /// Links for other apps, which the user has to be asked about.
     pub app_links: RefCell<Vec<AppLink>>,
     /// A page that has asked to be printed.
@@ -475,6 +542,7 @@ impl Tabs {
             closed: RefCell::default(),
             leaving: RefCell::default(),
             is_changed: Cell::new(true),
+            captures_seen: Cell::default(),
             is_switched: Cell::new(true),
             is_frame_ready: Cell::default(),
             loaded_at: Cell::default(),
@@ -489,6 +557,9 @@ impl Tabs {
             hidden_controls: RefCell::default(),
             sign_in_requests: RefCell::default(),
             passkey_news: RefCell::default(),
+            capture_requests: RefCell::default(),
+            captures_allowed: RefCell::default(),
+            shows_capture: Cell::default(),
             app_links: RefCell::default(),
             print_request: Cell::default(),
             save_key: Cell::default(),
@@ -602,6 +673,21 @@ impl Tabs {
         tabs.get(self.active.get())?.no_sandbox.clone()
     }
 
+    /// Shows which tabs extensions capture. Call this often. Returns whether there is something new.
+    pub fn look_for_captures(&self) -> bool {
+        let changes = sanderling_media::capture::changes();
+        let is_new = self.captures_seen.replace(changes) != changes;
+        if is_new {
+            self.is_changed.set(true);
+        }
+        is_new
+    }
+
+    /// Where pages are painted.
+    pub fn area(&self) -> &PageArea {
+        &self.area
+    }
+
     pub fn views(&self) -> Vec<TabView> {
         let tabs = self.tabs.borrow();
         tabs.iter()
@@ -613,8 +699,11 @@ impl Tabs {
                 can_stop: tab.can_stop(),
                 progress: tab.progress(),
                 is_pinned: tab.is_pinned,
+                is_captured: (tab.webview.as_ref())
+                    .is_some_and(|page| sanderling_media::capture::is_captured(page.id())),
                 // Its title does not show, so something has to say that it has changed.
                 has_news: tab.is_pinned && tab.is_lively && tab.left_at.is_some(),
+                is_capturing: tab.captures.running().next().is_some(),
             })
             .collect()
     }
@@ -838,12 +927,14 @@ impl Tabs {
             tab.is_waiting = false;
             tab.sleep = Sleep::Awake;
             tab.scrolled_to = None;
+            tab.films = None;
             tab.must_stay = false;
             tab.arrived_at = None;
             tab.noted = None;
             // The user goes there, and not the page that opened the tab.
             tab.opener = None;
             tab.has_led_to_app = false;
+            tab.captures = Captures::default();
         }
         match webview {
             Some(webview) => webview.load(url),
@@ -1011,6 +1102,7 @@ impl Tabs {
             self.look(&webview);
         }
         if let Some(sleep_after) = self.sleep_after.get() {
+            let is_short = servo_allocator::is_memory_short();
             let mut tired = Vec::new();
             for tab in self.tabs.borrow_mut().iter_mut() {
                 let (Some(left_at), Some(webview)) = (tab.left_at, &tab.webview) else {
@@ -1023,21 +1115,30 @@ impl Tabs {
                     && is_site
                     && !tab.is_loading
                     && !tab.must_stay
+                    && !tab.captures.is_busy()
                     && !tab.is_lively;
                 if !can_sleep {
                     continue;
                 }
-                if left_at + sleep_after > now {
-                    at(left_at + sleep_after);
+                let (sleeps_at, look_at) = bedtime(left_at, sleep_after, is_short, now);
+                if sleeps_at > now {
+                    at(sleeps_at.min(look_at));
+                    continue;
+                }
+                if self.servo.is_in_call(webview.id()) {
+                    // As if the user had only left it now, like a tab that can be heard.
+                    tab.left_at = Some(now);
+                    at(now + sleep_after);
                     continue;
                 }
                 tab.sleep = Sleep::Asked;
-                tired.push(webview.clone());
+                tired.push((webview.clone(), tab.was_pressed()));
             }
-            for webview in tired {
+            for (webview, was_pressed) in tired {
+                let may_sleep = MAY_SLEEP.replace("PLACES", film_places::PLACES);
                 let this = self.this.clone();
                 let id = webview.id();
-                webview.evaluate_javascript(MAY_SLEEP, move |answer| {
+                webview.evaluate_javascript(format!("{may_sleep}({was_pressed})"), move |answer| {
                     if let Some(this) = this.upgrade() {
                         this.sleep(id, answer.ok());
                     }
@@ -1168,12 +1269,15 @@ impl Tabs {
     }
 
     fn sleep(&self, id: WebViewId, answer: Option<JSValue>) {
-        let scrolled_to = match answer {
-            Some(JSValue::Array(place)) => match place[..] {
-                [JSValue::Number(x), JSValue::Number(y)] => Some((x, y)),
-                _ => None,
+        let is_heard = answer == Some(JSValue::String("later".into()));
+        let (scrolled_to, films) = match answer {
+            Some(JSValue::Array(place)) => match &place[..] {
+                [JSValue::Number(x), JSValue::Number(y), JSValue::String(films)] => {
+                    (Some((*x, *y)), Some(films.clone()))
+                }
+                _ => (None, None),
             },
-            _ => None,
+            _ => (None, None),
         };
         let Some(index) = self.index(id) else {
             return;
@@ -1184,6 +1288,12 @@ impl Tabs {
                 // It has been chosen or gone elsewhere in the meantime.
                 return;
             }
+            if is_heard {
+                // As if the user had only left it now.
+                tab.sleep = Sleep::Awake;
+                tab.left_at = Some(Instant::now());
+                return;
+            }
             if scrolled_to.is_none() {
                 tab.sleep = Sleep::Awake;
                 tab.must_stay = true;
@@ -1191,6 +1301,7 @@ impl Tabs {
             }
             tab.sleep = Sleep::Falling;
             tab.scrolled_to = scrolled_to;
+            tab.films = tab.url.clone().zip(films);
             tab.webview.clone()
         };
         if let (Some(webview), Ok(url)) = (webview, Url::parse(ASLEEP)) {
@@ -1478,6 +1589,7 @@ impl Tabs {
     }
 
     fn leave(&self, webview: WebView) {
+        capture::forget_watchers(webview.id());
         self.extensions.tab_closed(webview.id());
         self.inspector.tab_closed(webview.id());
         webview.hide();
@@ -1543,6 +1655,7 @@ impl Tabs {
         self.controls.take();
         self.sign_in_requests.take();
         self.passkey_news.take();
+        self.capture_requests.take();
         self.tabs.take();
         if let Some(ahead) = self.ahead.get().filter(|ahead| ahead.is_of(&self.window)) {
             // It draws on this window.
@@ -1563,8 +1676,13 @@ impl Tabs {
             } else {
                 0.0
             };
-            ((strip::height(self.side.get().is_none()) + bookmarks) * self.window.scale_factor())
-                .round() as u32
+            let sign = if self.shows_capture.get() {
+                capture_sign::HEIGHT
+            } else {
+                0.0
+            };
+            let height = strip::height(self.side.get().is_none()) + bookmarks + sign;
+            (height * self.window.scale_factor()).round() as u32
         }
     }
 
@@ -1712,10 +1830,19 @@ impl Tabs {
                 }
                 if is_done {
                     let mut place = None;
+                    let mut films = None;
+                    let url = webview.url();
                     self.update(webview, |tab| {
                         tab.sleep = Sleep::Awake;
                         place = tab.scrolled_to.take();
+                        // The address can lead to another site by now, which must not learn of them.
+                        films = (tab.films.take()).filter(|(before, _)| {
+                            url.is_some_and(|url| url.origin() == before.origin())
+                        });
                     });
+                    if let Some(script) = films.and_then(|(_, films)| film_places::put_back(&films)) {
+                        webview.evaluate_javascript(script, |_| {});
+                    }
                     if let Some((x, y)) = place {
                         let script = format!("scrollY || scrollTo({x}, {y})");
                         webview.evaluate_javascript(script, |_| {});
@@ -1850,7 +1977,9 @@ impl WebViewDelegate for Tabs {
             // Not before the page has its own.
             Sleep::Waking { .. } if title.is_none() => {}
             Sleep::Awake | Sleep::Asked | Sleep::Waking { .. } => {
-                tab.is_lively |= !tab.is_loading && tab.left_at.is_some();
+                let is_settled = !tab.is_loading
+                    && (tab.loaded_at).is_some_and(|loaded_at| loaded_at.elapsed() >= SETTLED_AFTER);
+                tab.is_lively |= is_settled && tab.left_at.is_some();
                 tab.title = title.unwrap_or_default();
                 // Pages can change their address and title at once, and the title comes first. A
                 // little later they fit together.
@@ -1895,6 +2024,7 @@ impl WebViewDelegate for Tabs {
         let is_loading = matches!(status, LoadStatus::Started | LoadStatus::HeadParsed);
         self.update(&webview, |tab| {
             tab.is_loading = is_loading;
+            tab.loaded_at = (status == LoadStatus::Complete).then(Instant::now);
             tab.has_head = status == LoadStatus::HeadParsed;
             tab.asking_until = None;
         });
@@ -1930,7 +2060,13 @@ impl WebViewDelegate for Tabs {
         self.update(&webview, |tab| {
             tab.gate.clear();
             tab.blocked = Blocked::default();
+            tab.protected = Protected::default();
+            // Another page has to ask anew.
+            tab.captures = Captures::default();
         });
+        capture::forget_watchers(webview.id());
+        self.is_changed.set(true);
+        self.window.request_redraw();
         self.cancel_passkey(webview);
     }
 
@@ -1966,6 +2102,14 @@ impl WebViewDelegate for Tabs {
         }
     }
 
+    fn notify_protected_media(&self, webview: WebView, is_needed: bool) {
+        self.update(&webview, |tab| {
+            tab.protected.is_asked = true;
+            tab.protected.is_needed |= is_needed;
+        });
+        self.window.request_redraw();
+    }
+
     fn request_passkey(&self, webview: WebView, request: PasskeyRequest) {
         let news = PasskeyNews::Asked(webview.id(), request);
         self.passkey_news.borrow_mut().push(news);
@@ -1975,6 +2119,39 @@ impl WebViewDelegate for Tabs {
     fn cancel_passkey(&self, webview: WebView) {
         let news = PasskeyNews::Cancelled(webview.id());
         self.passkey_news.borrow_mut().push(news);
+    }
+
+    fn request_capture(&self, webview: WebView, request: CaptureRequest) {
+        let mut requests = self.capture_requests.borrow_mut();
+        let page = webview.id();
+        let its = requests.iter().filter(|(other, ..)| *other == page);
+        let Some(number) = self.with_captures(page, |captures, _| captures.page) else {
+            return;
+        };
+        if its.count() < MOST_REQUESTS {
+            requests.push((page, number, request));
+        }
+        self.window.request_redraw();
+    }
+
+    fn request_capture_devices(&self, webview: WebView, request: CaptureDevicesRequest) {
+        let origin = request.origin.clone();
+        capture::list_devices(request, |kind| self.may_capture(&webview, &origin, kind) == Some(true));
+    }
+
+    fn watch_capture_devices(&self, webview: WebView, on_change: GenericCallback<()>) {
+        if self.has(webview.id()) {
+            capture::watch(webview.id(), on_change);
+        }
+    }
+
+    fn capture_permission(
+        &self,
+        webview: WebView,
+        origin: ImmutableOrigin,
+        kind: CaptureKind,
+    ) -> Option<bool> {
+        self.may_capture(&webview, &origin, kind)
     }
 
     fn request_outside_link(&self, webview: WebView, link: OutsideLink) {
@@ -2007,6 +2184,7 @@ impl WebViewDelegate for Tabs {
             tab.icon = None;
             tab.is_loading = false;
             tab.is_leaving = false;
+            tab.captures = Captures::default();
             if let Some(webview) = tab.webview.take() {
                 webview.hide();
                 self.leaving.borrow_mut().push(webview);
@@ -2265,6 +2443,25 @@ impl Tabs {
         true
     }
 
+    /// What the active page has to do with protected films, if the user has not been told yet.
+    pub fn protected_news(&self) -> Option<Protected> {
+        let tabs = self.tabs.borrow();
+        let tab = tabs.get(self.active.get())?;
+        Some(tab.protected).filter(|protected| protected.is_asked && !protected.is_told)
+    }
+
+    /// Call this when the user is told about them. That is once for each page.
+    pub fn tell_of_protected(&self) {
+        if let Some(tab) = self.tabs.borrow_mut().get_mut(self.active.get()) {
+            tab.protected.is_told = true;
+        }
+    }
+
+    pub fn has_told_of_protected(&self) -> bool {
+        let tabs = self.tabs.borrow();
+        tabs.get(self.active.get()).is_some_and(|tab| tab.protected.is_told)
+    }
+
     /// The windows that the active page may not open.
     pub fn blocked_pop_ups(&self) -> Blocked {
         let tabs = self.tabs.borrow();
@@ -2292,6 +2489,16 @@ impl Tabs {
         }
         self.open(Some(url), true);
     }
+}
+
+/// Films that only play with a key, which this browser cannot have.
+#[derive(Clone, Copy, Default)]
+pub struct Protected {
+    /// Whether the page asked if there are any keys. Many do that without having such a film.
+    is_asked: bool,
+    /// Whether it has one.
+    pub is_needed: bool,
+    is_told: bool,
 }
 
 impl Blocked {
@@ -2392,6 +2599,91 @@ impl extensions::Tabs for Tabs {
         *self.popup_wanted.borrow_mut() = Some(extension_id.to_owned());
         self.window.request_redraw();
         Ok(())
+    }
+}
+
+/// Cameras, microphones and screens.
+impl Tabs {
+    fn may_capture(
+        &self,
+        webview: &WebView,
+        origin: &ImmutableOrigin,
+        kind: CaptureKind,
+    ) -> Option<bool> {
+        let tabs = self.tabs.borrow();
+        let Some(index) = self.index(webview.id()) else {
+            return Some(false);
+        };
+        let tab = &tabs[index];
+        let stored = self.captures_allowed.borrow();
+        tab.captures.permission(tab.page_url().as_ref(), origin, kind, &stored)
+    }
+
+    /// Does something with what a page has. It also gets where the page is.
+    pub fn with_captures<T>(
+        &self,
+        page: WebViewId,
+        act: impl FnOnce(&mut Captures, Option<Url>) -> T,
+    ) -> Option<T> {
+        let index = self.index(page)?;
+        let tab = &mut self.tabs.borrow_mut()[index];
+        let url = tab.page_url();
+        Some(act(&mut tab.captures, url))
+    }
+
+    /// The tabs whose pages have something open now, with who has what.
+    pub fn capturing(&self) -> Vec<(TabId, ImmutableOrigin, CaptureKind)> {
+        let tabs = self.tabs.borrow();
+        let of_tab = |tab: &Tab| -> Vec<_> {
+            let running = tab.captures.running();
+            running.map(|open| (tab.id, open.origin.clone(), open.kind)).collect()
+        };
+        tabs.iter().flat_map(of_tab).collect()
+    }
+
+    /// The pages with a camera or a microphone, also while it is still being opened.
+    pub fn heard_or_seen(&self) -> HashSet<(WebViewId, ImmutableOrigin)> {
+        let tabs = self.tabs.borrow();
+        let of_tab = |tab: &Tab| -> Vec<_> {
+            let Some(page) = tab.webview.as_ref().map(|webview| webview.id()) else {
+                return Vec::new();
+            };
+            let opened = tab.captures.opened();
+            let opened = opened
+                .filter(|open| matches!(open.kind, CaptureKind::Camera | CaptureKind::Microphone));
+            opened.map(|open| (page, open.origin.clone())).collect()
+        };
+        tabs.iter().flat_map(of_tab).collect()
+    }
+
+    /// Lets go of what has ended. Returns the pages that get nothing because of the system's
+    /// settings.
+    pub fn clean_up_captures(&self) -> Vec<(WebViewId, Access)> {
+        let mut tabs = self.tabs.borrow_mut();
+        let denied = tabs.iter_mut().filter_map(|tab| {
+            let access = tab.captures.clean_up()?;
+            Some((tab.webview.as_ref()?.id(), access))
+        });
+        denied.collect()
+    }
+
+    /// The user wants no page of this window to go on with cameras and such.
+    pub fn stop_captures(&self) {
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            if tab.captures.is_busy() {
+                tab.captures.stop();
+            }
+        }
+        self.is_changed.set(true);
+        self.window.request_redraw();
+    }
+
+    pub fn set_captures_allowed(&self, stored: capture::Stored) {
+        for tab in self.tabs.borrow_mut().iter_mut() {
+            tab.captures.stored_changed(&stored);
+        }
+        self.captures_allowed.replace(stored);
+        self.window.request_redraw();
     }
 }
 
@@ -2620,5 +2912,33 @@ mod tests {
         // This is still about `ASLEEP`.
         assert!(!Sleep::Waking { has_begun: false }.missed(false, Complete));
         assert!(!Sleep::Awake.missed(false, Complete) && !Sleep::Asleep.missed(true, Complete));
+    }
+
+    #[test]
+    fn knows_where_the_user_pressed() {
+        let url = |url: &str| Url::parse(url).ok();
+        let mut tab = Tab { url: url("https://a.example/"), ..Tab::default() };
+        assert!(!tab.was_pressed());
+        tab.pressed_on = tab.url.clone();
+        assert!(tab.was_pressed());
+        // That was on the page before.
+        tab.url = url("https://a.example/next");
+        assert!(!tab.was_pressed());
+    }
+
+    #[test]
+    fn sleeps_sooner_without_room() {
+        let left_at = Instant::now();
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        let (sleeps_at, look_at) = bedtime(left_at, minutes(10), false, left_at);
+        assert_eq!((sleeps_at, look_at), (left_at + minutes(10), left_at + minutes(1)));
+        // From then on it looks now and then.
+        let later = left_at + minutes(5);
+        let (sleeps_at, look_at) = bedtime(left_at, minutes(10), false, later);
+        assert_eq!((sleeps_at, look_at), (left_at + minutes(10), later + LOOK_FOR_ROOM));
+        assert_eq!(bedtime(left_at, minutes(10), true, later).0, left_at + minutes(1));
+        // Never later than the user wants.
+        let soon = Duration::from_secs(30);
+        assert_eq!(bedtime(left_at, soon, true, left_at).0, left_at + soon);
     }
 }

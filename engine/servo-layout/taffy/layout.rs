@@ -50,7 +50,8 @@ use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
 };
 use crate::sizing::{
-    ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
+    ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
+    RatioDependentBlockSize, Size,
     SizeConstraint, Sizes, compute_ratio_dependent_block_size,
 };
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
@@ -333,7 +334,7 @@ struct TaffyChildInFlowLayoutRecord {
     preferred_aspect_ratio: Option<AspectRatio>,
     lazy_block_size_fixed: Option<Au>,
     block_sizes: Sizes,
-    ratio_dependent_block_size: Option<Au>,
+    ratio_dependent_block_size: Option<RatioDependentBlockSize>,
     old_content_size: LogicalVec2<Au>,
     old_content_block_size: Au,
     old_baselines: Baselines,

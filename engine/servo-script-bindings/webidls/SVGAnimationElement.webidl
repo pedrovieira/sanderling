@@ -20,6 +20,12 @@ interface SVGAnimationElement : SVGElement {
   undefined beginElementAt(float offset);
   undefined endElement();
   undefined endElementAt(float offset);
+
+  // From SVGTests.
+  [SameObject] readonly attribute SVGStringList requiredExtensions;
+  [SameObject] readonly attribute SVGStringList systemLanguage;
+
+  // From SVGURIReference.
+  [SameObject] readonly attribute SVGAnimatedString href;
 };
 
-//SVGAnimationElement includes SVGTests;

@@ -1421,6 +1421,7 @@ pub(crate) fn handle_will_send_keys(
             html_element.Focus(
                 cx,
                 &FocusOptions {
+                    focusVisible: None,
                     preventScroll: true,
                 },
             );
@@ -1458,8 +1459,12 @@ pub(crate) fn handle_will_send_keys(
             let length = textarea_element.Value().len_utf16().0;
             let _ = textarea_element.SetSelectionRange(length, length, None);
         } else if html_element_is_editable(&element) {
-            // Added for Sanderling.
-            if let Some(selection) = element.owner_document().GetSelection(cx) {
+            // Added for Sanderling. A caret that is in the element already stays where it is.
+            if let Some(selection) = element.owner_document().GetSelection(cx) &&
+                !selection.GetAnchorNode(cx).is_some_and(|anchor| {
+                    element.upcast::<Node>().is_inclusive_ancestor_of(&anchor)
+                })
+            {
                 let _ = selection.SelectAllChildren(cx, element.upcast());
                 let _ = selection.CollapseToEnd(cx);
             }
@@ -1839,6 +1844,7 @@ fn clear_a_resettable_element(cx: &mut JSContext, element: &Element) -> Result<(
     html_element.Focus(
         cx,
         &FocusOptions {
+            focusVisible: None,
             preventScroll: true,
         },
     );
@@ -2001,6 +2007,7 @@ pub(crate) fn handle_element_click(
                                 html_element.Focus(
                                     cx,
                                     &FocusOptions {
+                                        focusVisible: None,
                                         preventScroll: true,
                                     },
                                 );

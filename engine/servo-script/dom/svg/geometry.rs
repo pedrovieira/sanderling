@@ -16,13 +16,16 @@ use kurbo::{
     Affine, BezPath, Cap, Join, ParamCurve, ParamCurveArclen, ParamCurveNearest, Point, Rect, Shape,
     Stroke, StrokeOpts,
 };
+use layout_api::DrawnClipPath;
 use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::visibility::T as Visibility;
 use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::servo_arc::Arc as ServoArc;
+use style::values::generics::basic_shape::ClipPath;
 use style::values::generics::svg::SVGPaintKind;
 use style::values::generics::transform::{GenericMatrix, GenericTransform, GenericTransformOperation};
 use style::values::specified;
+use style_traits::ToCss;
 use svgtypes::{
     PointsParser, SimplePathSegment, SimplifyingPathParser, TransformListParser, TransformListToken,
 };
@@ -37,6 +40,7 @@ use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::svg::inline_svg;
 use crate::dom::svg::svganimationelement::MOTION;
+use crate::dom::svg::svgclippathelement::SVGClipPathElement;
 use crate::dom::svg::svgelement::drawn_attribute;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
@@ -193,6 +197,11 @@ fn outline(element: &Element, style: &Style, viewport: (f64, f64)) -> Option<Bez
 /// The outline that the data of a path describes. After a mistake, what comes before it counts.
 /// <https://svgwg.org/svg2-draft/paths.html#PathDataErrorHandling>
 pub(crate) fn path_outline(data: &str) -> BezPath {
+    // The parser does not know that a form feed is white space.
+    let data = &*match data.contains('\x0C') {
+        true => std::borrow::Cow::Owned(data.replace('\x0C', " ")),
+        false => std::borrow::Cow::Borrowed(data),
+    };
     let mut path = BezPath::new();
     for segment in SimplifyingPathParser::from(data).map_while(Result::ok) {
         match segment {
@@ -248,6 +257,105 @@ fn is_hidden(style: &Style) -> bool {
         .is_some_and(|style| style.get_box().display.is_none())
 }
 
+/// What a `<clipPath>` leaves of a box in the page. Nothing for other elements and for those with
+/// text in them, which cannot be drawn this way.
+/// <https://drafts.fxtf.org/css-masking/#ClipPathElement>
+pub(crate) fn clip_path(cx: &mut JSContext, element: &Element) -> Option<DrawnClipPath> {
+    if !element.is::<SVGClipPathElement>() {
+        return None;
+    }
+    let is_relative = drawn_attribute(element, &LocalName::from("clipPathUnits"))
+        .is_some_and(|units| &*units == "objectBoundingBox");
+    let viewport = if is_relative {
+        (1., 1.)
+    } else {
+        viewport_around(cx, element)
+    };
+    let around = own_transform(cx, element, viewport);
+    let children: Vec<_> = element
+        .upcast::<Node>()
+        .children()
+        .filter_map(DomRoot::downcast::<Element>)
+        .filter(|child| child.is_svg_element())
+        .collect();
+    let mut shapes = Vec::new();
+    for child in children {
+        let transform = around * own_transform(cx, &child, viewport);
+        let (shape, transform) = if &**child.local_name() == "use" {
+            let Some(target) = used_element(cx, &child) else {
+                continue;
+            };
+            let style = child.style_without_reflow();
+            let x = property_length(&child, &style, ("x", LonghandId::X), viewport.0);
+            let y = property_length(&child, &style, ("y", LonghandId::Y), viewport.1);
+            let place = Affine::translate((x.unwrap_or(0.), y.unwrap_or(0.)));
+            let own = own_transform(cx, &target, viewport);
+            (target, transform * place * own)
+        } else {
+            (child, transform)
+        };
+        let style = shape.style_without_reflow();
+        let is_invisible = style
+            .as_ref()
+            .is_some_and(|style| style.get_inherited_box().visibility != Visibility::Visible);
+        if is_hidden(&style) || is_invisible {
+            continue;
+        }
+        if matches!(&**shape.local_name(), "text" | "tspan" | "textPath") {
+            return None;
+        }
+        if matches!(&**shape.local_name(), "image" | "foreignObject") {
+            continue;
+        }
+        let Some(mut outline) = outline(&shape, &style, viewport) else {
+            continue;
+        };
+        outline.apply_affine(transform);
+        let is_even_odd = match &style {
+            Some(style) => {
+                let id = PropertyDeclarationId::Longhand(LonghandId::ClipRule);
+                style.computed_value_to_string(id) == "evenodd"
+            },
+            None => drawn_attribute(&shape, &LocalName::from("clip-rule"))
+                .is_some_and(|rule| rule.trim() == "evenodd"),
+        };
+        shapes.push((outline, is_even_odd));
+    }
+    if let [(outline, is_even_odd)] = &mut *shapes {
+        return Some(DrawnClipPath {
+            outline: std::mem::take(outline),
+            is_even_odd: *is_even_odd,
+            is_relative,
+        });
+    }
+    // Together they leave what is in any of them. So all have to go around in the same direction.
+    let mut all = BezPath::new();
+    for (outline, _) in shapes {
+        if outline.area() < 0. {
+            all.extend(outline.reverse_subpaths());
+        } else {
+            all.extend(outline);
+        }
+    }
+    Some(DrawnClipPath {
+        outline: all,
+        is_even_odd: false,
+        is_relative,
+    })
+}
+
+/// The element that a `<use>` shows.
+fn used_element(cx: &mut JSContext, element: &Element) -> Option<DomRoot<Element>> {
+    let link = element
+        .get_attribute_string_value(&LocalName::from("href"))
+        .or_else(|| element.get_attribute_string_value(&LocalName::from("xlink:href")))?;
+    let id = DOMString::from(link.trim().strip_prefix('#')?);
+    element
+        .owner_document()
+        .GetElementById(cx, id)
+        .filter(|target| target.is_svg_element())
+}
+
 /// The space that an element takes up in its own units, without its strokes.
 /// <https://svgwg.org/svg2-draft/coords.html#BoundingBoxes>
 pub(crate) fn bounding_box(cx: &mut JSContext, element: &Element) -> Rect {
@@ -280,14 +388,7 @@ fn bounds(
             Some(Rect::new(x, y, x + width as f64, y + height as f64))
         },
         "use" => {
-            let link = element
-                .get_attribute_string_value(&LocalName::from("href"))
-                .or_else(|| element.get_attribute_string_value(&LocalName::from("xlink:href")))?;
-            let id = DOMString::from(link.trim().strip_prefix('#')?);
-            let target = element
-                .owner_document()
-                .GetElementById(cx, id)
-                .filter(|target| target.is_svg_element())?;
+            let target = used_element(cx, element)?;
             let target_bounds = bounds(cx, &target, viewport, depth + 1)?;
             let x = property_length(element, &style, ("x", LonghandId::X), viewport.0);
             let y = property_length(element, &style, ("y", LonghandId::Y), viewport.1);
@@ -336,15 +437,19 @@ fn own_transform(cx: &mut JSContext, element: &Element, viewport: (f64, f64)) ->
     let motion = drawn_attribute(element, &LocalName::from(MOTION))
         .map_or(Affine::IDENTITY, |motion| matrix_of_attribute(&motion));
     if let Some(style) = element.style_without_reflow() {
-        let boundaries = |cx: &mut JSContext| {
-            let bounds = bounds(cx, element, viewport, 1).unwrap_or(Rect::ZERO);
+        let boundaries = |stroke: Option<f32>| {
+            let around = stroke.unwrap_or(0.) as f64 / 2.;
+            let bounds = bounds(cx, element, viewport, 1)
+                .unwrap_or(Rect::ZERO)
+                .inflate(around, around);
             UntypedRect::new(
                 UntypedPoint2D::new(bounds.x0 as f32, bounds.y0 as f32),
                 UntypedSize2D::new(bounds.width() as f32, bounds.height() as f32),
             )
         };
-        let size = (viewport.0 as f32, viewport.1 as f32);
-        if let Some(matrix) = inline_svg::css_transform(&style, size, || boundaries(cx)) {
+        let size = || (viewport.0 as f32, viewport.1 as f32);
+        let attribute = || Some(product(&transform_attribute(element)));
+        if let Some(matrix) = inline_svg::css_transform(&style, attribute, size, boundaries) {
             return motion * Affine::new(matrix.map(f64::from));
         }
     }
@@ -376,6 +481,9 @@ pub(crate) fn css_matrix(value: &str) -> specified::Transform {
 }
 
 fn parse_transforms(value: &str) -> Vec<TransformItem> {
+    if inline_svg::has_comma_too_many(value) {
+        return Vec::new();
+    }
     TransformListParser::from(value)
         .map(|token| token.map(TransformItem))
         .collect::<Result<_, _>>()
@@ -587,16 +695,58 @@ fn child_at(
                     (pointer_events(&child).as_deref() == Some("bounding-box") &&
                         bounds(cx, &child, viewport, 0)
                             .is_some_and(|bounds| bounds.contains(point)))
-                    .then_some(child)
+                    .then(|| child.clone())
                 })
             },
-            _ => is_hit(cx, &child, &style, viewport, point).then_some(child),
+            _ => is_hit(cx, &child, &style, viewport, point).then(|| child.clone()),
         };
-        if found.is_some() {
+        if found.is_some() && !is_clipped_away(cx, &child, &style, viewport, point) {
             return found;
         }
     }
     None
+}
+
+/// Whether the `<clipPath>` of an element leaves nothing of it at a point, in its own units.
+fn is_clipped_away(
+    cx: &mut JSContext,
+    element: &Element,
+    style: &Style,
+    viewport: (f64, f64),
+    point: Point,
+) -> bool {
+    let url = match style.as_ref().map(|style| &style.get_svg().clip_path) {
+        Some(ClipPath::Url(url)) => Some(url.to_css_string()),
+        _ => drawn_attribute(element, &LocalName::from("clip-path")).map(|url| url.to_string()),
+    };
+    let Some(id) = url.as_deref().and_then(inline_svg::id_in_url) else {
+        return false;
+    };
+    // If there is no such element, or it has text in it, nothing is cut away here.
+    let Some(clip) = inline_svg::find(cx, element, id.as_ref()) else {
+        return false;
+    };
+    let Some(clip) = clip_path(cx, &clip) else {
+        return false;
+    };
+    let point = if clip.is_relative {
+        let Some(bounds) = bounds(cx, element, viewport, 0).filter(|bounds| !bounds.is_zero_area())
+        else {
+            return true;
+        };
+        Point::new(
+            (point.x - bounds.x0) / bounds.width(),
+            (point.y - bounds.y0) / bounds.height(),
+        )
+    } else {
+        point
+    };
+    let winding = clip.outline.winding(point);
+    if clip.is_even_odd {
+        winding % 2 == 0
+    } else {
+        winding == 0
+    }
 }
 
 /// Which parts of an element take the events of the mouse, by the attribute `pointer-events`. Of
@@ -649,11 +799,9 @@ fn is_hit(
     };
 
     let name = &**element.local_name();
-    let Some(outline) = outline(element, style, viewport) else {
-        // Text counts with the space between its letters.
-        return bounds(cx, element, viewport, 0).is_some_and(|bounds| bounds.contains(point));
-    };
-    if outline.is_empty() {
+    // Pictures are not painted with these.
+    let is_picture = matches!(name, "image" | "foreignObject");
+    if !fill && !stroke && !is_picture {
         return false;
     }
     let width = style_values
@@ -663,6 +811,14 @@ fn is_hit(
     } else {
         0.
     };
+    let Some(outline) = outline(element, style, viewport) else {
+        // Text counts with the space between its letters.
+        return bounds(cx, element, viewport, 0)
+            .is_some_and(|bounds| bounds.inflate(half_width, half_width).contains(point));
+    };
+    if outline.is_empty() {
+        return false;
+    }
     // Corners and ends of lines can go further out than the middle of the line.
     let joins = property_length(
         element,
@@ -675,7 +831,7 @@ fn is_hit(
     if !box_with_stroke.contains(point) {
         return false;
     }
-    if matches!(name, "image" | "foreignObject") {
+    if is_picture {
         return true;
     }
     if fill && name != "line" && is_inside(&outline, style, point) {

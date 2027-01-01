@@ -218,8 +218,10 @@ fn looks_into_storage() {
     web_storage(&browser, &client, port);
     databases(&browser);
     cookies(&browser, &address);
-    let error = browser.ask("CacheStorage.requestCacheNames", json!({})).unwrap_err();
-    assert!(error.message.contains("no cache storage"), "{}", error.message);
+    let caches = || browser.get("CacheStorage.requestCacheNames", json!({}))["caches"].clone();
+    assert_eq!(caches(), json!([]));
+    assert_eq!(browser.run("caches.open('kept').then(() => 'made')"), "made");
+    assert_eq!(caches()[0]["cacheName"], "kept");
 
     drop((client, browser));
     let _ = std::fs::remove_dir_all(folder);

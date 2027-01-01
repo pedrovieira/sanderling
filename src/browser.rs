@@ -7,10 +7,12 @@ mod address_clicks;
 mod address_menu;
 mod app_links;
 mod bookmark_bar;
+mod capture;
 mod extension_installs;
 mod extension_moves;
 mod extension_panels;
 mod extension_store;
+mod capturing;
 mod counting;
 pub(crate) mod devtools;
 mod dropping;
@@ -107,6 +109,7 @@ use crate::frame::{self, Frame};
 use crate::full_screen_note::FullScreenNote;
 use crate::history::History;
 use crate::import::{self, sign_ins};
+use crate::capture_dialog::CaptureDialog;
 use crate::import_dialog::{self, ImportDialog};
 use crate::keys;
 #[cfg(target_os = "macos")]
@@ -117,6 +120,7 @@ use crate::sealing;
 use crate::notice::Notice;
 use crate::notices::Notices;
 use crate::on_screen;
+use crate::capture_sign::CaptureSign;
 use crate::overlay::{Outcome, Overlay, Room};
 use crate::page_note::{self, PageNote};
 use crate::picture;
@@ -371,6 +375,7 @@ struct Browser {
     /// Lists, menus and messages of pages. Only those of the active tab show.
     overlays: Vec<Overlay>,
     app_links: app_links::AppLinks,
+    capturing: capture::Capturing,
     tabs: Rc<Tabs>,
     servo: Servo,
     strip: Strip,
@@ -423,6 +428,10 @@ struct Browser {
     data: Option<PathBuf>,
     settings: Settings,
     import: Option<ImportDialog>,
+    /// For choosing what an extension may record.
+    capture_dialog: Option<CaptureDialog>,
+    /// When the page's picture last went to a recording.
+    last_shot: Option<Instant>,
     /// Cookies from another browser that the engine is still taking in.
     sign_ins: Option<sign_ins::Adding>,
     waker: Waker,
@@ -714,6 +723,7 @@ impl Browser {
             servo_theme(theme),
         );
         pop_ups::choose(&tabs, &settings);
+        capture::choose(&tabs, &settings);
         tabs.devtools_wanted.set(settings.devtools_width);
         let id = shared.windows.add(tabs.clone());
         tabs.zoom.set(settings.zoom.unwrap_or(1.0));
@@ -767,6 +777,7 @@ impl Browser {
             has_saved_pdf: None,
             overlays: Vec::new(),
             app_links: app_links::AppLinks::default(),
+            capturing: capture::Capturing::new(context.clone()),
             tabs,
             servo,
             strip,
@@ -800,6 +811,8 @@ impl Browser {
             data,
             settings,
             import: None,
+            capture_dialog: None,
+            last_shot: None,
             sign_ins: None,
             waker: waker.clone(),
             is_closing: false,
@@ -894,7 +907,7 @@ impl Browser {
             browser.offer_session();
         } else if browser.settings.reopen_tabs && browser.has_last_session {
             let asked_for = browser.tabs.id_at(0).filter(|_| has_address);
-            browser.reopen_session();
+            browser.reopen_session(browser.settings.start_asleep);
             if let Some(index) = asked_for.and_then(|tab| browser.tabs.index_of(tab)) {
                 // What the user has just asked for, such as a link in a mail, stays in front.
                 browser.tabs.activate(index);
@@ -940,6 +953,7 @@ impl Browser {
         self.tabs.clean_up();
         self.update_controls();
         self.update_app_links();
+        self.update_captures();
         self.update_password_windows();
         self.update_passkeys();
         self.open_chosen_files();
@@ -954,6 +968,7 @@ impl Browser {
         if changes.has_new_notices {
             self.update_notices();
         }
+        self.update_capture_dialog();
         self.update_from_extensions();
         let is_switched = self.tabs.is_switched.take();
         if changes.has_new_buttons || is_switched {
@@ -984,6 +999,7 @@ impl Browser {
             self.point();
             self.tabs.is_changed.set(true);
         }
+        self.update_protected_note(is_switched);
         self.update_pop_ups(is_switched);
         self.update_store_offer();
         if changes.has_new_downloads {
@@ -1173,6 +1189,7 @@ impl Browser {
         if let Some(page) = page {
             page.paint();
         }
+        self.show_to_captures();
         if self.tabs.strip_height() > 0 {
             // A minimized window has no size on Windows. When it is back, the strip counts as changed.
             let has_room = self.window.inner_size().width > 0;
@@ -1190,6 +1207,7 @@ impl Browser {
                     self.downloads_view,
                     &self.buttons,
                     self.bookmarks.as_ref().map(|_| &self.bookmarks_view),
+                    self.capturing.sign.as_ref(),
                     self.is_bookmarked,
                     self.drop,
                     self.hovered,
@@ -1258,7 +1276,11 @@ impl Browser {
             dialog.draw(self.theme);
             self.draw_focus();
         }
+        if let Some(dialog) = &mut self.capture_dialog {
+            dialog.draw(&mut self.fonts, self.theme);
+        }
         // On top of everything that a page can have shown.
+        self.draw_small_capture_sign();
         if let Some(site) = self.tabs.fills_screen() {
             let room = self.room();
             (self.full_screen_note).draw(&site, &mut self.fonts, self.theme, room);
@@ -1345,6 +1367,7 @@ impl Browser {
             self.downloads_view,
             &self.buttons,
             self.bookmarks.as_ref().map(|_| &self.bookmarks_view),
+            self.capturing.sign.as_ref(),
             self.is_bookmarked,
             self.drop,
             self.hovered,
@@ -1480,6 +1503,10 @@ impl Browser {
                 &click.info,
             ),
             Outcome::OpenApp(url) => self.open_app(url),
+            Outcome::Consent(page, consent, chosen) => {
+                self.capture_answered(page, consent, &chosen);
+            }
+            Outcome::Share(page, chosen) => self.screen_chosen(page, chosen),
             Outcome::Stays | Outcome::Closed => {}
         }
         self.window.request_redraw();
@@ -1539,6 +1566,9 @@ impl Browser {
         if let Some(dialog) = &mut self.import {
             dialog.theme_changed();
         }
+        if let Some(dialog) = &mut self.capture_dialog {
+            dialog.theme_changed();
+        }
         if let Some(printing) = &mut self.printing {
             printing.window.theme_changed();
         }
@@ -1579,6 +1609,9 @@ impl Browser {
         if let Some(dialog) = &mut self.import {
             dialog.arrange(&mut self.fonts, room);
         }
+        if let Some(dialog) = &mut self.capture_dialog {
+            dialog.arrange(&mut self.fonts, room);
+        }
         if let Some(printing) = &mut self.printing {
             printing.window.arrange(room);
         }
@@ -1586,6 +1619,9 @@ impl Browser {
 
     fn overlay_key(&mut self, event: &KeyEvent) {
         let modifiers = self.modifiers;
+        if self.go_to_consent(event) {
+            return;
+        }
         self.use_overlay(|overlay| {
             let is_list = !overlay.is_dialog() && !overlay.is_color();
             match &event.logical_key {
@@ -1886,6 +1922,11 @@ impl Browser {
         {
             self.window.request_redraw();
         }
+        if let Some(dialog) = &mut self.capture_dialog
+            && dialog.mouse_moved(self.cursor)
+        {
+            self.window.request_redraw();
+        }
         if let Some(printing) = &mut self.printing
             && printing.window.mouse_moved(self.cursor)
         {
@@ -1907,6 +1948,7 @@ impl Browser {
         // Nothing else on the page works while a list or a message is open.
         let is_covered = overlay.is_some()
             || self.import.is_some()
+            || self.capture_dialog.is_some()
             || self.printing.is_some()
             || has_password_window;
         if overlay.is_some_and(|overlay| overlay.mouse_moved(self.cursor)) {
@@ -2057,6 +2099,17 @@ impl Browser {
             self.pressed = None;
             self.release_bookmark(drag);
             return self.point();
+        }
+        if is_down
+            && self.is_on_page_area()
+            && let Some(dialog) = &mut self.capture_dialog
+        {
+            self.pressed = Some(Pressed::List);
+            if button == MouseButton::Left {
+                let wish = dialog.click(self.cursor);
+                self.use_capture_dialog(wish);
+            }
+            return;
         }
         if is_down && (self.press_on_notices() || self.press_on_suggestions(button)) {
             self.pressed = Some(Pressed::List);
@@ -2369,6 +2422,9 @@ impl Browser {
                 self.tabs.open(None, true);
             }
             (Target::SideToggle, _) => self.fold_side(),
+            (Target::StopCapture, MouseButton::Left) => self.tabs.stop_captures(),
+            (Target::Capture, MouseButton::Left) => self.show_capturing_tab(),
+            (Target::StopCapture | Target::Capture, _) => {}
             (Target::SideEdge, _) => self.press_on_side_edge(),
             (Target::Back, _) => self.back(),
             (Target::Forward, _) => self.forward(),
@@ -2403,6 +2459,10 @@ impl Browser {
             .is_some_and(|suggestions| suggestions.contains(self.cursor));
         if is_on_suggestions || self.scroll_menu(y) {
             return;
+        }
+        if let Some(dialog) = &mut self.capture_dialog {
+            dialog.scroll(y);
+            return self.window.request_redraw();
         }
         if self.printing.is_some() {
             return self.scroll_printing(y);
@@ -2454,7 +2514,7 @@ impl Browser {
 
     fn use_key(&mut self, event: &KeyEvent) {
         let is_down = event.state == ElementState::Pressed;
-        if self.watch_alt(event) {
+        if self.capture_dialog_key(event) || self.watch_alt(event) {
             return;
         }
         if is_down {
@@ -3031,6 +3091,9 @@ impl App {
         let changes = shared.take_changes();
         for window in &mut self.windows {
             window.update(&changes);
+            if window.tabs.look_for_captures() {
+                window.update_notices();
+            }
         }
         self.answer_settings_pages(&shared, changes.has_update_news);
         self.share_changes(&shared);
@@ -3500,6 +3563,7 @@ fn view<'a>(
     downloads: Option<DownloadsView>,
     extensions: &'a [ButtonView],
     bookmarks: Option<&'a BookmarksView>,
+    capture: Option<&'a CaptureSign>,
     is_bookmarked: Option<bool>,
     drop: Option<DropPlace>,
     hovered: Option<Target>,
@@ -3525,6 +3589,7 @@ fn view<'a>(
         downloads,
         extensions,
         bookmarks: bookmarks.filter(|_| tabs.shows_bookmarks.get()),
+        capture,
         is_bookmarked,
         drop,
         hovered,
@@ -3588,10 +3653,15 @@ fn start_engine(
     let disk_cache = disk_cache.as_ref().and_then(|path| path.to_str());
 
     let has_webgl = cfg!(feature = "webgl") && settings.webgl.unwrap_or(true);
+    if let Some(profile) = &profile {
+        crate::capture::keep_names_in(profile.clone());
+    }
+    crate::capture::prepare_echo();
     // Private windows are a process of their own.
     if private::is_private() || !settings.guess_links.unwrap_or(true) {
         net::link_guesses::turn_off();
     }
+    sanderling_media::set_hardware_decoding(settings.hardware_decoding.unwrap_or(true));
     if private::is_private() || !settings.machine_code.unwrap_or(true) {
         servo::turn_off_stored_machine_code();
     }

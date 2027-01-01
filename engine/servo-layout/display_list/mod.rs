@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use app_units::{AU_PER_PX, Au};
 use clip::Clip;
-pub(crate) use clip::{ClipId, outline_of_float};
+pub(crate) use clip::{ClipId, outline_of_float, rounded_rect_of_shape};
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
 use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
@@ -20,6 +20,7 @@ use servo_base::id::{PipelineId, ScrollTreeNodeId};
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
 use servo_url::ServoUrl;
+use smallvec::{SmallVec, smallvec};
 use style::Zero;
 use style::color::{AbsoluteColor, ColorSpace};
 use style::computed_values::background_blend_mode::SingleComputedValue as BackgroundBlendMode;
@@ -28,6 +29,7 @@ use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
+use style::computed_values::text_decoration_skip_ink::T as TextDecorationSkipInk;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
@@ -87,6 +89,7 @@ mod painted_region;
 mod scroll_bars;
 mod scrolled_away;
 mod stacking_context;
+pub(crate) mod widgets;
 
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use masks::Masks;
@@ -179,6 +182,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Sanderling: whether the user prefers dark colors.
     prefers_dark: bool,
 
+    /// Sanderling: what the page's `<meta name=color-scheme>` says.
+    page_color_schemes: ColorSchemeFlags,
+
     /// Sanderling: the elements to name, and those named so far with their opacity.
     fading_names: &'a Names,
     /// Sanderling: which transforms get a name, see [`crate::moves`].
@@ -255,6 +261,16 @@ impl InspectorHighlight {
 }
 
 impl DisplayListBuilder<'_> {
+    /// Sanderling: whether something with this style is drawn in dark colors.
+    fn is_dark(&self, style: &ComputedValues) -> bool {
+        let mut schemes = style.get_inherited_ui().color_scheme_bits();
+        if schemes.is_empty() {
+            schemes = self.page_color_schemes;
+        }
+        schemes.contains(ColorSchemeFlags::DARK) &&
+            (self.prefers_dark || !schemes.contains(ColorSchemeFlags::LIGHT))
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn build(
         stacking_context_tree: &mut StackingContextTree,
@@ -270,6 +286,7 @@ impl DisplayListBuilder<'_> {
         frame_focused: bool,
         caret_place: Option<CaretPlace>,
         prefers_dark: bool,
+        page_color_schemes: ColorSchemeFlags,
         fading_names: &Names,
         moving_nodes: &MovingNodes,
         fading: &mut Vec<FadingFragment>,
@@ -322,7 +339,7 @@ impl DisplayListBuilder<'_> {
         scratch.clip_map.clear();
         scratch
             .clip_map
-            .reserve(stacking_context_tree.clip_store.0.len());
+            .reserve(stacking_context_tree.clip_store.clips.len());
         scratch.glyph_buffer.clear();
         scratch.painted_frames.clear();
 
@@ -347,6 +364,7 @@ impl DisplayListBuilder<'_> {
             may_have_repaired_styles,
             shell_background_color,
             prefers_dark,
+            page_color_schemes,
             fading_names,
             moving_nodes,
             fading,
@@ -368,7 +386,7 @@ impl DisplayListBuilder<'_> {
 
         builder.add_all_spatial_nodes();
 
-        for clip in stacking_context_tree.clip_store.0.iter() {
+        for clip in stacking_context_tree.clip_store.clips.iter() {
             builder.add_clip_to_display_list(clip);
         }
 
@@ -1493,9 +1511,7 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         };
 
         // Sanderling: a page that asks for dark colors gets light text, so it needs a dark canvas.
-        let schemes = fragment.style().get_inherited_ui().color_scheme_bits();
-        let is_canvas_dark = schemes.contains(ColorSchemeFlags::DARK) &&
-            (self.prefers_dark || !schemes.contains(ColorSchemeFlags::LIGHT));
+        let is_canvas_dark = self.is_dark(&fragment.style());
 
         // This can happen if the root fragment does not have a `<body>` child (either because it is
         // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
@@ -1688,7 +1704,7 @@ impl Fragment {
                     parent_style,
                     builder,
                     rect,
-                    &fragment.font_metrics,
+                    fragment,
                     decoration,
                 );
             }
@@ -1725,6 +1741,27 @@ impl Fragment {
                 builder.glyph_buffer,
                 fragment.font_key,
                 rgba(glyph_fill_color),
+                None,
+            );
+        }
+
+        if let Some(emphasis) = &fragment.emphasis {
+            builder.glyph_buffer.clear();
+            emphasis.for_each_glyph(fragment, baseline_origin, |index, point| {
+                builder.glyph_buffer.push(GlyphInstance { index, point });
+            });
+            let bounds = rect
+                .inflate(largest_advance * 2, fragment.font_metrics.line_gap * 2)
+                .to_webrender();
+            let common = builder.common_properties(state, bounds, parent_style);
+            let color = parent_style
+                .painted_color(|style| &style.get_inherited_text().text_emphasis_color);
+            builder.webrender_display_list_builder.push_text(
+                &common,
+                bounds,
+                &builder.glyph_buffer,
+                emphasis.font_key,
+                rgba(color),
                 None,
             );
         }
@@ -1776,7 +1813,7 @@ impl Fragment {
                 parent_style,
                 builder,
                 rect,
-                &fragment.font_metrics,
+                fragment,
                 TextDecorationLine::LINE_THROUGH,
             );
         }
@@ -1792,9 +1829,21 @@ impl Fragment {
         parent_style: &ServoArc<ComputedValues>,
         builder: &mut DisplayListBuilder,
         rect: PhysicalRect<Au>,
-        font_metrics: &FontMetrics,
+        fragment: &TextFragment,
         text_decoration_line: TextDecorationLine,
     ) {
+        let font_metrics = &fragment.font_metrics;
+        let baseline = (rect.origin.y + font_metrics.ascent).to_f32_px();
+        // Sanderling: lines leave a gap where letters reach into them.
+        let skips_ink = matches!(
+            text_decoration_line,
+            TextDecorationLine::UNDERLINE | TextDecorationLine::OVERLINE
+        ) && match parent_style.get_inherited_text().text_decoration_skip_ink {
+            TextDecorationSkipInk::Auto => !fragment.is_east_asian,
+            TextDecorationSkipInk::None => false,
+            TextDecorationSkipInk::All => true,
+        };
+
         let font_size = parent_style.get_font().font_size;
         let dppx = builder.device_pixel_ratio.get();
         let resolve_thickness = |thickness: &TextDecorationThickness| -> Au {
@@ -1857,14 +1906,19 @@ impl Fragment {
                 TextDecorationLine::LINE_THROUGH => (
                     text_decoration.color,
                     text_decoration.style,
-                    font_metrics.ascent - font_metrics.strikeout_offset,
+                    // A thicker line grows on both sides.
+                    font_metrics.ascent - font_metrics.strikeout_offset -
+                        (resolve_thickness(&text_decoration.thickness) -
+                            resolve_thickness(&TextDecorationThickness::Auto))
+                        .scale_by(0.5),
                     resolve_thickness(&text_decoration.thickness),
                 ),
                 // <https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-line-overline>
                 TextDecorationLine::OVERLINE => (
                     text_decoration.color,
                     text_decoration.style,
-                    Au::zero(),
+                    // This is above the text, however thick it is.
+                    -resolve_thickness(&text_decoration.thickness),
                     resolve_thickness(&text_decoration.thickness),
                 ),
                 _ => unreachable!("Got unexpected text decoration line"),
@@ -1884,31 +1938,42 @@ impl Fragment {
                 rect = rect.inflate(0.0, wavy_line_thickness);
             }
 
-            let common_properties = builder.common_properties(state, rect, parent_style);
+            let mut push_line = |builder: &mut DisplayListBuilder, whole: LayoutRect| {
+                let pieces = if skips_ink {
+                    let gap = height.to_f32_px().min(LARGEST_GAP_BESIDE_INK);
+                    pieces_beside_ink(fragment, &builder.glyph_buffer, whole, baseline, gap)
+                } else {
+                    smallvec![whole]
+                };
+                for mut piece in pieces {
+                    let common_properties = builder.common_properties(state, piece, parent_style);
 
-            // In Servo, text decorations can span multiple text fragments. In order to have dots,
-            // dashes, and wavy line segments match up between multiple fragments, this code extends
-            // the painting rect for the decoration types for which this matters to the origin. As
-            // the rectangle starts at the origin, all painted decorations will be in phase. As the
-            // clipping rectangle is left unchanged, the actual painted region remains the size of
-            // the original rectangle.
-            if matches!(
-                style,
-                ComputedTextDecorationStyle::Dotted |
-                    ComputedTextDecorationStyle::Dashed |
-                    ComputedTextDecorationStyle::Wavy,
-            ) {
-                rect.min.x = rect.min.x.min(0.0);
-            }
+                    // In Servo, text decorations can span multiple text fragments. In order to have dots,
+                    // dashes, and wavy line segments match up between multiple fragments, this code extends
+                    // the painting rect for the decoration types for which this matters to the origin. As
+                    // the rectangle starts at the origin, all painted decorations will be in phase. As the
+                    // clipping rectangle is left unchanged, the actual painted region remains the size of
+                    // the original rectangle.
+                    if matches!(
+                        style,
+                        ComputedTextDecorationStyle::Dotted |
+                            ComputedTextDecorationStyle::Dashed |
+                            ComputedTextDecorationStyle::Wavy,
+                    ) {
+                        piece.min.x = piece.min.x.min(0.0);
+                    }
 
-            builder.wr().push_line(
-                &common_properties,
-                &rect,
-                wavy_line_thickness,
-                wr::LineOrientation::Horizontal,
-                &rgba(color),
-                style.to_webrender(),
-            );
+                    builder.wr().push_line(
+                        &common_properties,
+                        &piece,
+                        wavy_line_thickness,
+                        wr::LineOrientation::Horizontal,
+                        &rgba(color),
+                        style.to_webrender(),
+                    );
+                }
+            };
+            push_line(builder, rect);
 
             if style == ComputedTextDecorationStyle::Double {
                 let half_height = (rect.height() / 2.0).floor().max(1.0);
@@ -1916,16 +1981,7 @@ impl Fragment {
                     TextDecorationLine::OVERLINE => -rect.height() - half_height,
                     _ => rect.height() + half_height,
                 };
-                let rect = rect.translate(Vector2D::new(0.0, y_offset));
-                let common_properties = builder.common_properties(state, rect, parent_style);
-                builder.wr().push_line(
-                    &common_properties,
-                    &rect,
-                    wavy_line_thickness,
-                    wr::LineOrientation::Horizontal,
-                    &rgba(color),
-                    style.to_webrender(),
-                );
+                push_line(builder, rect.translate(Vector2D::new(0.0, y_offset)));
             }
         }
     }
@@ -2230,9 +2286,12 @@ impl<'a> BuilderForBoxFragment<'a> {
             .fragment
             .ensure_style_flags_with_style(self.fragment.style());
         self.build_backdrop_filter(builder, state);
-        self.build_background(builder, state);
+        let is_native_widget = self.build_native_widget(builder, state);
+        if !is_native_widget {
+            self.build_background(builder, state);
+        }
         self.build_box_shadow(builder, state);
-        if !sf.contains(BoxStyleFlags::HAS_COLLAPSED_TABLE_BORDERS) {
+        if !is_native_widget && !sf.contains(BoxStyleFlags::HAS_COLLAPSED_TABLE_BORDERS) {
             self.build_border(builder, state);
         }
 
@@ -2267,6 +2326,7 @@ impl<'a> BuilderForBoxFragment<'a> {
         let background_color = painter
             .style
             .painted_color(|style| &style.get_background().background_color);
+        let background_color = widgets::color_of_part(painter.style).unwrap_or(background_color);
         if background_color.alpha > 0.0 {
             // https://drafts.csswg.org/css-backgrounds/#background-color
             // “The background color is clipped according to the background-clip
@@ -2499,13 +2559,12 @@ impl<'a> BuilderForBoxFragment<'a> {
                         image_rendering = wr::ImageRendering::Pixelated;
                     }
                     let default_size: DeviceIntSize =
-                        Size2D::new(size.width * scale, size.height * scale).to_i32();
+                        size_of_picture(size.width * scale, size.height * scale);
                     let preferred_size = layer.as_ref().map(|layer| {
-                        Size2D::new(
+                        size_of_picture(
                             layer.tile_size.width * scale,
                             layer.tile_size.height * scale,
                         )
-                        .to_i32()
                     });
 
                     let Some(image_key) = builder.image_resolver.image_key_from_cached_image(
@@ -2763,7 +2822,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             Err(_) => return false,
             Ok(ResolvedImage::Image { image, size, .. }) => {
                 let scale = builder.device_pixel_ratio.get();
-                let raster_size = Size2D::new(size.width * scale, size.height * scale).to_i32();
+                let raster_size = size_of_picture(size.width * scale, size.height * scale);
                 let Some(key) =
                     builder
                         .image_resolver
@@ -3069,6 +3128,61 @@ fn collect_glyphs(
         }
     }
     (largest_advance, entirely_white_space)
+}
+
+/// The most space that is left on each side of a letter that reaches into a line, as in Chromium.
+const LARGEST_GAP_BESIDE_INK: f32 = 13.0;
+
+/// Sanderling: the parts of a line below or above text that are beside the ink of the letters.
+fn pieces_beside_ink(
+    fragment: &TextFragment,
+    glyphs: &[GlyphInstance],
+    line: LayoutRect,
+    baseline: f32,
+    gap: f32,
+) -> SmallVec<[LayoutRect; 4]> {
+    let mut gaps: SmallVec<[(f32, f32); 8]> = glyphs
+        .iter()
+        .filter_map(|glyph| {
+            // Outlines have their y axis up. Most glyphs have the same offset, which is none.
+            let shift = glyph.point.y - baseline;
+            let (upper, lower) = (
+                baseline - line.min.y + shift,
+                baseline - line.max.y + shift,
+            );
+            let round = |height: f32| (height * 64.0).round() / 64.0;
+            let (left, right) =
+                fragment
+                    .font
+                    .ink_between(glyph.index, round(lower), round(upper))?;
+            Some((glyph.point.x + left - gap, glyph.point.x + right + gap))
+        })
+        .collect();
+    gaps.sort_unstable_by(|one, other| one.0.total_cmp(&other.0));
+
+    let mut pieces = SmallVec::new();
+    let mut start = line.min.x;
+    let mut push = |from: f32, to: f32| {
+        if to > from {
+            pieces.push(LayoutRect::new(
+                LayoutPoint::new(from, line.min.y),
+                LayoutPoint::new(to, line.max.y),
+            ));
+        }
+    };
+    for (left, right) in gaps {
+        push(start, left.min(line.max.x));
+        start = start.max(right);
+    }
+    push(start, line.max.x);
+    pieces
+}
+
+/// Sanderling: the size in which a picture is asked for. A drawing with an extreme shape can come out
+/// larger than any number of pixels.
+fn size_of_picture(width: f32, height: f32) -> DeviceIntSize {
+    let side = |side: f32| if side.is_nan() { 0 } else { side.clamp(0., 1e6) as i32 };
+    DeviceIntSize::new(side(width), side(height))
 }
 
 /// The position of an underline relative to the top of the text fragment box.

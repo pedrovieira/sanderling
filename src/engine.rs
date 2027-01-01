@@ -15,6 +15,8 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     stylo_static_prefs::set_pref!("layout.css.has-selector.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.at-scope.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
+    // Menus and tooltips that a page places next to a button.
+    stylo_static_prefs::set_pref!("layout.css.anchor-positioning.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.style-queries.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.grid-template-subgrid-value.enabled", true);
@@ -30,6 +32,13 @@ pub fn preferences(has_webgl: bool) -> Preferences {
     stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+    // Small text and marks above Japanese and Chinese characters.
+    stylo_static_prefs::set_pref!("layout.css.display-ruby.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.ruby.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.text-emphasis.enabled", true);
+    // Of these, only bold letters and small capitals are ever synthesized.
+    stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.font-size-adjust.enabled", true);
     Preferences {
         // Servo has this switched off. The engine folder has what it lacks.
         dom_indexeddb_enabled: true,
@@ -44,7 +53,9 @@ pub fn preferences(has_webgl: bool) -> Preferences {
         dom_fontface_enabled: true,
         dom_intersection_observer_enabled: true,
         dom_permissions_enabled: true,
+        dom_serviceworker_enabled: true,
         dom_storage_manager_api_enabled: true,
+        dom_webrtc_enabled: true,
         dom_offscreen_canvas_enabled: true,
         dom_visual_viewport_enabled: true,
         // `Element.animate()`.
