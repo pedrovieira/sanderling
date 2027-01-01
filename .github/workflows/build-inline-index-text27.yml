@@ -1,0 +1,15 @@
+name: Build J8 inline index text on Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-inline-index-text27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      revision: 8242efbf64fc7d8db7f30b94f8d2efa6f6ff19f6
+      artifact: linux-inline-index-text-final27
+      fixture: j8-native-index-keys.js
+      expected: index keys ok
