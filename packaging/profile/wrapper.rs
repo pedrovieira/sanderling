@@ -7,6 +7,7 @@
 //!
 //! - `PROFILE_RECORD=folder`: the programs write a record into the folder when they end.
 //! - `PROFILE_USE=file`: the record is used.
+//! - `PROFILE_EXECUTOR_USE=file`: use this record for j8executor when consuming a profile.
 //!
 //! Cargo asks the compiler for its version, and builds everything anew if that is another one. The answer gets a line
 //! with the record's sum, as Cargo wouldn't notice another record otherwise.
@@ -67,13 +68,17 @@ fn main() {
             ("PROFILE_RECORD", "-Cprofile-generate="),
             ("PROFILE_USE", "-Cprofile-use="),
         ] {
-            if let Some(place) = var_os(from) {
+            if let Some(mut place) = var_os(from) {
+                if from == "PROFILE_USE" && name == "j8executor" {
+                    place = var_os("PROFILE_EXECUTOR_USE").unwrap_or(place);
+                }
                 let mut flag = OsString::from(flag);
                 flag.push(place);
                 args.push(flag);
             }
         }
     }
+    let version = args.iter().any(|a| a == "-vV");
     let list = list.map(|list| {
         let own = format!("{list}.record");
         let all: Vec<&str> = args
@@ -84,7 +89,6 @@ fn main() {
         args = vec![format!("@{own}").into()];
         own
     });
-    let version = args.iter().any(|a| a == "-vV");
     let status = Command::new(&compiler).args(&args).status();
     if let Some(list) = list {
         _ = fs::remove_file(list);
@@ -95,6 +99,11 @@ fn main() {
                 let record =
                     fs::read(&place).unwrap_or_else(|e| panic!("{}: {e}", place.display()));
                 println!("record: {:016x}", sum(record));
+                if let Some(executor) = var_os("PROFILE_EXECUTOR_USE") {
+                    let record = fs::read(&executor)
+                        .unwrap_or_else(|e| panic!("{}: {e}", executor.display()));
+                    println!("executor record: {:016x}", sum(record));
+                }
             } else if var_os("PROFILE_RECORD").is_some() {
                 println!("record: made");
             }

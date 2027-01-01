@@ -5,7 +5,10 @@ says so: it was recorded while the browser opened pages (profile-guided optimiza
 only counters of our own code, nothing of the pages.
 
 The x64 MSVC build on Windows uses `windows.profdata.xz`, which combines the shared record with one from Windows.
-Other builds use the shared record. `wrapper.rs` gives each crate the same names
+On native x64 GNU/Linux, `j8executor` uses `linux.profdata.xz` and the rest of the browser uses the shared record.
+The Linux record combines the shared counters with article, mailbox, grid, rail and journal workloads.
+The [recording and merge job](https://github.com/sanderlingbrowser/sanderling/actions/runs/52969167892)
+produces it as `evidence/blended.profdata.xz`. Other builds use the shared record. `wrapper.rs` gives each crate the same names
 everywhere. What is only on one system, or has changed since the record was made, is built as without a record. So it
 need not be made anew for each version, but now and then.
 
