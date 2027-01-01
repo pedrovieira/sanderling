@@ -1,0 +1,55 @@
+name: Assemble one LLVM profile for the Preview 28 executor experiment
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/prepare-executor-profile28.yml]
+permissions:
+  contents: read
+jobs:
+  prepare:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 20414e41bef50aa37f29c55dc0534ff372273e28
+          path: source
+          sparse-checkout: packaging/profile
+          persist-credentials: false
+      - name: Partition function counters and produce one shared ThinLTO summary
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir result profiles
+          git -C source fetch -q --depth=1 origin dd8edb8c20e4f30c2d035167d7db294645b5600c
+          git -C source show dd8edb8c20e4f30c2d035167d7db294645b5600c:packaging/profile/linux.profdata.xz > profiles/native.xz
+          cp source/packaging/profile/often.profdata.xz profiles/shared.xz
+          echo '3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1  profiles/native.xz' | sha256sum -c -
+          echo '6f9329f7f2642feee2ecc37947545700a0c054ab062c945addd07052ce57dc59  profiles/shared.xz' | sha256sum -c -
+          (cd source && rustup component add llvm-tools-preview)
+          tool="$(cd source && rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"
+          "$tool" --version > result/llvm.txt
+          xz -dc profiles/native.xz > profiles/native.profdata
+          xz -dc profiles/shared.xz > profiles/shared.profdata
+          owner=$(cd tools && python3 -B -c 'from verify_profile_partition28 import EXECUTOR; print(EXECUTOR)')
+          "$tool" merge "--function=$owner" profiles/native.profdata -o profiles/executor.profdata
+          "$tool" merge "--no-function=$owner" profiles/shared.profdata -o profiles/other.profdata
+          "$tool" merge profiles/{executor,other}.profdata -o profiles/combined.profdata
+          for input in native shared combined; do
+            "$tool" merge --text "profiles/$input.profdata" -o "profiles/$input.txt"
+          done
+          python3 tools/verify_profile_partition28.py profiles
+          cp profiles/partition.json result/
+          xz -c -4 profiles/combined.profdata > result/linux.profdata.xz
+          sha256sum profiles/{native,shared}.xz > result/inputs.sha256
+          (cd result && sha256sum linux.profdata.xz > profile.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-executor-profile28
+          path: result
+          retention-days: 14
