@@ -1650,36 +1650,32 @@ impl Executor<'_> {
     }
 
     /// As [`Self::call_in_place`] for the running [`Op::Call`] or [`Op::CallNamed`] `w`, which it records too, if that takes no call of the engine's own
-    /// functions. False, and nothing done, if it does. `callee` is from [`Self::callee_short`].
+    /// functions. Returns the prepared callee for the next dispatch. `callee` is from [`Self::callee_short`].
     #[expect(clippy::inline_always, reason = "see `Executor::step_short`")]
     #[inline(always)]
-    fn call_short<'scope, const NAMED: bool>(&self, a: &Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, w: j8bytecode::Insn, caller: &Frame, window: &interp::Window<'scope>, callee: Value<'scope>, budget: &mut Budget<'_>) -> bool {
+    fn call_short<'code, 'scope, const NAMED: bool>(&self, a: &Scope<'scope, '_>, st: &mut State<'scope>, prepared: &ExecutionData, w: j8bytecode::Insn, caller: &Frame, window: &interp::Window<'scope>, callee: Value<'scope>, closure: Closure<'scope>, loaded: &'code Loaded, budget: &mut Budget<'_>) -> Option<&'code ExecutionData> {
         let insn = caller.insn;
         let (argc, base) = (usize::from(w.a()), caller.base + usize::from(w.b()));
         let this = window.get(w.b() + 1);
-        let Some(closure) = callee.as_object().filter(|o| o.get().owner() == a.mc.owner()).and_then(|o| o.closure()) else { return false };
-        let Some(code) = closure.code else { return false };
-        // SAFETY: the code of a function that is alive is, and nothing here collects.
-        let loaded: &Loaded = unsafe { code.get() };
-        let Some(own) = loaded.prepared.get() else { return false };
+        let own = loaded.prepared.get()?;
         let receiver = if !loaded.wraps_this.get() || this.as_object().is_some() {
             this
         } else if this.is_nullish() {
             Value::Object(a.context.global_this())
         } else {
-            return false;
+            return None;
         };
         let params = usize::from(own.params);
         let registers = usize::from(own.registers).max(2 + params);
         let room = st.regs.capacity() >= base + registers && st.frames.len() < st.frames.capacity();
         if loaded.class_constructor || own.keeps_args || !room || Self::at_the_end(st) || a.profiler.is_enabled() || !self.stays_cold(own) {
-            return false;
+            return None;
         }
         if let Some(calls) = prepared.calls.get() {
             let seen = if NAMED { prepared.call_ic(insn) } else { calls.get(prepared.feedback[insn] as usize).map(|(_, seen)| seen) };
             debug_assert!(NAMED || calls[prepared.feedback[insn] as usize].0 as usize == insn, "the feedback of this call");
             if !seen.is_some_and(|seen| seen.again(closure.func)) {
-                return false;
+                return None;
             }
         }
         // An unnamed call already has its callee in the first register.
@@ -1709,7 +1705,7 @@ impl Executor<'_> {
         unsafe {
             put(&mut st.frames, Frame { func: closure.func, loaded: LoadedRef::from(loaded), pc, insn: 0, base, registers, ret, side, argc, note: Frame::SLOW, construct: false });
         }
-        true
+        Some(own)
     }
 
     /// What the running [`Op::Call`] or [`Op::CallNamed`] `w` gives, if it calls one of the engine's functions that only look at what they get, and that
