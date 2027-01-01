@@ -1,0 +1,14 @@
+name: Build alpha-only tile depth optimization on Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-unused-tile-depth28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: cf89c8355a967bb72090486e4d94cb6f8a4d8fcb
+      artifact: linux-unused-tile-depth28
