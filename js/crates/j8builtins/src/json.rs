@@ -100,6 +100,24 @@ fn has_zero_byte(word: u64) -> bool {
 #[inline]
 fn unescaped_prefix(bytes: &[u8]) -> usize {
     let special = |&b: &u8| ESCAPE[usize::from(b)] != 0;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if bytes.len() >= 16 {
+        use core::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setzero_si128, _mm_subs_epu8};
+
+        let (chunks, tail) = bytes.as_chunks::<16>();
+        for (i, chunk) in chunks.iter().enumerate() {
+            // SAFETY: the target has SSE2, and each unaligned load stays inside its 16-byte chunk.
+            let mask = unsafe {
+                let data = _mm_loadu_si128(chunk.as_ptr().cast());
+                let controls = _mm_cmpeq_epi8(_mm_subs_epu8(data, _mm_set1_epi8(31)), _mm_setzero_si128());
+                let quotes = _mm_cmpeq_epi8(data, _mm_set1_epi8(34));
+                let slashes = _mm_cmpeq_epi8(data, _mm_set1_epi8(92));
+                _mm_movemask_epi8(_mm_or_si128(controls, _mm_or_si128(quotes, slashes)))
+            };
+            if mask != 0 { return i * 16 + mask.trailing_zeros() as usize; }
+        }
+        return bytes.len() - tail.len() + tail.iter().position(special).unwrap_or(tail.len());
+    }
     let initial = bytes.len().min(8);
     if let Some(at) = bytes[..initial].iter().position(special) {
         return at;
@@ -1492,6 +1510,19 @@ mod tests {
                     assert_eq!(unescaped_prefix(&bytes), expected);
                 }
                 bytes[at] = b'a';
+            }
+        }
+    }
+
+    #[test]
+    fn first_special_byte_in_unaligned_slices() {
+        for offset in 0..16 {
+            for index in 0..48 {
+                let mut data = [0xff; 80];
+                data[offset + index] = b'\\';
+                data[offset + index + 1] = 0;
+                assert_eq!(unescaped_prefix(&data[offset..offset + 63]), index);
+                assert_eq!(unescaped_prefix(&data[offset..offset + index]), index);
             }
         }
     }
