@@ -232,7 +232,10 @@ impl Window {
         }
         hiding.test_attribute(element, attr);
         match (attr.local_name(), &*attr.value()) {
-            (&local_name!("class"), AttrValue::TokenList(_, classes)) => {
+            (&local_name!("class"), value) => {
+                let Some(classes) = value.tokens_if_present() else {
+                    return;
+                };
                 for class in classes {
                     if !hiding.classes.contains(class) {
                         hiding.classes.insert(class.clone());

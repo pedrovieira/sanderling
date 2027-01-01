@@ -46,6 +46,8 @@ pub enum AttrValue {
     //
     String(String),
     Atom(Atom),
+    /// For a token list whose sole token is also its exact serialization.
+    SingleToken(Atom),
 
     //
     // Variants that support lazy serialization.
@@ -108,7 +110,10 @@ impl From<f64> for AttrValue {
 }
 
 impl From<Vec<Atom>> for AttrValue {
-    fn from(value: Vec<Atom>) -> Self {
+    fn from(mut value: Vec<Atom>) -> Self {
+        if value.len() == 1 {
+            return Self::SingleToken(value.pop().unwrap());
+        }
         Self::TokenList(OnceLock::new(), value)
     }
 }
@@ -201,15 +206,16 @@ pub fn parse_double(string: &str) -> Result<f64, ()> {
 
 impl AttrValue {
     pub fn from_serialized_tokenlist(tokens: String) -> AttrValue {
-        let atoms =
-            split_html_space_chars(&tokens)
-                .map(Atom::from)
-                .fold(vec![], |mut acc, atom| {
-                    if !acc.contains(&atom) {
-                        acc.push(atom)
-                    }
-                    acc
-                });
+        let mut atoms = Vec::new();
+        for token in split_html_space_chars(&tokens) {
+            let atom = Atom::from(token);
+            if token.len() == tokens.len() {
+                return AttrValue::SingleToken(atom);
+            }
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
+        }
         AttrValue::TokenList(tokens.into(), atoms)
     }
 
@@ -314,16 +320,23 @@ impl AttrValue {
         }
     }
 
-    /// Assumes the `AttrValue` is a `TokenList` and returns its tokens
+    /// Returns a token list in document order when this attribute was parsed as one.
+    #[inline]
+    pub fn tokens_if_present(&self) -> Option<&[Atom]> {
+        match self {
+            Self::SingleToken(token) => Some(std::slice::from_ref(token)),
+            Self::TokenList(_, tokens) => Some(tokens),
+            _ => None,
+        }
+    }
+
+    /// Assumes the `AttrValue` is a token list and returns its tokens
     ///
     /// ## Panics
     ///
     /// Panics if the `AttrValue` is not a `TokenList`
     pub fn as_tokens(&self) -> &[Atom] {
-        match *self {
-            AttrValue::TokenList(_, ref tokens) => tokens,
-            _ => panic!("Tokens not found"),
-        }
+        self.tokens_if_present().expect("Tokens not found")
     }
 
     /// Assumes the `AttrValue` is an `Atom` and returns its value
@@ -463,7 +476,7 @@ impl ::std::ops::Deref for AttrValue {
     fn deref(&self) -> &str {
         match self {
             AttrValue::String(value) => &value,
-            AttrValue::Atom(atom) => &atom,
+            AttrValue::Atom(atom) | AttrValue::SingleToken(atom) => atom,
             AttrValue::TokenList(serialization, tokens) => {
                 serialization.get_or_init(|| {
                     // TODO(ajeffrey): Efficient conversion of Vec<Atom> to String

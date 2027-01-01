@@ -2454,7 +2454,7 @@ impl Element {
                 bits |= subtree_filter_bits(&attr.local_name().to_ascii_lowercase());
             }
             if *attr.local_name() == local_name!("class") &&
-                let AttrValue::TokenList(_, classes) = &*attr.value()
+                let Some(classes) = attr.value().tokens_if_present()
             {
                 for class in classes {
                     bits |= subtree_filter_bits(class);
@@ -2640,7 +2640,7 @@ impl Element {
         let value = self.parse_attribute(&ns!(), &local_name, value);
         let mut bits = subtree_filter_bits(&local_name);
         if local_name == local_name!("class") &&
-            let AttrValue::TokenList(_, ref classes) = value
+            let Some(classes) = value.tokens_if_present()
         {
             for class in classes {
                 bits |= subtree_filter_bits(class);
