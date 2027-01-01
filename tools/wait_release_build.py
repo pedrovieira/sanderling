@@ -35,8 +35,12 @@ if __name__ == "__main__":
     parser.add_argument("study", type=Path)
     parser.add_argument("mode", choices=["artifact", "complete"])
     args = parser.parse_args()
-    deadline = time.monotonic() + 75 * 60
-    builds = json.loads(args.study.read_text())["builds"]
+    spec = json.loads(args.study.read_text())
+    minutes = spec.get("build_wait_minutes", 75)
+    if type(minutes) is not int or not 1 <= minutes <= 150:
+        raise ValueError("Invalid build wait")
+    deadline = time.monotonic() + minutes * 60
+    builds = spec["builds"]
     for name, data in builds.items():
         if name == "8":
             from preview28_release import PUBLISHED28
