@@ -1,0 +1,26 @@
+{
+  "jobs": [
+    {
+      "id": 164369310877,
+      "run_id": 53080637684,
+      "head_sha": "c32736a54ee4d89ba5ee790436ebf1474257c227",
+      "name": "compare (second)",
+      "status": "completed",
+      "conclusion": "success",
+      "runner_id": 1000001027,
+      "started_at": "2027-01-01T03:12:50Z",
+      "completed_at": "2027-01-01T03:17:42Z"
+    },
+    {
+      "id": 164369311103,
+      "run_id": 53080637684,
+      "head_sha": "c32736a54ee4d89ba5ee790436ebf1474257c227",
+      "name": "compare (first)",
+      "status": "completed",
+      "conclusion": "success",
+      "runner_id": 1000001028,
+      "started_at": "2027-01-01T03:12:50Z",
+      "completed_at": "2027-01-01T03:17:02Z"
+    }
+  ]
+}

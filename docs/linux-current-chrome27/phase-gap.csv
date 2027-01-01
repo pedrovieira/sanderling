@@ -1,0 +1,117 @@
+suite,action,phase,log_gap_pct
+TodoMVC-JavaScript-ES5,Adding100Items,Sync,4.023595548933141
+TodoMVC-JavaScript-ES6-Webpack-Complex-DOM,Adding100Items,Sync,3.062987666300242
+TodoMVC-Angular-Complex-DOM,Adding100Items,Sync,3.0531992363403755
+TodoMVC-React-Redux,CompletingAllItems,Sync,3.0117262185264684
+Perf-Dashboard,SelectingPoints,Sync,2.9403996058971553
+TodoMVC-jQuery,CompletingAllItems,Sync,2.9277727212426035
+React-Stockcharts-SVG,ZoomTheChart,Sync,2.4661717762401425
+TodoMVC-Svelte-Complex-DOM,Adding100Items,Async,2.3579295587616684
+TodoMVC-Backbone,Adding100Items,Sync,2.3390978778465064
+Editor-TipTap,Highlight,Sync,2.037227464995223
+TodoMVC-Vue,Adding100Items,Async,2.0057479866574384
+TodoMVC-React-Complex-DOM,CompletingAllItems,Sync,1.998048039436667
+TodoMVC-Preact-Complex-DOM,CompletingAllItems,Async,1.96695847482466
+TodoMVC-Preact-Complex-DOM,Adding100Items,Async,1.9012771957778853
+TodoMVC-Lit-Complex-DOM,Adding100Items,Async,1.8832753103506552
+TodoMVC-Vue,DeletingAllItems,Sync,1.8040204738182057
+TodoMVC-Lit-Complex-DOM,CompletingAllItems,Async,1.7936057784554442
+TodoMVC-Svelte-Complex-DOM,CompletingAllItems,Async,1.7511485579159283
+Charts-chartjs,Draw scatter,Sync,1.7413562332067913
+TodoMVC-jQuery,Adding100Items,Sync,1.719275863980284
+Editor-CodeMirror,Highlight,Sync,1.7163516798156597
+TodoMVC-React-Redux,Adding100Items,Sync,1.6937282697483353
+TodoMVC-WebComponents,Adding100Items,Sync,1.680213877987627
+TodoMVC-React-Complex-DOM,Adding100Items,Sync,1.6587798091533665
+TodoMVC-React-Redux,DeletingAllItems,Sync,1.5236505135961613
+Charts-observable-plot,Stacked by 6,Sync,1.5166455410845205
+TodoMVC-jQuery,DeletingAllItems,Sync,1.4690475767595337
+TodoMVC-React-Complex-DOM,DeletingAllItems,Sync,1.3316517524651603
+Charts-observable-plot,Stacked by 20,Sync,1.3287284501050536
+Charts-chartjs,Draw opaque scatter,Sync,1.2945981178345922
+Perf-Dashboard,SelectingRange,Sync,1.279625085030454
+TodoMVC-Angular-Complex-DOM,CompletingAllItems,Sync,1.2770740090562143
+Editor-CodeMirror,Long,Sync,1.2616018994825478
+React-Stockcharts-SVG,Render,Sync,1.2405033500021658
+React-Stockcharts-SVG,PanTheChart,Async,1.2193605987015008
+NewsSite-Nuxt,NavigateToUS,Async,1.1921333419362012
+TodoMVC-Vue,CompletingAllItems,Async,1.1550352086958862
+NewsSite-Nuxt,NavigateToWorld,Async,1.150039638608703
+TodoMVC-JavaScript-ES5,CompletingAllItems,Sync,1.1083307311607742
+TodoMVC-Backbone,DeletingAllItems,Sync,1.096330536970609
+Editor-TipTap,Long,Sync,1.0505134732025003
+TodoMVC-Angular-Complex-DOM,DeletingAllItems,Sync,1.0328668456503003
+TodoMVC-JavaScript-ES6-Webpack-Complex-DOM,CompletingAllItems,Sync,1.0246742227919046
+TodoMVC-Svelte-Complex-DOM,DeletingAllItems,Async,1.0239991717963213
+NewsSite-Nuxt,NavigateToPolitics,Async,0.9495213860349416
+TodoMVC-Backbone,CompletingAllItems,Sync,0.9389748593814812
+NewsSite-Next,NavigateToUS,Async,0.8953789664697811
+TodoMVC-Preact-Complex-DOM,DeletingAllItems,Async,0.8361618364411251
+NewsSite-Next,NavigateToWorld,Async,0.8359080952670115
+TodoMVC-WebComponents,DeletingAllItems,Sync,0.7421942128552061
+TodoMVC-Lit-Complex-DOM,DeletingAllItems,Async,0.7400513662068754
+TodoMVC-JavaScript-ES5,DeletingAllItems,Sync,0.7235316723543778
+TodoMVC-Backbone,CompletingAllItems,Async,0.7071718002530836
+Charts-observable-plot,Stacked by 20,Async,0.6895434199524254
+TodoMVC-WebComponents,CompletingAllItems,Sync,0.6836502219958454
+TodoMVC-WebComponents,CompletingAllItems,Async,0.6792737773728447
+Charts-observable-plot,Dotted,Sync,0.6556269377899689
+Editor-CodeMirror,Long,Async,0.6532588325222686
+TodoMVC-JavaScript-ES6-Webpack-Complex-DOM,DeletingAllItems,Sync,0.6419447521471379
+TodoMVC-JavaScript-ES6-Webpack-Complex-DOM,Adding100Items,Async,0.5809167006013806
+NewsSite-Next,NavigateToWorld,Sync,0.5397148860799149
+NewsSite-Next,NavigateToUS,Sync,0.5166322902691051
+Charts-observable-plot,Dotted,Async,0.5026296381894767
+NewsSite-Next,NavigateToPolitics,Async,0.49466737239148145
+TodoMVC-Vue,DeletingAllItems,Async,0.4461619714954363
+TodoMVC-Backbone,Adding100Items,Async,0.4447392032162466
+NewsSite-Next,NavigateToPolitics,Sync,0.4233641876486961
+Perf-Dashboard,Render,Sync,0.4144393629635425
+TodoMVC-WebComponents,Adding100Items,Async,0.3951977546050877
+Charts-observable-plot,Stacked by 6,Async,0.3818262125218038
+TodoMVC-React-Complex-DOM,CompletingAllItems,Async,0.3257201025727767
+TodoMVC-Preact-Complex-DOM,CompletingAllItems,Sync,0.32554489998181163
+TodoMVC-Lit-Complex-DOM,CompletingAllItems,Sync,0.3217362615086287
+TodoMVC-Angular-Complex-DOM,Adding100Items,Async,0.3182897922441246
+React-Stockcharts-SVG,Render,Async,0.3040189695648447
+React-Stockcharts-SVG,PanTheChart,Sync,0.29077715078504607
+TodoMVC-Angular-Complex-DOM,CompletingAllItems,Async,0.28047981149432466
+Charts-chartjs,Show tooltip,Async,0.27864349455089155
+TodoMVC-Svelte-Complex-DOM,Adding100Items,Sync,0.2685030064747854
+TodoMVC-JavaScript-ES6-Webpack-Complex-DOM,CompletingAllItems,Async,0.2667426789310492
+TodoMVC-Preact-Complex-DOM,Adding100Items,Sync,0.2662263304904684
+TodoMVC-Lit-Complex-DOM,DeletingAllItems,Sync,0.26158220099248425
+TodoMVC-Vue,Adding100Items,Sync,0.2606697985070073
+TodoMVC-React-Complex-DOM,Adding100Items,Async,0.24658904075683394
+NewsSite-Nuxt,NavigateToUS,Sync,0.23744051771870042
+TodoMVC-JavaScript-ES6-Webpack-Complex-DOM,DeletingAllItems,Async,0.23275485878062654
+TodoMVC-JavaScript-ES5,CompletingAllItems,Async,0.2185340414092859
+TodoMVC-React-Complex-DOM,DeletingAllItems,Async,0.20881626473886905
+React-Stockcharts-SVG,ZoomTheChart,Async,0.20248030345819737
+NewsSite-Nuxt,NavigateToWorld,Sync,0.19888091199508448
+NewsSite-Nuxt,NavigateToPolitics,Sync,0.19292580004917942
+TodoMVC-JavaScript-ES5,Adding100Items,Async,0.18673839643011636
+TodoMVC-Vue,CompletingAllItems,Sync,0.18053423077217273
+TodoMVC-Angular-Complex-DOM,DeletingAllItems,Async,0.17967542599089825
+TodoMVC-Lit-Complex-DOM,Adding100Items,Sync,0.1718283818716294
+TodoMVC-Preact-Complex-DOM,DeletingAllItems,Sync,0.17165806289278862
+TodoMVC-WebComponents,DeletingAllItems,Async,0.16186374952591434
+TodoMVC-Backbone,DeletingAllItems,Async,0.13126633684618902
+TodoMVC-Svelte-Complex-DOM,CompletingAllItems,Sync,0.12478156937308062
+TodoMVC-Svelte-Complex-DOM,DeletingAllItems,Sync,0.10067903499582734
+TodoMVC-JavaScript-ES5,DeletingAllItems,Async,0.09655133956991789
+TodoMVC-React-Redux,CompletingAllItems,Async,0.07477952835911114
+TodoMVC-React-Redux,Adding100Items,Async,0.049571992806949836
+TodoMVC-jQuery,CompletingAllItems,Async,0.045526236524344184
+TodoMVC-React-Redux,DeletingAllItems,Async,0.03325489866572302
+TodoMVC-jQuery,Adding100Items,Async,0.03196399244473091
+TodoMVC-jQuery,DeletingAllItems,Async,0.010347724121142966
+Editor-CodeMirror,Highlight,Async,0.0030500239398212475
+Charts-chartjs,Show tooltip,Sync,-0.00026346051617459187
+Editor-TipTap,Long,Async,-0.034186007895064485
+Editor-TipTap,Highlight,Async,-0.0666260875030592
+Perf-Dashboard,Render,Async,-0.09463812620895165
+Perf-Dashboard,SelectingRange,Async,-0.15297704799183065
+Perf-Dashboard,SelectingPoints,Async,-0.329722890203501
+Charts-chartjs,Draw opaque scatter,Async,-0.5912303686879483
+Charts-chartjs,Draw scatter,Async,-0.6145701812989808
