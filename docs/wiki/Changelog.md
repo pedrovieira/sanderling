@@ -4,7 +4,7 @@ Newest first.
 
 ## 1 January 2027
 - **preview.28**: [cameras, microphones and screens](Media.md#cameras-microphones-and-screens), [calls](Media.md#calls), [service workers](Networking-Cookies-and-Storage.md#service-workers), pages that rest in [memory](Memory-Across-the-Browser.md), [recording for extensions](Extensions.md#recording-a-tab-or-the-screen), [anchors](Web-Compatibility.md#anchors-or-asking-layout-about-itself), [the direction of text](Web-Compatibility.md#the-direction-of-text), and [calls without C](One-Hundred-Percent-Rust.md#calls).
-- **Speedometer**: 11.6 with preview.28, where an early preview had 6.3 on the same PC. [Where we stand](JavaScript-Performance.md#where-we-stand), and what one run is worth.
+- **Speedometer**: 11.6 with preview.28, where an early preview had 6.3 on the same PC. The goal for RC1 is reached. [Where we stand](JavaScript-Performance.md#where-we-stand).
 - Decisions 36 and 37. The [roadmap](Roadmap.md) and the [open problems](Open-Problems.md) are up to date with it.
 
 ## 31 December 2026

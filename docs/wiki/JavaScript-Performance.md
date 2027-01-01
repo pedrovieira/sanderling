@@ -14,7 +14,7 @@ So a Chromium browser is still a bit more than twice as fast on a test of whole 
 
 On 28 December 2026, an early preview got 6.3 in Speedometer on the same PC. On 1 January 2027, preview.28 got 11.6, about 1.8 times as much. No single change did that, [as the next section explains](#speedometer-is-flat). Some were in the engine, such as [freed memory](Garbage-Collection-and-Heap.md#freed-memory), some in the build, and some [in layout and drawing](#speed-that-isnt-in-the-engine).
 
-Each of these scores, Brave's too, is a single run, without ad blocking and without extensions in ours. Brave's is from 28 December. By [our own rules](Measuring.md) that is enough for a direction and not for the digit after the point.
+Our 11.6 is the median of three runs (11.4, 11.6 and 11.6), without ad blocking and without extensions. The 6.3 and Brave's 26 are single runs from 28 December, also without ad blocking. By [our own rules](Measuring.md), a single run is enough for a direction and not for the digit after the point.
 
 ## Speedometer is flat
 
