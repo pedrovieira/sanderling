@@ -1,0 +1,16 @@
+name: Build packed JIT register sets on Preview 28 main
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-register-masks-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 86b949de0396088590d641bb81d92c7eda871fb7
+      artifact: linux-register-masks-final28
+      fixture: j8-register-masks.js
+      expected: register masks ok
