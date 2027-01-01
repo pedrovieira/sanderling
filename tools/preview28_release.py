@@ -14,6 +14,7 @@ PUBLISHED28 = {
     "checksums_sha256": "6bf8e84d99c4b04efa328748db82141fac95dd73ed6a1f674ac505ab6609c70a",
 }
 REVISIONS28 = {
+    "j": "11d43081d751d42bbc24c61e263bfd91e15622d2",
     "h": "67ad0e175d1535b8c07a44f2273804f6aa9e5176",
     "s": "538f486eba40072c448d92a9a5da356a14761841",
     "b": "86b949de0396088590d641bb81d92c7eda871fb7",

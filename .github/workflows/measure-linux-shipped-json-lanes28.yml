@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Compare SIMD JSON string scanning against Preview 28 and the current PR
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-json-lanes28.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-json-lanes28
