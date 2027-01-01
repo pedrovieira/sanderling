@@ -1,0 +1,15 @@
+name: Build whole-program LTO on Preview 28 main
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-whole-link-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: a99f88e5d572e19d675f0825755299c294b4f5fb
+      artifact: linux-whole-link-final28
+      whole_program_link: true
