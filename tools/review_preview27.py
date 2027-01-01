@@ -91,6 +91,9 @@ def verify(checked):
     if "Z" in labels or "C" in labels or "8" in labels:
         result["cross_version"]={base+"-"+trial:report["pairs"][base+"-"+trial]["changed"]
                                  for trial,base in stock_pairs(labels)}
+    if labels == "RWC8eg":
+        from review_compositor28 import verify as verify_compositor
+        result["compositor"] = verify_compositor(checked,hashes)
     if labels == "RWCET":
         from review_inline_text27 import verify as verify_inline
         result["inline_text"] = verify_inline(checked,hashes)

@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Opaque compositor fills on shipped Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-solid-composite28.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-solid-composite28
