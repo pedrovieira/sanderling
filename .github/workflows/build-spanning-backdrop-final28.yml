@@ -1,0 +1,14 @@
+name: Build solid tiles under completely covering backdrops on released Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-spanning-backdrop-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: acd28d21fe25080d26049eb23cf30c763490d3a2
+      artifact: linux-spanning-backdrop-final28
