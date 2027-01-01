@@ -55,20 +55,20 @@ Pages should snap on, not trickle in. So Sanderling:
 - **never downloads most ads and trackers**, which is the quickest way to load them
 - **puts tabs to sleep** after ten minutes and brings them back where you left them
 
-And we measure it, next to Brave and Chrome, on the same PC and the same real sites. [docs/building.md](docs/building.md#measuring) says how to measure it yourself.
+And we measure it, next to Brave and Chrome, on the same PC and the same real sites. In Speedometer 3.1, preview.28 scores [about 1.8 times as much](#benchmarks) as an early preview did a few days before. Chromium-based browsers are still well ahead. [docs/building.md](docs/building.md#measuring) says how to measure it yourself.
 
 ## Benchmarks
 
 > [!CAUTION]
 > **Take these numbers with a lot of salt.** We ran them ourselves, on our own project, and nobody outside has checked them. Each comes from a single computer and mostly from one to three runs, and some are from development builds that you cannot download. Single runs swing by 5 to 10 %, sometimes more. Benchmarks are not real browsing, and results from different tables cannot be compared. Yours will differ.
 
-**The short version:** our JavaScript engine is much faster than Boa, another engine written in Rust. The whole browser is still far behind Chromium-based browsers in speed.
+**The short version:** our JavaScript engine is much faster than Boa, another engine written in Rust. The whole browser is getting faster quickly: in Speedometer 3.1, preview.28 scores 11.6, about 1.8 times the 6.3 of an early preview on the same PC a few days before. It is still far behind Chromium-based browsers in speed.
 
 ### The browser
 
 | Test | Sanderling | Compared with | |
 |---|---|---|---|
-| [Speedometer 3.1](https://github.com/WebKit/Speedometer), higher is better | 7.8 | Brave: 26 | Brave is about 3.3 times faster |
+| [Speedometer 3.1](https://github.com/WebKit/Speedometer), higher is better | 11.6 | Brave: 26 | Brave is about 2.2 times faster |
 | [JetStream 3](https://github.com/WebKit/JetStream), higher is better | 17 to 22 | Chromium: 142 to 170 | Chromium is 7 to 8 times faster |
 | Acid3, out of 100 | 100 | Chrome, Edge, Brave, Firefox, Safari: 96 each | Not a sign of better standards support, see below |
 | Acid2 | passes | all five pass | |
@@ -76,7 +76,7 @@ And we measure it, next to Brave and Chrome, on the same PC and the same real si
 <details>
 <summary>How we measured, and what is wrong with it</summary>
 
-- **Speedometer:** one Windows PC. Sanderling is preview.11, the median of three runs (7.7, 7.8 and 8.8) with ad blocking on and the PC partly in use. Brave's score is a single run from another day, with its ad blocking off, and we did not note its version. With ad blocking on, Brave scored 23.
+- **Speedometer:** one Windows PC. Sanderling is preview.28, the median of three runs (11.4, 11.6 and 11.6) from the night to 1 January 2027, with ad blocking off and no extensions. The early preview's 6.3 and Brave's 26 are single runs from 28 December 2026 on the same PC, also with ad blocking off. We did not note the exact version of either. Preview.11 scored 7.8 there, the median of three runs (7.7, 7.8 and 8.8) with ad blocking on and the PC partly in use. With ad blocking on, Brave scored 23.
 - **JetStream:** three development builds from 27 and 28 December 2026, one run each, next to Chromium on the same cloud machine with 4 cores and no graphics card. We have not repeated it with a released version.
 - **Acid3 and Acid2:** preview.10 against Chrome 159, Edge 159, Brave (Chromium 159), Firefox 162 and Safari 27.2 on a Mac, December 2026. The web's rules have changed since Acid3 was written. The other browsers lose 4 points because they follow today's rules. We chose to follow the old ones there, so our 100 says little about how well real sites work.
 
