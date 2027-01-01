@@ -1,4 +1,6 @@
 """Pinned source and compatibility groups shared by capture and offline replay."""
+from preview28_release import REVISIONS28
+
 PREVIEW27_INPUTS = {
     "lock": "4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715",
     "resources": {
@@ -20,6 +22,7 @@ PUBLISHED27 = {
 }
 
 REVISIONS = {
+    **REVISIONS28,
     "c": "018a4c53c593a3bd04607b425f0d28be27245e22",
     "S": "d93243f4207bdb5eec1b1006db56343eed6395af",
     "T": "406093a88db420361ed0da219e4d4bbefcdefbdd",
@@ -50,6 +53,8 @@ PREVIEW27_LABELS = frozenset("YMJBFKH")
 
 
 def release_name(label):
+    if label in REVISIONS28:
+        return "published Preview 28"
     if label in ("C", "Z", "A", "E", "Q", "G", "I", "U", "L", "P", "D", "N", "T", "S", "c"):
         return "final Preview 27"
     return "initial Preview 27" if label in PREVIEW27_LABELS else "Preview 25"
@@ -63,6 +68,8 @@ def stocks(labels):
         names["27-shipped"] = "C"
     elif "Z" in labels:
         names["27-final"]="Z"
+    if "8" in labels:
+        names["28-shipped"] = "8"
     return names
 
 
@@ -72,6 +79,14 @@ def stock_pairs(labels):
 
 
 def exact_references(labels):
+    if "8" in labels:
+        controls = {"W": "R", "E": "C", **{k: "8" for k in REVISIONS28 if k != "8"}}
+        required = {k: controls[k] for k in labels if k not in "RC8" and k in controls}
+        if (not labels.startswith("RW") or len(set(labels)) != len(labels) or
+                any(k not in "RC8" and k not in controls for k in labels) or
+                any(v not in labels for v in required.values())):
+            raise ValueError("Unrecognized Preview 28 comparison "+labels)
+        return required
     if labels == "RWYMZ":
         return {"W":"R", "M":"Y"}
     if labels in ("RWCZAE", "RWCAQ", "RWCEG", "RWCEI", "RWCEU", "RWCEL", "RWCEP", "RWCED", "RWCEN", "RWCET", "RWCES", "RWCEc"):

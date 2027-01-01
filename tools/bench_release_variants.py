@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 from preview27_cohorts import PREVIEW27_INPUTS, PUBLISHED27
+from preview28_release import PREVIEW28_INPUTS, PUBLISHED28, REVISIONS28, verify_metadata
 
 import bench_engine
 import bench_images
@@ -31,6 +32,7 @@ PR_CONTROLS = {
 
 PREVIEW25_LOCK = "3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e"
 RELEASE_INPUTS = {
+    **{sha: PREVIEW28_INPUTS for sha in REVISIONS28.values()},
     "018a4c53c593a3bd04607b425f0d28be27245e22": PREVIEW27_INPUTS,
     "d93243f4207bdb5eec1b1006db56343eed6395af": PREVIEW27_INPUTS,
     "406093a88db420361ed0da219e4d4bbefcdefbdd": PREVIEW27_INPUTS,
@@ -64,13 +66,19 @@ def save(path, obj):
     path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf8")
 
 
-def published_release27(source):
-    check(source == PUBLISHED27, "Wrong published package")
-    directory = Path("release27")
+def published_release(source, label):
+    pin, inputs, version = ((PUBLISHED28, PREVIEW28_INPUTS, "28") if label == "8"
+                            else (PUBLISHED27, PREVIEW27_INPUTS, "27"))
+    check(source == pin, "Wrong published package")
+    directory = Path("release"+version)
     directory.mkdir()
+    if label == "8":
+        metadata = json.loads(subprocess.check_output(["gh","api","repos/sanderlingbrowser/sanderling/releases/tags/"+source["tag"]]))
+        verify_metadata(metadata)
+        save(OUT / "8-github-release.json",metadata)
     url = "https://github.com/sanderlingbrowser/sanderling/releases/download/" + source["tag"] + "/"
     archive = directory / source["asset"]
-    checksums = OUT / "C-SHA256SUMS.txt"
+    checksums = OUT / (label+"-SHA256SUMS.txt")
     for destination, name, expected in (
         (archive, source["asset"], source["archive_sha256"]),
         (checksums, "SHA256SUMS.txt", source["checksums_sha256"]),
@@ -82,9 +90,9 @@ def published_release27(source):
     subprocess.run(["tar", "-xJf", archive, "-C", directory], check=True)
     binary, = [p for p in directory.rglob("sanderling") if p.is_file()]
     check(digest(binary) == source["sha256"], "Published executable checksum")
-    resources = {name: digest(binary.parent / name) for name in PREVIEW27_INPUTS["resources"]}
-    check(resources == PREVIEW27_INPUTS["resources"], "Published runtime resources")
-    save(OUT / "C-release.json", dict(source=source, resources=resources))
+    resources = {name: digest(binary.parent / name) for name in inputs["resources"]}
+    check(resources == inputs["resources"], "Published runtime resources")
+    save(OUT / (label+"-release.json"), dict(source=source, resources=resources))
     return binary
 
 
@@ -103,10 +111,10 @@ def stage_binaries(spec, apps):
         release_inputs = {}
         binary = stock
         resource_root = stock.parent
-        if label == "C":
-            binary = published_release27(spec["builds"]["C"])
+        if label in ("C","8"):
+            binary = published_release(spec["builds"][label],label)
             resource_root = binary.parent
-            release_inputs = PREVIEW27_INPUTS
+            release_inputs = PREVIEW28_INPUTS if label == "8" else PREVIEW27_INPUTS
         elif label != "R":
             data = spec["builds"][label]
             src = Path("inputs") / label
@@ -125,6 +133,11 @@ def stage_binaries(spec, apps):
             check("09a4ad6b65feb4e363c5625faf96a1e53db026b5" in (src / "rust.txt").read_text(),
                   f"Compiler revision differs for {label}")
             release_inputs = RELEASE_INPUTS.get(data["revision"], {})
+            if label in REVISIONS28:
+                resource_root = apps["8"].parent
+                check(data["revision"] == REVISIONS28[label] and resource_root.is_dir() and
+                      [PREVIEW28_INPUTS["profile"],"packaging/profile/often.profdata.xz"] in
+                      [r.split() for r in (src/"inputs.sha256").read_text().splitlines()], "Preview 28 profile or resource base")
             check((src / "inputs.sha256").read_text().splitlines()[0].split() ==
                   [release_inputs.get("lock", PREVIEW25_LOCK), "Cargo.lock"],
                   f"Dependency lock differs for {label}")
