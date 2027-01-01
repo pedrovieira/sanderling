@@ -1,0 +1,14 @@
+name: Build solid-color compositor fills on released Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-solid-composite-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 3a82ce950a94cdf9b9bb8db55353c8165662d85f
+      artifact: linux-solid-composite-final28
