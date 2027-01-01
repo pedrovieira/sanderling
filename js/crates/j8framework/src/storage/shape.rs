@@ -1245,16 +1245,31 @@ impl<'scope> Props<'scope> {
     pub fn fill(&self, mc: &Mutation<'scope>, to: ShapeRef<'scope>, slots: impl IntoIterator<Item = Slot<'scope>>) {
         debug_assert!(self.shape_ref().is_none() && !self.is_dict());
         let mut filled = 0;
-        for (i, slot) in slots.into_iter().enumerate().take(to.len()) {
-            let v = slot.encode(mc);
-            filled += 1;
-            match i.checked_sub(INLINE) {
-                None => self.inline[i].set(mc, v),
-                Some(k) => {
-                    let cur = self.store();
-                    let grown = Store::put(cur, mc, k, k, v);
-                    if cur.is_none_or(|s| !ScopeLocal::ptr_eq(s.gc(), grown.gc())) {
-                        self.store.set(mc.gc_scope(), Some(grown.gc()));
+        let overflow = to.len().saturating_sub(INLINE);
+        if overflow > 0
+            && let Some(store) = Store::with_room(self.store(), mc, overflow - 1)
+        {
+            // The complete layout is known. Reuse its reserved leaf or allocate it once.
+            if self.store.get().is_none_or(|old| !ScopeLocal::ptr_eq(old, store.gc())) {
+                self.store.set(mc.gc_scope(), Some(store.gc()));
+            }
+            let tail = Store::leaf_cells(store.gc(), overflow);
+            for (cell, slot) in self.inline.iter().chain(tail).zip(slots) {
+                cell.set(mc, slot.encode(mc));
+                filled += 1;
+            }
+        } else {
+            for (i, slot) in slots.into_iter().enumerate().take(to.len()) {
+                let v = slot.encode(mc);
+                filled += 1;
+                match i.checked_sub(INLINE) {
+                    None => self.inline[i].set(mc, v),
+                    Some(k) => {
+                        let cur = self.store();
+                        let grown = Store::put(cur, mc, k, k, v);
+                        if cur.is_none_or(|s| !ScopeLocal::ptr_eq(s.gc(), grown.gc())) {
+                            self.store.set(mc.gc_scope(), Some(grown.gc()));
+                        }
                     }
                 }
             }
