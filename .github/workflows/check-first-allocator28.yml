@@ -1,0 +1,64 @@
+name: Check first-tier register assignments on real Preview 28 machine instructions
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/check-first-allocator28.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 125
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            pages
+            metrics
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          ref: 9d3661168f4a624491c423ccf55fcbd08013d512
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: benchmark
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          persist-credentials: false
+      - name: Build the same-input compiler observer
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 -B harness/tools/check_first_allocator28.py instrument
+          cd source
+          echo '55a0aa7e318067394f41f738e4e914f324034e66068656bd397c62eb8076e2e7  Cargo.lock' | sha256sum -c -
+          rustc -vV | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          cp -a lists target/preview/
+          mkdir -p target/preview/extensions
+          cp packaging/extensions.txt target/preview/extensions/README.txt
+      - name: Check Ion and single-pass assignments for the same production inputs
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          xvfb-run -a -s '-screen 0 1440x1000x24 -noreset' python3 -B harness/tools/check_first_allocator28.py record
+          python3 -B harness/tools/check_first_allocator28.py review
+          sha256sum harness/tools/check_first_allocator28.py harness/tools/bench_speedometer.py harness/tools/bench_engine.py harness/tools/bench_jit.py harness/tools/review_combined_calls.py > output/sources.sha256
+          cd output
+          find . -type f ! -name manifest.sha256 -print0 | sort -z | xargs -0 sha256sum > manifest.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-checked-first-allocator28
+          path: output
+          retention-days: 14
+          if-no-files-found: warn
