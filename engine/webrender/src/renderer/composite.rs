@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::mem;
 use crate::debug_item::DebugItem;
 use crate::segment::EdgeMask;
-use crate::device::DrawTarget;
+use crate::device::{Device, DrawTarget};
 use crate::gpu_types::{CompositeInstance, ZBufferId};
 use crate::internal_types::{FastHashMap, TextureSource};
 use crate::picture::ResolvedSurfaceTexture;
@@ -41,6 +41,50 @@ pub(super) struct OcclusionItemKey {
 
 pub(super) struct SwapChainLayer {
     pub occlusion: occlusion::FrontToBackBuilder<OcclusionItemKey>,
+}
+
+/// A fully cleared default framebuffer. Only the opaque pass can use it.
+struct SolidTileTarget {
+    draw_target: DrawTarget,
+    viewport: DeviceRect,
+    background: ColorF,
+    simple_state: Option<bool>,
+}
+
+impl SolidTileTarget {
+    fn try_fill(&mut self, device: &Device, color: ColorF, tile: DeviceRect, item: &occlusion::Item<OcclusionItemKey>) -> bool {
+        let rect = item.rectangle;
+        if item.key.needs_mask || color.a != 1.0 ||
+            ![color.r, color.g, color.b].iter().all(|&c| c == 0.0 || c == 1.0) ||
+            !self.viewport.contains_box(&rect) || !tile.contains_box(&rect) ||
+            rect != rect.round() || rect.is_empty() || (color != self.background && rect.area() < 4096.0)
+        {
+            return false;
+        }
+        let simple = self.simple_state.get_or_insert_with(|| {
+            let gl = device.gl();
+            let mut buffers = [0];
+            unsafe { gl.get_integer_v(gleam::gl::SAMPLE_BUFFERS, &mut buffers); }
+            buffers[0] == 0 && gl.is_enabled(gleam::gl::SCISSOR_TEST) == gleam::gl::FALSE &&
+                gl.is_enabled(gleam::gl::STENCIL_TEST) == gleam::gl::FALSE
+        });
+        if !*simple {
+            return false;
+        }
+        self.paint_opaque_tile(device, rect.to_i32(), color);
+        true
+    }
+
+    // Keep the framebuffer operation out of the general tile batching loop.
+    #[inline(never)]
+    fn paint_opaque_tile(&self, device: &Device, rect: DeviceIntRect, color: ColorF) {
+        // The occlusion builder has already divided opaque tiles into disjoint
+        // rectangles. No queued opaque tile can cover a pixel assigned to this one.
+        // Color-conversion and premultiplication preserve opaque channel endpoints.
+        if color != self.background {
+            device.clear_target(Some(color.to_array()), None, Some(self.draw_target.to_framebuffer_rect(rect)));
+        }
+    }
 }
 
 pub(super) struct CompositeTileState {
@@ -235,6 +279,7 @@ impl Renderer {
         external_surfaces: &[ResolvedExternalSurface],
         projection: &default::Transform3D<f32>,
         stats: &mut RendererStats,
+        mut cleared_target: Option<SolidTileTarget>,
     ) {
         let mut current_shader_params = (
             CompositeSurfaceFormat::Rgba,
@@ -250,6 +295,13 @@ impl Renderer {
 
             let clip_rect = item.rectangle;
             let tile_rect = composite_state.get_device_rect(&tile.local_rect, tile.transform_index);
+            if let (Some(target), CompositeTileSurface::Color { color }) =
+                (cleared_target.as_mut(), &tile.surface)
+            {
+                if target.try_fill(&self.device, *color, tile_rect, item) {
+                    continue;
+                }
+            }
             let transform = composite_state.get_device_transform(tile.transform_index);
             let flip = (transform.scale.x < 0.0, transform.scale.y < 0.0);
 
@@ -463,6 +515,19 @@ impl Renderer {
         }
 
         // Clear the framebuffer
+        // Only the plain draw compositor, immediately following a full clear,
+        // can substitute an opaque fill for a tile. Partial presents, subviews
+        // and debug overlays keep their original clipping and draw commands.
+        let cleared_target = match draw_target {
+            DrawTarget::Default { rect, total_size, .. }
+                if matches!(self.current_compositor_kind, CompositorKind::Draw { .. }) &&
+                   partial_present_mode.is_none() && self.debug_flags.is_empty() &&
+                   clear_color.a == 1.0 && rect == FramebufferIntRect::from_size(total_size) => {
+                let viewport = DeviceRect::from_size(total_size.to_f32().cast_unit());
+                Some(SolidTileTarget { draw_target, viewport, background: clear_color, simple_state: None })
+            }
+            _ => None,
+        };
         let clear_color = Some(clear_color.to_array());
 
         match partial_present_mode {
@@ -497,6 +562,7 @@ impl Renderer {
                 &composite_state.external_surfaces,
                 projection,
                 &mut results.stats,
+                cleared_target,
             );
             self.gpu_profiler.finish_sampler(opaque_sampler);
         }
@@ -513,6 +579,7 @@ impl Renderer {
                 &composite_state.external_surfaces,
                 projection,
                 &mut results.stats,
+                None,
             );
             self.gpu_profiler.finish_sampler(transparent_sampler);
         }
