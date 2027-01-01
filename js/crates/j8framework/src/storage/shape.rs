@@ -183,7 +183,7 @@ pub struct Shape<'scope> {
     len: u32,
     bytes: u32,
     searches: IsoCell<u32>,
-    /// See [`Shape::DIGITS`] and [`Shape::FIXED`].
+    /// Property flags and the byte-length buckets occupied by the shape's keys.
     traits: u32,
     /// The [`Shape::id`] of the shape without keys that this comes from, or [`Shape::NOBODY`]; 0 if it comes from none.
     root: usize,
@@ -429,9 +429,17 @@ impl<'scope> Shape<'scope> {
     /// A property may be one that is not configurable.
     const FIXED: u32 = 2;
 
+    /// The upper sixteen bits summarize the lengths of all keys in this shape.
+    /// A collision still goes through the usual lookup.
+    #[inline]
+    fn key_length_bit(key: &str) -> u32 {
+        1 << (16 + (key.len() & 15))
+    }
+
     fn traits_of(key: &str, attrs: Attrs) -> u32 {
         let digit = key.as_bytes().first().is_some_and(u8::is_ascii_digit);
-        (if digit { Self::DIGITS } else { 0 }) | if attrs.configurable() { 0 } else { Self::FIXED }
+        let fixed = if attrs.configurable() { 0 } else { Self::FIXED };
+        Self::key_length_bit(key) | (if digit { Self::DIGITS } else { 0 }) | fixed
     }
 
     pub fn len(&self) -> usize {
@@ -460,6 +468,9 @@ impl<'scope> Shape<'scope> {
     }
 
     pub fn find(&self, key: &str) -> Option<usize> {
+        if self.traits & Self::key_length_bit(key) == 0 {
+            return None;
+        }
         if let Some(m) = self.side().and_then(|s| s.index.get()) {
             return m.find(key, |i| self.key(i));
         }
