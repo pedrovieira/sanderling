@@ -61,10 +61,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: xvfb-run -a -s '-screen 0 1440x1000x24' python3 -u harness/tools/bench_release_variants.py harness/tools/"$STUDY".json prepare
-      - name: Require successful repository tests before scoring
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 harness/tools/wait_release_build.py "harness/tools/$STUDY.json" complete
       - id: bundle
         run: |
           tar -cf engines.tar engines
@@ -81,6 +77,16 @@ jobs:
           name: ${{ inputs.study }}-checks
           path: results/
           retention-days: 14
+  repository_tests:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - *checkout
+      - name: Require successful repository tests for every candidate before accepting scores
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 harness/tools/wait_release_build.py "harness/tools/$STUDY.json" complete
   measure:
     needs: prepare
     runs-on: ubuntu-24.04
@@ -120,7 +126,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   review:
-    needs: [prepare, measure]
+    needs: [prepare, repository_tests, measure]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
