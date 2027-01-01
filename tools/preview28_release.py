@@ -14,6 +14,7 @@ PUBLISHED28 = {
     "checksums_sha256": "6bf8e84d99c4b04efa328748db82141fac95dd73ed6a1f674ac505ab6609c70a",
 }
 REVISIONS28 = {
+    "s": "538f486eba40072c448d92a9a5da356a14761841",
     "b": "86b949de0396088590d641bb81d92c7eda871fb7",
     "l": "a99f88e5d572e19d675f0825755299c294b4f5fb",
     "g": "3a82ce950a94cdf9b9bb8db55353c8165662d85f",
@@ -31,6 +32,13 @@ PREVIEW28_INPUTS = {
         "extensions/README.txt": "0a41613dbe48be6743218abd7189464657b809bcdf85568eaa8bc79a8393cfc2",
     },
 }
+
+
+EXECUTOR_PROFILE_REVISION = "538f486eba40072c448d92a9a5da356a14761841"
+EXECUTOR_PROFILE_FILES = [
+    ["644a990cc52bd5f6d8db0d751b385e59da94dcaa3d22ed89360767606eed1c01", "packaging/profile/linux.profdata.xz"],
+    ["fdc67cbd0cdd368aca8805cb26ca8baa8d3a38dd7cac3c12f5081599431272e4", "target/profile/often.profdata"],
+]
 
 
 def verify_metadata(metadata):
@@ -58,6 +66,9 @@ def verify_receipts(checked, builds):
           "Published Preview 28 binary and runtime data")
     for label in set(builds["hashes"]) & (REVISIONS28.keys() - {"8"}):
         source = builds["spec"]["builds"][label]
+        if source["revision"] == EXECUTOR_PROFILE_REVISION:
+            selected = checked[label+"-selected-profile.sha256"].decode().splitlines()
+            check([line.split() for line in selected] == EXECUTOR_PROFILE_FILES, "Actual unified Linux profile")
         lines = [r.split() for r in checked[label+"-inputs.sha256"].decode().splitlines()]
         check(source["revision"] == REVISIONS28[label] == checked[label+"-revision.txt"].decode().strip() and
               [PREVIEW28_INPUTS["lock"], "Cargo.lock"] in lines and

@@ -109,7 +109,7 @@ def cases_digest(labels):
         return "ee9b6eeed10e928a7c8dc1398b78a7ced908bc741a7ef84dacb8409bf0fb2da1"
     if "c" in labels:
         return "eac5db92988b30639d7a772550d691e34bb34af292d05bb2c7bf9d6bc177a68d"
-    if "S" in labels:
+    if "S" in labels or "s" in labels:
         return "2345e1bfb356a62ccc97fa38bd8e1556996d9bcac0eefedac20ce2df8206a988"
     if "N" in labels:
         return "439e0209b903098463a6664ae37047449724b59d0025388c5b1073afbe7b88c9"

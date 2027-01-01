@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Native executor counts in the Preview 28 profile
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-executor-counts28.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-executor-counts28

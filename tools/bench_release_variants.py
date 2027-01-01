@@ -130,6 +130,8 @@ def stage_binaries(spec, apps):
                 check(digest(binary) == PR_CONTROLS.get(data["revision"]), "Unexpected PR control")
             for name in ("inputs.sha256", "rust.txt", "builds.sha256", "revision.txt"):
                 shutil.copyfile(src / name, OUT / f"{label}-{name}")
+            if (src / "selected-profile.sha256").is_file():
+                shutil.copyfile(src / "selected-profile.sha256", OUT / f"{label}-selected-profile.sha256")
             check("09a4ad6b65feb4e363c5625faf96a1e53db026b5" in (src / "rust.txt").read_text(),
                   f"Compiler revision differs for {label}")
             release_inputs = RELEASE_INPUTS.get(data["revision"], {})
