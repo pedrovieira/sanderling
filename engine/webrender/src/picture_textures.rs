@@ -335,7 +335,6 @@ impl PictureTextures {
         self.debug_flags = flags;
     }
 
-    #[cfg(feature = "replay")]
     pub fn filter(&self) -> TextureFilter {
         self.filter
     }
