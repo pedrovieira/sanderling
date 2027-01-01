@@ -1,0 +1,37 @@
+name: Speedometer 3.1 - Live wildcard collections and published Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-wildcard-collection28.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  chrome:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests
+          persist-credentials: false
+      - name: Check HTML, XML, SVG and live collection mutations in the runner's Chrome
+        run: |
+          google-chrome --version
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, tempfile
+          fixture = Path("tests/dom-wildcard-collections.js").read_text()
+          with tempfile.TemporaryDirectory() as directory:
+              page = Path(directory) / "collection.html"
+              page.write_text("<!doctype html><meta charset=utf-8><body><script>document.body.dataset.outcome = " + fixture + ";</script>")
+              result = subprocess.check_output(["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--dump-dom", page.as_uri()], text=True, timeout=60)
+              body = result.split("<body", 1)[1].split(">", 1)[0]
+              print(body)
+              assert 'data-outcome="wildcard collections ok"' in body
+          PY
+  compare:
+    needs: chrome
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-wildcard-collection28
