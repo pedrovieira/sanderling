@@ -1,0 +1,49 @@
+name: Compare published Preview 28 and 27 renderer behavior
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-shipped28-parity.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  capture:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools
+            pages
+            tests
+            metrics
+          persist-credentials: false
+      - name: Install runtime graphics libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Freeze each released browser and compare raw state, geometry and rendered pixels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 -B tools/bench_release_variants.py tools/linux-shipped-parity28.json prepare
+          PYTHONPATH=tools python3 -B - <<'PY'
+          import json
+          from pathlib import Path
+          from review_preview27 import verify
+          folder=Path("results")
+          raw={p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+          result=verify(raw)
+          assert result["files_per_build"]==22 and result["exact_pairs"]=={"W":"R"} and "C-8" in result["cross_version"]
+          print(result)
+          (folder/"verified.json").write_text(json.dumps(result,indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shipped28-renderer-parity
+          path: results/
+          retention-days: 14
+          if-no-files-found: error

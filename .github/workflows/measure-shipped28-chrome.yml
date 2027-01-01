@@ -1,0 +1,68 @@
+name: Speedometer 3.1 - compare shipped Preview 28, Preview 27 and Chrome
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-shipped28-chrome.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 95
+    strategy:
+      fail-fast: false
+      matrix:
+        block: [first, second]
+    env:
+      PEER_BLOCK: ${{ matrix.block }}
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      COMPARE_PUBLISHED_RELEASES: "28"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: |
+            tools
+            tests
+            metrics
+            pages
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          path: benchmark
+          persist-credentials: false
+      - name: Set up the software graphics desktop
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir results
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends openbox x11-utils libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          dpkg-query -W openbox libegl1 libgl1 libgl1-mesa-dri > results/graphics.txt
+      - name: Measure complete browser sessions in counterbalanced order
+        run: |
+          xvfb-run -a -s '-screen 0 1600x1120x24' bash -eu -c '
+            openbox > results/desktop.log 2>&1 &
+            manager=$!
+            trap "kill $manager || true" EXIT
+            for i in {1..100}; do
+              xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break
+              sleep .1
+            done
+            xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id"
+            python3 -u harness/tools/bench_preview27_chrome.py
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shipped28-chrome-${{ matrix.block }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 14
