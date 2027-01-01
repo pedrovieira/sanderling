@@ -10,5 +10,5 @@ jobs:
     uses: ./.github/workflows/build-final27-candidate.yml
     with:
       release: '28'
-      revision: acd28d21fe25080d26049eb23cf30c763490d3a2
+      revision: f4cd6dc0838d5d260c91eb99b5bff4ff0251e701
       artifact: linux-spanning-backdrop-final28
