@@ -1,0 +1,13 @@
+bundle,bytes,sha256,source,binary_expressions,eligible,functions,functions_with_sites,sites_inside_loop,add,subtract,multiply,divide,remainder
+lodash,73015,a9705dfc47c0763380d851ab1801be6f76019f6b67e40e9b873f8b4a0603f7a9,https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js,1097,2,691,2,1,0,0,0,2,0
+jquery,87533,fc9a93dd241f6b045cbff0481cf4e1901becd0e12fb45166a8f17f95823f0b1a,https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js,1075,0,595,0,0,0,0,0,0,0
+three,339149,7beca683cc871059d68974082de4a98e3e589ae0c4322f1a22a25954d97552f1,https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.module.min.js,1747,5,519,2,3,0,0,0,5,0
+three-core,365910,b54705636e2190fa8b8ccaa7212407340b5b4248a86fda2709a5a15798880b3e,https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.core.min.js,6180,27,1816,19,1,0,0,0,27,0
+react-dom,131835,35f4f974f4b2bcd44da73963347f8952e341f83909e4498227d4e26b98f66f0d,https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js,2133,0,493,0,0,0,0,0,0,0
+vue,157924,c459ba7cc8db65c982589fa5d64c7ff478877e8e5b0fd75683207cec6a4e89e8,https://cdn.jsdelivr.net/npm/vue@3.5.13/dist/vue.global.prod.js,1553,3,1181,3,0,0,0,0,3,0
+chart,205615,2812cb8825fdc57469eb2f7bb055e9429244e599920511ee477e828499b632cb,https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.js,3082,2,1359,2,0,0,0,0,2,0
+lodash-dev,544098,4c04561befdf653aef017a42ac5addf68ea943cdfca6bdee5ce04e04e8139f54,https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.js,1098,2,691,1,0,0,0,0,2,0
+drawio,9046024,540843528bfd299c8aeba3c4afb143bf0afd6489e06781fa0067a4c438028288,https://raw.githubusercontent.com/jgraph/drawio/v26.2.2/src/main/webapp/js/app.min.js,53317,292,12167,38,4,0,4,277,11,0
+monaco,3766654,90b588bc0b624e24052a576e1bcab2eaffec7bc666895188862eebd9c9745782,https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/editor/editor.main.js,19591,52,18318,33,7,0,1,24,27,0
+pricing,45793,1790fa37d0b08fedef86839a4b6d1c3dc3b8b3797be785e5de89a3412f92f881,https://github.com/sanderlingbrowser/sanderling/actions/runs/53029062004,1031,128,514,128,0,0,0,0,0,128
+reports,2366,93f31a1e5848fabfc2ec05fe357716b427eeed61a019aa6b04a3a02891365517,https://github.com/sanderlingbrowser/sanderling/actions/runs/53029062004,17,0,7,0,0,0,0,0,0,0

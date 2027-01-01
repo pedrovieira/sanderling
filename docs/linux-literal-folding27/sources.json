@@ -1,0 +1,66 @@
+{
+  "lodash": {
+    "url": "https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js",
+    "bytes": 73015,
+    "sha256": "a9705dfc47c0763380d851ab1801be6f76019f6b67e40e9b873f8b4a0603f7a9"
+  },
+  "jquery": {
+    "url": "https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js",
+    "bytes": 87533,
+    "sha256": "fc9a93dd241f6b045cbff0481cf4e1901becd0e12fb45166a8f17f95823f0b1a"
+  },
+  "three": {
+    "url": "https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.module.min.js",
+    "bytes": 339149,
+    "sha256": "7beca683cc871059d68974082de4a98e3e589ae0c4322f1a22a25954d97552f1"
+  },
+  "three-core": {
+    "url": "https://cdn.jsdelivr.net/npm/three@0.171.0/build/three.core.min.js",
+    "bytes": 365910,
+    "sha256": "b54705636e2190fa8b8ccaa7212407340b5b4248a86fda2709a5a15798880b3e"
+  },
+  "react-dom": {
+    "url": "https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js",
+    "bytes": 131835,
+    "sha256": "35f4f974f4b2bcd44da73963347f8952e341f83909e4498227d4e26b98f66f0d"
+  },
+  "vue": {
+    "url": "https://cdn.jsdelivr.net/npm/vue@3.5.13/dist/vue.global.prod.js",
+    "bytes": 157924,
+    "sha256": "c459ba7cc8db65c982589fa5d64c7ff478877e8e5b0fd75683207cec6a4e89e8"
+  },
+  "chart": {
+    "url": "https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.js",
+    "bytes": 205615,
+    "sha256": "2812cb8825fdc57469eb2f7bb055e9429244e599920511ee477e828499b632cb"
+  },
+  "lodash-dev": {
+    "url": "https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.js",
+    "bytes": 544098,
+    "sha256": "4c04561befdf653aef017a42ac5addf68ea943cdfca6bdee5ce04e04e8139f54"
+  },
+  "drawio": {
+    "url": "https://raw.githubusercontent.com/jgraph/drawio/v26.2.2/src/main/webapp/js/app.min.js",
+    "bytes": 9046024,
+    "sha256": "540843528bfd299c8aeba3c4afb143bf0afd6489e06781fa0067a4c438028288"
+  },
+  "monaco": {
+    "url": "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/editor/editor.main.js",
+    "bytes": 3766654,
+    "sha256": "90b588bc0b624e24052a576e1bcab2eaffec7bc666895188862eebd9c9745782"
+  },
+  "pricing": {
+    "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53029062004",
+    "member": "pricing-original.html",
+    "html_sha256": "10fc2b7c6aa5a4ff9ec836329adee49843a5e95c4159e98ab8542c9fce320b90",
+    "bytes": 45793,
+    "sha256": "1790fa37d0b08fedef86839a4b6d1c3dc3b8b3797be785e5de89a3412f92f881"
+  },
+  "reports": {
+    "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53029062004",
+    "member": "reports-original.html",
+    "html_sha256": "f1020c58a62618bd8376b1fd2d49837d79e8695e112fbe429f18302e550e0edb",
+    "bytes": 2366,
+    "sha256": "93f31a1e5848fabfc2ec05fe357716b427eeed61a019aa6b04a3a02891365517"
+  }
+}
