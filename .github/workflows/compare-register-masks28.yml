@@ -1,0 +1,61 @@
+name: Check Preview 28 register masks on actual JIT inputs and wide boundaries
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/compare-register-masks28.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 95
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          ref: 20414e41bef50aa37f29c55dc0534ff372273e28
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: benchmark
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          persist-credentials: false
+      - name: Build the same-input compiler observer
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          git -C source fetch --quiet --depth=1 origin 86b949de0396088590d641bb81d92c7eda871fb7
+          python3 harness/tools/compare_register_masks28.py
+          cd source
+          echo '55a0aa7e318067394f41f738e4e914f324034e66068656bd397c62eb8076e2e7  Cargo.lock' | sha256sum -c -
+          rustc -vV | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          cp -a lists target/preview/
+          mkdir -p target/preview/extensions
+          cp packaging/extensions.txt target/preview/extensions/README.txt
+      - name: Record actual compiler inputs over all twenty suites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          mkdir output
+          export SANDERLING_PAGE_ERRORS="$PWD/output/content.log"
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 harness/tools/bench_speedometer.py source/target/preview/sanderling benchmark output/session > output/session.log
+          sha256sum source/target/preview/sanderling > output/binary.sha256
+          python3 harness/tools/read_register_masks28.py output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-differential-register-masks28
+          path: output
+          retention-days: 14
+          if-no-files-found: warn
