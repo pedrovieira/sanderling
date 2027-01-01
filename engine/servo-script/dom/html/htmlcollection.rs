@@ -73,6 +73,8 @@ pub(crate) trait CollectionSource: JSTraceable + MallocSizeOf {
 /// How a collection enumerates its elements.
 #[derive(JSTraceable, MallocSizeOf)]
 enum CollectionKind {
+    /// Every descendant element in tree order, including elements in other namespaces.
+    DescendantElements,
     /// Filter elements from a subtree traversal of the root node.
     Filter(Box<dyn CollectionFilter>),
     /// Provide elements directly via a custom iterator.
@@ -250,11 +252,15 @@ impl HTMLCollection {
         if curr_version != cached_version {
             self.cached_version.set(curr_version);
             let moved_elements = MOVED_ELEMENTS.get();
-            if self.cached_moved_elements.replace(moved_elements) == moved_elements &&
-                let CollectionKind::Filter(filter) = &self.kind &&
-                filter.is_about_places()
-            {
-                return;
+            if self.cached_moved_elements.replace(moved_elements) == moved_elements {
+                let places_only = match &self.kind {
+                    CollectionKind::DescendantElements => true,
+                    CollectionKind::Filter(filter) => filter.is_about_places(),
+                    _ => false,
+                };
+                if places_only {
+                    return;
+                }
             }
             self.invalidate_cache();
         }
@@ -331,18 +337,7 @@ impl HTMLCollection {
     ) -> DomRoot<HTMLCollection> {
         // case 1
         if qualified_name == local_name!("*") {
-            #[derive(JSTraceable, MallocSizeOf)]
-            struct AllFilter;
-            impl CollectionFilter for AllFilter {
-                fn filter(&self, _elem: &Element, _root: &Node) -> bool {
-                    true
-                }
-
-                fn is_about_places(&self) -> bool {
-                    true
-                }
-            }
-            return HTMLCollection::create(cx, window, root, Box::new(AllFilter));
+            return Self::all_descendants(cx, window, root);
         }
 
         #[derive(JSTraceable, MallocSizeOf)]
@@ -421,6 +416,9 @@ impl HTMLCollection {
         root: &Node,
         qname: QualName,
     ) -> DomRoot<HTMLCollection> {
+        if qname.ns == namespace_url!("*") && qname.local == local_name!("*") {
+            return Self::all_descendants(cx, window, root);
+        }
         #[derive(JSTraceable, MallocSizeOf)]
         struct TagNameNSFilter {
             #[no_trace]
@@ -514,6 +512,27 @@ impl HTMLCollection {
         )
     }
 
+    fn all_descendants(cx: &mut JSContext, window: &Window, root: &Node) -> DomRoot<Self> {
+        reflect_dom_object(
+            cx,
+            Box::new(Self::new_inherited_with_kind(
+                root,
+                CollectionKind::DescendantElements,
+            )),
+            window,
+        )
+    }
+
+    fn descendant_elements_after<'a>(
+        &self,
+        no_gc: &'a NoGC,
+        after: &Node,
+    ) -> impl Iterator<Item = UnrootedDom<'a, Element>> + use<'a> {
+        after
+            .following_nodes_unrooted(no_gc, &self.root, ShadowIncluding::No)
+            .filter_map(UnrootedDom::downcast::<Element>)
+    }
+
     /// Iterate forwards from a node, filtering by a [`CollectionFilter`].
     /// Only usable with filter-based collections for cursor optimization.
     fn filter_iter_after<'b>(
@@ -567,6 +586,9 @@ impl HTMLCollection {
         no_gc: &'b NoGC,
     ) -> Box<dyn Iterator<Item = UnrootedDom<'b, Element>> + 'b> {
         match &self.kind {
+            CollectionKind::DescendantElements => {
+                Box::new(self.descendant_elements_after(no_gc, &self.root))
+            },
             CollectionKind::Filter(filter) => {
                 Box::new(self.filter_iter_after(no_gc, &self.root, filter.as_ref()))
             },
@@ -591,6 +613,9 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
         } else {
             // Cache miss, calculate the length
             let length = match &self.kind {
+                CollectionKind::DescendantElements => {
+                    self.descendant_elements_after(cx.no_gc(), &self.root).count() as u32
+                },
                 CollectionKind::Children => {
                     self.root.child_elements_unrooted(cx.no_gc()).count() as u32
                 },
@@ -668,8 +693,23 @@ impl HTMLCollectionMethods<crate::DomTypeHolder> for HTMLCollection {
                     return Some(element);
                 }
 
-                // Cursor-relative traversal is only possible for filter-based
-                // collections, where elements follow tree order.
+                if matches!(self.kind, CollectionKind::DescendantElements) {
+                    let cursor = element.upcast::<Node>();
+                    let found = if cached_index < index {
+                        self.descendant_elements_after(no_gc, cursor)
+                            .nth((index - cached_index - 1) as usize)
+                    } else if cached_index - index <= index {
+                        cursor
+                            .preceding_nodes_unrooted(no_gc, &self.root)
+                            .filter_map(UnrootedDom::downcast::<Element>)
+                            .nth((cached_index - index - 1) as usize)
+                    } else {
+                        self.descendant_elements_after(no_gc, &self.root).nth(index as usize)
+                    };
+                    return self.set_cached_cursor(index, found.map(|el| el.as_rooted()));
+                }
+
+                // Filter-based collections also follow tree order.
                 if let CollectionKind::Filter(ref filter) = self.kind {
                     let node: DomRoot<Node> = DomRoot::upcast(element);
                     return if cached_index < index {
