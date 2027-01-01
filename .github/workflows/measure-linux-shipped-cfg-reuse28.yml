@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Shared J8 control-flow analysis on Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-cfg-reuse28.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-cfg-reuse28

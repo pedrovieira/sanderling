@@ -105,6 +105,8 @@ def exact_references(labels):
 
 
 def cases_digest(labels):
+    if "o" in labels:
+        return "a51af4702cf0a4e080fc4325264af0abd1c746b97f149336f95df8e0ef92e8ea"
     if "j" in labels:
         return "ef74b0a404010d3be2306128898119b68775daaf4dd5a36ad0df13955c729058"
     if "h" in labels:
