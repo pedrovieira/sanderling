@@ -1,0 +1,14 @@
+name: Build direct wildcard collections on Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-wildcard-collection28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 67ad0e175d1535b8c07a44f2273804f6aa9e5176
+      artifact: linux-wildcard-collection28
