@@ -10,6 +10,14 @@ from statistics import mean, median, stdev
 from review_combined_calls import check, check_page, parse, read_zip, session
 
 
+# Two-sided 95% Student t critical values by host count. A second complete
+# rotation doubles the independent score blocks and the three page blocks.
+HOST_CRITICAL_VALUES = {
+    3: 4.302652730, 4: 3.182446305, 5: 2.776445105, 6: 2.570581836,
+    8: 2.364624252, 10: 2.262157163, 12: 2.200985160,
+}
+
+
 def review(folder, name, workflow):
     run = parse((workflow / "run.json").read_bytes())
     jobs = parse((workflow / "jobs.json").read_bytes())["jobs"]
@@ -98,7 +106,7 @@ def review(folder, name, workflow):
                     wins += sum(sign * ratio > 0 for ratio in log_ratios)
                     total += len(rounds)
                 m = mean(means)
-                t = {3: 4.302652730, 4: 3.182446305, 5: 2.776445105, 6: 2.570581836}[len(means)]
+                t = HOST_CRITICAL_VALUES[len(means)]
                 half = t * stdev(means) / math.sqrt(len(means))
                 effects.append(dict(candidate=key, reference=reference, group=group, metric=metric,
                                     pct=100*math.expm1(m), low=100*math.expm1(m-half), high=100*math.expm1(m+half),
