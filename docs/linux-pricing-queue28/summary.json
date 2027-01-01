@@ -1,0 +1,49 @@
+{
+  "run": "53091502368",
+  "workflow": "ade54cb9aad8747638a9a0e6eab363d32ae5c94e",
+  "visits": 64,
+  "observed_calls": 336,
+  "counts": {
+    "first": {
+      "sync_allowed": 0,
+      "queue_allowed": 0,
+      "queue_full": 0,
+      "queue_lock_unavailable": 0,
+      "early_requested": 0,
+      "first_requested": 0,
+      "again_requested": 0,
+      "installed": 0
+    },
+    "warm12": {
+      "sync_allowed": 0,
+      "queue_allowed": 5026,
+      "queue_full": 15387,
+      "queue_lock_unavailable": 3,
+      "early_requested": 460,
+      "first_requested": 460,
+      "again_requested": 0,
+      "installed": 180
+    },
+    "final8": {
+      "sync_allowed": 0,
+      "queue_allowed": 0,
+      "queue_full": 66,
+      "queue_lock_unavailable": 0,
+      "early_requested": 0,
+      "first_requested": 5446,
+      "again_requested": 0,
+      "installed": 1649
+    }
+  },
+  "sensitivity_ms": {
+    "clean-marked minus clean-original load": 1.7043785624999952,
+    "probe-original minus clean-original load": 0.5293524375000054,
+    "probe-marked minus clean-marked load": -5.7464656249999955,
+    "clean-marked minus clean-original first": 0.17625000000000224,
+    "probe-original minus clean-original first": -0.16624999999999934,
+    "probe-marked minus clean-marked first": -0.4750000000000014,
+    "clean-marked minus clean-original last8": 5.278124999999994,
+    "probe-original minus clean-original last8": 8.207500000000001,
+    "probe-marked minus clean-marked last8": 1.236250000000009
+  }
+}
