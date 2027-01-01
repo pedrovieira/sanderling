@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Measure early JIT admission under compiler queue pressure
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-compile-queue28.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-compile-queue28
