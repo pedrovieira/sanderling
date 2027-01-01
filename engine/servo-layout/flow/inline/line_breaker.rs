@@ -190,3 +190,45 @@ mod test {
         .expect_err("Reversed range should cause an assertion failure.");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_breaks_match_icu() {
+        for strictness in [
+            LineBreakStrictness::Normal,
+            LineBreakStrictness::Loose,
+            LineBreakStrictness::Strict,
+            LineBreakStrictness::Anywhere,
+        ] {
+            for word_option in [LineBreakWordOption::Normal, LineBreakWordOption::BreakAll] {
+                let mut options = LineBreakOptions::default();
+                options.strictness = Some(strictness);
+                options.word_option = Some(word_option);
+                let reference = LineSegmenter::new_auto(options);
+                let compare = |text: &str| {
+                    let actual = LineBreaker::new(text, options);
+                    let expected: Vec<_> = reference.segment_str(text).skip(1).collect();
+                    let offsets: Vec<_> = actual.linebreaks.iter().map(|offset| offset.0 as usize).collect();
+                    assert_eq!(offsets, expected, "{text:?}");
+                };
+
+                compare("");
+                for left in 0..=127u8 {
+                    for right in 0..=127u8 {
+                        let bytes = [left, right];
+                        compare(std::str::from_utf8(&bytes).unwrap());
+                    }
+                }
+                for text in [
+                    "a123Az09", "1,200.00", "A-B C", " abc  def ", "a\r\nb",
+                    "a\u{00a0}b", "a\u{0301}b", "א12a", "日本語abc", "ภาษาไทย",
+                ] {
+                    compare(text);
+                }
+            }
+        }
+    }
+}
