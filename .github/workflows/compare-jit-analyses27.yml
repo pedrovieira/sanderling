@@ -1,0 +1,61 @@
+name: Compare JIT pass outputs on full Speedometer bytecode
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/compare-jit-analyses27.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 95
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          ref: 9b0a91640b2799a2930e94f52d353e6ca477ba76
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: benchmark
+          repository: WebKit/Speedometer
+          ref: 1386415be8fef2f6b6bbdbe1828872471c5d802a
+          persist-credentials: false
+      - name: Build the same-input compiler observer
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          git -C source fetch --quiet --depth=1 origin d9ed5e6977df00fe94768c5c070dfd92670c1115 5c691fe8c9092ca022febd0d32b34de994f4f02c
+          python3 harness/tools/compare_jit_analyses27.py
+          cd source
+          echo '4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715  Cargo.lock' | sha256sum -c -
+          rustc -vV | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling
+          cp -a lists target/preview/
+          mkdir -p target/preview/extensions
+          cp packaging/extensions.txt target/preview/extensions/README.txt
+      - name: Record actual compiler inputs over all twenty suites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+          mkdir output
+          export SANDERLING_PAGE_ERRORS="$PWD/output/content.log"
+          xvfb-run -a -s '-screen 0 1440x1000x24' python3 harness/tools/bench_speedometer.py source/target/preview/sanderling benchmark output/session > output/session.log
+          sha256sum source/target/preview/sanderling > output/binary.sha256
+          python3 harness/tools/read_jit_analyses27.py output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-differential-jit-passes27
+          path: output
+          retention-days: 14
+          if-no-files-found: warn
