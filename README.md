@@ -76,7 +76,7 @@ And we measure it, next to Brave and Chrome, on the same PC and the same real si
 <details>
 <summary>How we measured, and what is wrong with it</summary>
 
-- **Speedometer:** one Windows PC. Sanderling is preview.28, a single run from the night to 1 January 2027, with ad blocking off and no extensions. The early preview's 6.3 and Brave's 26 are single runs from 28 December 2026 on the same PC, also with ad blocking off. We did not note the exact version of either. Preview.11 scored 7.8 there, the median of three runs (7.7, 7.8 and 8.8) with ad blocking on and the PC partly in use. With ad blocking on, Brave scored 23.
+- **Speedometer:** one Windows PC. Sanderling is preview.28, the median of three runs (11.4, 11.6 and 11.6) from the night to 1 January 2027, with ad blocking off and no extensions. The early preview's 6.3 and Brave's 26 are single runs from 28 December 2026 on the same PC, also with ad blocking off. We did not note the exact version of either. Preview.11 scored 7.8 there, the median of three runs (7.7, 7.8 and 8.8) with ad blocking on and the PC partly in use. With ad blocking on, Brave scored 23.
 - **JetStream:** three development builds from 27 and 28 December 2026, one run each, next to Chromium on the same cloud machine with 4 cores and no graphics card. We have not repeated it with a released version.
 - **Acid3 and Acid2:** preview.10 against Chrome 159, Edge 159, Brave (Chromium 159), Firefox 162 and Safari 27.2 on a Mac, December 2026. The web's rules have changed since Acid3 was written. The other browsers lose 4 points because they follow today's rules. We chose to follow the old ones there, so our 100 says little about how well real sites work.
 
