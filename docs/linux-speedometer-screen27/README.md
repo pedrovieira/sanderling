@@ -1,0 +1,13 @@
+# Speedometer 3.1 candidate comparisons on Preview 27
+
+The reference executable is the public Linux x64 download of Preview 27. Each change starts from the same J8 integration on final main. Each screening worker runs both packages and the candidate, along with the current PR and its release reference. The previous J8 comparison measured a paired score increase of 1.59% over the download and slower pricing loads and report calculations than the current PR. [Published release and baseline measurements](../linux-final-preview27/results.md)
+
+Each process runs all 20 Speedometer suites for ten iterations in a 1280 × 900 window at scale 1. The browser presents frames through the same software graphics configuration on every run. Five GitHub-hosted Linux workers each run ten fresh processes in two opposite orders. A complete rotation balances position and first-order carryover across workers. The analysis averages paired log score ratios within each worker and gives each worker equal weight. Absolute scores and CPU models will be reported alongside those comparisons. [Official workload](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a) · [Capture and replay](../../.github/workflows/compare-release-variants.yml)
+
+## Independent confirmation
+
+Rank individual changes by the paired official score relative to their common parent E. Review the pricing and report timings for each change. A local improvement to a compiler pass or a single action can motivate an experiment. Promotion depends on the complete browser result. Each interval in these exploratory comparisons applies to one comparison. Choosing the largest observed gain can overstate a candidate's performance.
+
+Confirm the leading binary on fresh workers, or build compatible changes together and compare that binary directly with the leading individual change. Use the exact published Preview 27, E and the current PR as controls. Two complete score rotations provide ten independent workers for a five-browser comparison or twelve for six browsers. Six separate workers measure pricing and another six measure reports. Reserve these observations for confirmation. Report the candidate’s median absolute score, its paired effect and interval, and the original first and warmed calls as well as full page loads.
+
+Before publishing a change on PR #9, verify the gains and resolve the earlier pricing and report regressions against its current head. Store correctness receipts, including JavaScript answers, geometry, rendered frames, pinned sources and binary hashes, with every scored run. Record candidates that lose or return inconclusive measurements. [Current pull request](https://github.com/sanderlingbrowser/sanderling/pull/9)
