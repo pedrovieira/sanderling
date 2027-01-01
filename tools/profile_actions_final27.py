@@ -53,10 +53,11 @@ def log_attachment(app, root_pid, groups, done):
     save(ROOT/"maps.json", known)
 
 
-def run():
+def run(app=None, events=None, save_jit_names=False, after_actions=None):
     require(sys.platform=="linux" and os.getenv("RUNNER_ENVIRONMENT")=="github-hosted","Hosted only")
     require((ROOT/"benchmark.txt").read_text().strip()==REVISION, "Benchmark revision")
-    app = package(ROOT/"E","E",{"E":SOURCE},{"E":PINS})
+    if app is None:
+        app = package(ROOT/"E","E",{"E":SOURCE},{"E":PINS})
     perf = Path(os.environ["PERF"]).resolve(strict=True)
     require(perf.name=="perf" and perf.is_relative_to("/usr/lib") and perf.stat().st_uid==0,"System perf")
     profile = ROOT/"profile"
@@ -87,8 +88,9 @@ def run():
             tree = sorted(threads(proc.pid))
             groups = sorted({p for p,_,_ in tree})
             require(proc.pid in groups and any(n.startswith("Script#") for _,_,n in tree),"No script thread")
-            args = ["sudo","-n",str(perf),"record","--clockid","mono","-e","cpu-clock:u",
-                    "-c",str(PERIOD),"-p",",".join(map(str,groups)),"-o","-"]
+            selection = ["-e","cpu-clock:u","-c",str(PERIOD)] if events is None else ["-e",",".join(events)]
+            args = ["sudo","-n",str(perf),"record","--clockid","mono",*selection,
+                    "-p",",".join(map(str,groups)),"-o","-"]
             save(ROOT/"recorder.json",dict(groups=groups,initial_threads=tree,root=proc.pid,args=args))
             tracker = threading.Thread(target=log_attachment,args=(app,proc.pid,groups,done))
             tracker.start()
@@ -97,6 +99,19 @@ def run():
             time.sleep(.6)
             require(rec.poll() is None,"Recorder failed")
             collect(browser,expected,profile)
+            if after_actions is not None:
+                after_actions(browser, profile)
+            if save_jit_names:
+                # Some drivers publish names for generated machine code only while
+                # a process lives. Read existing maps after the measured actions.
+                for pid in {pid for pid,_,_ in threads(proc.pid)}:
+                    source = Path(f"/tmp/perf-{pid}.map")
+                    try:
+                        if (not source.is_symlink() and source.is_file() and
+                                source.stat().st_uid==os.getuid() and source.stat().st_size < 16*1024*1024):
+                            (ROOT/f"perf-{pid}.map").write_bytes(source.read_bytes())
+                    except FileNotFoundError:
+                        continue
         finally:
             proc.stdin.close()
             try:
@@ -114,13 +129,13 @@ def run():
                 "Browser exit")
 
 
-def review(root, record):
+def review(root, record, source=SOURCE, pins=PINS, per_suite_symbols=False):
     read = lambda f:(root/f).read_bytes()
     require(json.loads(read("profile/viewport.json"))==[1280,900,1],"Viewport identity")
     require((root/"benchmark.txt").read_text().strip()==REVISION,"Benchmark source")
     elf = json.loads(read("E/elf.json"))
     require((elf["identity"]["executable_sha256"],elf["identity"]["text"]["sha256"],
-             sha256(read("E/nm.txt.xz")).hexdigest())==PINS and elf["identity"]["revision"]==SOURCE,"Browser identity")
+             sha256(read("E/nm.txt.xz")).hexdigest())==pins and elf["identity"]["revision"]==source,"Browser identity")
     rec = json.loads(read("recorder.json"))
     require(rec["args"][3:]==["record","--clockid","mono","-e","cpu-clock:u","-c",str(PERIOD),"-p",
              ",".join(map(str,rec["groups"])),"-o","-"],"Recorder arguments")
@@ -156,6 +171,7 @@ def review(root, record):
     require(len(hits)>1000 and len(native)>150 and any(r[4].startswith("Script#") for r in hits),"Thin CPU trace")
     lookup=resolve(root/"E",native,record)
     group, functions, applications=Counter(),Counter(),Counter()
+    suite_functions = Counter()
     denom = Counter()
     for (suite,iteration,action,phase),value in wall.items():
         denom[suite,iteration]+=value
@@ -176,10 +192,16 @@ def review(root, record):
         weight = 100*PERIOD/(len(denom)*denom[suite,iteration])
         group[lane,family_name,phase]+=weight
         functions[lane,label,phase]+=weight
-        applications[suite,lane,family_name,phase]+=PERIOD/(10*denom[suite,iteration])*100
+        suite_weight = PERIOD/(10*denom[suite,iteration])*100
+        applications[suite,lane,family_name,phase] += suite_weight
+        if per_suite_symbols:
+            suite_functions[suite,lane,label,phase] += suite_weight
     require(len({k[0] for k in applications})==20,"Incomplete suite CPU profile")
-    for name,counter,head in (("groups",group,["thread","family","phase"]),("functions",functions,["thread","symbol","phase"]),
-                              ("suites",applications,["suite","thread","family","phase"])):
+    tables = [("groups",group,["thread","family","phase"]),("functions",functions,["thread","symbol","phase"]),
+              ("suites",applications,["suite","thread","family","phase"])]
+    if per_suite_symbols:
+        tables.append(("suite-functions",suite_functions,["suite","thread","symbol","phase"]))
+    for name,counter,head in tables:
         with (root/(name+".csv")).open("w",encoding="utf8",newline="") as f:
             writer=csv.writer(f);writer.writerow([*head,"cpu_ms_per_100_ms_action_wall"])
             writer.writerows([*key,f"{value:.8f}"] for key,value in counter.most_common())
