@@ -1,0 +1,53 @@
+name: Build disposable Preview 28 JIT admission counters
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-queue-probe28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      SOURCE: 8e1277d578c6b3582c175caa596ddd91563a54b8
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          persist-credentials: false
+          sparse-checkout: tools
+      - uses: actions/checkout@v4
+        with:
+          path: app
+          persist-credentials: false
+          ref: 8e1277d578c6b3582c175caa596ddd91563a54b8
+      - name: Add the counter overlay and build the ordinary locked profile
+        working-directory: app
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          mkdir ../package
+          rustc -vV | tee ../package/rust.txt | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          echo '55a0aa7e318067394f41f738e4e914f324034e66068656bd397c62eb8076e2e7  Cargo.lock' | sha256sum -c -
+          echo '6f9329f7f2642feee2ecc37947545700a0c054ab062c945addd07052ce57dc59  packaging/profile/often.profdata.xz' | sha256sum -c -
+          python3 -B ../harness/tools/apply_queue_probe28.py .
+          git diff --check
+          git diff > ../package/overlay.diff
+          cp js/crates/j8framework/src/queue_probe28.rs ../package/
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling > ../package/build.log
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/often.profdata.xz)
+          strip --strip-all -o ../package/sanderling target/preview/sanderling
+          git rev-parse HEAD > ../package/revision.txt
+          cd ../package && sha256sum sanderling overlay.diff queue_probe28.rs > manifest.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-queue-counters28
+          path: package/
+          retention-days: 7
+          if-no-files-found: error
+
