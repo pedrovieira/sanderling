@@ -518,10 +518,6 @@ impl<'scope> Scope<'scope, '_> {
         self.to_length(len)
     }
 
-    pub(crate) fn index_key(i: f64) -> String {
-        String::from(&*number_text(i))
-    }
-
     /// What `o` itself has under the name `key`, if it is an ordinary object or `arguments` and that is a value.
     fn own_value(&self, o: JsObject<'scope>, key: &str) -> Option<Value<'scope>> {
         if !o.has_ordinary_properties() && !matches!(o.borrow().kind, ObjectKind::Arguments(_)) {
@@ -570,7 +566,7 @@ impl<'scope> Scope<'scope, '_> {
         if let Some(v) = o.as_object().and_then(|x| self.own_item(x, i)) {
             return Ok(v);
         }
-        self.get_named(o, &Self::index_key(i))
+        self.get_named(o, &number_text(i))
     }
 
     pub fn set_index(&mut self, o: Value<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
@@ -580,7 +576,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(());
         }
         self.awake_for_index()?;
-        self.set_named(o, &Self::index_key(i), v)
+        self.set_named(o, &number_text(i), v)
     }
 
     pub fn has_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<bool, Error> {
@@ -591,7 +587,7 @@ impl<'scope> Scope<'scope, '_> {
             return Ok(true);
         }
         self.awake_for_index()?;
-        self.has_key(o, Key::Str(&Self::index_key(i)))
+        self.has_key(o, Key::Str(&number_text(i)))
     }
 
     pub fn present_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<Option<Value<'scope>>, Error> {
@@ -617,8 +613,8 @@ impl<'scope> Scope<'scope, '_> {
 
     pub fn delete_index(&mut self, o: JsObject<'scope>, i: f64) -> Result<(), Error> {
         self.awake_for_index()?;
-        let k = Self::index_key(i);
-        if self.delete_property(o, Key::Str(&k))? { Ok(()) } else { Err(self.throw(ErrorKind::Type, &format!("Cannot delete property '{k}' of {}", "[object Array]"))) }
+        let key = number_text(i);
+        if self.delete_property(o, Key::Str(&key))? { Ok(()) } else { Err(self.throw(ErrorKind::Type, &format!("Cannot delete property '{}' of [object Array]", key.as_str()))) }
     }
 
     pub fn create_index(&mut self, o: JsObject<'scope>, i: f64, v: Value<'scope>) -> Result<(), Error> {
@@ -636,7 +632,7 @@ impl<'scope> Scope<'scope, '_> {
                 }
             }
         }
-        self.create_data_property_or_throw(o, Key::Str(&Self::index_key(i)), v)
+        self.create_data_property_or_throw(o, Key::Str(&number_text(i)), v)
     }
 
     pub fn is_array(&mut self, v: Value<'scope>) -> Result<bool, Error> {
