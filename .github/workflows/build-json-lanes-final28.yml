@@ -1,0 +1,16 @@
+name: Build the native JSON string scanner on Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-json-lanes-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 11d43081d751d42bbc24c61e263bfd91e15622d2
+      artifact: linux-json-lanes-final28
+      fixture: j8-json-string-lanes.js
+      expected: string lanes ok
