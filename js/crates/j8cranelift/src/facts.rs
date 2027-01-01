@@ -2,6 +2,7 @@
 //!
 //! It holds whether the interpreter or machine code ran what came before, so also where one takes over from the other.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use j8bytecode::{Constant, Insn, Op};
@@ -200,14 +201,14 @@ impl Facts {
     }
 
     /// What is true where the branch `w` goes, given what is before it.
-    fn branch(&self, w: Insn) -> Self {
-        let mut facts = self.clone();
-        if w.op() == Some(Op::JumpIfNotUndefined)
-            && let Some(fact) = facts.0.get_mut(usize::from(w.a())).filter(|fact| **fact == Fact::Done)
-        {
-            *fact = Fact::Bool;
+    fn branch(&self, w: Insn) -> Cow<'_, Self> {
+        let register = usize::from(w.a());
+        if w.op() == Some(Op::JumpIfNotUndefined) && self.0.get(register) == Some(&Fact::Done) {
+            let mut facts = self.clone();
+            facts.0[register] = Fact::Bool;
+            return Cow::Owned(facts);
         }
-        facts
+        Cow::Borrowed(self)
     }
 
     /// Keeps what is also true in `other`; whether that was less.
@@ -250,8 +251,11 @@ impl Facts {
                 }
                 let w = source.code.insns[pc];
                 facts.pass(source, w);
-                for &to in jumps.get(&pc).into_iter().flatten() {
-                    reach(to, &facts.branch(w), &mut found, &mut open);
+                if let Some(targets) = jumps.get(&pc) {
+                    let outgoing = facts.branch(w);
+                    for &to in targets {
+                        reach(to, &outgoing, &mut found, &mut open);
+                    }
                 }
                 if matches!(w.op(), Some(Op::Jump | Op::JumpLong | Op::JumpLoop | Op::Return | Op::Throw | Op::ReThrow | Op::Unreachable | Op::Abort)) {
                     break;
