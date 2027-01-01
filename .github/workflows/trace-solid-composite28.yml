@@ -1,4 +1,4 @@
-name: Count actual solid-tile compositor entries during Preview 28 Speedometer actions
+name: Count solid-tile compositor entries with process-scoped CPU breakpoints
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -100,7 +100,7 @@ jobs:
           sudo -n "$profiler" stat -e cpu-clock:u -- true 2> results/cpu-clock-check.txt
           echo "PERF=$profiler" >> "$GITHUB_ENV"
           lscpu > results/cpu.txt
-      - name: Capture ten complete official iterations without scoring
+      - name: Capture ten official iterations and three color patches without scoring
         run: |
           set -euo pipefail
           xvfb-run -a -s '-screen 0 1440x1000x24 -noreset' python3 -B -u tools/trace_compositor_coverage28.py record

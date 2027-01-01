@@ -88,7 +88,12 @@ def run(app=None, events=None, save_jit_names=False, after_actions=None):
             tree = sorted(threads(proc.pid))
             groups = sorted({p for p,_,_ in tree})
             require(proc.pid in groups and any(n.startswith("Script#") for _,_,n in tree),"No script thread")
-            selection = ["-e","cpu-clock:u","-c",str(PERIOD)] if events is None else ["-e",",".join(events)]
+            if callable(events):
+                groups,selection = events(groups,tree)
+            elif events is None:
+                selection = ["-e","cpu-clock:u","-c",str(PERIOD)]
+            else:
+                selection = ["-e",",".join(events)]
             args = ["sudo","-n",str(perf),"record","--clockid","mono",*selection,
                     "-p",",".join(map(str,groups)),"-o","-"]
             save(ROOT/"recorder.json",dict(groups=groups,initial_threads=tree,root=proc.pid,args=args))

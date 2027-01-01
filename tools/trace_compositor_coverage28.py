@@ -9,19 +9,17 @@ import lzma
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import time
 import zlib
 
 from bench_speedometer import require
 from profile_actions_final27 import run, save
-from profile_business27 import LOSS, package
+from profile_business27 import LOSS, mappings, package
 from review_gap47 import times
 
 
 SOURCE = "3a82ce950a94cdf9b9bb8db55353c8165662d85f"
-GROUP = "snd_graphics28"
 NAMES = ("paint_opaque_tile","render_impl","clear_target")
 
 
@@ -91,21 +89,22 @@ def known_patches(browser, profile):
 def record(root):
     require(os.getenv("RUNNER_ENVIRONMENT")=="github-hosted","Hosted only")
     app,sites = setup(root)
-    trace = Path("/sys/kernel/tracing/uprobe_events")
-    if subprocess.run(["sudo","-n","test","-e",trace]).returncode:
-        trace = Path("/sys/kernel/debug/tracing/uprobe_events")
-    def entry(line):
-        subprocess.run(["sudo","-n","tee","-a",trace],input=line+"\n",text=True,
-                       stdout=subprocess.DEVNULL,check=True)
-    entries = []
-    try:
-        for name, site in sites.items():
-            entry(f"p:{GROUP}/{name} {app}:0x{site['offset']:x}")
-            entries.append(name)
-        run(app,[GROUP+":"+name for name in NAMES],after_actions=known_patches)
-    finally:
-        for name in reversed(entries):
-            entry(f"-:{GROUP}/{name}")
+    # Attach to the live process that owns WebRender. The executable can have
+    # a different ASLR load address in each of the browser's child processes.
+    def breakpoints(groups,tree):
+        renderers={pid for pid,_,name in tree if name.startswith("WRRenderBackend")}
+        require(len(renderers)==1 and renderers <= set(groups),"Renderer process")
+        pid=renderers.pop()
+        executable=[r for r in mappings(pid) if r[-1]==str(app)]
+        addresses={}
+        for name in NAMES:
+            offset=sites[name]["offset"]
+            hit,=[start+offset-base for start,end,base,*_ in executable if base<=offset<base+end-start]
+            addresses[name]=hit
+        save(root/"breakpoints.json",dict(pid=pid,maps=executable,addresses=addresses))
+        events=",".join(f"mem:0x{addresses[n]:x}:x" for n in NAMES)
+        return [pid],["-e",events,"-c","1"]
+    run(app,breakpoints,after_actions=known_patches)
 
 
 def review(root):
@@ -124,8 +123,17 @@ def review(root):
         require(entries[site["symbol"]]==site["vma"] and
                 site["offset"]==elf["file_offset"]+site["vma"]-elf["identity"]["text"]["vma"],"ELF mapping")
     rec=json.loads(inputs("recorder.json"))
-    require(rec["args"][3:]==["record","--clockid","mono","-e",",".join(GROUP+":"+k for k in NAMES),
-            "-p",",".join(map(str,rec["groups"])),"-o","-"],"Recorder scope")
+    installed=json.loads(inputs("breakpoints.json"))
+    names_by_address={}
+    for name in NAMES:
+        offset=sites[name]["offset"]
+        pc,=[start+offset-base for start,end,base,_,_,path in installed["maps"]
+             if path==elf["exe"] and base<=offset<base+end-start]
+        require(pc==installed["addresses"][name],"Process address")
+        names_by_address[pc]=name
+    events=",".join(f"mem:0x{installed['addresses'][n]:x}:x" for n in NAMES)
+    require(rec["groups"]==[installed["pid"]] and rec["args"][3:]==["record","--clockid","mono","-e",events,
+            "-c","1","-p",str(installed["pid"]),"-o","-"],"Recorder scope")
     require(not any(LOSS.search(inputs(f).decode(errors="replace")) for f in ("record.log","convert.log")),"Dropped probes")
     windows,_,meta=times(inputs)
     spans = json.loads(inputs("patches/spans.json"))
@@ -138,15 +146,17 @@ def review(root):
     patch_counts = Counter()
     begin=[w[0] for w in windows]
     observed, total, phase_hits = Counter(), Counter(), set()
-    pattern=re.compile(r"\b(\d+)\.(\d{9}):\s+"+GROUP+r":(\w+):")
+    pattern=re.compile(r"\b(\d+)\.(\d{9}):\s+(.+):\s+(?:0x)?([0-9a-fA-F]+)\s+\((.+)\)\s*$")
     with gzip.open(root/"entries.gz","rt",errors="replace") as f:
         for line in f:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             match=pattern.search(line)
             require(match,"Invalid event "+line[:120])
-            seconds,nanos,name = match.groups()
-            require(name in NAMES,"Unexpected event")
+            seconds,nanos,event,raw_address,object_name = match.groups()
+            pc=int(raw_address,16)
+            require(object_name==elf["exe"] and f"{pc:x}" in event.lower(),"Breakpoint sample identity")
+            name=names_by_address[pc]
             total[name]+=1
             stamp=int(seconds)*10**9+int(nanos)
             for patch,lo,hi in spans:
