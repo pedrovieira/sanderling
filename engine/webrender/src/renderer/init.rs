@@ -818,7 +818,17 @@ pub fn create_webrender_instance(
 
     // We initially set the flags to default and then now call set_debug_flags
     // to ensure any potential transition when enabling a flag is run.
-    renderer.set_debug_flags(debug_flags);
+    let flags = if std::env::var_os("SANDERLING_OBSERVE_GL_PASSES").is_some() {
+        let supported = renderer.device.supports_extension("GL_ARB_timer_query");
+        let gl = renderer.device.gl();
+        eprintln!("WR_PASS_DEVICE\t{}\t{}\t{}\t{}", std::process::id(), supported,
+            gl.get_string(gleam::gl::RENDERER), gl.get_string(gleam::gl::VERSION));
+        assert!(supported, "OpenGL timer queries unavailable on observer");
+        debug_flags | DebugFlags::GPU_TIME_QUERIES
+    } else {
+        debug_flags
+    };
+    renderer.set_debug_flags(flags);
     renderer.profiler.set_ui("Default");
 
     let sender = RenderApiSender::new(

@@ -3,8 +3,10 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use gleam::gl;
+use std::fmt::Write as _;
 use std::mem;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::device::GpuFrameId;
 use crate::profiler::GpuProfileTag;
@@ -69,6 +71,8 @@ impl<T> QuerySet<T> {
 pub struct GpuFrameProfile {
     gl: Rc<dyn gl::Gl>,
     timers: QuerySet<GpuTimer>,
+    submission_times: Vec<u128>,
+    timer_requests: usize,
     samplers: QuerySet<GpuSampler>,
     frame_id: GpuFrameId,
     inside_frame: bool,
@@ -80,6 +84,8 @@ impl GpuFrameProfile {
         GpuFrameProfile {
             gl,
             timers: QuerySet::new(),
+            submission_times: Vec::new(),
+            timer_requests: 0,
             samplers: QuerySet::new(),
             frame_id: GpuFrameId::new(0),
             inside_frame: false,
@@ -112,6 +118,8 @@ impl GpuFrameProfile {
     fn begin_frame(&mut self, frame_id: GpuFrameId) {
         self.frame_id = frame_id;
         self.timers.reset();
+        self.submission_times.clear();
+        self.timer_requests = 0;
         self.samplers.reset();
         self.inside_frame = true;
     }
@@ -143,7 +151,9 @@ impl GpuFrameProfile {
 
         let marker = GpuMarker::new(&self.gl, tag.label, self.debug_method);
 
+        self.timer_requests += 1;
         if let Some(query) = self.timers.add(GpuTimer { tag, time_ns: 0 }) {
+            self.submission_times.push(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
             self.gl.begin_query(gl::TIME_ELAPSED, query);
         }
 
@@ -163,12 +173,20 @@ impl GpuFrameProfile {
     fn build_samples(&mut self) -> (GpuFrameId, Vec<GpuTimer>, Vec<GpuSampler>) {
         debug_assert!(!self.inside_frame);
         let gl = &self.gl;
+        let timers = self.timers.take(|timer, query| {
+            timer.time_ns = gl.get_query_object_ui64v(query, gl::QUERY_RESULT)
+        });
+        if !timers.is_empty() {
+            let mut line = format!("WR_PASS\t{}\t{:?}\t{}", std::process::id(), self.frame_id, self.timer_requests);
+            for (timer, submitted) in timers.iter().zip(&self.submission_times) {
+                write!(line, "\t{}|{}|{}", submitted, timer.time_ns, timer.tag.label).unwrap();
+            }
+            eprintln!("{}", line);
+        }
 
         (
             self.frame_id,
-            self.timers.take(|timer, query| {
-                timer.time_ns = gl.get_query_object_ui64v(query, gl::QUERY_RESULT)
-            }),
+            timers,
             self.samplers.take(|sampler, query| {
                 sampler.count = gl.get_query_object_ui64v(query, gl::QUERY_RESULT)
             }),
