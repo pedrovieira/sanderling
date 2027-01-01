@@ -119,10 +119,15 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 35. Extensions update from the Chrome Web Store
 **Instead of** leaving that to the user. **Because** an extension with a hole is worse than Google knowing its name. **Cost:** exactly that. There is a switch. [Extensions](Extensions.md#files-and-where-they-come-from)
 
+### 36. Calls in the page's process, sockets in the browser's
+**Instead of** all of it in one place. **Because** what strangers send is then unpacked behind the wall, and the page can only reach those who have agreed. **Cost:** each packet crosses between two processes. [Calls](Media.md#calls)
+
+### 37. Service workers as threads of a page's process
+**Instead of** a process for each. **Because** they belong to the same site and may do no more than its pages. **Cost:** a worker that should wake without any page needs more than this. [Service workers](Networking-Cookies-and-Storage.md#service-workers)
+
 ## Open
 
 Not decided yet, with the arguments so far:
 
 - **A first compiler tier.** [Arguments](JavaScript-Compiler.md#the-open-question-a-first-tier)
-- **Service workers**: Servo's beginnings, or together with [the background pages of extensions](Extensions.md#the-background-page).
 - **Moving to a new Servo**, and when.

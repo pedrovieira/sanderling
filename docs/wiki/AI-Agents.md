@@ -22,7 +22,7 @@ Agents aren't the only programs that drive a browser. Whoever tests a site has s
 - **No files** without `--allow-files`.
 - **Other programs on the same computer can connect**, as with the drivers of other browsers. The guide says so.
 
-Of Chrome's protocol we have the parts that these libraries use: pages, frames, scripts, input, dialogs, screenshots, cookies, the network, and accessibility. Changing requests, pretending to be a phone, and printing are missing. [The guide](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/guide.md#playwright-and-puppeteer) has the list.
+Of Chrome's protocol we have the parts that these libraries use: pages, frames, scripts, input, dialogs, screenshots, cookies, the network, and accessibility. Since preview.28 a program can also answer, change or stop the requests of a page ([routes.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/driver/routes.rs)). Pretending to be a phone and printing are missing. [The guide](https://github.com/sanderlingbrowser/sanderling/blob/main/docs/guide.md#playwright-and-puppeteer) has the list.
 
 ## Rules
 

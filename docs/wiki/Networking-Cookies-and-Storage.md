@@ -73,7 +73,22 @@ Most of the work was in the questions around it.
 
 **Which way of encrypting?** Small files get AES-256-GCM, which also notices changes. Databases are different, as they are written in the middle, page by page. A checksum for each page needs a place of its own, and then a power cut can leave the page new and its checksum old, and the page is lost. We chose what disks use, AES-256 in XTS mode. A file stays as long as it is, and a power cut does no more harm than before. The price is that XTS doesn't notice when somebody changes a file. The change shows only as 16 bytes of nonsense ([pages.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/vault/src/pages.rs)).
 
-**How does one go back?** An update that doesn't start is [taken back](Build-and-Releases.md#updates), and the older version has to be able to read the files. So one version must learn to *read* the new form before any version may *write* it. Each version that can read encrypted files notes itself, and encryption begins once all that are installed have done so ([sealing.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/sealing.rs)). For an installed copy on Windows, that is the update after preview.27. A fresh installation has nothing to go back to and encrypts from the start.
+**How does one go back?** An update that doesn't start is [taken back](Build-and-Releases.md#updates), and the older version has to be able to read the files. So one version must learn to *read* the new form before any version may *write* it. Each version that can read encrypted files notes itself, and encryption begins once all that are installed have done so ([sealing.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/src/sealing.rs)). On Windows, preview.27 learned to read and preview.28 writes. A fresh installation has nothing to go back to and encrypts from the start.
+
+### Service workers
+
+A service worker is a script of a site that stands between its pages and the network. It can answer from a cache, so an app opens without a connection. We have had them since preview.28.
+
+They are a strange thing for a browser with a process for each site. A script from a stranger decides about requests, outlives its page, and is started by the browser. Our division follows [the usual principle](Processes-and-Sandbox.md#the-guard-at-the-door):
+
+- **The browser has the registrations** and decides about every state ([service_workers.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-constellation/service_workers.rs)). It also loads and stores the scripts. A page's process only runs them. It can't supply their text, and can't say what a worker controls.
+- **A worker runs as a thread** in a process that already has a page of the same site. It hears and says no more than that page could.
+- **Its answers are checked again** by [the network code](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net/service_workers.rs), as if they came from a server.
+- **Answers that a page may not read** stay in the browser. The page's process gets a random number for each, and can put that into a cache or hand it to a page without ever seeing the contents.
+
+**A broken worker must not lock a site away.** That is the fear of everyone who has shipped one: a fault in the script, and the site never opens again, not even to fetch the repair. So a worker that throws, hangs, or doesn't answer a page within 25 seconds is left out, and the request goes to the network.
+
+Push messages, sync in the background and notifications aren't there.
 
 ### Private windows
 
@@ -89,5 +104,5 @@ Sign-in windows ("Continue with …") need a surprising number of things to be e
 - **Encryption on Linux without a keyring**, if there is an honest way.
 - **A password manager**, and passkeys on macOS.
 - **Permissions** that belong to a site and can be looked at and taken back in one place.
-- **Service workers and their cache**, for sites that work offline.
+- **Push messages and sync in the background**, which wake a service worker without a page.
 - **Quotas** for how much a site may store.

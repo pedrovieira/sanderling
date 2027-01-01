@@ -4,7 +4,7 @@ Being able to run Chromium's extensions was among the first requirements. It is 
 
 ## State
 
-On 31 December 2026 we tried the 200 most used extensions of the Chrome Web Store on Linux. 23 did their job, 5 did it in part, and 10 didn't work. 38 need a program of their own on the computer. The other 124 start but couldn't be judged, mostly because they need an account or a server that our tests can't reach. Three days before, 30 worked, 17 did in part and 51 didn't, by a milder rule. Now only what we have seen doing its job counts as working. So the number that says most is the one of failures. [Below](#why-extensions-fail) are the reasons for the 51, which are more useful than any count.
+On 31 December 2026 we tried the 200 most used extensions of the Chrome Web Store on Linux. 31 did their job, 7 did it in part, and 2 didn't work. 38 need a program of their own on the computer. The other 122 start but couldn't be judged, mostly because they need an account or a server that our tests can't reach. Three days before, 30 worked, 17 did in part and 51 didn't, by a milder rule. Now only what we have seen doing its job counts as working. So the number that says most is the one of failures. [Below](#why-extensions-fail) are the reasons for the 51, which are more useful than any count.
 
 Extensions come from the Chrome Web Store, a folder, a `.zip` or a `.crx`.
 
@@ -24,7 +24,7 @@ Chromium has two ways, and both have to work.
 
 ## The background page
 
-An extension's central script is a service worker in today's format. We don't have service workers for pages yet. The script runs in a hidden page that looks to it like a worker. That was much quicker to build. As in Chrome, it closes after 30 seconds with nothing to do and opens again for the next event, so extensions can't keep things in variables. While it is open, it costs some megabytes, about 15 for uBlock Origin Lite.
+An extension's central script is a service worker in today's format. Real ones are [there for pages](Networking-Cookies-and-Storage.md#service-workers) since preview.28, and extensions came earlier. Their script runs in a hidden page that looks to it like a worker. That was much quicker to build. As in Chrome, it closes after 30 seconds with nothing to do and opens again for the next event, so extensions can't keep things in variables. While it is open, it costs some megabytes, about 15 for uBlock Origin Lite.
 
 ## Why extensions fail
 
@@ -42,7 +42,7 @@ Of the 51 failures in December:
 
 The second row was the lesson. An extension calls `chrome.something.onChanged.addListener()` at its start, for a feature that most users never touch. If `something` is undefined, the script ends there and nothing works. So, for every interface that we don't support, there should at least be an object that takes listeners and never calls them, and functions that refuse politely.
 
-Signing in, side panels, proxies and `chrome.history` are done by now. Recording isn't.
+Signing in, side panels, proxies, `chrome.history` and recording are done by now.
 
 ## Files, and where they come from
 
@@ -62,6 +62,12 @@ This has a price in privacy. The store's server, or that of the maker, learns wh
 
 **Companion programs** (native messaging) let an extension talk to a program on your computer, as password managers do. That program runs outside of any sandbox. So the user is asked the first time, by the browser, for this pair of extension and program.
 
+## Recording a tab or the screen
+
+An extension that records sees what you see, in every tab. So the permission to install it isn't enough. For a tab, you must have clicked something of the extension's in that tab. For a screen or a window, you choose each time in [a window of the browser's](https://github.com/sanderlingbrowser/sanderling/blob/main/src/capture_dialog.rs).
+
+What the extension then gets is a name that is hard to guess. It is good for one page of that extension, once, for a few seconds. The engine looks it up in [the browser's process](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/capture.rs), which knows by itself which page is in which process and tab. Recordings are WebM files.
+
 ## Moving in from another browser
 
 You can bring extensions with their data from Chrome or Brave. This was unexpectedly deep. Settings are in LevelDB, a database format of Google's. IndexedDB's data is LevelDB as well, with keys in an encoding of its own, and values in V8's format for structured data, wrapped in Blink's. We read both databases with readers written in Rust ([store/](https://github.com/sanderlingbrowser/sanderling/tree/main/store)). For the values, we don't trust our knowledge of every type, so a small script in a hidden page of that extension puts them together, with the real constructors.
@@ -76,9 +82,8 @@ Stylesheets from an extension are "user stylesheets" in CSS terms. They have the
 
 In the order in which we would do it:
 
-1. **Recording** a tab, the screen or sound.
-2. **Request bodies** in `webRequest`, and changing request headers by rules.
-3. **Windows.** `chrome.windows.create` opens a tab.
-4. **In content scripts:** `onclick` set by a script should belong to its world, and custom elements don't work there.
-5. **Real service workers**, together with those for pages.
-6. **Accounts for tests**, so that the 124 can be judged, and the same round on Windows and macOS.
+1. **Request bodies** in `webRequest`, and changing request headers by rules.
+2. **Windows.** `chrome.windows.create` opens a tab.
+3. **In content scripts:** `onclick` set by a script should belong to its world, and custom elements don't work there.
+4. **Real service workers** for the background script, now that pages have them.
+5. **Accounts for tests**, so that the 122 can be judged, and the same round on Windows and macOS.

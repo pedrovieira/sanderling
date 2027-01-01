@@ -31,7 +31,7 @@ Decoding, WebGL and reading what servers send have processes of their own since 
 A review from outside. Continuous fuzzing of everything that reads foreign data. A clear process for reports, and quick updates on all systems. Without this, nobody should do their banking here, however good the rest is.
 
 ### 3. Web compatibility
-Service workers, view transitions, a PDF viewer, and a long list of small things. [What is missing](Web-Compatibility.md#what-is-missing)
+Push messages and notifications, view transitions, a PDF viewer, and a long list of small things. [What is missing](Web-Compatibility.md#what-is-missing)
 
 ### 4. Sites that break
 Not features, but single sites, one after the other, from the rounds over 100 sites and from reports.
@@ -44,9 +44,9 @@ What is on disk is [encrypted](Networking-Cookies-and-Storage.md#encrypted-on-di
 
 ## Then: what a full browser needs
 
-- **Extensions**: recording, request bodies, and a round of tests with accounts. [More](Extensions.md#what-is-left)
+- **Extensions**: request bodies, and a round of tests with accounts. [More](Extensions.md#what-is-left)
 - **Developer tools**: debugging workers, and the missing parts of Chrome's protocol.
-- **Media**: decoding on the graphics card on Linux, subtitles, camera and microphone, video calls.
+- **Media**: [calls](Media.md#calls) that hold up with real services, decoding on the graphics card on Linux, subtitles.
 - **Accessibility**: [it is there](Browser-Shell.md#screen-readers-and-the-keyboard) since preview.27. Now people who depend on it have to try it.
 
 ## The list for RC1

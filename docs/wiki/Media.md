@@ -56,6 +56,43 @@ Film files come from strangers, and decoders are where many of the worst holes i
 
 [hostile.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/hostile.rs) damages the test films in all kinds of ways, over and over. Each has to end in an error or in ugly pictures, and never in a crash.
 
+## Cameras, microphones and screens
+
+Since preview.28, a page can ask for a camera, a microphone or a screen. The code is in [capture/](https://github.com/sanderlingbrowser/sanderling/blob/main/capture/src/lib.rs), with a different way for each system, and on Linux for each kind of desktop.
+
+**The page never has a device.** The browser asks you, opens the device, and sends the page what comes from it. The question names the site, and for a screen you choose from small pictures each time. A frame of another site gets nothing unless the page around it allows it.
+
+**The sign.** As long as a page films or listens, a sign in the browser's own strip says so, where no page can cover it. In full screen, when there is no strip, a small sign stays in the corner. Stopping there ends it for all pages of the window.
+
+**Devices that don't exist.** Test machines have no camera. With `SANDERLING_PRETEND_DEVICES=1` there are made-up ones, and every picture carries a number that can be read again even after a video codec. So a test doesn't only see *that* a picture arrives, but which one, and how late.
+
+## Calls
+
+WebRTC was the part we had put down as "a project of its own", and it was one. The usual answer is Google's library, a very large amount of C++. We use [str0m](https://github.com/algesten/str0m), which does the connection in Rust, and wrote the rest in [calls/](https://github.com/sanderlingbrowser/sanderling/blob/main/calls/src/lib.rs). The crates that it offers for cryptography would have brought C along, so [ours](https://github.com/sanderlingbrowser/sanderling/blob/main/calls/src/crypto.rs) connects it with RustCrypto.
+
+### Cut in two
+
+A call is the opposite of what a sandbox wants. A page sends its own packets to addresses that it names, by UDP, and among them are addresses in your home. So the work is divided:
+
+- **In the page's process** is everything that needs thought: descriptions, encryption, and putting packets in order. What strangers send in a call is unpacked there, and not in the browser.
+- **In the browser's process** is [the relay](https://github.com/sanderlingbrowser/sanderling/blob/main/calls/src/relay/mod.rs). It has the sockets and looks at each packet.
+
+The relay doesn't believe the page. An address first has to show that it *wants* to talk to us, by answering a question of the protocol that is made for that (STUN). Until then nothing else goes out, and only a few of these questions. It also has to go on answering, or it is a stranger again. Without [this rule](https://github.com/sanderlingbrowser/sanderling/blob/main/calls/src/relay/filter.rs), any page could talk to every device in the network that listens for UDP. Chrome has the same one.
+
+**Your address at home.** To find each other, two computers tell their addresses. A page that isn't allowed to use the camera or microphone only gets a random name instead, and only computers in the same network can find out what it stands for.
+
+### Nothing may queue
+
+A film can wait half a second and nobody knows. In a call, whatever waits is a delay that stays. So every part has the same rule: what comes too late, or too fast, is left out. Only the newest picture is kept.
+
+Sound can't simply be left out, because you would hear it. Packets come early, late, twice or never, and the clocks of two computers are never the same. So [a buffer](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/call/buffer.rs) waits as long as the network makes necessary, plays slightly faster or slower to change that, and guesses what is missing.
+
+Pictures are VP8 and sound is Opus, in Rust and the same on all systems. H.264 is there if the system can encode it.
+
+### How far this is
+
+We have tried it with made-up devices against Chromium, and with one real camera, microphone and screen on one Windows PC. We haven't tried it with the well known services yet. Calls don't work behind a proxy, a shared screen has no sound, and you can't choose the loudspeaker.
+
 ## When sound may start
 
 A page may only make sound after you have clicked or typed in it. Without that rule, the web is unbearable. But if you open the address of a video, you want it to play. A short list has the video sites where that is the point of the page, for their own pages and not for their players embedded elsewhere ([playback_sites.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-net-traits/playback_sites.rs)). Browsers with many users learn such a list from behaviour. Ours is written by hand, and debatable.
@@ -70,9 +107,9 @@ Servo's implementation, with fixes. One panic there ended all sound of a page if
 
 ## What is left
 
-1. **Decoding on the graphics card on Linux** (VA-API). Now it's the processor's work, which is noticeable at 4K.
-2. **Subtitles** (`<track>`).
-3. **Fewer copies.** Decoded pictures travel through main memory on some systems. They could stay on the card.
-4. **Changing quality** in the middle of a piece without a stop.
-5. **Recording** from camera and microphone, `MediaRecorder`, WebCodecs, picture in picture.
-6. **Video calls** (WebRTC), a project of its own.
+1. **Calls with real services**, many devices, and bad networks. Reports are very welcome.
+2. **Decoding on the graphics card on Linux** (VA-API). preview.28 has [the code](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/decode/card.rs). Our Linux machines have no graphics card, so the tests put a pretended driver in its place, and somebody with a real one has to tell us what happens.
+3. **Subtitles** (`<track>`).
+4. **Fewer copies.** Decoded pictures travel through main memory on some systems. They could stay on the card.
+5. **Changing quality** in the middle of a piece without a stop.
+6. **Recording as MP4.** `MediaRecorder` writes WebM. WebCodecs and picture in picture are missing.

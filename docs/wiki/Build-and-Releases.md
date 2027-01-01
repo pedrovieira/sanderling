@@ -86,5 +86,5 @@ What these have in common is that the tests did what we thought of, on machines 
 - **Builds that others can reproduce** bit for bit. The signatures change the files, and paths are in there.
 - **A channel for finished versions** next to the one for previews.
 - **Public tests**: running the tests for pull requests in the public repository.
-- **Intel Macs, ARM Linux, ARM Windows.** Graviola and Cranelift support ARM. Our packaging doesn't.
+- **Intel Macs, ARM Linux, ARM Windows.** Graviola and Cranelift support ARM. Our packaging doesn't. On Windows with ARM, today's version opens and its pages stay empty. One for these computers is being made.
 - **Flatpak** and the systems' own stores.

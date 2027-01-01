@@ -20,6 +20,8 @@ Because the painter scrolls alone, a display list has to hold more than what can
 
 Since preview.27, an element in the page with more than 8,000 pixels to scroll only gets what is less than 4,000 pixels away from the part that is shown. A new list follows before that runs out, when 2,000 are left ([scrolled_away.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/display_list/scrolled_away.rs)). Chromium does the same, with the same distance. Typing below a long conversation is several times faster with it. The page itself is still described in full.
 
+The other half came with preview.28: changes that nobody can see. A banner that drifts far below the visible part, or a dot that fades inside a hidden box, had the whole list made anew for each frame. Now that waits until something is scrolled.
+
 ## Scroll bars
 
 For a long time there were none, which nobody expects of a browser. Now the page has them and everything in it that scrolls. They lie *on top* of the page and take no room, so layout needn't know about them. Layout only puts them at the right place in the order of things, with names instead of positions and colours, and [the painter](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-paint-api/scroll_bars.rs) fills these in. Scrolling or pointing at a bar therefore needs neither layout nor a new list. The price is that a page which reserves room for a wide bar of its own looks slightly different here.

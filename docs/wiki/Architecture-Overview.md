@@ -57,12 +57,14 @@ Then everything repeats, for each change, at best within a few milliseconds.
 
 | Folder | Lines of Rust, roughly | What it is |
 |---|---|---|
-| `engine/` | 943,000 | Changed crates of Servo, Stylo, WebRender and others |
+| `engine/` | 974,000 | Changed crates of Servo, Stylo, WebRender and others |
 | `js/` | 271,000 | The JavaScript engine, grown from j8, and its connection to Servo |
-| `src/` | 93,000 | The browser |
+| `src/` | 101,000 | The browser |
 | `webgl/` | 35,000 | WebGL on wgpu, with checker and translator |
-| `media/` | 12,000 | Player, files, decoders, sound |
-| `sandbox/` | 3,500 | The walls around a page's process |
+| `media/` | 24,000 | Player, files, decoders, sound, recording |
+| `calls/` | 13,000 | Video and voice calls (WebRTC) |
+| `capture/` | 9,200 | Cameras, microphones, screens |
+| `sandbox/` | 3,900 | The walls around a page's process |
 | `store/` | 2,700 | Databases: redb, and readers for SQLite and LevelDB |
 | `memory/` | 2,600 | The allocator |
 | `crypto/` | 1,400 | Connects rustls with Graviola and RustCrypto |
@@ -71,7 +73,7 @@ Then everything repeats, for each change, at best within a few milliseconds.
 | `updater/` | 3,300 | Installer, updates, signatures |
 | `passkeys/` | 1,000 | Windows' passkeys |
 
-Counted with `wc -l`, tests and generated code included, at preview.27. Most of `engine/` was written by the Servo project and Mozilla.
+Counted with `wc -l`, tests and generated code included, at preview.28. Most of `engine/` was written by the Servo project and Mozilla.
 
 Not in the table: some hundreds of crates from crates.io, among them the parts of Servo that we don't change.
 

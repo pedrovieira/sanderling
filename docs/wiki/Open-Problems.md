@@ -57,12 +57,11 @@ Pages are printed [as pictures](Browser-Shell.md#printing-and-pdf). Layout in Se
 
 ## Small, with a clear end
 
-- `getAllRecords()` in IndexedDB, and `getAll()` with options.
 - `deleteDatabase()` should wait for other pages to close the database, and tell them.
 - Methods of SVG text beyond `getNumberOfChars`, `getComputedTextLength` and `getSubStringLength`.
 - Clips and masks in finding what is under the mouse in an inline SVG.
 - Fonts that were removed from `document.fonts` are still used.
-- `AudioWorklet` and `ScriptProcessorNode`. Without them, sound tools don't start.
+- `AudioWorklet`. The older `ScriptProcessorNode` is there.
 - An analyser that gets the sound of a media element. Visualizers show a flat line.
 - Pasting with formatting into rich text boxes.
 - Undo in plain text fields.

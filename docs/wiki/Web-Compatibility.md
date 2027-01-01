@@ -41,6 +41,8 @@ The full list is in [engine/README.md](https://github.com/sanderlingbrowser/sand
 
 preview.27 added the next row of large pieces: columns, `shape-outside`, scroll snapping and smooth scrolling, dragging things within a page, SVG's own animations, `@counter-style`, `:nth-child(… of …)`, `navigator.locks`, and shadows and filters in canvas. The limits of each are in the same list.
 
+preview.28 brought [service workers](Networking-Cookies-and-Storage.md#service-workers), [cameras and calls](Media.md#cameras-microphones-and-screens), text from right to left, the Navigation API, anchor positioning, ruby, `offset-path`, scripts in inline SVG, and controls that a page draws itself. [Our results in the official tests](https://sanderlingbrowser.com/web-standards) show what is there and what is missing.
+
 ### Columns
 
 Columns show how Servo's layout is built, because they need the one thing that it wasn't made for: a box in two places. [columns.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/flow/columns.rs) lays out the contents as one long column. Then it looks for places where they may be cut, between lines and between blocks, finds the smallest height that needs no more than the wanted number of columns, and moves the finished pieces over. A block that goes on in the next column is cut in two.
@@ -56,6 +58,16 @@ For `:has()`, Stylo already knew how to match, since Firefox has it. What was mi
 For container queries, layout runs, sizes are compared, elements whose container changed size are styled again, and layout runs once more ([container_queries.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/container_queries.rs)). This normally settles in one extra round. A cycle is cut off after ten. An early version walked the entire page after each layout to find containers. In a large code editor that asks for sizes thirty times for each key you press, this alone took most of 2.5 seconds per letter.
 
 Both are tested with pages that change themselves at random and are run in Chrome too, with all sizes compared.
+
+### Anchors, or asking layout about itself
+
+With anchor positioning, a menu says "below that button, or above it if there is no room". A style then depends on where something *else* ended up, so this is the same circle as with container queries.
+
+Here it can be cut more elegantly. A box with `position: absolute` is laid out after everything else in the box that contains it, and nothing depends on it. So at that moment the anchors are already in their places. [anchor_positioning.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/anchor_positioning.rs) looks for them among the finished pieces, gives the menu a style with plain lengths, and lets the usual layout do the rest. If the result doesn't fit, the next of the fallbacks gets its turn.
+
+### The direction of text
+
+`dir=auto` takes its direction from the first letter that has one. That sounds simple, until a script changes a text a thousand times, and each change might turn the whole page around. So a change only [marks the element](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/element/directionality.rs). The direction is looked up once, before the next layout.
 
 ### Editing
 
@@ -90,12 +102,12 @@ Our own ad blocker caused some of the trouble. The filter lists block scripts of
 
 In the order of how often sites stumble over it, by our estimate:
 
-1. **Service workers.** Many web apps start without them, but offline use, push messages and some logins don't work.
-2. **Notifications, camera, microphone, video calls, location**, and permissions for sites in general.
+1. **Push messages, notifications and sync in the background**, the parts of service workers that are missing.
+2. **Location**, and permissions for sites in one place.
 3. **View transitions** and scroll timelines.
-4. **Scripts in SVG files**, and animations in SVG files that are used as pictures.
+4. **Animations in SVG files** that are used as pictures.
 5. **Dragging out of a page**, into another frame, window or program, and dragging selected text.
-6. **Masks and clips that refer to SVG elements**, and a number of smaller selectors and properties.
+6. **`::first-line`**, parts of ruby and of masks, and a number of smaller selectors and properties.
 7. **A PDF viewer.**
 8. **Pasting formatted text** into editors that don't handle it themselves.
 
