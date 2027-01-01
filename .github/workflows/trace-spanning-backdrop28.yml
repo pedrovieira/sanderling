@@ -29,7 +29,7 @@ jobs:
       - name: Read ordinary runtime resources at the measured source
         uses: actions/checkout@v4
         with:
-          ref: acd28d21fe25080d26049eb23cf30c763490d3a2
+          ref: f4cd6dc0838d5d260c91eb99b5bff4ff0251e701
           path: stock
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -45,7 +45,7 @@ jobs:
           mkdir results
           git rev-parse HEAD > results/recorder-revision.txt
           git -C stock rev-parse HEAD > results/resource-revision.txt
-          grep -qx acd28d21fe25080d26049eb23cf30c763490d3a2 results/resource-revision.txt
+          grep -qx f4cd6dc0838d5d260c91eb99b5bff4ff0251e701 results/resource-revision.txt
           git -C benchmark rev-parse HEAD > results/benchmark.txt
           grep -qx 1386415be8fef2f6b6bbdbe1828872471c5d802a results/benchmark.txt
           cp tools/{trace_compositor_coverage28,review_retained_backdrop28,review_combined_calls,profile_actions_final27,profile_business27,review_gap47,trace_gap47,trace_linux}.py results/
@@ -70,11 +70,11 @@ jobs:
           }
           python3 -u tools/wait_release_build.py tools/linux-shipped-spanning-backdrop28.json artifact
           for attempt in {1..15}; do
-            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/53086542406/artifacts" | jq -e 'any(.artifacts[]; .name=="linux-spanning-backdrop-final28-symbols" and (.expired|not))' >/dev/null; then break; fi
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/53087529865/artifacts" | jq -e 'any(.artifacts[]; .name=="linux-spanning-backdrop-final28-symbols" and (.expired|not))' >/dev/null; then break; fi
             sleep 12
           done
-          get_build v 53086542406 21d40cb12cac17add62c0abc5f1ffe08d0a4b306 linux-spanning-backdrop-final28
-          grep -qx 'acd28d21fe25080d26049eb23cf30c763490d3a2' engines/v/revision.txt
+          get_build v 53087529865 cbf5e2b00feb8f40eceb385a548158e4f816ea77 linux-spanning-backdrop-final28
+          grep -qx 'f4cd6dc0838d5d260c91eb99b5bff4ff0251e701' engines/v/revision.txt
           grep -qx '55a0aa7e318067394f41f738e4e914f324034e66068656bd397c62eb8076e2e7  Cargo.lock' engines/v/inputs.sha256
           grep -qx '6f9329f7f2642feee2ecc37947545700a0c054ab062c945addd07052ce57dc59  packaging/profile/often.profdata.xz' engines/v/inputs.sha256
       - name: Load runner graphics libraries and system CPU recorder

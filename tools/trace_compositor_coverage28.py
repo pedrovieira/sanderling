@@ -22,7 +22,7 @@ from review_gap47 import times
 STUDIES = {
     "g": ("3a82ce950a94cdf9b9bb8db55353c8165662d85f",
           ("paint_opaque_tile","try_fill","render_impl","composite_simple")),
-    "v": ("acd28d21fe25080d26049eb23cf30c763490d3a2",
+    "v": ("f4cd6dc0838d5d260c91eb99b5bff4ff0251e701",
           ("use_spanning_backdrop","post_update","render_impl","composite_simple")),
 }
 

@@ -21,7 +21,7 @@ jobs:
             tests
             metrics
           persist-credentials: false
-      - name: Wait for the ordinary production packages
+      - name: Wait for the production packages with the current texture-filter check
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 harness/tools/wait_release_build.py harness/tools/linux-shipped-spanning-backdrop28.json artifact
