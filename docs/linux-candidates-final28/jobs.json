@@ -1,5 +1,5 @@
 {
-  "checked": "2027-01-01 05:00 UTC",
+  "checked": "2027-01-01 05:12 UTC",
   "trials": {
     "g": {
       "name": "linux-shipped-solid-composite28",
@@ -353,8 +353,8 @@
     "53082703719": [
       {
         "job": "build / build",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53082703719/job/164375931619",
         "steps": [
           {
@@ -419,23 +419,28 @@
           },
           {
             "name": "Load preview resources and run the repository browser integration tests",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Compare line breaking to ICU on every ASCII pair",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "skipped"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       }
@@ -1368,8 +1373,8 @@
       },
       {
         "job": "compare / repository_tests",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53083030203/job/164390103565",
         "steps": [
           {
@@ -1384,13 +1389,18 @@
           },
           {
             "name": "Require successful repository tests for every candidate before accepting scores",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
@@ -2100,6 +2110,44 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
+          }
+        ]
+      },
+      {
+        "job": "compare / review",
+        "status": "completed",
+        "conclusion": "success",
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53083030203/job/164405517315",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Replay every action and compare paired timings across independent hosts",
             "status": "completed",
             "conclusion": "success"
           },
@@ -5213,8 +5261,8 @@
       },
       {
         "job": "compare / measure (pricing-0)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53084934698/job/164395985622",
         "steps": [
           {
@@ -5249,25 +5297,30 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (speed-0)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53084934698/job/164395985628",
         "steps": [
           {
@@ -5302,30 +5355,35 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (speed-2)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53084934698/job/164395985635",
         "steps": [
           {
@@ -5360,30 +5418,35 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (speed-4)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53084934698/job/164395985640",
         "steps": [
           {
@@ -5418,30 +5481,35 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (pricing-2)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53084934698/job/164395985642",
         "steps": [
           {
@@ -5476,18 +5544,23 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
@@ -5614,8 +5687,8 @@
       },
       {
         "job": "compare / measure (pricing-1)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53084934698/job/164395985675",
         "steps": [
           {
@@ -5650,18 +5723,23 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
@@ -5725,8 +5803,8 @@
       },
       {
         "job": "compare / measure (speed-5)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53084934698/job/164395985681",
         "steps": [
           {
@@ -5761,23 +5839,28 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
@@ -6953,8 +7036,8 @@
       },
       {
         "job": "compare / measure (speed-0)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726729",
         "steps": [
           {
@@ -6989,30 +7072,35 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (speed-1)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726730",
         "steps": [
           {
@@ -7047,30 +7135,35 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (speed-3)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726756",
         "steps": [
           {
@@ -7105,30 +7198,35 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (reports-2)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726760",
         "steps": [
           {
@@ -7163,25 +7261,30 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (reports-0)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726764",
         "steps": [
           {
@@ -7216,25 +7319,30 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (pricing-2)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726768",
         "steps": [
           {
@@ -7269,25 +7377,30 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (speed-5)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726778",
         "steps": [
           {
@@ -7322,30 +7435,35 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (pricing-1)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726790",
         "steps": [
           {
@@ -7380,25 +7498,30 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (pricing-0)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726802",
         "steps": [
           {
@@ -7433,25 +7556,30 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (speed-4)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726812",
         "steps": [
           {
@@ -7486,30 +7614,35 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (speed-2)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400726960",
         "steps": [
           {
@@ -7544,30 +7677,35 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       },
       {
         "job": "compare / measure (reports-1)",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53086847894/job/164400727219",
         "steps": [
           {
@@ -7602,18 +7740,23 @@
           },
           {
             "name": "Measure assigned block with fresh browser processes",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Post Run actions/checkout@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
           }
         ]
       }
@@ -7721,8 +7864,8 @@
     "53088383321": [
       {
         "job": "compare / prepare",
-        "status": "in_progress",
-        "conclusion": null,
+        "status": "completed",
+        "conclusion": "success",
         "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164393986926",
         "steps": [
           {
@@ -7752,17 +7895,716 @@
           },
           {
             "name": "Verify JS, geometry and rendered frames on the exact executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run tar -cf engines.tar engines",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Complete job",
+            "status": "completed",
+            "conclusion": "success"
+          }
+        ]
+      },
+      {
+        "job": "compare / repository_tests",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507812",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Require successful repository tests for every candidate before accepting scores",
             "status": "in_progress",
             "conclusion": null
           },
           {
-            "name": "Run tar -cf engines.tar engines",
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (speed-4)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507943",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
             "status": "pending",
             "conclusion": null
           },
           {
             "name": "Run actions/upload-artifact@v4",
             "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (speed-3)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507949",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (speed-5)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507956",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (pricing-1)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507963",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (speed-1)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507965",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (speed-0)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507974",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (reports-0)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507977",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (speed-2)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507988",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (reports-1)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407507995",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (reports-2)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407508003",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (pricing-2)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407508011",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
+            "conclusion": null
+          },
+          {
+            "name": "Run actions/upload-artifact@v4",
+            "status": "pending",
+            "conclusion": null
+          },
+          {
+            "name": "Post Run actions/checkout@v4",
+            "status": "pending",
+            "conclusion": null
+          }
+        ]
+      },
+      {
+        "job": "compare / measure (pricing-0)",
+        "status": "in_progress",
+        "conclusion": null,
+        "url": "https://github.com/sanderlingbrowser/sanderling/actions/runs/53088383321/job/164407508050",
+        "steps": [
+          {
+            "name": "Set up job",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Run actions/checkout@v4",
+            "status": "completed",
+            "conclusion": "skipped"
+          },
+          {
+            "name": "Run actions/download-artifact@v4",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Verify and unpack checked executables",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Install runtime graphics libraries",
+            "status": "completed",
+            "conclusion": "success"
+          },
+          {
+            "name": "Measure assigned block with fresh browser processes",
+            "status": "in_progress",
             "conclusion": null
           },
           {
@@ -7867,42 +8709,42 @@
           },
           {
             "name": "Verify the pinned source and build an ordinary locked preview",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Match the actual native compiler input to the pinned Linux profile",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "skipped"
           },
           {
             "name": "Verify selected records and preserve them for the integration build",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "skipped"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Preserve the native symbols for the exact measured text section",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run actions/upload-artifact@v4",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Run the compiler and executor unit suites",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Load preview resources and run the repository browser integration tests",
-            "status": "pending",
+            "status": "in_progress",
             "conclusion": null
           },
           {
@@ -7947,17 +8789,17 @@
           },
           {
             "name": "Wait for the candidate packages",
-            "status": "in_progress",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Install runtime graphics libraries",
-            "status": "pending",
-            "conclusion": null
+            "status": "completed",
+            "conclusion": "success"
           },
           {
             "name": "Verify JS, geometry and rendered frames on the exact executables",
-            "status": "pending",
+            "status": "in_progress",
             "conclusion": null
           },
           {

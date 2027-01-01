@@ -2,7 +2,7 @@ trial,build,run,unit,integration,url
 e,m,53082575515,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082575515
 e,e,53082575458,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082575458
 g,e,53082575458,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082575458
-g,g,53082703719,success,in progress,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082703719
+g,g,53082703719,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082703719
 l,e,53082575458,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082575458
 l,l,53083125319,success,in progress,https://github.com/sanderlingbrowser/sanderling/actions/runs/53083125319
 b,e,53082575458,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082575458
@@ -18,7 +18,7 @@ o,o,53086615862,success,in progress,https://github.com/sanderlingbrowser/sanderl
 d,e,53082575458,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082575458
 d,d,53088359282,success,in progress,https://github.com/sanderlingbrowser/sanderling/actions/runs/53088359282
 q,e,53082575458,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082575458
-q,q,53090606826,pending,pending,https://github.com/sanderlingbrowser/sanderling/actions/runs/53090606826
+q,q,53090606826,success,in progress,https://github.com/sanderlingbrowser/sanderling/actions/runs/53090606826
 f,e,53082575458,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082575458
 f,f,53091207076,pending,pending,https://github.com/sanderlingbrowser/sanderling/actions/runs/53091207076
 t,e,53082575458,success,success,https://github.com/sanderlingbrowser/sanderling/actions/runs/53082575458
