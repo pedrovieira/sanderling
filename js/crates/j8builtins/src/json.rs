@@ -280,12 +280,21 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
         }
         let mut pairs = self.spare_pairs.pop().unwrap_or_default();
         pairs.clear();
+        let mut expected = self.a.context.json_unescaped_shape.get();
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
                 return Err(self.error("expected a property name"));
             }
-            let k = self.string()?;
+            let key = expected.filter(|shape| pairs.len() < shape.len())
+                .and_then(|shape| self.match_key(shape.key(pairs.len())));
+            let k = match key {
+                Some(key) => Cow::Borrowed(key),
+                None => {
+                    expected = None;
+                    self.string()?
+                }
+            };
             self.skip_ws();
             self.expect(b':', "expected ':'")?;
             let v = self.value()?;
@@ -294,7 +303,10 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    let o = self.build(&pairs);
+                    let o = match expected.filter(|shape| shape.len() == pairs.len()) {
+                        Some(shape) => self.fill(shape, &pairs),
+                        None => self.build(&pairs),
+                    };
                     pairs.clear();
                     self.spare_pairs.push(pairs);
                     return Ok(o.into());
@@ -302,6 +314,24 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
                 _ => return Err(self.error("expected ',' or '}'")),
             }
         }
+    }
+
+    /// The cached key contains no escapes, quotes or control characters. The
+    /// input must spell the whole key literally, including its closing quote.
+    fn match_key(&mut self, key: &str) -> Option<&'s str> {
+        let start = self.pos + 1;
+        let rest = &self.text.as_bytes()[start..];
+        if rest.get(key.len()) != Some(&b'"') || !rest.starts_with(key.as_bytes()) {
+            return None;
+        }
+        self.pos = start + key.len() + 1;
+        Some(&self.text[start..self.pos - 1])
+    }
+
+    fn fill(&mut self, shape: ShapeRef<'scope>, pairs: &[(Cow<'s, str>, Value<'scope>)]) -> JsObject<'scope> {
+        let o = self.a.object_with(pairs.len());
+        o.fill(self.a.mc, shape, pairs.iter().map(|&(_, v)| Slot::Data(v)));
+        o
     }
 
     fn build(&mut self, pairs: &[(Cow<'s, str>, Value<'scope>)]) -> JsObject<'scope> {
@@ -320,9 +350,7 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
             last.get().filter(matches)
         };
         if let Some(shape) = hit {
-            let o = self.a.object_with(n);
-            o.fill(self.a.mc, shape, pairs.iter().map(|&(_, v)| Slot::Data(v)));
-            return o;
+            return self.fill(shape, pairs);
         }
         let o = self.a.object_with(n);
         for (k, v) in pairs {
@@ -335,6 +363,8 @@ impl<'s, 'scope> Parser<'s, '_, 'scope, '_> {
             // Bound the names kept beyond this parse, even for large user input.
             if n <= 16 && pairs.iter().all(|(key, _)| key.len() <= 64) {
                 last.set(Some(shape));
+                let plain = (0..shape.len()).all(|i| shape.key(i).bytes().all(|b| ESCAPE[usize::from(b)] == 0));
+                self.a.context.json_unescaped_shape.set(plain.then_some(shape));
             }
         }
         o
