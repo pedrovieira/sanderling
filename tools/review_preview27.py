@@ -94,6 +94,9 @@ def verify(checked):
     from review_compositor28 import scene_labels, verify as verify_compositor
     if scene_labels(hashes):
         result["compositor"] = verify_compositor(checked,hashes)
+    if "v" in hashes:
+        from review_retained_backdrop28 import verify as verify_retained
+        result["retained_backdrop"] = verify_retained(checked,scene_labels(hashes))
     if labels == "RWCET":
         from review_inline_text27 import verify as verify_inline
         result["inline_text"] = verify_inline(checked,hashes)

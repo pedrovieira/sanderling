@@ -19,19 +19,24 @@ from profile_business27 import LOSS, mappings, package
 from review_gap47 import times
 
 
-SOURCE = "3a82ce950a94cdf9b9bb8db55353c8165662d85f"
-NAMES = ("paint_opaque_tile","try_fill","render_impl","composite_simple")
+STUDIES = {
+    "g": ("3a82ce950a94cdf9b9bb8db55353c8165662d85f",
+          ("paint_opaque_tile","try_fill","render_impl","composite_simple")),
+    "v": ("acd28d21fe25080d26049eb23cf30c763490d3a2",
+          ("use_spanning_backdrop","post_update","render_impl","composite_simple")),
+}
 
 
-def setup(root):
-    binary = Path("engines/g/sanderling")
-    symbols = Path("symbols/g")
+def setup(root, label):
+    source,names=STUDIES[label]
+    binary = Path("engines",label,"sanderling")
+    symbols = Path("symbols",label)
     meta = json.loads((symbols/"identity.json").read_bytes())
     pins = (sha256(binary.read_bytes()).hexdigest(),meta["text"]["sha256"],
             sha256((symbols/"nm.txt.xz").read_bytes()).hexdigest())
-    app = package(root/"g","g", {"g":SOURCE},{"g":pins})
+    app = package(root/label,label, {label:source},{label:pins})
     require(" " not in str(app),"Unexpected executable path")
-    elf = json.loads((root/"g/elf.json").read_bytes())
+    elf = json.loads((root/label/"elf.json").read_bytes())
     section = meta["text"]
     found = {}
     with lzma.open(symbols/"nm.txt.xz","rt",errors="replace") as f:
@@ -40,13 +45,15 @@ def setup(root):
             if len(parts)!=4 or parts[2] not in ("T","t"):
                 continue
             name=parts[3]
-            for target in NAMES:
+            for target in names:
+                if target=="post_update" and "TileCacheInstance" not in name:
+                    continue
                 if "webrender" in name and name.endswith(str(len(target))+target):
                     vma=int(parts[0],16)
                     require(target not in found and section["vma"]<=vma<section["vma"]+section["size"],
                             "Missing or ambiguous symbol for "+target)
                     found[target] = {"symbol":name,"vma":vma,"offset":elf["file_offset"]+vma-section["vma"]}
-    require(set(found)==set(NAMES),"Incomplete symbol list "+str(sorted(found)))
+    require(set(found)==set(names),"Incomplete symbol list "+str(sorted(found)))
     save(root/"probes.json",found)
     return app,found
 
@@ -86,9 +93,10 @@ def known_patches(browser, profile):
     save(folder/"spans.json",spans)
 
 
-def record(root):
+def record(root, label="g"):
+    source,names = STUDIES[label]
     require(os.getenv("RUNNER_ENVIRONMENT")=="github-hosted","Hosted only")
-    app,sites = setup(root)
+    app,sites = setup(root,label)
     # Attach to the live process that owns WebRender. The executable can have
     # a different ASLR load address in each of the browser's child processes.
     def breakpoints(groups,tree):
@@ -97,24 +105,30 @@ def record(root):
         pid=renderers.pop()
         executable=[r for r in mappings(pid) if r[-1]==str(app)]
         addresses={}
-        for name in NAMES:
+        for name in names:
             offset=sites[name]["offset"]
             hit,=[start+offset-base for start,end,base,*_ in executable if base<=offset<base+end-start]
             addresses[name]=hit
         save(root/"breakpoints.json",dict(pid=pid,maps=executable,addresses=addresses))
-        events=",".join(f"mem:0x{addresses[n]:x}:x" for n in NAMES)
+        events=",".join(f"mem:0x{addresses[n]:x}:x" for n in names)
         return [pid],["-e",events,"-c","1"]
-    run(app,breakpoints,after_actions=known_patches)
+    def extra_pages(browser,profile):
+        known_patches(browser,profile)
+        if label=="v":
+            from review_retained_backdrop28 import capture_page
+            capture_page(browser,root,label)
+    run(app,breakpoints,after_actions=extra_pages)
 
 
-def review(root):
+def review(root, label="g"):
+    source,names = STUDIES[label]
     inputs = lambda name:(root/name).read_bytes()
-    elf=json.loads(inputs("g/elf.json"))
+    elf=json.loads(inputs(label+"/elf.json"))
     sites=json.loads(inputs("probes.json"))
-    require(set(sites)==set(NAMES) and elf["identity"]["revision"]==SOURCE and
-            sha256(inputs("g/nm.txt.xz")).hexdigest()==elf["nm_sha256"],"Source and symbols")
+    require(set(sites)==set(names) and elf["identity"]["revision"]==source and
+            sha256(inputs(label+"/nm.txt.xz")).hexdigest()==elf["nm_sha256"],"Source and symbols")
     entries = {}
-    with lzma.open(root/"g/nm.txt.xz","rt",errors="replace") as f:
+    with lzma.open(root/label/"nm.txt.xz","rt",errors="replace") as f:
         for line in f:
             parts=line.split()
             if len(parts)==4 and parts[2] in ("t","T") and any(parts[3]==s["symbol"] for s in sites.values()):
@@ -125,13 +139,13 @@ def review(root):
     rec=json.loads(inputs("recorder.json"))
     installed=json.loads(inputs("breakpoints.json"))
     names_by_address={}
-    for name in NAMES:
+    for name in names:
         offset=sites[name]["offset"]
         pc,=[start+offset-base for start,end,base,_,_,path in installed["maps"]
              if path==elf["exe"] and base<=offset<base+end-start]
         require(pc==installed["addresses"][name],"Process address")
         names_by_address[pc]=name
-    events=",".join(f"mem:0x{installed['addresses'][n]:x}:x" for n in NAMES)
+    events=",".join(f"mem:0x{installed['addresses'][n]:x}:x" for n in names)
     require(rec["groups"]==[installed["pid"]] and rec["args"][3:]==["record","--clockid","mono","-e",events,
             "-c","1","-p",str(installed["pid"]),"-o","-"],"Recorder scope")
     require(not any(LOSS.search(inputs(f).decode(errors="replace")) for f in ("record.log","convert.log")),"Dropped probes")
@@ -143,6 +157,16 @@ def review(root):
     for name,color in COLORS.items():
         require(inputs("patches/"+name+".html")==patch_page(name) and
                 zlib.decompress(inputs("patches/"+name+".rgb.zlib"))==bytes(color)*(1280*900), "Patch pixels "+name)
+    retained = []
+    if label=="v":
+        from review_retained_backdrop28 import MARKERS, verify
+        files={p.relative_to(root).as_posix():p.read_bytes() for p in (root/"retained").rglob("*") if p.is_file()}
+        meta["retained_frames"]=verify(files,[label])
+        retained=json.loads(files["retained/v/spans.json"])
+        require([row[0] for row in retained]==list(range(len(MARKERS))) and
+                all(spans[-1][2]<lo<hi for _,lo,hi in retained) and
+                all(a[2]<=b[1] for a,b in zip(retained,retained[1:])),"Post-benchmark scene span order")
+    retained_counts=Counter()
     patch_counts = Counter()
     begin=[w[0] for w in windows]
     observed, total, phase_hits = Counter(), Counter(), set()
@@ -162,30 +186,37 @@ def review(root):
             for patch,lo,hi in spans:
                 if lo<=stamp<hi:
                     patch_counts[patch,name]+=1
+            for stage,lo,hi in retained:
+                if lo<=stamp<hi:
+                    retained_counts[stage,name]+=1
             i=bisect_right(begin,stamp)-1
             if i<0 or stamp>=windows[i][1]:
                 continue
             _,_,suite,iteration,action,phase=windows[i]
             observed[suite,phase,name]+=1
-            if name=="paint_opaque_tile":
+            if name==names[0]:
                 phase_hits.add((suite,iteration,action,phase))
     require(total["render_impl"]>0 and total["composite_simple"]>0 and meta["marks"]==1160,"Positive controls or official marks")
+    if label=="v":
+        require(total["post_update"]>0,"Tile-cache backend positive control")
     with (root/"coverage.csv").open("w",newline="",encoding="utf8") as f:
-        writer=csv.writer(f);writer.writerow(["suite","phase",*NAMES])
+        writer=csv.writer(f);writer.writerow(["suite","phase",*names])
         for suite in sorted({w[2] for w in windows}):
             for phase in ("sync","async"):
-                writer.writerow([suite,phase,*[observed[suite,phase,k] for k in NAMES]])
-    meta.update(totals={k:total[k] for k in NAMES}, in_window={k:sum(c for (_,_,n),c in observed.items() if n==k) for k in NAMES},
+                writer.writerow([suite,phase,*[observed[suite,phase,k] for k in names]])
+    meta.update(totals={k:total[k] for k in names}, in_window={k:sum(c for (_,_,n),c in observed.items() if n==k) for k in names},
                 phases_with_solid_fills=len(phase_hits),suites_with_solid_fills=len({r[0] for r in phase_hits}))
-    meta["patch_counts"]={p:{n:patch_counts[p,n] for n in NAMES} for p in COLORS}
+    meta["patch_counts"]={p:{n:patch_counts[p,n] for n in names} for p in COLORS}
+    if retained:
+        meta["retained_entries"]={stage:{n:retained_counts[stage,n] for n in names} for stage,_,_ in retained}
     save(root/"coverage.json",meta)
     print(meta,flush=True)
 
 
 if __name__=="__main__":
-    if sys.argv[1:]==["record"]:
-        record(Path("results"))
-    elif len(sys.argv)==3 and sys.argv[1]=="review":
-        review(Path(sys.argv[2]))
+    if sys.argv[1:2]==["record"] and len(sys.argv) in (2,3):
+        record(Path("results"),sys.argv[2] if len(sys.argv)==3 else "g")
+    elif sys.argv[1:2]==["review"] and len(sys.argv) in (3,4):
+        review(Path(sys.argv[2]),sys.argv[3] if len(sys.argv)==4 else "g")
     else:
-        raise SystemExit("record | review DIR")
+        raise SystemExit("record [study] | review DIR [study]")

@@ -156,11 +156,18 @@ def stage_binaries(spec, apps):
     save(OUT / "builds.json", dict(spec=spec, hashes=hashes, release_sha256=RELEASE_SHA))
 
 
-def prepare(spec, apps):
-    stage_binaries(spec, apps)
+def compositor_checks(apps):
     from review_compositor28 import capture as capture_compositor, scene_labels
     if scene_labels(apps):
         capture_compositor(apps)
+    if "v" in apps:
+        from review_retained_backdrop28 import capture as capture_retained
+        capture_retained(apps)
+
+
+def prepare(spec, apps):
+    stage_binaries(spec, apps)
+    compositor_checks(apps)
     if list(apps) == list("RWCET"):
         from review_inline_text27 import capture as capture_inline
         capture_inline(apps)
@@ -228,6 +235,9 @@ if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
     if args.block == "prepare":
         prepare(spec, apps)
+    elif args.block == "compositor-parity":
+        stage_binaries(spec, apps)
+        compositor_checks(apps)
     elif args.block == "servo-parity":
         from bench_servo_parity import compare
         stage_binaries(spec, apps)

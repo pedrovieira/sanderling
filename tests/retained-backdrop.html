@@ -1,0 +1,48 @@
+<!doctype html><meta charset="utf-8"><title>Retained backdrop</title>
+<style>
+* { box-sizing:border-box }
+html,body { margin:0; background:white; scrollbar-width:none; overflow-anchor:none; scroll-behavior:auto }
+#page { position:relative; height:2000px; background:cyan }
+#under { position:absolute; inset:40px auto auto 40px; width:164px; height:138px; background:blue }
+#latent { display:none; position:absolute; inset:160px auto auto 280px; width:240px; height:120px; background:yellow }
+#cover { position:absolute; inset:0; background:red }
+#near { display:none; position:fixed; left:56px; top:70px; width:120px; height:110px; background:lime }
+#marker { position:fixed; left:0; top:0; width:24px; height:24px; background:lime }
+</style>
+<div id="page"><div id="under" role="img" aria-label="Under the cover"></div><div id="latent"></div><div id="cover"></div></div>
+<div id="near"></div><div id="marker"></div>
+<script>
+"use strict";
+const page=document.querySelector("#page"), under=document.querySelector("#under"), latent=document.querySelector("#latent");
+const cover=document.querySelector("#cover"), near=document.querySelector("#near"), marker=document.querySelector("#marker");
+const colors=["lime","lime","blue","red","yellow","cyan","lime"];
+function setStage(stage) {
+    if (stage===1) {
+        under.style.width="220px"; under.style.background="magenta"; under.textContent="Changed under the cover";
+        latent.style.display="block"; latent.style.left="330px";
+    }
+    if (stage===2) cover.style.display="none";
+    if (stage===3) {
+        cover.style.display="block"; cover.style.background="black";
+        near.style.display="block"; near.style.borderRadius="21px";
+    }
+    if (stage===4) {
+        window.scrollTo(0,175); cover.style.opacity=".42"; cover.style.transform="translateX(16.5px)";
+        near.style.background="blue";
+    }
+    if (stage===5) {
+        cover.style.display="none"; near.style.display="none";
+        latent.style.top="335px"; under.style.top="225px";
+    }
+    if (stage===6) {
+        window.scrollTo(0,0); cover.style.cssText=""; near.style.cssText="";
+        under.style.cssText=""; under.textContent=""; latent.style.cssText="";
+    }
+    marker.style.background=colors[stage];
+    const rows=[page,under,latent,cover,near,marker].map(node=>{
+        const r=node.getBoundingClientRect(), s=getComputedStyle(node);
+        return [node.id,[r.left,r.top,r.width,r.height],s.display,s.backgroundColor,s.opacity,s.transform,node.textContent];
+    });
+    return {stage, scroll:[scrollX,scrollY], rows};
+}
+</script>

@@ -11,7 +11,7 @@ from preview28_release import REVISIONS28
 FIXTURE = "1104dceed7eb80235c37a0186eb8e6d5b057cb4cdd31a435b15d71a99b52801e"
 STAGES = {"initial":b"\0\xff\0", "overlap":b"\xff\0\0", "scrolled":b"\0\0\xff", "restored":b"\0\xff\0"}
 NAMES = ["paper", "field", "cut", "overlap", "scroller", "inside", "badge"]
-COMPOSITOR_VARIANTS = {"g"}
+COMPOSITOR_VARIANTS = {"g","v"}
 
 
 def scene_labels(browsers):
