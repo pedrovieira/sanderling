@@ -1,0 +1,16 @@
+name: Build J8 control-flow reuse on Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-cfg-reuse28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 77222558c03f1af5c152067eb68b6b647d8337bc
+      artifact: linux-cfg-reuse-preview28
+      fixture: j8-compiler-edges.js
+      expected: compiler edges ok
