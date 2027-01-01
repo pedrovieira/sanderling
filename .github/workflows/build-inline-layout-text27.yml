@@ -9,6 +9,6 @@ jobs:
   build:
     uses: ./.github/workflows/build-final27-candidate.yml
     with:
-      revision: 08376712a2d8452fb8a32c4945e69dd91ff67420
+      revision: 406093a88db420361ed0da219e4d4bbefcdefbdd
       artifact: linux-inline-layout-text-final27
       check_inline_breaks: true

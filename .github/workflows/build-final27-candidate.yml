@@ -33,6 +33,31 @@ jobs:
         with:
           ref: ${{ inputs.revision }}
           persist-credentials: false
+      - uses: actions/checkout@v4
+        if: inputs.check_inline_breaks
+        with:
+          path: harness
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Record the layout module's compiler arguments
+        if: inputs.check_inline_breaks
+        run: |
+          set -euo pipefail
+          echo "DIRECT_RUSTC=$(rustup which rustc)" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/observe-rustc" <<'SH'
+          #!/usr/bin/env bash
+          set -eu
+          if [[ "${CARGO_PKG_NAME:-}" == servo-layout ]]; then
+            if [[ $# == 1 && "$1" == @* ]]; then
+              { printf '%s\0' "$PWD" "$DIRECT_RUSTC"; while IFS= read -r arg || [[ -n "$arg" ]]; do printf '%s\0' "$arg"; done < "${1#@}"; } > "$RUNNER_TEMP/servo-layout-$$.args"
+            else
+              printf '%s\0' "$PWD" "$DIRECT_RUSTC" "$@" > "$RUNNER_TEMP/servo-layout-$$.args"
+            fi
+          fi
+          exec "$DIRECT_RUSTC" "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/observe-rustc"
+          echo "RUSTC=$RUNNER_TEMP/observe-rustc" >> "$GITHUB_ENV"
       - name: Check the JavaScript fixture with the runner's Node
         if: inputs.fixture != ''
         env:
@@ -141,9 +166,7 @@ jobs:
         if: inputs.check_inline_breaks
         run: |
           set -euo pipefail
-          export RUSTC_WRAPPER="$PWD/target/profile/wrapper"
-          export PROFILE_USE="$PWD/target/profile/often.profdata"
-          cargo test --profile preview --locked -p servo-layout --lib ascii_breaks_match_icu | tee output/icu-offsets.log
+          python3 -u harness/tools/check_painted_area_locked.py inline 2>&1 | tee output/icu-offsets.log
           grep -Eq 'test result: ok\. 1 passed; 0 failed;' output/icu-offsets.log
       - uses: actions/upload-artifact@v4
         if: always()
