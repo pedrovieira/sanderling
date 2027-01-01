@@ -24,8 +24,8 @@ STUDIES = {
           ("paint_opaque_tile","try_fill","render_impl","composite_simple")),
     "v": ("f4cd6dc0838d5d260c91eb99b5bff4ff0251e701",
           ("use_spanning_backdrop","post_update","render_impl","composite_simple")),
-    "u": ("cf89c8355a967bb72090486e4d94cb6f8a4d8fcb",
-          ("clear_alpha_tile","draw_alpha_batch_container","render_impl","composite_simple")),
+    "u": ("5b79f394de95e0f14dcaadc5301069875c3325fe",
+          ("skip_tile_depth","skip_empty_tile_clear","render_impl","composite_simple")),
 }
 
 
@@ -209,8 +209,6 @@ def review(root, label="g"):
     require(total["render_impl"]>0 and total["composite_simple"]>0 and meta["marks"]==1160,"Positive controls or official marks")
     if label=="v":
         require(total["post_update"]>0,"Tile-cache backend positive control")
-    if label=="u":
-        require(total["draw_alpha_batch_container"]>0,"Alpha batch positive control")
     with (root/"coverage.csv").open("w",newline="",encoding="utf8") as f:
         writer=csv.writer(f);writer.writerow(["suite","phase",*names])
         for suite in sorted({w[2] for w in windows}):

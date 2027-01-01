@@ -21,7 +21,7 @@ jobs:
             tests
             metrics
           persist-credentials: false
-      - name: Wait for the production tile-depth packages
+      - name: Wait for the production packages that preserve quad clears
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 harness/tools/wait_release_build.py harness/tools/linux-shipped-unused-tile-depth28.json artifact

@@ -1,4 +1,4 @@
-name: Count omitted scratch depth clears during official Preview 28 actions
+name: Count omitted scratch depth writes and empty clear quads in Preview 28 actions
 on:
   push:
     branches: [bench/speedometer-windows]
@@ -29,7 +29,7 @@ jobs:
       - name: Read ordinary runtime resources at the measured source
         uses: actions/checkout@v4
         with:
-          ref: cf89c8355a967bb72090486e4d94cb6f8a4d8fcb
+          ref: 5b79f394de95e0f14dcaadc5301069875c3325fe
           path: stock
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -45,7 +45,7 @@ jobs:
           mkdir results
           git rev-parse HEAD > results/recorder-revision.txt
           git -C stock rev-parse HEAD > results/resource-revision.txt
-          grep -qx cf89c8355a967bb72090486e4d94cb6f8a4d8fcb results/resource-revision.txt
+          grep -qx 5b79f394de95e0f14dcaadc5301069875c3325fe results/resource-revision.txt
           git -C benchmark rev-parse HEAD > results/benchmark.txt
           grep -qx 1386415be8fef2f6b6bbdbe1828872471c5d802a results/benchmark.txt
           cp tools/{trace_compositor_coverage28,review_tile_depth28,review_retained_backdrop28,review_combined_calls,profile_actions_final27,profile_business27,review_gap47,trace_gap47,trace_linux}.py results/
@@ -70,11 +70,11 @@ jobs:
           }
           python3 -u tools/wait_release_build.py tools/linux-shipped-unused-tile-depth28.json artifact
           for attempt in {1..15}; do
-            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/53092726358/artifacts" | jq -e 'any(.artifacts[]; .name=="linux-unused-tile-depth28-symbols" and (.expired|not))' >/dev/null; then break; fi
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/53093174685/artifacts" | jq -e 'any(.artifacts[]; .name=="linux-unused-tile-depth28-symbols" and (.expired|not))' >/dev/null; then break; fi
             sleep 12
           done
-          get_build u 53092726358 a32f040ac8318bf7d9879376477e2261e7d72466 linux-unused-tile-depth28
-          grep -qx 'cf89c8355a967bb72090486e4d94cb6f8a4d8fcb' engines/u/revision.txt
+          get_build u 53093174685 d9993bc4b9e470a1616eaac4d55eddd7e1adf14e linux-unused-tile-depth28
+          grep -qx '5b79f394de95e0f14dcaadc5301069875c3325fe' engines/u/revision.txt
           grep -qx '55a0aa7e318067394f41f738e4e914f324034e66068656bd397c62eb8076e2e7  Cargo.lock' engines/u/inputs.sha256
           grep -qx '6f9329f7f2642feee2ecc37947545700a0c054ab062c945addd07052ce57dc59  packaging/profile/often.profdata.xz' engines/u/inputs.sha256
       - name: Load runner graphics libraries and system CPU recorder
