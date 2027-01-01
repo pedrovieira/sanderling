@@ -20,6 +20,7 @@ PUBLISHED27 = {
 }
 
 REVISIONS = {
+    "c": "018a4c53c593a3bd04607b425f0d28be27245e22",
     "S": "d93243f4207bdb5eec1b1006db56343eed6395af",
     "T": "406093a88db420361ed0da219e4d4bbefcdefbdd",
     "N": "ec20854a79b4d4df7a17783552354e2ffb9994a0",
@@ -49,7 +50,7 @@ PREVIEW27_LABELS = frozenset("YMJBFKH")
 
 
 def release_name(label):
-    if label in ("C", "Z", "A", "E", "Q", "G", "I", "U", "L", "P", "D", "N", "T", "S"):
+    if label in ("C", "Z", "A", "E", "Q", "G", "I", "U", "L", "P", "D", "N", "T", "S", "c"):
         return "final Preview 27"
     return "initial Preview 27" if label in PREVIEW27_LABELS else "Preview 25"
 
@@ -73,7 +74,7 @@ def stock_pairs(labels):
 def exact_references(labels):
     if labels == "RWYMZ":
         return {"W":"R", "M":"Y"}
-    if labels in ("RWCZAE", "RWCAQ", "RWCEG", "RWCEI", "RWCEU", "RWCEL", "RWCEP", "RWCED", "RWCEN", "RWCET", "RWCES"):
+    if labels in ("RWCZAE", "RWCAQ", "RWCEG", "RWCEI", "RWCEU", "RWCEL", "RWCEP", "RWCED", "RWCEN", "RWCET", "RWCES", "RWCEc"):
         return {key: ("R" if key == "W" else "C") for key in labels if key not in "RC"}
     if labels == "RWZAQ":
         return {"W":"R", "A":"Z", "Q":"Z"}
@@ -89,6 +90,8 @@ def exact_references(labels):
 
 
 def cases_digest(labels):
+    if "c" in labels:
+        return "eac5db92988b30639d7a772550d691e34bb34af292d05bb2c7bf9d6bc177a68d"
     if "S" in labels:
         return "2345e1bfb356a62ccc97fa38bd8e1556996d9bcac0eefedac20ce2df8206a988"
     if "N" in labels:
