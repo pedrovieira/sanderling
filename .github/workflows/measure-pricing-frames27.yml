@@ -1,0 +1,103 @@
+name: Count successful pricing frames and machine transfers with stock timing controls
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-pricing-frames27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  wait:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: PYTHONPATH=tools python3 -B -c 'from time import monotonic; from wait_release_build import wait; wait({"run":53077982669},"complete",monotonic()+4200)'
+  record:
+    needs: wait
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0, 1, 2, 3]
+    env:
+      HOST: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+      - uses: actions/checkout@v4
+        with:
+          ref: 106361c387ee038aa06339f42010da6879d7ff9a
+          path: stock
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /lists/
+            /packaging/extensions.txt
+      - name: Verify the four compiled binaries and their resources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/prepare_pricing_frames27.py
+      - name: Install stock system graphics libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Run the original, unmarked series, marked clean and counted series
+        run: xvfb-run -a -s '-screen 0 1440x1000x24 -noreset' python3 -B tools/pricing_frames27.py collect host --host "$HOST"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pricing-frame27-host-${{ matrix.host }}
+          path: |
+            host/
+            proof/
+          retention-days: 14
+          if-no-files-found: error
+  review:
+    needs: record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            metrics
+            tests
+            pages
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pricing-frame27-host-*
+          path: archives
+      - name: Verify independent workers, schedules, binaries, timestamps and answers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir results
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > results/jobs.json
+          for i in 0 1 2 3; do
+            mv "archives/pricing-frame27-host-$i/host" "results/host-$i"
+            mv "archives/pricing-frame27-host-$i/proof/packages.json" "results/host-$i/"
+          done
+          python3 -B tools/pricing_frames27.py review results
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pricing-frame27-verified
+          path: results/
+          retention-days: 14
+          if-no-files-found: error
