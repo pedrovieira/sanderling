@@ -1,0 +1,15 @@
+name: Build J8 liveness scratch reuse on Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-live-operands27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      revision: d9ed5e6977df00fe94768c5c070dfd92670c1115
+      artifact: linux-live-operands-final27
+      fixture: j8-branch-live-registers.js
+      expected: branch liveness ok
