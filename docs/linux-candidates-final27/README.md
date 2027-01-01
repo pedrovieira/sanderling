@@ -1,6 +1,6 @@
 # Preview 27 browser and engine trials
 
-These 7 trials contain 350 verified official Speedometer 3.1 sessions and 203,000 timed actions. Every 95% interval for the score change against the direct parent includes zero.
+These 8 trials contain 400 verified official Speedometer 3.1 sessions and 232,000 timed actions. Every 95% interval for the score change against the direct parent includes zero.
 
 | Change | Parent | Median score | vs parent | vs shipped 27 | vs PR 9 |
 |---|---|---:|---:|---:|---:|
@@ -11,6 +11,7 @@ These 7 trials contain 350 verified official Speedometer 3.1 sessions and 203,00
 | [JIT liveness scratch reuse](liveoperands.md) | E | 8.751 | +0.19% [-2.54, +2.99] | +1.14% [-0.54, +2.84] | +7.82% [+6.58, +9.07] |
 | [Property-name length filtering](shapelengths.md) | E | 9.023 | -0.26% [-1.05, +0.54] | +1.82% [+1.45, +2.20] | +9.80% [+7.85, +11.78] |
 | [Single-token DOM attributes](domsingle.md) | E | 8.766 | +3.06% [-1.20, +7.51] | +3.57% [-0.37, +7.66] | +9.50% [+6.86, +12.20] |
+| [Bulk property initialization](shapedfill.md) | E | 8.544 | +0.41% [-1.49, +2.35] | +1.43% [-0.83, +3.74] | +8.88% [+8.35, +9.42] |
 
 Each trial used the unchanged official benchmark with ten iterations per fresh browser process. Two reversed orders per worker balanced trial positions and each ordered pair of browsers. The comparisons use worker means of paired log ratios with two-sided 95% Student intervals. Timing reductions are beneficial. Higher Speedometer scores are beneficial. Each row has its own workers. Session medians can differ across trials even when the paired effects agree. [Per-worker CPU models and matched scores](workers.csv) · [Official workload](https://github.com/WebKit/Speedometer/tree/1386415be8fef2f6b6bbdbe1828872471c5d802a)
 
