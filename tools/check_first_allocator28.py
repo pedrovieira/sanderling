@@ -27,12 +27,9 @@ def instrument():
             }
         }"""
     after="""        {
-            use self::audit_std::io::Write;
             let row = |which: &str| {
-                let path = self::audit_std::env::var_os("SANDERLING_REGALLOC_AUDIT").expect("diagnostic path");
-                let mut file = self::audit_std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
-                let line = alloc::format!("{which} {} {} {} {}\\n", self::audit_std::process::id(), func.num_blocks(), func.num_insts(), func.num_vregs());
-                file.write_all(line.as_bytes()).unwrap();
+                self::audit_std::eprintln!("J8-REGALLOC-AUDIT {which} {} {} {} {}",
+                    self::audit_std::process::id(), func.num_blocks(), func.num_insts(), func.num_vregs());
             };
             if fastalloc::supports(func, env) {
                 if let Ok(output) = fastalloc::run(func, env, options.verbose_log, options.validate_ssa) {
@@ -72,7 +69,6 @@ def record():
           "harness":os.environ["GITHUB_SHA"],"fixtures":{}}
     (OUT/"identity.json").write_text(json.dumps(info,indent=2))
     for name in SCENES:
-        os.environ["SANDERLING_REGALLOC_AUDIT"]=str((OUT/(name+".events")).resolve())
         os.environ["SANDERLING_PAGE_ERRORS"]=str((OUT/(name+".content.log")).resolve())
         if name=="speedometer":
             run(exe,Path("benchmark").resolve(),OUT/"session")
@@ -113,8 +109,10 @@ def review():
     counts={}
     for name in SCENES:
         events=Counter()
-        for row in (OUT/(name+".events")).read_text().splitlines():
-            which,pid,blocks,insts,vregs=row.split()
+        for row in (OUT/(name+".content.log")).read_text(errors="replace").splitlines():
+            if not row.startswith("J8-REGALLOC-AUDIT "):
+                continue
+            _,which,pid,blocks,insts,vregs=row.split()
             assert which in ("both-checked","operand-fallback","allocation-fallback")
             assert int(pid)>0 and int(blocks)>0 and int(insts)>=int(blocks) and int(vregs)>=0
             events[which]+=1

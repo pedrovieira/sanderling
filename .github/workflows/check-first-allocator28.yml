@@ -45,7 +45,7 @@ jobs:
           cp -a lists target/preview/
           mkdir -p target/preview/extensions
           cp packaging/extensions.txt target/preview/extensions/README.txt
-      - name: Check Ion and single-pass assignments for the same production inputs
+      - name: Check assignments using the captured content-process diagnostic stream
         run: |
           set -euo pipefail
           sudo apt-get update -qq
