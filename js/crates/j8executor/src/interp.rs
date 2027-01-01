@@ -1806,21 +1806,32 @@ fn short['c, 'p, 'scope, 'x, 'b, const OP: u16](
                     tail!(native_call::<OP>(core, st, prepared, w, f, window, insns));
                 }
             } else {
-                let done = match const { Executor::op_of(OP) } {
-                    Op::Call => callee.is_some_and(|callee| core.exe.call_short::<false>(core.a, st, prepared, w, frame, &window, callee, core.budget)),
-                    Op::CallNamed => callee.is_some_and(|callee| core.exe.call_short::<true>(core.a, st, prepared, w, frame, &window, callee, core.budget)),
-                    _ => st.return_short(window.get(w.a())),
+                let next = if const { matches!(Executor::op_of(OP), Op::Call | Op::CallNamed) } {
+                    callee.and_then(|callee| {
+                        let closure = callee.as_object().filter(|o| o.get().owner() == core.a.mc.owner())?.closure()?;
+                        // SAFETY: the callee is alive in the running frame. Opening the short frame cannot collect.
+                        let loaded: &Loaded = unsafe { closure.code?.get() };
+                        if const { OP == Op::Call.code() } {
+                            core.exe.call_short::<false>(core.a, st, prepared, w, frame, &window, callee, closure, loaded, core.budget)
+                        } else {
+                            core.exe.call_short::<true>(core.a, st, prepared, w, frame, &window, callee, closure, loaded, core.budget)
+                        }
+                    })
+                } else if st.return_short(window.get(w.a())) {
+                    // SAFETY: the caller is now the running frame and the return did not collect.
+                    let loaded: &Loaded = unsafe { st.f().loaded.get() };
+                    let Some(own) = loaded.prepared.get() else { return Ok(Flow::Turn) };
+                    Some(&**own)
+                } else {
+                    None
                 };
-                if done {
+                if let Some(prepared) = next {
                     // SAFETY: there is a running frame, with all of its registers: `call_short` made it, or `return_short` found it.
                     let (f, window) = unsafe { st.place_near() };
-                    // SAFETY: as in `Executor::run`: a frame's code lives until a collection, and there was none.
-                    let loaded: &Loaded = unsafe { f.as_ref().loaded.get() };
-                    if let Some(prepared) = loaded.prepared.get() {
-                        debug_assert!(core::ptr::eq(&raw const *prepared.code, loaded.bytecode()), "it is made for that code");
-                        let insns = &prepared.code.insns[..];
-                        next_in!(core, st, prepared, f, window, insns);
-                    }
+                    // SAFETY: the active frame's code is live and no collection has taken place.
+                    debug_assert!(core::ptr::eq(&*prepared.code, unsafe { f.as_ref().loaded.get().bytecode() }), "the active frame owns this code");
+                    let insns = &prepared.code.insns[..];
+                    next_in!(core, st, prepared, f, window, insns);
                     return Ok(Flow::Turn);
                 }
             }
