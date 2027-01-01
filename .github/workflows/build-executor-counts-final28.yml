@@ -1,0 +1,17 @@
+name: Build the unified executor profile on Preview 28 main
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-executor-counts-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 538f486eba40072c448d92a9a5da356a14761841
+      artifact: linux-executor-counts-final28
+      fixture: j8-call-arguments.js
+      expected: call arguments ok
+      linux_profile: 644a990cc52bd5f6d8db0d751b385e59da94dcaa3d22ed89360767606eed1c01

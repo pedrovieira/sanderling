@@ -26,6 +26,9 @@ on:
       whole_program_link:
         type: boolean
         default: false
+      linux_profile:
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -87,6 +90,15 @@ jobs:
           set -euo pipefail
           echo '3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1  packaging/profile/linux.profdata.xz' | sha256sum -c -
           python3 packaging/profile/test_build.py -v
+      - name: Check the selected unified Linux profile
+        if: inputs.linux_profile != ''
+        env:
+          LINUX_PROFILE: ${{ inputs.linux_profile }}
+        run: |
+          set -euo pipefail
+          [[ "$LINUX_PROFILE" =~ ^[0-9a-f]{64}$ ]]
+          echo "$LINUX_PROFILE  packaging/profile/linux.profdata.xz" | sha256sum -c -
+          python3 packaging/profile/test_build.py -v
       - name: Verify the pinned source and build an ordinary locked preview
         run: |
           set -euo pipefail
@@ -118,6 +130,12 @@ jobs:
           fi
           (cd output && sha256sum sanderling > builds.sha256)
           git diff --exit-code
+      - name: Match the actual native compiler input to the pinned Linux profile
+        if: inputs.linux_profile != ''
+        run: |
+          set -euo pipefail
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/linux.profdata.xz)
+          sha256sum packaging/profile/linux.profdata.xz target/profile/often.profdata > output/selected-profile.sha256
       - name: Verify selected records and preserve them for the integration build
         if: inputs.check_executor_profile
         run: |

@@ -1,5 +1,4 @@
 """Verify the complete function and counter partition before using one ThinLTO profile."""
-from hashlib import sha256
 import json
 from pathlib import Path
 import re
