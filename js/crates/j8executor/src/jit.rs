@@ -47,6 +47,11 @@ pub trait Tier {
         0
     }
 
+    /// Whether an optional early JavaScript compilation could start soon.
+    fn has_room_for_early_script(&self) -> bool {
+        true
+    }
+
     /// Compiles a function of JavaScript that is hot, now or on another thread, and hands over the outcome with
     /// [`MachineJob::install`]. False if it never will.
     fn script(&self, _job: MachineJob) -> bool {

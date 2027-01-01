@@ -83,6 +83,12 @@ impl Tier for Cranelift {
         self.patience
     }
 
+    fn has_room_for_early_script(&self) -> bool {
+        // Keep one pending job per worker. The interpreter checks again at the
+        // next hot interval, so it need not wait on the shared queue here.
+        self.waits || WORKERS.try_lock().is_ok_and(|pool| pool.jobs.len() < Workers::limit())
+    }
+
     fn enter(&self, _: &mut Entry<'_, '_, '_, '_, '_>) -> Tiered {
         Tiered::Interpret
     }

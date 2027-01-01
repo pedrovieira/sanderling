@@ -2186,7 +2186,8 @@ impl Executor<'_> {
                 return heat.seen.set(heat.count.get());
             }
         } else if let Some(left) = self.patience.get().checked_sub(1).filter(|_| heat.waits.get() < Self::ENOUGH && !self.lasts(loaded)) {
-            let observe = self.busy_loop(prepared) && self.shelf_of(loaded).is_none();
+            let observe = self.busy_loop(prepared) && self.shelf_of(loaded).is_none()
+                && self.wasm_tier.as_ref().is_none_or(|tier| tier.has_room_for_early_script());
             if observe && prepared.calls.get().is_none() && loaded.bytecode().insns.iter().any(ExecutionData::is_call) {
                 // Gather the same feedback as an ordinary first job, while
                 // startup still defers less frequently used functions.
