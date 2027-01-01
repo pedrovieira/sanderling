@@ -70,7 +70,7 @@ pub fn tidy(func: &mut Function, flow: &BlockOrder) {
             (Some(one), None) if func.layout.is_cold(block) == func.layout.is_cold(one.block) => after.get(&one.block).cloned().unwrap_or_default(),
             _ => Made::default(),
         };
-        let mut all = cfg.pred_iter(block).map(|from| windows.get(&from.block).copied().flatten());
+        let mut all = flow.cfg.pred_iter(block).map(|from| windows.get(&from.block).copied().flatten());
         let first = all.next().flatten();
         let mut window = first.filter(|_| all.all(|other| other == first));
         let mut next = func.layout.first_inst(block);
