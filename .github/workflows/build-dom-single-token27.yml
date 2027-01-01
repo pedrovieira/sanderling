@@ -1,0 +1,13 @@
+name: Build single-token DOM attributes on Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-dom-single-token27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      revision: cec0346fcba294b0bd430815aa52d6863a85bd40
+      artifact: linux-dom-single-token-final27
