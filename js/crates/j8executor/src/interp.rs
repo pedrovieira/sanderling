@@ -1682,10 +1682,15 @@ macro_rules! next_in {
         let at = frame.pc;
         // With a debugger there are none: see `Executor::run`.
         if let Some(&w) = $insns.get(at) {
-            debug_assert!(at < $prepared.handlers.len(), "one handler per instruction");
             debug_assert!($st.place() == ($f, $window), "the running frame");
-            // SAFETY: `ExecutionData::new` makes one handler for each instruction of the code, and neither list ever changes its length.
-            let h = unsafe { $prepared.handlers.get_unchecked(at) }.get().handler();
+            let entry = match $prepared.handlers.get() {
+                Some(handlers) => {
+                    // SAFETY: a materialized table covers every instruction of this code; its length never changes.
+                    unsafe { handlers.get_unchecked(at) }.get()
+                }
+                None => HandlerIndex::of(w, false),
+            };
+            let h = entry.handler();
             frame.insn = at;
             frame.pc = at + 1;
             $core.budget.tick -= 1;
@@ -1997,7 +2002,7 @@ threaded! {
 /// An instruction that has not run since the function began to be watched: from now on it has.
 pub(crate) fn first_run['c, 'p, 'scope, 'x, 'b](core: &mut Core<'c, 'p, 'scope, 'x, 'b>, st: &mut State<'scope>, prepared: &ExecutionData, w: Insn, f: core::ptr::NonNull<Frame>, window: Window<'scope>, insns: &[Insn]) -> Result<Flow<'scope>, Error> {
     let own = HandlerIndex::of(w, prepared.records.get());
-    prepared.handlers[st.f().insn].set(own);
+    prepared.handlers.get().expect("watch installed the first-run handler")[st.f().insn].set(own);
     let handler = own.handler();
     #[cfg(tail_calls)]
     tail!(handler(core, st, prepared, w, f, window, insns));

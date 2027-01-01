@@ -1667,12 +1667,12 @@ impl Source {
 impl ExecutionData {
     /// The instructions that have not run since [`Self::watch`].
     fn unrun(&self) -> impl Iterator<Item = u32> {
-        self.handlers.iter().zip(0..).filter(|(h, _)| h.get() == interp::HandlerIndex::UNRUN).map(|(_, pc)| pc)
+        self.handlers.get().into_iter().flat_map(|handlers| handlers.iter()).zip(0..).filter(|(h, _)| h.get() == interp::HandlerIndex::UNRUN).map(|(_, pc)| pc)
     }
 
     /// From now on it is known which instructions ran.
     fn watch(&self) {
-        self.handlers.iter().for_each(|h| h.set(interp::HandlerIndex::UNRUN));
+        self.rewrite_handlers(|_| interp::HandlerIndex::UNRUN);
     }
 }
 
@@ -2008,7 +2008,7 @@ impl Executor<'_> {
                 // A longer body costs more to recompile. Require another
                 // interval for each 128 instructions, capped so a busy
                 // large function still makes progress.
-                let intervals = 1 + (prepared.handlers.len() / 128).min(3) as u32;
+                let intervals = 1 + (prepared.code.insns.len() / 128).min(3) as u32;
                 if heat.samples.get() < SEEN * intervals {
                     continue;
                 }
@@ -2033,7 +2033,7 @@ impl Executor<'_> {
         const LONG: usize = 300;
         /// After so many versions it takes twice as long.
         const PATIENT: usize = 4;
-        let long = u32::try_from(1 + prepared.handlers.len() / LONG).unwrap_or(u32::MAX);
+        let long = u32::try_from(1 + prepared.code.insns.len() / LONG).unwrap_or(u32::MAX);
         let before = prepared.heat.all.borrow().len() - 1;
         self.machine_threshold.0.div_ceil(2).saturating_mul(long).saturating_mul(1 << (before / PATIENT).min(8))
     }
@@ -2071,7 +2071,7 @@ impl Executor<'_> {
         /// The most functions for one, where those that are hardly longer than a call count for a quarter.
         const MOST: usize = 64;
         const TINY: usize = 12;
-        let weight = |prepared: &ExecutionData| if prepared.handlers.len() <= TINY { 1 } else { 4 };
+        let weight = |prepared: &ExecutionData| if prepared.code.insns.len() <= TINY { 1 } else { 4 };
         let often = self.last_look() / 2;
         // What is kept for another run has one function for each call.
         let several = kept.is_some();
@@ -2084,10 +2084,10 @@ impl Executor<'_> {
             // The whole initial job has one inlining budget, including nested
             // callees. Later optimized jobs retain their usual weight limit.
             let most = budget.map_or(most, |n| {
-                let spent = all.iter().map(|(_, data)| data.handlers.len()).sum::<usize>();
+                let spent = all.iter().map(|(_, data)| data.code.insns.len()).sum::<usize>();
                 most.min(32).min(n.saturating_sub(spent))
             });
-            let Some(prepared) = loaded.prepared.get().filter(|p| p.handlers.len() <= most && Self::merges(loaded, p, insns[pc as usize].op() == Some(Op::Construct))) else { continue };
+            let Some(prepared) = loaded.prepared.get().filter(|p| p.code.insns.len() <= most && Self::merges(loaded, p, insns[pc as usize].op() == Some(Op::Construct))) else { continue };
             // One that calls itself would come up again and again.
             let mut above = by;
             let twice = loop {
@@ -2113,7 +2113,7 @@ impl Executor<'_> {
     fn busy_loop(&self, prepared: &ExecutionData) -> bool {
         self.debug.is_none()
             && self.machine_threshold.0 >= 100
-            && prepared.handlers.len() <= 48
+            && prepared.code.insns.len() <= 48
             && matches!(&*prepared.loops, [turns] if turns.get() >= self.machine_threshold.0 / 2)
     }
 
@@ -2137,7 +2137,7 @@ impl Executor<'_> {
             }
             let Some(wrapper) = self.live_function(id) else { continue };
             let Some(data) = wrapper.prepared.get() else { continue };
-            if data.handlers.len() <= 32 && data.loops.is_empty() && data.calls.get().is_none()
+            if data.code.insns.len() <= 32 && data.loops.is_empty() && data.calls.get().is_none()
                 && !data.heat.is_made() && wrapper.bytecode().insns.iter().any(ExecutionData::is_call)
             {
                 data.record_calls(wrapper.bytecode());
@@ -2328,7 +2328,8 @@ impl Executor<'_> {
             Some(None) => Stage::Never,
             Some(Some(machine)) => {
                 let entries = machine.entries.iter().copied().chain(core::iter::repeat(Machine::NO_ENTRY));
-                for ((handler, entry), &w) in prepared.handlers.iter().zip(entries).zip(&loaded.bytecode().insns) {
+                let handlers = prepared.handlers.get_or_init(|| prepared.code.insns.iter().map(|&word| Cell::new(interp::HandlerIndex::of(word, false))).collect());
+                for ((handler, entry), &w) in handlers.iter().zip(entries).zip(&loaded.bytecode().insns) {
                     if entry != Machine::NO_ENTRY {
                         handler.set(interp::HandlerIndex::MACHINE);
                     } else if handler.get() == interp::HandlerIndex::MACHINE {
@@ -3513,7 +3514,7 @@ impl Executor<'_> {
                 }
                 if prepared.heat.guesses.get() {
                     // The next machine code is to know, unless the instruction never ran: then it is known when it has.
-                    if callee.handlers[pc as usize].get() != interp::HandlerIndex::UNRUN {
+                    if !callee.handlers.get().is_some_and(|handlers| handlers[pc as usize].get() == interp::HandlerIndex::UNRUN) {
                         callee.heat.missed.borrow_mut().note(pc);
                     }
                     prepared.heat.apart.set(true);

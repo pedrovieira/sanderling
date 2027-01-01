@@ -102,7 +102,7 @@ impl Executor<'_> {
         }
         let body = &prepared.code.insns[start..at];
         // No debugger, first-run tracking, machine entries or feedback handlers.
-        if body.iter().enumerate().any(|(k, &w)| prepared.handlers[start + k].get() != HandlerIndex::of(w, false)) {
+        if prepared.handlers.get().is_some_and(|handlers| body.iter().enumerate().any(|(k, &w)| handlers[start + k].get() != HandlerIndex::of(w, false))) {
             return None;
         }
         let (acc, Linear([a, b, c])) = analyze(body, branch)?;

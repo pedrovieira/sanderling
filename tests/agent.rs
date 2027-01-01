@@ -312,6 +312,15 @@ fn javascript_property_and_call_feedback() {
 }
 
 #[test]
+fn bytecode_dispatch_preserves_rare_paths_after_warmup() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let answer = agent.call("evaluate", json!({ "script": include_str!("j8-handler-transitions.js") })).unwrap();
+    has(&answer, &["handler transitions ok"]);
+}
+
+#[test]
 fn small_loop_calls_follow_changed_targets() {
     let site = serve(None);
     let mut agent = Agent::start();

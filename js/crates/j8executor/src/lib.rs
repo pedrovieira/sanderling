@@ -145,8 +145,8 @@ struct ExecutionData {
     given: OnceCell<Option<given::Given>>,
     /// Instructions a debugger breaks at.
     armed: OnceCell<Box<[Cell<bool>]>>,
-    /// Each instruction's handler, by its place among them all (direct threading), rewritten in place: see `record_types`.
-    handlers: Table<Cell<interp::HandlerIndex>>,
+    /// Ordinary bytecode already identifies its handler. Only tracking and tier changes need a mutable table.
+    handlers: OnceCell<Table<Cell<interp::HandlerIndex>>>,
     /// The handlers record type histories. Only a tier reads them, so the handlers start without and an executor with
     /// a tier rewrites them before it interprets the code ([`ExecutionData::record_types`]).
     records: Cell<bool>,
@@ -239,9 +239,28 @@ impl ExecutionData {
             generator,
             given: OnceCell::new(),
             armed: OnceCell::new(),
-            handlers: code.insns.iter().map(|&w| Cell::new(interp::HandlerIndex::of(w, false))).collect(),
+            handlers: OnceCell::new(),
             records: Cell::new(false),
             heat: machine::Heat::default(),
+        }
+    }
+
+    #[inline]
+    fn handler_at(&self, at: usize, word: j8bytecode::Insn) -> interp::HandlerIndex {
+        match self.handlers.get() {
+            Some(handlers) => handlers[at].get(),
+            None => interp::HandlerIndex::of(word, false),
+        }
+    }
+
+    /// Start tracking in a single pass, including when a previous tier has already changed some entries.
+    fn rewrite_handlers(&self, select: impl Fn(j8bytecode::Insn) -> interp::HandlerIndex) {
+        if let Some(handlers) = self.handlers.get() {
+            for (handler, &word) in handlers.iter().zip(&self.code.insns) {
+                handler.set(select(word));
+            }
+        } else {
+            self.handlers.get_or_init(|| self.code.insns.iter().map(|&word| Cell::new(select(word))).collect());
         }
     }
 
@@ -254,9 +273,7 @@ impl ExecutionData {
                 types.map(|_| ic::TypeHistory::default()).collect()
             });
             self.record_calls(code);
-            for (h, &w) in self.handlers.iter().zip(&code.insns) {
-                h.set(interp::HandlerIndex::of(w, true));
-            }
+            self.rewrite_handlers(|word| interp::HandlerIndex::of(word, true));
         }
     }
 
@@ -1699,7 +1716,7 @@ impl Executor<'_> {
         // an entry into machine code, first-run tracking or type recording.
         let mut pc = 0;
         if let Some(&first) = own.code.insns.first()
-            && first.a() == 0 && own.handlers[0].get() == interp::HandlerIndex::CONTEXT_OF
+            && first.a() == 0 && own.handler_at(0, first) == interp::HandlerIndex::CONTEXT_OF
         {
             st.regs[base + usize::from(first.d())] = closure.env.map_or(Value::Undefined, Value::context);
             budget.tick -= 1;
@@ -2749,7 +2766,7 @@ impl Executor<'_> {
                     self.debug_break(core.a, st, st.level(), false);
                 }
                 core.budget.tick -= 1;
-                let Some(h) = prepared.handlers.get(at).map(|h| h.get().handler()) else { unreachable!("one handler per instruction") };
+                let h = prepared.handler_at(at, w).handler();
                 let (f, window) = st.place();
                 match h(&mut core, st, prepared, w, f, window, given)? {
                     Flow::Next if core.a.mc.generation() == generation => {}
