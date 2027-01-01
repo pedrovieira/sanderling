@@ -1,0 +1,14 @@
+name: Build stock from Preview 28 main
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-upstream-stock-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 326427fc31b9c7b11aec1948816a2ddaede4fefe
+      artifact: linux-upstream-stock-final28

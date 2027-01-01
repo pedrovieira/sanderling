@@ -1,10 +1,13 @@
-name: Build and check a final Preview 27 candidate
+name: Build and check a pinned Linux preview
 on:
   workflow_call:
     inputs:
       revision:
         required: true
         type: string
+      release:
+        type: string
+        default: '27'
       artifact:
         required: true
         type: string
@@ -29,6 +32,7 @@ jobs:
     timeout-minutes: 120
     env:
       SOURCE_REF: ${{ inputs.revision }}
+      RELEASE: ${{ inputs.release }}
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_PREVIEW_STRIP: none
     steps:
@@ -92,8 +96,17 @@ jobs:
           git rev-parse HEAD:packaging/extensions.txt >> output/resource-tree.txt
           rustc -vV | tee output/rust.txt | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
           sha256sum Cargo.lock packaging/profile/often.profdata.xz > output/inputs.sha256
-          grep -qx '4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715  Cargo.lock' output/inputs.sha256
-          grep -qx '7e21e21a8182ae2faeff8b7a2758d1ba751cf2102234f364b9ec8813aee18a79  packaging/profile/often.profdata.xz' output/inputs.sha256
+          case "$RELEASE" in
+            27)
+              lock=4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715
+              profile=7e21e21a8182ae2faeff8b7a2758d1ba751cf2102234f364b9ec8813aee18a79 ;;
+            28)
+              lock=55a0aa7e318067394f41f738e4e914f324034e66068656bd397c62eb8076e2e7
+              profile=6f9329f7f2642feee2ecc37947545700a0c054ab062c945addd07052ce57dc59 ;;
+            *) echo "Unsupported preview $RELEASE" >&2; exit 1 ;;
+          esac
+          grep -Fqx "$lock  Cargo.lock" output/inputs.sha256
+          grep -Fqx "$profile  packaging/profile/often.profdata.xz" output/inputs.sha256
           python3 packaging/profile/build.py --profile preview --locked --bin sanderling
           if command -v llvm-strip >/dev/null; then
             llvm-strip --strip-all -o output/sanderling target/preview/sanderling
@@ -157,7 +170,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
           export RUSTC_WRAPPER="$PWD/target/profile/wrapper"
           export PROFILE_USE="$PWD/target/profile/often.profdata"
-          cargo test --profile preview --locked --test agent --test line_clamp --test root_container --test debugger --test recording --test selectors --test stylesheets --test moves --no-run --message-format=json > "$RUNNER_TEMP/test-builds.jsonl"
+          suites=(agent line_clamp root_container debugger recording selectors stylesheets moves)
+          if [[ "$RELEASE" == 28 ]]; then suites+=(fixed_tables resting_tabs); fi
+          test_args=()
+          for suite in "${suites[@]}"; do test_args+=(--test "$suite"); done
+          export TEST_SUITES="${suites[*]}"
+          cargo test --profile preview --locked "${test_args[@]}" --no-run --message-format=json > "$RUNNER_TEMP/test-builds.jsonl"
           install -m 755 output/sanderling target/preview/sanderling
           cp -a lists target/preview/
           mkdir -p target/preview/extensions
@@ -167,7 +185,7 @@ jobs:
           from pathlib import Path
           records = [json.loads(s) for s in (Path(os.environ['RUNNER_TEMP']) / 'test-builds.jsonl').read_text().splitlines()]
           tests = {r['target']['name']: r['executable'] for r in records if r.get('executable') and r['target']['kind'] == ['test']}
-          assert set(tests) == {'agent','line_clamp','root_container','debugger','recording','selectors','stylesheets','moves'}, tests
+          assert set(tests) == set(os.environ['TEST_SUITES'].split()), tests
           for name, exe in tests.items():
               run = subprocess.run([exe, '--test-threads=1'], capture_output=True, timeout=1200)
               Path('output', name + '.log').write_bytes(run.stdout + run.stderr)

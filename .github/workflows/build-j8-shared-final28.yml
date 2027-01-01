@@ -1,0 +1,14 @@
+name: Build PR 9 JavaScript on Preview 28 main
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-j8-shared-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: 20414e41bef50aa37f29c55dc0534ff372273e28
+      artifact: linux-j8-shared-final28
