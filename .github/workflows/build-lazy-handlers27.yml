@@ -1,0 +1,15 @@
+name: Build J8 lazy dispatch tables on Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-lazy-handlers27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      revision: 7b8d213285bc182a6ee864bac5a1eee9e66327d5
+      artifact: linux-lazy-handlers-final27
+      fixture: j8-handler-transitions.js
+      expected: handler transitions ok
