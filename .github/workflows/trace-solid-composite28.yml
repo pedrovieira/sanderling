@@ -1,4 +1,4 @@
-name: Count solid-tile compositor entries with process-scoped CPU breakpoints
+name: Count eligibility checks and solid fills with linked compositor call sites
 on:
   push:
     branches: [bench/speedometer-windows]

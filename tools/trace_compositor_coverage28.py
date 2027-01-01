@@ -20,7 +20,7 @@ from review_gap47 import times
 
 
 SOURCE = "3a82ce950a94cdf9b9bb8db55353c8165662d85f"
-NAMES = ("paint_opaque_tile","render_impl","clear_target")
+NAMES = ("paint_opaque_tile","try_fill","render_impl","composite_simple")
 
 
 def setup(root):
@@ -169,7 +169,7 @@ def review(root):
             observed[suite,phase,name]+=1
             if name=="paint_opaque_tile":
                 phase_hits.add((suite,iteration,action,phase))
-    require(total["render_impl"]>0 and total["clear_target"]>0 and meta["marks"]==1160,"Positive controls or official marks")
+    require(total["render_impl"]>0 and total["composite_simple"]>0 and meta["marks"]==1160,"Positive controls or official marks")
     with (root/"coverage.csv").open("w",newline="",encoding="utf8") as f:
         writer=csv.writer(f);writer.writerow(["suite","phase",*NAMES])
         for suite in sorted({w[2] for w in windows}):
