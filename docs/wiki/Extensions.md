@@ -68,6 +68,16 @@ An extension that records sees what you see, in every tab. So the permission to 
 
 What the extension then gets is a name that is hard to guess. It is good for one page of that extension, once, for a few seconds. The engine looks it up in [the browser's process](https://github.com/sanderlingbrowser/sanderling/blob/main/media/src/capture.rs), which knows by itself which page is in which process and tab. Recordings are WebM files.
 
+## Extensions that control pages
+
+AI assistants for the browser see a page, click and type. They do it through `chrome.debugger`, which gives an extension Chrome's whole DevTools protocol, and is the strongest thing an extension can have. We have it since preview.29, answered by [the same code](https://github.com/sanderlingbrowser/sanderling/blob/main/src/page_control.rs) as [Playwright](AI-Agents.md#and-then-we-built-both-after-all).
+
+There is one big difference between the two. Playwright gets an empty profile. Here, you are signed in. So an extension gets the page and not the browser: no files, no cookies of other sites, nothing in the browser's own pages, the store, or other extensions. If a password manager shows its box in the page, the controlling extension can do nothing there. And as long as it goes on, a bar says which extension it is, next to a button that stops it.
+
+It can also put tabs into groups, which such assistants use to show which tabs are theirs. Only extensions can make groups so far.
+
+Claude in Chrome opens its window with this. We haven't seen it do a whole task yet.
+
 ## Moving in from another browser
 
 You can bring extensions with their data from Chrome or Brave. This was unexpectedly deep. Settings are in LevelDB, a database format of Google's. IndexedDB's data is LevelDB as well, with keys in an encoding of its own, and values in V8's format for structured data, wrapped in Blink's. We read both databases with readers written in Rust ([store/](https://github.com/sanderlingbrowser/sanderling/tree/main/store)). For the values, we don't trust our knowledge of every type, so a small script in a hidden page of that extension puts them together, with the real constructors.

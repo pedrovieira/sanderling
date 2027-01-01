@@ -69,6 +69,15 @@ Here it can be cut more elegantly. A box with `position: absolute` is laid out a
 
 `dir=auto` takes its direction from the first letter that has one. That sounds simple, until a script changes a text a thousand times, and each change might turn the whole page around. So a change only [marks the element](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/element/directionality.rs). The direction is looked up once, before the next layout.
 
+### Vertical writing
+
+Japanese, Chinese and Mongolian can be written in lines from top to bottom. Servo had this switched off. Laying out everything a second time for vertical lines would have doubled the code. Ours turns the problem around, twice:
+
+- **A line is laid out as before**, as if it were horizontal, and its text is painted in a space with a quarter turn. Only letters that stand upright in a vertical line, as Chinese ones do, are shaped from top to bottom.
+- **A grid** is given to taffy, which knows only horizontal ones, as if its lines ran that way. What it answers [is turned back](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/taffy/line_relative.rs).
+
+The hard part is where the two meet: a vertical box in a horizontal page. Its height is the length of its lines, which nothing in the usual order of layout knows at that moment. Form controls that stand upright are missing, and so are short numbers set across a vertical line.
+
 ### Editing
 
 `contenteditable` is the least specified part of the web. Every editor library works around the browsers' differences, so a new browser has to behave like one of the known ones, not sensibly. Ours follows Chrome. We tested by typing into Quill, ProseMirror, Lexical, Slate, Draft.js and CodeMirror until they behaved. Some findings: React's editors need the `textInput` event that nobody documents any more. Lexical stops at every paste if `DragEvent` isn't defined, even though no one drags anything. The code is in `dom/document/rich_text.rs`, `editing.rs` and `edit_history.rs` in [servo-script](https://github.com/sanderlingbrowser/sanderling/tree/main/engine/servo-script/dom).
@@ -104,7 +113,7 @@ In the order of how often sites stumble over it, by our estimate:
 
 1. **Push messages, notifications and sync in the background**, the parts of service workers that are missing.
 2. **Location**, and permissions for sites in one place.
-3. **View transitions** and scroll timelines.
+3. **View transitions.**
 4. **Animations in SVG files** that are used as pictures.
 5. **Dragging out of a page**, into another frame, window or program, and dragging selected text.
 6. **`::first-line`**, parts of ruby and of masks, and a number of smaller selectors and properties.

@@ -123,7 +123,7 @@ If a page's process dies, the tab says so and offers to load it again. If the br
 ## What is left
 
 - **Screen readers in practice.** The caret in rich text boxes, text from stylesheets and the parts of date fields aren't told yet.
-- **A page for history**, profiles, tab groups, search in open tabs.
+- **A page for history**, profiles, tab groups that people can make themselves, search in open tabs.
 - **Translations** of the interface. It is English only.
 - **Passwords**: saving and filling in.
 - **Spell checking.**

@@ -32,11 +32,22 @@ What isn't in the record gets treated as seldom used. Generators weren't, and go
 
 ## Each system
 
-**Windows.** The C runtime is linked in, so there are no DLLs next to the program, and it starts on a fresh Windows 10. The packaging script stops if the program needs a DLL that Windows doesn't have. Installed for one user, without an administrator. Files carry a signature that Microsoft trusts. New programs still get a warning from Windows until enough people have run them, and no signature helps with that.
+**Windows.** The C runtime is linked in, so there are no DLLs next to the program, and it starts on a fresh Windows 10. The packaging script stops if the program needs a DLL that Windows doesn't have. Installed for one user, without an administrator. Since preview.29 there is a version for ARM too. Files carry a signature that Microsoft trusts. New programs still get a warning from Windows until enough people have run them, and no signature helps with that.
 
-**Linux.** Built on Ubuntu 22.04, since a program needs at least the glibc that it was built with, and 2.35 covers Debian 12, Fedora 36 and later. There are `.deb`, `.rpm`, AppImage and a plain archive. FFmpeg isn't included because of patents.
+**Linux.** Built on Ubuntu 22.04, since a program needs at least the glibc that it was built with, and 2.35 covers Debian 12, Fedora 36 and later. There are `.deb`, `.rpm`, AppImage and a plain archive, for x64 and since preview.29 for ARM. There is also a Flatpak, for x64, which gets each version a little later. FFmpeg isn't included because of patents.
 
-**macOS.** Apple silicon, macOS 12 or later. We have no Mac of our own. Everything is built and tested on GitHub's, which are virtual machines without a real graphics card. What we know about real Macs comes from people who write to us.
+**macOS.** Apple silicon, macOS 12 or later. We have no Mac of our own. Everything is built and tested on GitHub's, which are virtual machines without a real graphics card. Homebrew installs it too. What we know about real Macs comes from people who write to us.
+
+### What a second processor brings up
+
+Rust, Cranelift and Graviola all support ARM, and we had an ARM version all along, on the Mac. So we expected a matter of packaging. What came up instead were assumptions that nobody had written down:
+
+- **How large is a page of memory?** 4 KiB on every PC. An ARM Linux has 4, 16 or 64, as its kernel was built, and one program has to run on all of them. The [allocator](https://github.com/sanderlingbrowser/sanderling/blob/main/memory/src/system.rs) now counts in 16 KiB, which suits a Raspberry Pi 5, and asks the system for the real size before it gives anything back.
+- **Which list of system calls?** The sandbox on Linux names them one by one, and the two processors have different numbers and partly different calls.
+- **Is this Windows?** Servo knew Windows on x64 only, and took Windows on ARM for Linux.
+- **The wrong version runs, almost.** Windows on ARM translates programs for x64, so the earlier version started and its window looked right. Its pages stayed empty. From preview.29 on, the version for x64 takes the one for ARM with its next update if it finds itself on such a computer.
+
+All of this was tested on GitHub's ARM machines, which have no graphics card.
 
 ## Updates
 
@@ -86,5 +97,6 @@ What these have in common is that the tests did what we thought of, on machines 
 - **Builds that others can reproduce** bit for bit. The signatures change the files, and paths are in there.
 - **A channel for finished versions** next to the one for previews.
 - **Public tests**: running the tests for pull requests in the public repository.
-- **Intel Macs, ARM Linux, ARM Windows.** Graviola and Cranelift support ARM. Our packaging doesn't. On Windows with ARM, today's version opens and its pages stay empty. One for these computers is being made.
-- **Flatpak** and the systems' own stores.
+- **Real ARM computers.** We would like to hear from anyone with an ARM laptop or a Raspberry Pi 5.
+- **Intel Macs.**
+- **The systems' own stores**, and a Flatpak for ARM.

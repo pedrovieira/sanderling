@@ -71,6 +71,8 @@ In preview.27, Speedometer 3.1 was about 10 % faster than in preview.25 on our L
 - **Don't parse a drawing twice.** Icons that are equal share one parsed tree and one picture. A test page with 1,200 small drawings opens in less than half the time on a real Windows PC.
 - **No copies on the way to the painter.** A display list travels in the message itself and not through two channels made for each frame.
 
+preview.29 added about 5 % more in Speedometer over preview.28, on GitHub's Windows machines. We haven't measured it on the PC from the top of this page.
+
 ## What a mail client taught us
 
 Large web apps are where people feel our speed the most. On one PC, Gmail took about 55 seconds after opening until it was quiet. With preview.25 it is about 32, a mail opens in 0.27 seconds and not in 0.39, and a list that wasn't open before comes in 1.3 and not in 2.3. These are clock times from two runs each. It is still slower than in Chrome.

@@ -129,4 +129,4 @@ None of this replaces a review by somebody else.
 
 - **Drawing the finished page still happens in the browser's process**, with the driver of the graphics card. The README says this openly. [The process for it](#helpers-that-know-one-thing) exists and isn't switched on.
 - **A review from outside**, and continuous fuzzing of everything that reads foreign data.
-- **A sandbox on ARM Linux** and older kernels hasn't been tested.
+- **The sandbox on older kernels** hasn't been tested. On ARM it runs on GitHub's machines since preview.29.

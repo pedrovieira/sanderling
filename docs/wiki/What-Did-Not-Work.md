@@ -12,7 +12,7 @@ Things that we built or tried, measured, and threw away. Each took between an ho
 | Leaving out the clean-up when a frame goes away | 7 % slower. A tidied heap is worth it |
 | An ordinary collection at that point | 3 % slower |
 | Compiling sooner | 15 % faster in a test shell, 10 % more script time over 40 pages in the browser. [More](JavaScript-Compiler.md#when-to-compile) |
-| Machine code kept on disk | 19 % less processor time by the fourth start on local test sites. No page was ready sooner, and real sites gained nothing sure. [More](JavaScript-Compiler.md#code-that-outlives-its-process) |
+| Pages that open sooner with machine code kept on disk | 19 % less processor time by the fourth start on local test sites. No page was ready sooner, and of four real sites three gained nothing sure. It is on since preview.29 all the same, to save work. [More](JavaScript-Compiler.md#code-that-outlives-its-process) |
 | Remembering which long scripts a page asks for late, and compiling them ahead on the next visit | The main script of a large video site started 0.24 s sooner. At the end 17 pairs showed 2 % at most for the page |
 | Collecting garbage later while a page builds itself | Five runs promised half a second. Eight pairs showed nothing |
 | Other cores for the threads that compile | Nothing |

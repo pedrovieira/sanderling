@@ -22,6 +22,18 @@ Since preview.27, an element in the page with more than 8,000 pixels to scroll o
 
 The other half came with preview.28: changes that nobody can see. A banner that drifts far below the visible part, or a dot that fades inside a hidden box, had the whole list made anew for each frame. Now that waits until something is scrolled.
 
+## What you read stays where it is
+
+You read a page, a picture above loads, and the text jumps away. Since preview.29 it doesn't ([scroll_anchoring.rs](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-layout/scroll_anchoring.rs)). Before a layout, the engine picks a box near the top of each thing that is scrolled. After it, the offset changes by as much as that box has moved. It keeps up to eight candidates, since a page often takes the first one away in the same moment, such as the sign that says "loading".
+
+We had thought of it as a nicety. In chats it is more. A chat loads older messages when you come near to the top, and puts them above what you see. Without anchoring, the offset stays, so you are *still* near to the top, now of the new messages. So the page loads more, until the whole history is there and what you were reading is gone.
+
+## Animations that follow scrolling
+
+`animation-timeline` lets a style move with the scroll position, such as a bar that shows how far you have read. Stylo's animations only know time. Instead of a second kind of animation, a timeline that follows scrolling is a clock that [lasts 100 seconds](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/stylo/servo/scripted_animation.rs), one for each percent, and scrolling turns it. Everything that works with time, such as easing, delays and several keyframes, then works with scrolling.
+
+It runs in every frame, so it [looks at the last layout](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-script/dom/animations/progress.rs) and never asks for a new one. Pages without such animations pay nothing.
+
 ## Scroll bars
 
 For a long time there were none, which nobody expects of a browser. Now the page has them and everything in it that scrolls. They lie *on top* of the page and take no room, so layout needn't know about them. Layout only puts them at the right place in the order of things, with names instead of positions and colours, and [the painter](https://github.com/sanderlingbrowser/sanderling/blob/main/engine/servo-paint-api/scroll_bars.rs) fills these in. Scrolling or pointing at a bar therefore needs neither layout nor a new list. The price is that a page which reserves room for a wide bar of its own looks slightly different here.

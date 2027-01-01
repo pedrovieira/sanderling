@@ -125,6 +125,12 @@ A decision is only written down once something depends on it. "Chosen" means tha
 ### 37. Service workers as threads of a page's process
 **Instead of** a process for each. **Because** they belong to the same site and may do no more than its pages. **Cost:** a worker that should wake without any page needs more than this. [Service workers](Networking-Cookies-and-Storage.md#service-workers)
 
+### 38. Keep compiled scripts on disk, for two weeks at most
+**Instead of** compiling every day anew, or keeping them for good. **Because** it saves work on sites that are opened often, and a limit in time ends whatever a dishonest process may have left. **Cost:** the second visit takes more work, and pages don't open sooner. **Again if** a laptop's battery shows no difference. [On disk](JavaScript-Compiler.md#on-disk)
+
+### 39. Extensions may control pages, and a bar says so
+**Instead of** refusing `chrome.debugger`. **Because** assistants for the browser are built on it. **Cost:** an extension can act as you on the pages it controls. That is why the browser names it as long as it does. [Extensions that control pages](Extensions.md#extensions-that-control-pages)
+
 ## Open
 
 Not decided yet, with the arguments so far:

@@ -65,7 +65,7 @@ Besides the above:
 
 ## After 1.0
 
-Profiles, sync, translation, WebGPU, hardware video on Linux, Flatpak, Intel Macs, ARM on Windows and Linux, phones, and perhaps protected video, if there is a way that we can stand behind.
+Profiles, sync, translation, WebGPU, hardware video on Linux, Intel Macs, phones, and perhaps protected video, if there is a way that we can stand behind.
 
 ## What isn't planned
 
