@@ -321,6 +321,15 @@ fn javascript_property_and_call_feedback() {
 }
 
 #[test]
+fn compiled_branch_edges_preserve_loop_results() {
+    let site = serve(None);
+    let mut agent = Agent::start();
+    agent.call("open", json!({ "url": format!("{}/frame", site.address) })).unwrap();
+    let answer = agent.call("evaluate", json!({ "script": include_str!("j8-compiler-edges.js") })).unwrap();
+    has(&answer, &["compiler edges ok"]);
+}
+
+#[test]
 fn small_loop_calls_follow_changed_targets() {
     let site = serve(None);
     let mut agent = Agent::start();

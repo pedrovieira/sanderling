@@ -438,10 +438,19 @@ impl Compiler {
             return None;
         };
         tidy::shorten(&mut context.func);
-        let counts = window::carry(&mut context.func, &marks.counts, &marks.reads);
-        sink::sink(&mut context.func, &marks);
-        whole::whole(&mut context.func, counts);
-        tidy::tidy(&mut context.func);
+        if let Some(entry) = context.func.layout.entry_block() {
+            let mut flow = window::BlockOrder::new(&context.func, entry);
+            let removed = window::drop_others(&mut context.func, &flow.blocks);
+            let (counts, split) = window::carry(&mut context.func, &flow, &marks.counts, &marks.reads);
+            if removed || split {
+                flow.refresh(&context.func);
+            }
+            if sink::sink(&mut context.func, &flow, &marks) {
+                flow.refresh(&context.func);
+            }
+            whole::whole(&mut context.func, &mut flow, counts);
+            tidy::tidy(&mut context.func, &flow);
+        }
         tidy::unload(&mut context.func);
         Some((Self::finish(isa, &mut context)?, entries))
     }
