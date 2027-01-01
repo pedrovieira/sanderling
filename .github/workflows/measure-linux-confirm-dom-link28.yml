@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Independent confirmation of DOM token storage and whole-program linking
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-confirm-dom-link28.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-confirm-dom-link28

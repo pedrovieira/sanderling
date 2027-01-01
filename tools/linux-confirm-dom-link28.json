@@ -1,0 +1,76 @@
+{
+  "description": "Independent confirmation of single-token DOM attributes and whole-program linking on Preview 28",
+  "cycles": 2,
+  "servo_parity": true,
+  "cases": [
+    [
+      "dom-live-ledger.js",
+      "live ledger ok"
+    ],
+    [
+      "dom-parser-style.js",
+      "CSS1Compat / BackCompat 7px unset 5px / CSS1Compat 7px unset 5px"
+    ],
+    [
+      "dom-token-values.js",
+      "token lists ok"
+    ]
+  ],
+  "builds": {
+    "W": {
+      "run": 52978640310,
+      "artifact": "linux-linux-blended-package25",
+      "revision": "5ad306456edb9e5407ea2d3be5456102018d737c",
+      "sha256": "3950059e83441a9f2bad4223b75efb2b973ddc3117cc8ac8a24eca77f0b045c6"
+    },
+    "8": {
+      "tag": "v0.1.0-preview.28",
+      "revision": "0938709b15af6ded620d8adba2b96e307d28bf78",
+      "asset": "sanderling-0.1.0-preview.28-linux-x64.tar.xz",
+      "asset_id": 981502112,
+      "archive_sha256": "8bcd70f89a4ac963960200cd66ff1edcb6b63e7798f06bc1ef825914ccd19a67",
+      "sha256": "920a8ac6790b9c375264f71034b5a39055fabf53998620b1186f89468f1c308e",
+      "checksums_sha256": "6bf8e84d99c4b04efa328748db82141fac95dd73ed6a1f674ac505ab6609c70a"
+    },
+    "e": {
+      "run": 53082575458,
+      "revision": "20414e41bef50aa37f29c55dc0534ff372273e28",
+      "artifact": "linux-j8-shared-final28",
+      "sha256": "7b357831d83c37ea858d904068025df745ce3e26e93e7996887e7bb3c04a4151"
+    },
+    "l": {
+      "run": 53083125319,
+      "revision": "a99f88e5d572e19d675f0825755299c294b4f5fb",
+      "artifact": "linux-whole-link-final28",
+      "sha256": "6db3973f972ee6e16614a1eb6ec32fcfe0df3dfc5708d8537973f31a1cb9df9e"
+    },
+    "k": {
+      "run": 53091081026,
+      "revision": "ffc102c2539cce2942f99e08f7137b638dc051df",
+      "artifact": "linux-tokens-whole-link-final28"
+    }
+  },
+  "snapshots": [
+    [
+      "stacking-mutations.js",
+      "stacking mutations ok",
+      18
+    ]
+  ],
+  "extra_references": {
+    "e": [
+      "8"
+    ],
+    "l": [
+      "8",
+      "e"
+    ],
+    "k": [
+      "8",
+      "e",
+      "l"
+    ]
+  },
+  "preview27_parity": true,
+  "build_wait_minutes": 145
+}
