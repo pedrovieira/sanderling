@@ -5,7 +5,12 @@ says so: it was recorded while the browser opened pages (profile-guided optimiza
 only counters of our own code, nothing of the pages.
 
 The x64 MSVC build on Windows uses `windows.profdata.xz`, which combines the shared record with one from Windows.
-Other builds use the shared record. `wrapper.rs` gives each crate the same names
+The native x64 GNU/Linux build uses `linux.profdata.xz`. It keeps the Preview 28 shared edge counts for
+40,821 function records and takes the 295 J8 executor records from the earlier Linux training on
+article, grid, mail, rail and journal pages. All modules see the same combined profile for ThinLTO.
+The [profile generation job](https://github.com/sanderlingbrowser/sanderling/actions/runs/53084139899)
+compares its 1,069,666 edge counters with the source profiles. Other builds use the shared record.
+`wrapper.rs` gives each crate the same names
 everywhere. What is only on one system, or has changed since the record was made, is built as without a record. So it
 need not be made anew for each version, but now and then.
 
