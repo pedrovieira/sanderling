@@ -3,11 +3,10 @@
 //!
 //! What is asked for again far away is computed again, as registers are few.
 
-use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{Block, BlockArg, BlockCall, Function, Inst, InstructionData, Opcode, Type, Value, ValueDef};
 use rustc_hash::FxHashMap as HashMap;
 
-use crate::window::order;
+use crate::window::BlockOrder;
 
 /// So many instructions later a value is computed again.
 const NEAR: usize = 32;
@@ -59,15 +58,13 @@ fn flipped(func: &Function, v: Value) -> Option<(Value, i64)> {
     Some((func.dfg.resolve_aliases(a), bits))
 }
 
-pub fn tidy(func: &mut Function) {
-    let Some(entry) = func.layout.entry_block() else { return };
-    let cfg = ControlFlowGraph::with_function(func);
+pub fn tidy(func: &mut Function, flow: &BlockOrder) {
     let mut after: HashMap<Block, Made> = HashMap::default();
     // The window's address at the end of the blocks. It is asked for so often that it is worth a register.
     let mut windows: HashMap<Block, Option<Value>> = HashMap::default();
     let mut count = 0;
-    for block in order(&cfg, entry) {
-        let mut before = cfg.pred_iter(block);
+    for &block in &flow.blocks {
+        let mut before = flow.cfg.pred_iter(block);
         let mut made = match (before.next(), before.next()) {
             // Registers are better used for what is on the common way.
             (Some(one), None) if func.layout.is_cold(block) == func.layout.is_cold(one.block) => after.get(&one.block).cloned().unwrap_or_default(),

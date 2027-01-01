@@ -17,7 +17,7 @@ use cranelift_codegen::ir::types::{F64, I64, I64X2};
 use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Type, Value};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use crate::window::{Does, Window, order};
+use crate::window::{BlockOrder, Does, Window};
 
 /// What the code says of itself.
 #[derive(Default)]
@@ -80,25 +80,24 @@ struct Part {
 }
 
 /// Has the writes of `func` wait.
-pub fn sink(func: &mut Function, marks: &Marks) {
+pub fn sink(func: &mut Function, flow: &BlockOrder, marks: &Marks) -> bool {
     /// The most work to do for a function, blocks times registers, and the most often.
     const MOST: usize = 1 << 22;
     const ROUNDS: usize = 24;
-    let cfg = ControlFlowGraph::with_function(func);
-    let Some(entry) = func.layout.entry_block() else { return };
-    let order = order(&cfg, entry);
-    let window = Window::new(func, &order);
+    let order = &flow.blocks;
+    let window = Window::new(func, order);
     let mut sink = Sink { window, places: Vec::new(), numbers: HashMap::default(), given: HashMap::default(), read: RefCell::default() };
-    let mut parts = sink.parts(&cfg, &order, marks);
+    let mut parts = sink.parts(&flow.cfg, order, marks);
     if sink.places.len() * order.len() > MOST || !parts.iter().flat_map(|part| &part.steps).any(|step| matches!(step, Step::Late(..))) {
-        return;
+        return false;
     }
-    sink.give(&order);
+    sink.give(order);
     if !(0..ROUNDS).any(|_| !sink.know(&mut parts)) {
-        return;
+        return false;
     }
     sink.live(&mut parts);
     sink.write(&parts);
+    sink.window.edges_changed
 }
 
 struct Sink<'f> {
@@ -409,6 +408,7 @@ impl Sink<'_> {
                 let args: Vec<BlockArg> = dfg.insts[last].branch_destination(&dfg.jump_tables, &dfg.exception_tables)[n].args(&dfg.value_lists).collect();
                 let key = (to, args, all);
                 if let Some(&between) = there.get(&key) {
+                    self.window.edges_changed = true;
                     let dfg = &mut self.window.func.dfg;
                     let call = &mut dfg.insts[last].branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables)[n];
                     call.clear(&mut dfg.value_lists);

@@ -6,7 +6,6 @@
 //! from that where one is asked for. What asks for an integer, or compares two, then takes those.
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
-use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I32, I64};
 use cranelift_codegen::ir::{Block, BlockArg, BlockCall, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, TrapCode, Type, Value, ValueDef};
@@ -14,26 +13,22 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::facts::COUNT_BITS;
 use crate::script::TO_INTEGER;
-use crate::window::{order, split};
+use crate::window::{BlockOrder, split};
 
 /// How deep a sum is looked into.
 const DEEP: usize = 4;
 
 /// `counts` are parameters of blocks, floats that are whole numbers of at most [`COUNT_BITS`] and never -0.
-pub fn whole(func: &mut Function, mut counts: HashSet<Value>) {
-    let Some(entry) = func.layout.entry_block() else { return };
-    let mut blocks = order(&ControlFlowGraph::with_function(func), entry);
+pub fn whole(func: &mut Function, flow: &mut BlockOrder, mut counts: HashSet<Value>) {
     let mut whole = Wholes { func, counts: HashSet::default() };
-    whole.same(&blocks);
-    whole.choose(&blocks, &mut counts);
-    if !counts.is_empty() {
-        whole.change(&blocks, &counts);
-        // There are new ones on some ways.
-        blocks = order(&ControlFlowGraph::with_function(whole.func), entry);
+    whole.same(&flow.blocks);
+    whole.choose(&flow.blocks, &mut counts);
+    if !counts.is_empty() && whole.change(&flow.blocks, &counts) {
+        flow.refresh(whole.func);
     }
-    whole.floats(&blocks);
-    whole.fold(&blocks);
-    whole.later(&blocks);
+    whole.floats(&flow.blocks);
+    whole.fold(&flow.blocks);
+    whole.later(&flow.blocks);
 }
 
 struct Wholes<'f> {
@@ -185,7 +180,8 @@ impl Wholes<'_> {
     }
 
     /// Makes `counts` integers.
-    fn change(&mut self, blocks: &[Block], counts: &HashSet<Value>) {
+    fn change(&mut self, blocks: &[Block], counts: &HashSet<Value>) -> bool {
+        let mut edges_changed = false;
         let mut which: HashMap<Block, Vec<usize>> = HashMap::default();
         for &block in blocks {
             for (i, v) in self.func.dfg.block_params(block).to_vec().into_iter().enumerate() {
@@ -206,7 +202,12 @@ impl Wholes<'_> {
             let single = calls.len() == 1;
             for (n, to) in calls.into_iter().enumerate() {
                 let Some(which) = which.get(&to) else { continue };
-                let (before, n) = if single { (last, n) } else { (split(self.func, block, last, n, to), 0) };
+                let (before, n) = if single {
+                    (last, n)
+                } else {
+                    edges_changed = true;
+                    (split(self.func, block, last, n, to), 0)
+                };
                 let dfg = &self.func.dfg;
                 let call = dfg.insts[before].branch_destination(&dfg.jump_tables, &dfg.exception_tables)[n];
                 let mut args: Vec<BlockArg> = call.args(&dfg.value_lists).collect();
@@ -220,6 +221,7 @@ impl Wholes<'_> {
                 call.extend(args, &mut dfg.value_lists);
             }
         }
+        edges_changed
     }
 
     /// Loads as numbers what is only taken as such on the common way, or stored elsewhere.

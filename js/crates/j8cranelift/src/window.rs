@@ -61,38 +61,58 @@ struct Part {
     known: Set,
 }
 
+/// The CFG and its reachable blocks in reverse postorder, shared while the branch destinations stay the same.
+pub struct BlockOrder {
+    pub cfg: ControlFlowGraph,
+    pub blocks: Vec<Block>,
+}
+
+impl BlockOrder {
+    pub fn new(func: &Function, entry: Block) -> Self {
+        let cfg = ControlFlowGraph::with_function(func);
+        let blocks = order(&cfg, entry);
+        Self { cfg, blocks }
+    }
+
+    pub fn refresh(&mut self, func: &Function) {
+        *self = Self::new(func, self.blocks[0]);
+    }
+}
+
 /// Gives the values of registers to where ways come together. `counts` are registers that have a [`Fact::Count`](crate::facts::Fact::Count) where a block
 /// starts, by their place; gives the parameters that have those. `reads` are calls that write to no register.
-pub fn carry(func: &mut Function, counts: &HashMap<Block, Rc<[i32]>>, reads: &HashSet<Inst>) -> HashSet<Value> {
+pub fn carry(func: &mut Function, flow: &BlockOrder, counts: &HashMap<Block, Rc<[i32]>>, reads: &HashSet<Inst>) -> (HashSet<Value>, bool) {
     /// The most work to do for a function: blocks times registers.
     const MOST: usize = 1 << 22;
-    let cfg = ControlFlowGraph::with_function(func);
-    let Some(entry) = func.layout.entry_block() else { return HashSet::default() };
-    let order = order(&cfg, entry);
-    drop_others(func, &order);
-    let window = Window::new(func, &order);
+    let order = &flow.blocks;
+    let window = Window::new(func, order);
     if window.slots.is_empty() || window.places.len() * order.len() > MOST {
-        return HashSet::default();
+        return (HashSet::default(), false);
     }
-    let mut parts = window.parts(&cfg, &order, reads);
+    let mut parts = window.parts(&flow.cfg, order, reads);
     window.want(&mut parts);
     window.know(&mut parts);
     if parts.iter().any(|part| part.before.len() > 1 && part.known.iter().any(|&word| word != 0)) {
         return window.give(&parts, counts, reads);
     }
-    HashSet::default()
+    (HashSet::default(), false)
 }
 
 /// Takes away the blocks that control never gets to: they would have to give what the others do.
-fn drop_others(func: &mut Function, order: &[Block]) {
+pub fn drop_others(func: &mut Function, order: &[Block]) -> bool {
+    if func.dfg.num_blocks() == order.len() {
+        return false;
+    }
     let order: HashSet<&Block> = order.iter().collect();
     let others: Vec<Block> = func.layout.blocks().filter(|block| !order.contains(block)).collect();
+    let removed = !others.is_empty();
     for block in others {
         while let Some(inst) = func.layout.first_inst(block) {
             func.layout.remove_inst(inst);
         }
         func.layout.remove_block(block);
     }
+    removed
 }
 
 /// The blocks that control gets to, each after those before it but for loops.
@@ -127,6 +147,8 @@ enum Near {
 
 pub struct Window<'f> {
     pub func: &'f mut Function,
+    /// The pass split an edge or redirected a branch. Its saved CFG must be rebuilt.
+    pub edges_changed: bool,
     /// By the number of a value whether it is the window's address, or made from that.
     near: Vec<Near>,
     /// The registers that are read, by where they are in the window, and the other way round.
@@ -139,7 +161,7 @@ pub struct Window<'f> {
 impl<'f> Window<'f> {
     pub fn new(func: &'f mut Function, order: &[Block]) -> Self {
         let near = vec![Near::Nothing; func.dfg.num_values()];
-        let mut window = Self { func, near, slots: HashMap::default(), places: Vec::new(), numbers: Vec::new() };
+        let mut window = Self { func, edges_changed: false, near, slots: HashMap::default(), places: Vec::new(), numbers: Vec::new() };
         for &block in order {
             for inst in window.func.layout.block_insts(block) {
                 let dfg = &window.func.dfg;
@@ -376,7 +398,7 @@ impl<'f> Window<'f> {
     }
 
     /// Goes through all blocks with what is known then, and gives the rest on the ways to them.
-    fn give(self, parts: &[Part], counts: &HashMap<Block, Rc<[i32]>>, reads: &HashSet<Inst>) -> HashSet<Value> {
+    fn give(self, parts: &[Part], counts: &HashMap<Block, Rc<[i32]>>, reads: &HashSet<Inst>) -> (HashSet<Value>, bool) {
         let mut found = HashSet::default();
         let mut params: Vec<HashMap<usize, Value>> = Vec::with_capacity(parts.len());
         let mut window = self;
@@ -408,7 +430,7 @@ impl<'f> Window<'f> {
         for (i, part) in parts.iter().enumerate() {
             window.pass(part, &ends[i], parts, &params);
         }
-        found
+        (found, window.edges_changed)
     }
 
     /// Goes through `block` with the values that are known.
@@ -501,6 +523,7 @@ impl<'f> Window<'f> {
 
     /// See [`split`].
     pub fn between(&mut self, block: Block, last: Inst, n: usize, to: Block) -> Inst {
+        self.edges_changed = true;
         split(self.func, block, last, n, to)
     }
 }
