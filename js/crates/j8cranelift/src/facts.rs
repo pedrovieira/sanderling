@@ -267,60 +267,98 @@ impl Facts {
 pub fn unused(source: &Source, starts: &BTreeSet<usize>, jumps: &BTreeMap<usize, Vec<usize>>) -> BTreeMap<usize, Vec<usize>> {
     /// The most work to do for a function: registers times instructions, and how often to go through it.
     const MOST: usize = 1 << 21;
-    const ROUNDS: usize = 8;
-    const OURS: usize = 2;
     let insns = &source.code.insns;
     let registers = usize::from(source.code.registers);
     if !source.code.handlers.is_empty() || registers * insns.len() > MOST {
         return BTreeMap::new();
     }
-    // Whether each is of use, at first at none; there are more in each round.
-    let mut used: BTreeMap<usize, Vec<bool>> = starts.iter().map(|&pc| (pc, vec![false; registers])).collect();
+    if registers <= 64 {
+        return unused_words(insns, registers, starts, jumps, [0u64]);
+    }
+    unused_words(insns, registers, starts, jumps, vec![0u64; registers.div_ceil(64)])
+}
+
+/// A small register file fits in one word, including the set kept for each block entry.
+/// Larger functions run the same transfer rules across a slice of words.
+fn unused_words<T>(insns: &[Insn], registers: usize, starts: &BTreeSet<usize>, jumps: &BTreeMap<usize, Vec<usize>>, empty: T) -> BTreeMap<usize, Vec<usize>>
+where
+    T: AsRef<[u64]> + AsMut<[u64]> + Clone + PartialEq,
+{
+    const ROUNDS: usize = 8;
+    const OURS: usize = 2;
+    let mut used: BTreeMap<usize, T> = starts.iter().map(|&pc| (pc, empty.clone())).collect();
+    let mut now = empty;
+    let last_mask = if registers == 0 { 0 } else { u64::MAX >> ((64 - registers % 64) % 64) };
     for _ in 0..ROUNDS {
         let mut more = false;
-        let mut now = vec![false; registers];
+        now.as_mut().fill(0);
         for (pc, &w) in insns.iter().enumerate().rev() {
             let Some(op) = w.op() else { return BTreeMap::new() };
+            let words = now.as_mut();
             if matches!(op, Op::Jump | Op::JumpLong | Op::JumpLoop | Op::Return) {
-                now.fill(false);
+                words.fill(0);
             }
             for used in jumps.get(&pc).into_iter().flatten().filter_map(|to| used.get(to)) {
-                now.iter_mut().zip(used).for_each(|(now, &used)| *now |= used);
+                words.iter_mut().zip(used.as_ref()).for_each(|(word, &used)| *word |= used);
             }
-            let [d, x, y] = [w.d(), w.a(), w.b()].map(usize::from);
-            let writes = Writes::of(op, w);
-            // A register that is only written is none of those that are read.
-            let named = |&r: &usize| u16::try_from(r).is_ok_and(|r| w.names(r));
-            let mut reads: Vec<usize> = [x, y].into_iter().filter(named).collect();
-            match writes {
-                Writes::One(_) if op == Op::ForInNext => {
-                    _ = now.get_mut(d).map(|now| *now = false);
-                    reads = vec![x, y + 1, y + 3];
-                }
-                Writes::One(r) if r == d => _ = now.get_mut(d).map(|now| *now = false),
-                Writes::Step(..) if op == Op::IteratorNext => {
-                    [d, y].iter().for_each(|&r| _ = now.get_mut(r).map(|now| *now = false));
-                    reads = (x..x + 4).collect();
-                }
-                Writes::Step(..) => reads.extend(d..d + 4),
-                Writes::Call(r, from) => {
-                    _ = now.get_mut(r).map(|now| *now = false);
-                    now.iter_mut().skip(from).for_each(|now| *now = true);
-                }
-                Writes::Any if op != Op::Return => now.fill(true),
-                Writes::None | Writes::One(_) | Writes::Any => reads.extend(Some(d).filter(named)),
-            }
-            reads.iter().for_each(|&r| _ = now.get_mut(r).map(|now| *now = true));
+            transfer_liveness(words, w, op);
+            // Padding must not change whether another fixed-point round is needed.
+            *words.last_mut().expect("at least one register word") &= last_mask;
             if let Some(used) = used.get_mut(&pc)
                 && *used != now
             {
-                used.copy_from_slice(&now);
+                used.clone_from(&now);
                 more = true;
             }
         }
         if !more {
-            return used.into_iter().map(|(pc, used)| (pc, used.iter().enumerate().skip(OURS).filter(|(_, used)| !**used).map(|(r, _)| r).collect())).collect();
+            return used.into_iter().map(|(pc, live)| {
+                let unused = (OURS..registers).filter(|&r| live.as_ref()[r / 64] & (1u64 << (r % 64)) == 0).collect();
+                (pc, unused)
+            }).collect();
         }
     }
     BTreeMap::new()
+}
+
+#[inline]
+fn transfer_liveness(words: &mut [u64], w: Insn, op: Op) {
+    fn mark(words: &mut [u64], register: usize, live: bool) {
+        if let Some(word) = words.get_mut(register / 64) {
+            let bit = 1u64 << (register % 64);
+            if live { *word |= bit; } else { *word &= !bit; }
+        }
+    }
+    let [d, x, y] = [w.d(), w.a(), w.b()].map(usize::from);
+    match Writes::of(op, w) {
+        Writes::One(_) if op == Op::ForInNext => {
+            mark(words, d, false);
+            for r in [x, y + 1, y + 3] { mark(words, r, true); }
+            return;
+        }
+        Writes::Step(..) if op == Op::IteratorNext => {
+            mark(words, d, false);
+            mark(words, y, false);
+            for r in x..x + 4 { mark(words, r, true); }
+            return;
+        }
+        Writes::One(r) if r == d => mark(words, d, false),
+        Writes::Step(..) => {
+            for r in d..d + 4 { mark(words, r, true); }
+        }
+        Writes::Call(r, from) => {
+            mark(words, r, false);
+            if let Some((first, rest)) = words.get_mut(from / 64..).and_then(<[_]>::split_first_mut) {
+                *first |= u64::MAX << (from % 64);
+                rest.fill(u64::MAX);
+            }
+        }
+        Writes::Any if op != Op::Return => words.fill(u64::MAX),
+        Writes::None | Writes::One(_) | Writes::Any => {
+            if w.names(w.d()) { mark(words, d, true); }
+        }
+    }
+    for r in [w.a(), w.b()] {
+        if w.names(r) { mark(words, usize::from(r), true); }
+    }
 }
