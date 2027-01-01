@@ -1,0 +1,86 @@
+[
+  {
+    "host": 0,
+    "model": "AMD EPYC 9V74 80-Core Processor",
+    "image": "20261129.29.1",
+    "artifact": 18381224067,
+    "runner_id": 1000001241
+  },
+  {
+    "host": 1,
+    "model": "AMD EPYC 9V45 96-Core Processor",
+    "image": "20261129.29.1",
+    "artifact": 18380519890,
+    "runner_id": 1000001247
+  },
+  {
+    "host": 2,
+    "model": "AMD EPYC 7763 64-Core Processor",
+    "image": "20261129.29.1",
+    "artifact": 18381392745,
+    "runner_id": 1000001254
+  },
+  {
+    "host": 3,
+    "model": "AMD EPYC 9V74 80-Core Processor",
+    "image": "20261129.29.1",
+    "artifact": 18380594600,
+    "runner_id": 1000001251
+  },
+  {
+    "host": 4,
+    "model": "AMD EPYC 7763 64-Core Processor",
+    "image": "20261129.29.1",
+    "artifact": 18381254385,
+    "runner_id": 1000001243
+  },
+  {
+    "host": 5,
+    "model": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "image": "20261129.29.1",
+    "artifact": 18381762984,
+    "runner_id": 1000001253
+  },
+  {
+    "host": 6,
+    "model": "AMD EPYC 9V45 96-Core Processor",
+    "image": "20261129.29.1",
+    "artifact": 18380899462,
+    "runner_id": 1000001259
+  },
+  {
+    "host": 7,
+    "model": "AMD EPYC 7763 64-Core Processor",
+    "image": "20261129.29.1",
+    "artifact": 18382461068,
+    "runner_id": 1000001264
+  },
+  {
+    "host": 8,
+    "model": "Intel(R) Xeon(R) 6975P-C",
+    "image": "20261129.29.1",
+    "artifact": 18382760066,
+    "runner_id": 1000001284
+  },
+  {
+    "host": 9,
+    "model": "AMD EPYC 7763 64-Core Processor",
+    "image": "20261129.29.1",
+    "artifact": 18382121633,
+    "runner_id": 1000001291
+  },
+  {
+    "host": 10,
+    "model": "AMD EPYC 7763 64-Core Processor",
+    "image": "20261129.29.1",
+    "artifact": 18382695418,
+    "runner_id": 1000001295
+  },
+  {
+    "host": 11,
+    "model": "Intel(R) Xeon(R) 6975P-C",
+    "image": "20261129.29.1",
+    "artifact": 18381174259,
+    "runner_id": 1000001296
+  }
+]
