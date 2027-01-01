@@ -1,0 +1,14 @@
+name: Build inline layout text on Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-inline-layout-text27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      revision: 08376712a2d8452fb8a32c4945e69dd91ff67420
+      artifact: linux-inline-layout-text-final27
+      check_inline_breaks: true

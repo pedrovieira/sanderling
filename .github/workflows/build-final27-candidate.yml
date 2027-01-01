@@ -14,6 +14,9 @@ on:
       expected:
         type: string
         default: ''
+      check_inline_breaks:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -134,6 +137,14 @@ jobs:
           PY
           cmp output/sanderling target/preview/sanderling
           sha256sum -c output/inputs.sha256
+      - name: Compare line breaking to ICU on every ASCII pair
+        if: inputs.check_inline_breaks
+        run: |
+          set -euo pipefail
+          export RUSTC_WRAPPER="$PWD/target/profile/wrapper"
+          export PROFILE_USE="$PWD/target/profile/often.profdata"
+          cargo test --profile preview --locked -p servo-layout --lib ascii_breaks_match_icu | tee output/icu-offsets.log
+          grep -Eq 'test result: ok\. 1 passed; 0 failed;' output/icu-offsets.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
