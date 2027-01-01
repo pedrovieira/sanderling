@@ -1,0 +1,37 @@
+name: Speedometer 3.1 - Single-token DOM attributes and published Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-dom-single-token27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  chrome:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests
+          persist-credentials: false
+      - name: Check the token fixture in the runner's Chrome
+        run: |
+          google-chrome --version
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, tempfile
+          fixture = Path("tests/dom-token-values.js").read_text()
+          with tempfile.TemporaryDirectory() as directory:
+              page = Path(directory) / "tokens.html"
+              page.write_text("<!doctype html><meta charset=utf-8><body><script>document.body.dataset.outcome = " + fixture + ";</script>")
+              result = subprocess.check_output(["google-chrome", "--headless", "--no-sandbox", "--disable-gpu", "--dump-dom", page.as_uri()], text=True, timeout=60)
+              body = result.split("<body", 1)[1].split(">", 1)[0]
+              print(body)
+              assert 'data-outcome="token lists ok"' in body
+          PY
+  compare:
+    needs: chrome
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-dom-single-token27
