@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - JIT liveness scratch reuse on Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-live-operands27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-live-operands27
