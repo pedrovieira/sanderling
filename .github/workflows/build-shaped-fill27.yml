@@ -1,0 +1,15 @@
+name: Build J8 bulk property initialization on Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-shaped-fill27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      revision: ec20854a79b4d4df7a17783552354e2ffb9994a0
+      artifact: linux-shaped-fill27
+      fixture: j8-shaped-fill.js
+      expected: shaped fill ok
