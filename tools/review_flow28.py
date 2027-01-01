@@ -16,7 +16,7 @@ def review(folder):
     proof=json.loads((folder/"inputs.json").read_bytes())
     root=folder/"session"
     raw={"round-0-O/"+p.name:p.read_bytes() for p in root.iterdir() if p.is_file()}
-    assert proof["source"]=="428b20e2c1d16ab618cc35810c5de6ebb693605f"
+    assert proof["source"]=="77222558c03f1af5c152067eb68b6b647d8337bc"
     session(raw,0,0,0,"O",json.loads(raw["round-0-O/score.json"]),proof["binary"],{})
     seen={}
     for path in folder.rglob("*.log"):

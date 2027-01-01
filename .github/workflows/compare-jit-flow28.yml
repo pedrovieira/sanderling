@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  SOURCE: 428b20e2c1d16ab618cc35810c5de6ebb693605f
+  SOURCE: 77222558c03f1af5c152067eb68b6b647d8337bc
 jobs:
   package:
     if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
@@ -25,7 +25,7 @@ jobs:
         with:
           path: source
           ref: ${{ env.SOURCE }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Run both compilers in one observer binary
         id: package

@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 E="20414e41bef50aa37f29c55dc0534ff372273e28"
-O="428b20e2c1d16ab618cc35810c5de6ebb693605f"
+O="77222558c03f1af5c152067eb68b6b647d8337bc"
 ROOT=Path(sys.argv[1])
 RUST=Path("js/crates/j8cranelift/src")
 base=ROOT/RUST
@@ -26,7 +26,7 @@ def body(s,reference):
         result=once(result,"whole::whole(func, &mut flow, counts);","let before = func.dfg.num_blocks();\n            whole::whole(func, &mut flow, counts);\n            flags |= u8::from(before != func.dfg.num_blocks()) << 3;")
     return begin,end,result
 
-assert git("rev-parse","HEAD").strip()==O and git("rev-parse","HEAD^").strip()==E
+assert git("rev-parse","HEAD").strip()==O and git("rev-parse","HEAD~2").strip()==E
 new=source(O,"lib.rs")
 assert (base/"lib.rs").read_text()==new
 old=source(E,"lib.rs")
