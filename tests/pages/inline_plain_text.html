@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>inline text pending</title>
+<style>
+body { margin: 0 }
+#test { width: 3.25ch; font: 16px/20px monospace; font-kerning: none }
+</style>
+<div id="test"></div>
+<script>
+const test = document.getElementById("test");
+function lines(expected, message) {
+    const got = test.getBoundingClientRect().height / 20;
+    if (got !== expected) throw Error(message + " got " + got);
+}
+for (const [text, css, expected] of [
+    ["ab12CD", "", 1],
+    ["ab12CD", "word-break:break-all", 2],
+    ["ab12CD", "line-break:anywhere", 2],
+    ["ab cd", "", 2],
+    ["ab  cd", "", 2],
+    ["ab cd", "white-space:nowrap", 1],
+    ["ab\ncd", "white-space:pre", 2],
+    ["ab\tcd", "white-space:normal", 2],
+    ["abc", "text-transform:uppercase", 1],
+]) {
+    test.style.cssText = css;
+    test.textContent = text;
+    lines(expected, JSON.stringify([text,css]));
+}
+test.style.cssText = "";
+test.innerHTML = "<span>a </span><span> b</span>";
+lines(1, "collapsed across nodes");
+test.style.whiteSpace = "pre";
+test.style.width = "max-content";
+const multiple = test.getBoundingClientRect().width;
+test.innerHTML = "<span>a </span><span>b</span>";
+if (test.getBoundingClientRect().width >= multiple) throw Error("preserved spaces");
+test.textContent = "Alpha42";
+const text = test.firstChild;
+const selection = getSelection();
+const range = document.createRange();
+range.setStart(text, 2);
+range.setEnd(text, 5);
+selection.removeAllRanges();
+selection.addRange(range);
+if (selection.toString() !== "pha" || range.getBoundingClientRect().width <= 0) {
+    throw Error("selection");
+}
+document.title = "inline text ready";
+</script>

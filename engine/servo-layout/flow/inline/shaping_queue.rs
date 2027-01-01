@@ -307,13 +307,14 @@ fn trailing_white_space_of(
 ///
 /// Upon flushing, the [`ShapingQueue`] will shape any pending text and assign the
 /// resulting [`ShapedTextSlice`]s to the originating [`TextRun`]s.
-pub(crate) struct ShapingQueue<'a> {
+pub(crate) struct ShapingQueue<'a, 'options> {
     /// The queue of items in the current batch that will be shaped together.
     queue: Vec<ShapingQueueText>,
     /// The text that will be used for shaping.
     text: &'a str,
     /// The line breaker that will be used to slice shaping results across on line break boundaries.
-    line_breaker: LineBreaker,
+    line_breaker: Option<LineBreaker>,
+    line_break_options: LineBreakOptions<'options>,
     /// The byte range of the text to shape in [`Self::text`] for the current batch.
     /// Only contiguous ranges can be shaped together.
     byte_range: Range<Utf8CodeUnits>,
@@ -325,12 +326,13 @@ pub(crate) struct ShapingQueue<'a> {
     resolved_script: Option<Script>,
 }
 
-impl<'a> ShapingQueue<'a> {
-    pub(crate) fn new(text: &'a str, line_break_options: LineBreakOptions<'_>) -> Self {
+impl<'a, 'options> ShapingQueue<'a, 'options> {
+    pub(crate) fn new(text: &'a str, line_break_options: LineBreakOptions<'options>) -> Self {
         Self {
             queue: Default::default(),
             text,
-            line_breaker: LineBreaker::new(text, line_break_options),
+            line_breaker: None,
+            line_break_options,
             byte_range: Default::default(),
             character_range: Default::default(),
             resolved_script: None,
@@ -388,7 +390,9 @@ impl<'a> ShapingQueue<'a> {
         let mut slicer = BatchSlicer {
             slicer: ShapedTextSlicer::new(shaped_text.clone()),
             text: self.text,
-            line_breaker: &mut self.line_breaker,
+            line_breaker: self.line_breaker.get_or_insert_with(|| {
+                LineBreaker::new(self.text, self.line_break_options)
+            }),
             character_offset_origin: self.character_range.start,
         };
 

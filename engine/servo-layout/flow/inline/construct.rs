@@ -12,6 +12,7 @@ use icu_properties::CodePointMapData;
 use icu_properties::props::BidiClass;
 use layout_api::LayoutNode;
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf32CodeUnits};
+use style::computed_values::_webkit_text_security::T as WebKitTextSecurity;
 use style::computed_values::direction::T as Direction;
 use style::computed_values::unicode_bidi::T as UnicodeBidi;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
@@ -430,46 +431,68 @@ impl InlineFormattingContextBuilder {
         let mut offset_map = self.offset_map.borrow_mut();
         let original_size_before = offset_map.total_original_size();
 
-        let bidi_class_map = CodePointMapData::<BidiClass>::new();
         let white_space_collapse = info.style.get_white_space_collapse();
         let mut character_count = Utf32CodeUnits(0);
         let mut new_text = String::with_capacity(text.len());
-        for iteration in TextTransformationIterator::new(
-            &text,
-            &info.style,
-            self.last_inline_box_ended_with_collapsible_white_space,
-            self.on_word_boundary,
-        ) {
-            offset_map.push_iteration(&iteration);
-            for &character in iteration.characters() {
-                character_count.0 += 1;
 
-                // If this character has a strong right-to-left class the new inline formatting context will
-                // need to be BiDi-aware. This match is derived from the list of strong right-to-left classes
-                // at https://www.unicode.org/reports/tr44/#Bidi_Class_Values.
-                self.has_right_to_left_content = self.has_right_to_left_content ||
-                    matches!(
-                        bidi_class_map.get(character),
-                        BidiClass::RightToLeft |
-                            BidiClass::ArabicLetter |
-                            BidiClass::RightToLeftEmbedding |
-                            BidiClass::RightToLeftIsolate |
-                            BidiClass::RightToLeftOverride
-                    );
+        // Printable ASCII maps one-to-one when the style leaves the text alone and
+        // whitespace is already in its final form. Adjacent one-to-one entries in the
+        // selection offset map would be merged by push_range anyway.
+        let preserves_spaces = matches!(
+            white_space_collapse,
+            WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces
+        );
+        if !text.is_empty() &&
+            info.style.get_text_transform().is_none() &&
+            matches!(info.style.get__webkit_text_security(), WebKitTextSecurity::None) &&
+            text.bytes().all(|b| (b' '..=b'~').contains(&b)) &&
+            (preserves_spaces ||
+                (!(self.last_inline_box_ended_with_collapsible_white_space && text.starts_with(' ')) &&
+                    !text.contains("  ")))
+        {
+            character_count = Utf32CodeUnits(text.len() as u32);
+            offset_map.push_range(character_count, character_count);
+            self.is_empty &= !preserves_spaces && text.bytes().all(|b| b == b' ');
+            new_text.push_str(&text);
+        } else {
+            let bidi_class_map = CodePointMapData::<BidiClass>::new();
+            for iteration in TextTransformationIterator::new(
+                &text,
+                &info.style,
+                self.last_inline_box_ended_with_collapsible_white_space,
+                self.on_word_boundary,
+            ) {
+                offset_map.push_iteration(&iteration);
+                for &character in iteration.characters() {
+                    character_count.0 += 1;
 
-                self.is_empty = self.is_empty &&
-                    match white_space_collapse {
-                        WhiteSpaceCollapse::Collapse => Self::is_document_white_space(character),
-                        WhiteSpaceCollapse::PreserveBreaks => {
-                            Self::is_document_white_space(character) && character != '\n'
-                        },
-                        WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => false,
-                        // preserve-spaces is pref-gated (layout.css.white-space-collapse.preserve-spaces.enabled)
-                        // which Servo does not enable, so it is never parsed.
-                        WhiteSpaceCollapse::PreserveSpaces => unreachable!(),
-                    };
+                    // If this character has a strong right-to-left class the new inline formatting context will
+                    // need to be BiDi-aware. This match is derived from the list of strong right-to-left classes
+                    // at https://www.unicode.org/reports/tr44/#Bidi_Class_Values.
+                    self.has_right_to_left_content = self.has_right_to_left_content ||
+                        (!character.is_ascii() && matches!(
+                            bidi_class_map.get(character),
+                            BidiClass::RightToLeft |
+                                BidiClass::ArabicLetter |
+                                BidiClass::RightToLeftEmbedding |
+                                BidiClass::RightToLeftIsolate |
+                                BidiClass::RightToLeftOverride
+                        ));
 
-                new_text.push(character)
+                    self.is_empty = self.is_empty &&
+                        match white_space_collapse {
+                            WhiteSpaceCollapse::Collapse => Self::is_document_white_space(character),
+                            WhiteSpaceCollapse::PreserveBreaks => {
+                                Self::is_document_white_space(character) && character != '\n'
+                            },
+                            WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => false,
+                            // preserve-spaces is pref-gated (layout.css.white-space-collapse.preserve-spaces.enabled)
+                            // which Servo does not enable, so it is never parsed.
+                            WhiteSpaceCollapse::PreserveSpaces => unreachable!(),
+                        };
+
+                    new_text.push(character)
+                }
             }
         }
 

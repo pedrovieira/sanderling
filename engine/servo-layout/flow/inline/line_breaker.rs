@@ -5,11 +5,12 @@
 use std::ops::Range;
 
 use icu_segmenter::LineSegmenter;
-use icu_segmenter::options::LineBreakOptions;
+use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
+use smallvec::SmallVec;
 use servo_base::text::Utf8CodeUnits;
 
 pub(crate) struct LineBreaker {
-    linebreaks: Vec<Utf8CodeUnits>,
+    linebreaks: SmallVec<[Utf8CodeUnits; 8]>,
     current_linebreak_offset: usize,
     /// Whether or not the line breaker should include a break at this starting index.
     additional_break_at_start: Option<Utf8CodeUnits>,
@@ -17,19 +18,32 @@ pub(crate) struct LineBreaker {
 
 impl LineBreaker {
     pub(crate) fn new(string: &str, options: LineBreakOptions<'_>) -> Self {
-        let line_segmenter = LineSegmenter::new_auto(options);
-        Self {
-            // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
-            // > For consistency with the grapheme, word, and sentence segmenters, there is always a
-            // > breakpoint returned at index 0, but this breakpoint is not a meaningful line break
-            // > opportunity.
-            //
-            // Skip this first line break opportunity, as it isn't interesting to us.
-            linebreaks: line_segmenter
+        // UAX #14 keeps adjacent Latin letters and digits together. With no other
+        // characters the only break is at the end, unless CSS allows intra-word breaks.
+        let linebreaks = if string.is_empty() {
+            SmallVec::new()
+        } else if options.strictness != Some(LineBreakStrictness::Anywhere) &&
+            matches!(options.word_option, None | Some(LineBreakWordOption::Normal)) &&
+            string.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            smallvec::smallvec![Utf8CodeUnits(string.len() as u32)]
+        } else if string.is_ascii() {
+            // ASCII has neither complex-script dictionary boundaries nor multibyte
+            // UTF-8 characters. Use the same ICU rules with byte offsets directly.
+            LineSegmenter::new_for_non_complex_scripts(options)
+                .segment_latin1(string.as_bytes())
+                .skip(1)
+                .map(|offset| Utf8CodeUnits(offset as u32))
+                .collect()
+        } else {
+            LineSegmenter::new_auto(options)
                 .segment_str(string)
                 .skip(1)
                 .map(|offset| Utf8CodeUnits(offset as u32))
-                .collect(),
+                .collect()
+        };
+        Self {
+            linebreaks,
             current_linebreak_offset: 0,
             additional_break_at_start: None,
         }
