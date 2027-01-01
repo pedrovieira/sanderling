@@ -123,7 +123,11 @@ impl Tier for Cranelift {
         if job.source.code.insns.len() > LONGEST {
             return false;
         }
-        let Some(isa) = isa(true) else { return false };
+        // Page-local baseline code can be replaced when a function stays hot.
+        // Keep the usual allocator for inlining, repeat jobs and reusable code.
+        let baseline = cfg!(all(target_arch = "x86_64", target_os = "linux"))
+            && !job.again && job.shelf.is_none() && job.callees.is_empty();
+        let Some(isa) = script_isa(baseline) else { return false };
         /// What matters less counts as so many times as much work: that of a thread nobody waits for, and better code for what has some.
         const LATER: usize = 4;
         let key = job.key();
@@ -343,11 +347,22 @@ impl Workers {
 
 /// Code for this machine, or none if Cranelift has none for it: of WebAssembly, or of JavaScript (`script`).
 fn isa(script: bool) -> Option<&'static OwnedTargetIsa> {
-    static ISAS: [OnceLock<Option<OwnedTargetIsa>>; 2] = [const { OnceLock::new() }; 2];
+    target_isa(script, false)
+}
+
+fn script_isa(baseline: bool) -> Option<&'static OwnedTargetIsa> {
+    target_isa(true, baseline).or_else(|| isa(true))
+}
+
+fn target_isa(script: bool, baseline: bool) -> Option<&'static OwnedTargetIsa> {
+    static ISAS: [OnceLock<Option<OwnedTargetIsa>>; 3] = [const { OnceLock::new() }; 3];
     // The code of scripts is as fast without the optimizer, which takes a third of the time: `Script` knows better what need not be done twice.
     let level = if script { "none" } else { "speed" };
-    ISAS[usize::from(script)].get_or_init(|| {
+    ISAS[if baseline { 2 } else { usize::from(script) }].get_or_init(|| {
         let mut flags = settings::builder();
+        if baseline {
+            flags.set("regalloc_algorithm", "single_pass").ok()?;
+        }
         for (name, value) in [
             ("opt_level", level),
             ("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }),

@@ -22,6 +22,50 @@ use vregset::VRegSet;
 #[cfg(test)]
 mod tests;
 
+/// Inspect the lowered machine operands before choosing single-pass allocation.
+/// Definitions on a branch may be used by block parameters or live-ins on any
+/// successor. Leave those functions to Ion without doing a liveness analysis.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub(crate) fn supports<F: Function>(func: &F, env: &MachineEnv) -> bool {
+    let has_regs = |class: RegClass| {
+        let i = class as usize;
+        !env.preferred_regs_by_class[i].is_empty(class)
+            || !env.non_preferred_regs_by_class[i].is_empty(class)
+    };
+    for i in 0..func.num_blocks() {
+        let block = Block::new(i);
+        if func.block_params(block).iter().any(|p| !has_regs(p.class())) {
+            return false;
+        }
+        let insts = func.block_insns(block);
+        let has_successors = !func.block_succs(block).is_empty();
+        for inst in insts.iter() {
+            let branch = has_successors && inst == insts.last();
+            let operands = func.inst_operands(inst);
+            for (index, op) in operands.iter().enumerate() {
+                if !has_regs(op.class()) || (branch && op.kind() == OperandKind::Def) {
+                    return false;
+                }
+                match op.constraint() {
+                    OperandConstraint::Limit(_) => return false,
+                    OperandConstraint::Reuse(input) => {
+                        let Some(tied) = operands.get(input) else { return false };
+                        if op.kind() != OperandKind::Def || op.pos() != OperandPos::Late
+                            || tied.kind() != OperandKind::Use || tied.pos() != OperandPos::Early
+                            || !matches!(tied.constraint(), OperandConstraint::Reg | OperandConstraint::Any)
+                            || operands[..index].iter().any(|other| other.constraint() == op.constraint())
+                        {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
+}
+
 #[derive(Debug)]
 struct Allocs {
     allocs: Vec<Allocation>,

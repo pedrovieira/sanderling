@@ -1695,16 +1695,9 @@ pub fn run<F: Function>(
     env: &MachineEnv,
     options: &RegallocOptions,
 ) -> Result<Output, RegAllocError> {
-    match options.algorithm {
-        Algorithm::Ion => {
-            let mut ctx = Ctx::default();
-            run_with_ctx(func, env, options, &mut ctx)?;
-            Ok(ctx.output)
-        }
-        Algorithm::Fastalloc => {
-            fastalloc::run(func, env, options.verbose_log, options.validate_ssa)
-        }
-    }
+    let mut ctx = Ctx::default();
+    run_with_ctx(func, env, options, &mut ctx)?;
+    Ok(ctx.output)
 }
 
 /// Run the allocator with reusable context.
@@ -1716,12 +1709,23 @@ pub fn run_with_ctx<'a, F: Function>(
     options: &RegallocOptions,
     ctx: &'a mut Ctx,
 ) -> Result<&'a Output, RegAllocError> {
-    match options.algorithm {
-        Algorithm::Ion => ion::run(func, env, ctx, options.verbose_log, options.validate_ssa)?,
-        Algorithm::Fastalloc => {
-            ctx.output = fastalloc::run(func, env, options.verbose_log, options.validate_ssa)?
+    if matches!(options.algorithm, Algorithm::Fastalloc) {
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        {
+            ctx.output = fastalloc::run(func, env, options.verbose_log, options.validate_ssa)?;
+            return Ok(&ctx.output);
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if fastalloc::supports(func, env) {
+            if let Ok(output) = fastalloc::run(func, env, options.verbose_log, options.validate_ssa) {
+                ctx.output = output;
+                return Ok(&ctx.output);
+            }
         }
     }
+    // Fastalloc can run out of scratch registers for a valid input. Ion starts
+    // with the original machine instructions, independent of the failed attempt.
+    ion::run(func, env, ctx, options.verbose_log, options.validate_ssa)?;
     Ok(&ctx.output)
 }
 

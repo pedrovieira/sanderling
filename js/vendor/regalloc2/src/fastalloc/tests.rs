@@ -7,6 +7,25 @@ use crate::{
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn single_pass_checks_machine_constraints() {
+    let env = mach_env(8);
+    let single = |constraint| RealFunction::new(vec![BlockBuildInfo {
+        insts: vec![vec![op(Def, 0, constraint)], vec![op(Use, 0, Reg)]],
+    }]);
+    assert!(super::supports(&single(Reg), &env));
+    assert!(!super::supports(&single(Limit(4)), &env));
+    assert!(!super::supports(&single(Reg), &mach_env(0)));
+    let mut edge = RealFunction::new(vec![
+        BlockBuildInfo { insts: vec![vec![op(Def, 0, Reg)]] },
+        BlockBuildInfo { insts: vec![vec![op(Use, 0, Reg)]] },
+    ]);
+    edge.blocks[0].succs.push(Block::new(1));
+    edge.blocks[1].preds.push(Block::new(0));
+    assert!(!super::supports(&edge, &env));
+}
+
 #[test]
 fn test_debug_locations1() {
     let mach_env = mach_env(10);
