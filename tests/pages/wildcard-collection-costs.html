@@ -1,0 +1,90 @@
+<!doctype html><meta charset=utf-8><title>Working</title><main id="catalog"></main>
+<script>
+(() => {
+    const mode = "__MODE__";
+    const html = "http://www.w3.org/1999/xhtml";
+    const svg = "http://www.w3.org/2000/svg";
+    const root = document.getElementById("catalog");
+    const members = [];
+    const named = [];
+    const ns = [];
+    function add(owner, space, name) {
+        const element = document.createElementNS(space, name);
+        owner.appendChild(element);
+        members.push(element);
+        if (space === svg) ns.push(element);
+        if (name === "span") named.push(element);
+        return element;
+    }
+    for (let i = 0; i < 96; i++) {
+        const card = add(root, html, "section");
+        add(card, html, "span").textContent = "Row " + i;
+        add(card, html, "em");
+        add(add(add(card, svg, "svg"), svg, "g"), svg, "path");
+        card.appendChild(document.createComment("end"));
+    }
+    let collection, rows;
+    if (mode === "tags") {
+        collection = root.getElementsByTagName("*");
+        rows = members;
+    } else if (mode === "namespaces") {
+        collection = root.getElementsByTagNameNS("*", "*");
+        rows = members;
+    } else if (mode === "svg") {
+        collection = root.getElementsByTagNameNS(svg, "*");
+        rows = ns;
+    } else if (mode === "named") {
+        collection = root.getElementsByTagName("span");
+        rows = named;
+    } else {
+        throw Error("Unknown collection");
+    }
+    const check = (test, msg) => { if (!test) throw Error(msg); };
+    const size = rows.length;
+    check(size === {tags:576, namespaces:576, svg:288, named:96}[mode], "row count");
+    const values = {};
+    function time(key, goal, work) {
+        const start = performance.now();
+        const answer = work();
+        const elapsed = performance.now() - start;
+        check(answer === goal, key + " answer");
+        values[key] = [answer, elapsed];
+    }
+    const probe = document.createElementNS(mode === "svg" ? svg : html, mode === "svg" ? "path" : "span");
+    time("length", 24 * (size * 2 + 1), () => {
+        let sum = 0;
+        for (let repeat = 0; repeat < 24; repeat++) {
+            root.appendChild(probe);
+            sum += collection.length;
+            root.removeChild(probe);
+            sum += collection.length;
+        }
+        return sum;
+    });
+    time("forward", 12 * size, () => {
+        let count = 0;
+        for (let repeat = 0; repeat < 12; repeat++)
+            for (let i = 0; i < size; i++)
+                if (collection[i] === rows[i]) count++;
+        return count;
+    });
+    time("reverse", 12 * size, () => {
+        let count = 0;
+        for (let repeat = 0; repeat < 12; repeat++)
+            for (let i = size - 1; i >= 0; i--)
+                if (collection[i] === rows[i]) count++;
+        return count;
+    });
+    // Fixed permutation. 137 is coprime to each collection length.
+    time("jumps", 3 * size, () => {
+        let count = 0;
+        for (let repeat = 0; repeat < 3; repeat++)
+            for (let step = 0; step < size; step++) {
+                const i = (137 * step + repeat) % size;
+                if (collection[i] === rows[i]) count++;
+            }
+        return count;
+    });
+    document.title = JSON.stringify({mode, size, values});
+})();
+</script>

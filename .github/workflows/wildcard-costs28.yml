@@ -1,0 +1,81 @@
+name: Time live collection traversal on published Preview 28
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/wildcard-costs28.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  record:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0, 1, 2, 3, 4, 5]
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            tests/pages
+      - name: Verify the four binaries from the qualified wildcard collection study
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir collection-costs
+          pins=tools/wildcard-cost-inputs28.json
+          id=$(jq -er .artifact "$pins")
+          digest=$(jq -er .sha256 "$pins")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > collection-costs/artifact.json
+          jq -e --arg digest "sha256:$digest" '.digest==$digest and .workflow_run.id==53084934698 and .workflow_run.head_sha=="d181fea9092bbc0d5d0aec27809af50d72786992" and .name=="linux-shipped-wildcard-collection28-verified" and (.expired|not)' collection-costs/artifact.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/bundle.zip"
+          echo "$digest  $RUNNER_TEMP/bundle.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/bundle.zip" engines.tar | tar -xf - engines/W engines/8 engines/e engines/h
+          cp "$pins" collection-costs/inputs.json
+          lscpu > collection-costs/cpu.txt
+      - name: Install the package runtime libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgl1-mesa-dri libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1 libwayland-cursor0 fontconfig-config
+      - name: Compare four index patterns in fresh browser processes
+        run: xvfb-run -a -s '-screen 0 1440x1000x24 -noreset' python3 -B tools/measure_wildcard28.py --host ${{ matrix.host }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wildcard-collection-costs-${{ matrix.host }}
+          path: collection-costs/
+          if-no-files-found: error
+          retention-days: 14
+  review:
+    needs: record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wildcard-collection-costs-*
+          path: receipts
+      - name: Rebuild costs from six distinct worker assignments and 384 fresh navigations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+          jq -e '[.jobs[]|select(.name|startswith("record ("))] | length==6 and all(.[]; .conclusion=="success") and ([.[].runner_id]|unique|length==6)' jobs.json
+          python3 -B tools/measure_wildcard28.py --review receipts/*/ > summary.json
+          jq '{visits,tags:.effects["e/tags/forward"],jumps:.effects["e/tags/jumps"],named:.effects["e/named/forward"]}' summary.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wildcard-collection-costs-summary
+          path: |
+            jobs.json
+            summary.json
+          retention-days: 14
