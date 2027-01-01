@@ -1,0 +1,71 @@
+name: Build disposable pricing frame observers on the published PR and final J8 branch
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-frame-counters27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'sanderlingbrowser/sanderling' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: W
+            source: 5ad306456edb9e5407ea2d3be5456102018d737c
+            profile: linux.profdata.xz
+            profile_hash: 3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1
+            lock: 3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e
+          - label: E
+            source: 9b0a91640b2799a2930e94f52d353e6ca477ba76
+            profile: often.profdata.xz
+            profile_hash: 7e21e21a8182ae2faeff8b7a2758d1ba751cf2102234f364b9ec8813aee18a79
+            lock: 4f517b7f04943f0f39af36f09a3477c92d28217df380bd7a03535b6aa1a4a715
+    env:
+      LABEL: ${{ matrix.label }}
+      SOURCE: ${{ matrix.source }}
+      PROFILE: ${{ matrix.profile }}
+      PROFILE_HASH: ${{ matrix.profile_hash }}
+      LOCK: ${{ matrix.lock }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_PREVIEW_STRIP: none
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+          persist-credentials: false
+          sparse-checkout: tools
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.source }}
+          path: app
+          persist-credentials: false
+      - name: Overlay identical observer hooks and build the locked preview
+        working-directory: app
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          mkdir ../package
+          rustc -vV | tee ../package/rust.txt | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
+          echo "$LOCK  Cargo.lock" | sha256sum -c -
+          echo "$PROFILE_HASH  packaging/profile/$PROFILE" | sha256sum -c -
+          python3 -B ../harness/tools/apply_frame_counters27.py . "$LABEL"
+          git diff --check
+          git diff > ../package/overlay.diff
+          cp js/crates/j8framework/src/frame_counters27.rs ../package/
+          python3 packaging/profile/build.py --profile preview --locked --bin sanderling > ../package/build.log
+          cmp target/profile/often.profdata <(xz -dc "packaging/profile/$PROFILE")
+          if command -v llvm-strip >/dev/null; then strip_tool=llvm-strip; else strip_tool=strip; fi
+          "$strip_tool" --strip-all -o ../package/sanderling target/preview/sanderling
+          git rev-parse HEAD > ../package/revision.txt
+          cd ../package && sha256sum sanderling overlay.diff frame_counters27.rs > manifest.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-counter27-${{ matrix.label }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
