@@ -1,0 +1,15 @@
+name: Build J8 shape length filter on Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-shape-lengths27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      revision: 41ca73a73ae87d3b919bb46b777c7b45a6707378
+      artifact: linux-shape-lengths27
+      fixture: j8-shape-length-lookup.js
+      expected: shape lengths ok
