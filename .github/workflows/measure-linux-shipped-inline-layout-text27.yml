@@ -1,0 +1,13 @@
+name: Speedometer 3.1 - Inline text and range layout on shipped Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/measure-linux-shipped-inline-layout-text27.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    uses: ./.github/workflows/compare-release-variants.yml
+    with:
+      study: linux-shipped-inline-layout-text27

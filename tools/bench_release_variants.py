@@ -31,6 +31,7 @@ PR_CONTROLS = {
 
 PREVIEW25_LOCK = "3f4032871a251642411c4dbbe04a54a7be7439e48a71830e233b6b695656b13e"
 RELEASE_INPUTS = {
+    "406093a88db420361ed0da219e4d4bbefcdefbdd": PREVIEW27_INPUTS,
     "ec20854a79b4d4df7a17783552354e2ffb9994a0": PREVIEW27_INPUTS,
     "41ca73a73ae87d3b919bb46b777c7b45a6707378": PREVIEW27_INPUTS,
     "cec0346fcba294b0bd430815aa52d6863a85bd40": PREVIEW27_INPUTS,
@@ -140,6 +141,9 @@ def stage_binaries(spec, apps):
 
 def prepare(spec, apps):
     stage_binaries(spec, apps)
+    if list(apps) == list("RWCET"):
+        from review_inline_text27 import capture as capture_inline
+        capture_inline(apps)
     if list(apps) == list("RWCAQ"):
         from review_stylo_release import capture
         capture(spec, apps)
