@@ -276,9 +276,12 @@ pub fn unused(source: &Source, starts: &BTreeSet<usize>, jumps: &BTreeMap<usize,
     }
     // Whether each is of use, at first at none; there are more in each round.
     let mut used: BTreeMap<usize, Vec<bool>> = starts.iter().map(|&pc| (pc, vec![false; registers])).collect();
+    let mut now = vec![false; registers];
+    // Two named inputs and up to four registers for a step.
+    let mut reads = Vec::with_capacity(6);
     for _ in 0..ROUNDS {
         let mut more = false;
-        let mut now = vec![false; registers];
+        now.fill(false);
         for (pc, &w) in insns.iter().enumerate().rev() {
             let Some(op) = w.op() else { return BTreeMap::new() };
             if matches!(op, Op::Jump | Op::JumpLong | Op::JumpLoop | Op::Return) {
@@ -291,16 +294,19 @@ pub fn unused(source: &Source, starts: &BTreeSet<usize>, jumps: &BTreeMap<usize,
             let writes = Writes::of(op, w);
             // A register that is only written is none of those that are read.
             let named = |&r: &usize| u16::try_from(r).is_ok_and(|r| w.names(r));
-            let mut reads: Vec<usize> = [x, y].into_iter().filter(named).collect();
+            reads.clear();
+            reads.extend([x, y].into_iter().filter(named));
             match writes {
                 Writes::One(_) if op == Op::ForInNext => {
                     _ = now.get_mut(d).map(|now| *now = false);
-                    reads = vec![x, y + 1, y + 3];
+                    reads.clear();
+                    reads.extend([x, y + 1, y + 3]);
                 }
                 Writes::One(r) if r == d => _ = now.get_mut(d).map(|now| *now = false),
                 Writes::Step(..) if op == Op::IteratorNext => {
                     [d, y].iter().for_each(|&r| _ = now.get_mut(r).map(|now| *now = false));
-                    reads = (x..x + 4).collect();
+                    reads.clear();
+                    reads.extend(x..x + 4);
                 }
                 Writes::Step(..) => reads.extend(d..d + 4),
                 Writes::Call(r, from) => {
