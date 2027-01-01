@@ -17,6 +17,9 @@ on:
       check_inline_breaks:
         type: boolean
         default: false
+      check_executor_profile:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -71,6 +74,12 @@ jobs:
           const answer = eval(fs.readFileSync('tests/' + FIXTURE, 'utf8'));
           if (answer !== EXPECTED) throw Error(String(answer));
           JS
+      - name: Check target selection and compiler profile routing
+        if: inputs.check_executor_profile
+        run: |
+          set -euo pipefail
+          echo '3dc26160db332153f8a411c10d9668c2c80dbeb7a59b93bbbd2e4069ba0f89e1  packaging/profile/linux.profdata.xz' | sha256sum -c -
+          python3 packaging/profile/test_build.py -v
       - name: Verify the pinned source and build an ordinary locked preview
         run: |
           set -euo pipefail
@@ -93,6 +102,14 @@ jobs:
           fi
           (cd output && sha256sum sanderling > builds.sha256)
           git diff --exit-code
+      - name: Verify selected records and preserve them for the integration build
+        if: inputs.check_executor_profile
+        run: |
+          set -euo pipefail
+          cmp target/profile/executor.profdata <(xz -dc packaging/profile/linux.profdata.xz)
+          cmp target/profile/often.profdata <(xz -dc packaging/profile/often.profdata.xz)
+          sha256sum packaging/profile/linux.profdata.xz target/profile/{executor,often}.profdata > output/records.sha256
+          echo "PROFILE_EXECUTOR_USE=$PWD/target/profile/executor.profdata" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.artifact }}

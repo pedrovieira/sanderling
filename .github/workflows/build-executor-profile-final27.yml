@@ -1,0 +1,16 @@
+name: Build a native profile for the JavaScript executor
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-executor-profile-final27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      revision: d93243f4207bdb5eec1b1006db56343eed6395af
+      artifact: linux-executor-profile-final27
+      fixture: j8-call-arguments.js
+      expected: call arguments ok
+      check_executor_profile: true
