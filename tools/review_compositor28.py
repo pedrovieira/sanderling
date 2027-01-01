@@ -5,12 +5,20 @@ from pathlib import Path
 import zlib
 
 from review_combined_calls import check
+from preview28_release import REVISIONS28
 
 
 FIXTURE = "1104dceed7eb80235c37a0186eb8e6d5b057cb4cdd31a435b15d71a99b52801e"
 STAGES = {"initial":b"\0\xff\0", "overlap":b"\xff\0\0", "scrolled":b"\0\0\xff", "restored":b"\0\xff\0"}
 NAMES = ["paper", "field", "cut", "overlap", "scroller", "inside", "badge"]
-LABELS = ("8","e","g")
+COMPOSITOR_VARIANTS = {"g"}
+
+
+def scene_labels(browsers):
+    if COMPOSITOR_VARIANTS.isdisjoint(browsers):
+        return ()
+    check("8" in browsers, "Missing published compositor reference")
+    return ("8", *(k for k in browsers if k in REVISIONS28 and k != "8"))
 
 
 def page(source, stage):
@@ -20,16 +28,18 @@ def page(source, stage):
 
 
 def verify(checked, hashes):
+    labels = scene_labels(hashes)
+    check(bool(labels), "Missing compositor candidate")
     source = checked["compositor/fixture.js"]
     check(sha256(source).hexdigest()==FIXTURE and json.loads(checked["compositor/builds.json"])==
-          {k:hashes[k] for k in LABELS},"Compositor input identities")
+          {k:hashes[k] for k in labels},"Compositor input identities")
     chrome = checked["compositor/chrome.txt"].decode().strip()
     check(chrome.startswith("Google Chrome "),"Chrome identity")
     paints = {}
     for stage, beacon in STAGES.items():
         check(checked[f"compositor/{stage}.html"]==page(source.decode(),stage), "Scene replay "+stage)
         reference = None
-        for label in ("Chrome", *LABELS):
+        for label in ("Chrome", *labels):
             prefix = f"compositor/{label}/{stage}"
             raw = checked[prefix+".json"]
             state = json.loads(raw)
@@ -76,15 +86,16 @@ def capture(apps):
     check(sha256(source).hexdigest()==FIXTURE,"Compositor fixture")
     (target/"fixture.js").write_bytes(source)
     hashes = json.loads((root/"builds.json").read_bytes())["hashes"]
-    observer.write(target/"builds.json",{k:hashes[k] for k in LABELS})
+    labels = scene_labels(hashes)
+    observer.write(target/"builds.json",{k:hashes[k] for k in labels})
     (target/"chrome.txt").write_bytes(subprocess.check_output(["google-chrome","--version"]))
-    for label in ("Chrome",*LABELS):
+    for label in ("Chrome",*labels):
         (target/label).mkdir()
     for stage in STAGES:
         content = page(source.decode(),stage)
         (target/(stage+".html")).write_bytes(content)
         with serve(content) as url, serve(b"<!doctype html><title>Compositor</title><body>") as blank:
-            for label in ("Chrome",*LABELS):
+            for label in ("Chrome",*labels):
                 folder = target/label
                 value = (observer.chrome(url,folder,stage) if label=="Chrome" else
                          observer.capture(apps[label],blank,folder,stage,content))

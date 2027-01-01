@@ -158,8 +158,8 @@ def stage_binaries(spec, apps):
 
 def prepare(spec, apps):
     stage_binaries(spec, apps)
-    if list(apps) == list("RWC8eg"):
-        from review_compositor28 import capture as capture_compositor
+    from review_compositor28 import capture as capture_compositor, scene_labels
+    if scene_labels(apps):
         capture_compositor(apps)
     if list(apps) == list("RWCET"):
         from review_inline_text27 import capture as capture_inline
