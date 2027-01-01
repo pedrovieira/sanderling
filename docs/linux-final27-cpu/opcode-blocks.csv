@@ -1,0 +1,29 @@
+browser,opcode,group,call_1,call_2_to_4,call_5_to_16,call_17_to_32
+Z,Call,"entry, budget, callee and native discriminator",8,23,165,99
+Z,Call,"closure, prepared code and frame eligibility",21,43,236,148
+Z,Call,optional call-site feedback,0,0,65,53
+Z,Call,receiver and register window initialization,7,24,79,50
+Z,Call,leading ContextOf and entry PC,7,20,162,104
+Z,Call,write callee frame,1,7,48,31
+Z,Call,reload callee and dispatch next handler,15,48,236,165
+Z,Call,native argument and helper selection,0,0,0,0
+Z,Call,other or unresolved offsets,0,0,0,0
+A,Call,"entry, budget, callee and native discriminator",8,59,164,106
+A,Call,"closure, prepared code and frame eligibility",20,86,238,160
+A,Call,optional call-site feedback,0,22,63,61
+A,Call,receiver and register window initialization,14,18,75,52
+A,Call,leading ContextOf and entry PC,6,39,162,122
+A,Call,write callee frame,2,20,42,31
+A,Call,reload callee and dispatch next handler,23,71,221,152
+A,Call,native argument and helper selection,0,0,0,0
+A,Call,other or unresolved offsets,0,2,4,3
+Z,GetNamed,instruction cache entry and receiver type,8,26,81,49
+Z,GetNamed,object and cached shape tests,8,20,89,52
+Z,GetNamed,slot lookup and result checks,5,11,47,24
+Z,GetNamed,dispatch next handler,5,14,83,78
+Z,GetNamed,other or unresolved offsets,3,10,38,30
+A,GetNamed,instruction cache entry and receiver type,7,25,74,34
+A,GetNamed,object and cached shape tests,6,34,69,59
+A,GetNamed,slot lookup and result checks,2,12,34,18
+A,GetNamed,dispatch next handler,4,37,89,70
+A,GetNamed,other or unresolved offsets,4,13,50,33

@@ -1,0 +1,509 @@
+browser,opcode,offset_hex,instruction,group,call_1,call_2_to_4,call_5_to_16,call_17_to_32,instruction_bytes,same_bytes_at_same_offset
+Z,Call,0x0,pushq	%rbp,"entry, budget, callee and native discriminator",0,2,1,1,55,1
+Z,Call,0x1,"subq	$0x60, %rsp","entry, budget, callee and native discriminator",0,0,1,2,4883ec60,1
+Z,Call,0x5,"movq	%r8, 0x40(%rsp)","entry, budget, callee and native discriminator",0,0,4,3,4c89442440,0
+Z,Call,0xa,"movq	%rcx, 0x38(%rsp)","entry, budget, callee and native discriminator",0,0,1,0,48894c2438,0
+Z,Call,0xf,"movq	%rdx, 0x30(%rsp)","entry, budget, callee and native discriminator",0,1,2,4,4889542430,0
+Z,Call,0x14,"movq	%rsi, 0x20(%rsp)","entry, budget, callee and native discriminator",0,0,2,1,4889742420,0
+Z,Call,0x19,"movq	%rdi, 0x8(%rsp)","entry, budget, callee and native discriminator",0,0,7,5,48897c2408,0
+Z,Call,0x1e,"movq	%r15, 0x18(%rsp)","entry, budget, callee and native discriminator",0,1,9,2,4c897c2418,1
+Z,Call,0x23,"movq	%r12, 0x10(%rsp)","entry, budget, callee and native discriminator",0,1,1,0,4c89642410,0
+Z,Call,0x28,"movq	0x8(%r13), %rax","entry, budget, callee and native discriminator",0,0,12,3,498b4508,1
+Z,Call,0x2c,"cmpq	$0x0, 0x220(%rax)","entry, budget, callee and native discriminator",0,0,1,1,4883b82002000000,1
+Z,Call,0x34,jne	+7ac,"entry, budget, callee and native discriminator",0,0,8,4,0f8572070000,0
+Z,Call,0x3a,"movq	0x18(%r13), %rcx","entry, budget, callee and native discriminator",0,0,4,1,498b4d18,1
+Z,Call,0x3e,"cmpq	$0x0, 0x18(%rcx)","entry, budget, callee and native discriminator",0,0,0,1,4883791800,1
+Z,Call,0x43,jle	+6fa,"entry, budget, callee and native discriminator",0,0,5,2,0f8eb1060000,0
+Z,Call,0x49,"movzbl	0x31(%rcx), %ecx","entry, budget, callee and native discriminator",0,3,5,5,0fb64931,1
+Z,Call,0x4d,"testb	%cl, %cl","entry, budget, callee and native discriminator",0,0,0,1,84c9,1
+Z,Call,0x4f,jne	+7ac,"entry, budget, callee and native discriminator",0,0,5,4,0f8557070000,0
+Z,Call,0x5d,jne	+7ac,"entry, budget, callee and native discriminator",0,0,3,1,0f8549070000,0
+Z,Call,0x63,"cmpq	$0x0, 0x1970(%rax)","entry, budget, callee and native discriminator",0,0,3,0,4883b87019000000,1
+Z,Call,0x6b,jne	+7ac,"entry, budget, callee and native discriminator",1,0,1,1,0f853b070000,0
+Z,Call,0x71,"movabsq	$-0x1000000000000, %r12","entry, budget, callee and native discriminator",0,1,1,0,49bc000000000000ffff,0
+Z,Call,0x7b,"movabsq	$-0x8000000000001, %rsi","entry, budget, callee and native discriminator",0,0,0,1,48befffffffffffff7ff,1
+Z,Call,0x85,"movabsq	$0xffffffffffff, %rax","entry, budget, callee and native discriminator",0,1,2,0,48b8ffffffffffff0000,1
+Z,Call,0x94,"shrq	$0x30, %r10","entry, budget, callee and native discriminator",0,0,6,4,49c1ea30,1
+Z,Call,0x9d,"movq	(%rdx,%r10,8), %r8","entry, budget, callee and native discriminator",0,0,4,1,4e8b04d2,0
+Z,Call,0xa1,"movq	%r8, %rcx","entry, budget, callee and native discriminator",0,1,7,3,4c89c1,1
+Z,Call,0xa4,"andq	%r12, %rcx","entry, budget, callee and native discriminator",0,0,2,0,4c21e1,0
+Z,Call,0xa7,"movabsq	$-0x4000000000000, %rbx","entry, budget, callee and native discriminator",0,0,0,1,48bb000000000000fcff,1
+Z,Call,0xb1,"cmpq	%rbx, %rcx","entry, budget, callee and native discriminator",0,1,5,2,4839d9,1
+Z,Call,0xb4,jne	+d1,"entry, budget, callee and native discriminator",1,0,0,1,751b,0
+Z,Call,0xb9,"andq	%rax, %rdi","entry, budget, callee and native discriminator",0,0,1,2,4821c7,1
+Z,Call,0xc0,"cmpq	%rsi, %rdi","entry, budget, callee and native discriminator",1,3,21,8,4839f7,0
+Z,Call,0xc3,jbe	+d1,"entry, budget, callee and native discriminator",3,2,2,6,760c,0
+Z,Call,0xc8,"cmpb	$0x1, (%rdi)","entry, budget, callee and native discriminator",0,0,2,2,803f01,0
+Z,Call,0xcb,je	+49b,"entry, budget, callee and native discriminator",2,6,37,26,0f84ca030000,0
+Z,Call,0xd4,jne	+7ac,"closure, prepared code and frame eligibility",0,1,0,0,0f85d2060000,0
+Z,Call,0xde,"andq	%rax, %r8","closure, prepared code and frame eligibility",0,0,1,1,4921c0,0
+Z,Call,0xe5,"movzwl	0xe(%r8), %edi","closure, prepared code and frame eligibility",0,0,1,0,410fb7780e,0
+Z,Call,0xea,"cmpw	0x20(%rcx), %di","closure, prepared code and frame eligibility",1,1,2,0,663b7920,0
+Z,Call,0xee,jne	+7ac,"closure, prepared code and frame eligibility",0,0,5,3,0f85b8060000,0
+Z,Call,0xf4,"movq	0x20(%rsp), %rcx","closure, prepared code and frame eligibility",0,0,0,1,488b4c2420,0
+Z,Call,0xf9,"movq	0x40(%rcx), %r11","closure, prepared code and frame eligibility",0,3,11,4,4c8b5940,0
+Z,Call,0x103,"movq	0x8(%r13), %rdi","closure, prepared code and frame eligibility",0,0,1,0,498b7d08,0
+Z,Call,0x110,"movq	%rdi, 0x50(%rsp)","closure, prepared code and frame eligibility",1,1,0,0,48897c2450,0
+Z,Call,0x115,"movq	0x38(%rcx), %rdi","closure, prepared code and frame eligibility",0,0,4,1,488b7938,0
+Z,Call,0x119,"movzwl	%r10w, %r9d","closure, prepared code and frame eligibility",0,0,10,3,450fb7ca,0
+Z,Call,0x126,"movq	0x40(%r8), %r10","closure, prepared code and frame eligibility",0,0,3,1,4d8b5040,0
+Z,Call,0x12a,"cmpq	%rsi, %r10","closure, prepared code and frame eligibility",0,0,0,1,4939f2,0
+Z,Call,0x12d,jbe	+7ac,"closure, prepared code and frame eligibility",0,0,1,0,0f8679060000,0
+Z,Call,0x133,"andq	%rax, %r10","closure, prepared code and frame eligibility",0,0,1,0,4921c2,0
+Z,Call,0x136,"cmpb	$0x0, (%r10)","closure, prepared code and frame eligibility",1,0,0,1,41803a00,0
+Z,Call,0x13a,jne	+7ac,"closure, prepared code and frame eligibility",2,2,17,9,0f856c060000,0
+Z,Call,0x140,"movq	0x10(%r10), %r15","closure, prepared code and frame eligibility",0,0,1,0,4d8b7a10,0
+Z,Call,0x147,je	+7ac,"closure, prepared code and frame eligibility",0,0,2,1,0f845f060000,0
+Z,Call,0x156,"movl	0x18(%r10), %r8d","closure, prepared code and frame eligibility",0,0,0,1,458b4218,0
+Z,Call,0x15a,"movl	%r8d, 0x2c(%rsp)","closure, prepared code and frame eligibility",0,0,3,2,448944242c,0
+Z,Call,0x15f,"movq	(%r15), %rbp","closure, prepared code and frame eligibility",1,0,0,0,498b2f,0
+Z,Call,0x162,"movq	0x38(%rbp), %r10","closure, prepared code and frame eligibility",1,1,6,14,4c8b5538,0
+Z,Call,0x166,"testq	%r10, %r10","closure, prepared code and frame eligibility",6,7,37,20,4d85d2,0
+Z,Call,0x169,je	+7ac,"closure, prepared code and frame eligibility",0,2,7,2,0f843d060000,0
+Z,Call,0x172,"cmpq	%rbx, %r12","closure, prepared code and frame eligibility",0,0,0,1,4939dc,0
+Z,Call,0x17b,jne	+6b8,"closure, prepared code and frame eligibility",1,3,13,10,0f8537050000,0
+Z,Call,0x181,"movzwl	0x184(%r10), %r15d","closure, prepared code and frame eligibility",0,3,4,2,450fb7ba84010000,0
+Z,Call,0x189,"movzwl	0x186(%r10), %eax","closure, prepared code and frame eligibility",2,6,23,20,410fb78286010000,0
+Z,Call,0x191,"leaq	0x2(%r15), %r12","closure, prepared code and frame eligibility",0,0,4,5,4d8d6702,0
+Z,Call,0x195,"cmpq	%r12, %rax","closure, prepared code and frame eligibility",1,1,4,3,4c39e0,0
+Z,Call,0x198,"cmovaq	%rax, %r12","closure, prepared code and frame eligibility",0,0,9,6,4c0f47e0,0
+Z,Call,0x19c,"movq	(%r14), %rsi","closure, prepared code and frame eligibility",0,3,7,6,498b36,0
+Z,Call,0x1a3,"cmpq	%rax, %rsi","closure, prepared code and frame eligibility",1,0,8,5,4839c6,0
+Z,Call,0x1a6,jb	+7ac,"closure, prepared code and frame eligibility",0,1,10,5,0f8200060000,0
+Z,Call,0x1ac,"cmpb	$0x0, 0x4a(%rbp)","closure, prepared code and frame eligibility",0,0,1,0,807d4a00,0
+Z,Call,0x1b0,jne	+7ac,"closure, prepared code and frame eligibility",0,1,0,0,0f85f6050000,0
+Z,Call,0x1b6,"cmpb	$0x0, 0x180(%r10)","closure, prepared code and frame eligibility",0,0,1,0,4180ba8001000000,0
+Z,Call,0x1be,jne	+7ac,"closure, prepared code and frame eligibility",0,1,0,0,0f85e8050000,0
+Z,Call,0x1c4,"movq	0x40(%r14), %rbx","closure, prepared code and frame eligibility",0,0,1,0,498b5e40,0
+Z,Call,0x1d2,"movq	0x50(%r14), %r8","closure, prepared code and frame eligibility",0,0,2,0,4d8b4650,0
+Z,Call,0x1d6,"addq	%rbx, %r8","closure, prepared code and frame eligibility",0,0,7,1,4901d8,0
+Z,Call,0x1d9,"cmpq	$0x2703, %r8","closure, prepared code and frame eligibility",2,5,8,7,4981f803270000,0
+Z,Call,0x1ea,"cmpb	$0x0, 0x18(%rdx)","closure, prepared code and frame eligibility",0,0,0,1,807a1800,0
+Z,Call,0x1ee,jne	+7ac,"closure, prepared code and frame eligibility",0,0,2,0,0f85b8050000,0
+Z,Call,0x1f4,"cmpq	$0x0, (%r10)","closure, prepared code and frame eligibility",0,0,1,1,49833a00,0
+Z,Call,0x1f8,jne	+216,"closure, prepared code and frame eligibility",0,0,4,3,751c,0
+Z,Call,0x1fe,incl	%edx,"closure, prepared code and frame eligibility",1,0,5,1,ffc2,0
+Z,Call,0x200,"movq	0x58(%rsp), %r8","closure, prepared code and frame eligibility",0,1,6,4,4c8b442458,0
+Z,Call,0x205,"cmpl	0x1a60(%r8), %edx","closure, prepared code and frame eligibility",0,0,2,0,413b90601a0000,0
+Z,Call,0x20c,jae	+7ac,"closure, prepared code and frame eligibility",0,0,1,2,0f839a050000,0
+Z,Call,0x216,"movq	0x18(%rsp), %r8",optional call-site feedback,0,0,1,0,4c8b442418,0
+Z,Call,0x21b,"movq	0x230(%r8), %rdx",optional call-site feedback,0,0,2,1,498b9030020000,0
+Z,Call,0x222,"testq	%rdx, %rdx",optional call-site feedback,0,0,2,1,4885d2,0
+Z,Call,0x225,je	+288,optional call-site feedback,0,0,1,0,7461,0
+Z,Call,0x22e,"cmpq	%r10, %rdi",optional call-site feedback,0,0,2,1,4c39d7,0
+Z,Call,0x231,jae	+756,optional call-site feedback,0,0,2,4,0f831f050000,0
+Z,Call,0x23a,"movq	0x1e0(%r8), %r8",optional call-site feedback,0,0,0,1,4d8b80e0010000,0
+Z,Call,0x245,"cmpq	%rdi, 0x238(%r10)",optional call-site feedback,0,0,5,2,4939ba38020000,0
+Z,Call,0x24c,jbe	+7ac,optional call-site feedback,0,0,0,2,0f865a050000,0
+Z,Call,0x252,"leaq	(%rdi,%rdi,4), %rdi",optional call-site feedback,0,0,2,5,488d3cbf,0
+Z,Call,0x256,"cmpl	$0x1, 0x8(%rdx,%rdi,8)",optional call-site feedback,0,0,1,0,837cfa0801,0
+Z,Call,0x25b,jne	+7ac,optional call-site feedback,0,0,24,18,0f854b050000,0
+Z,Call,0x261,"movl	0x2c(%rsp), %r8d",optional call-site feedback,0,0,8,4,448b44242c,0
+Z,Call,0x26b,jne	+7ac,optional call-site feedback,0,0,1,0,0f853b050000,0
+Z,Call,0x271,"leaq	(%rdx,%rdi,8), %rdx",optional call-site feedback,0,0,3,2,488d14fa,0
+Z,Call,0x275,"movl	0x20(%rdx), %edi",optional call-site feedback,0,0,1,0,8b7a20,0
+Z,Call,0x278,incl	%edi,optional call-site feedback,0,0,0,2,ffc7,0
+Z,Call,0x27a,"movl	$0xffffffff, %r8d",optional call-site feedback,0,0,1,2,41b8ffffffff,0
+Z,Call,0x280,"cmovnel	%edi, %r8d",optional call-site feedback,0,0,1,1,440f45c7,0
+Z,Call,0x284,"movl	%r8d, 0x20(%rdx)",optional call-site feedback,0,0,8,7,44894220,0
+Z,Call,0x288,"movq	0x8(%rsp), %rdx",receiver and register window initialization,0,0,2,1,488b542408,0
+Z,Call,0x28d,"shrq	$0x20, %rdx",receiver and register window initialization,0,1,2,4,48c1ea20,0
+Z,Call,0x291,"movzwl	%dx, %edi",receiver and register window initialization,2,1,0,0,0fb7fa,0
+Z,Call,0x29d,"cmpq	%r15, %rdi",receiver and register window initialization,0,0,2,0,4c39ff,0
+Z,Call,0x2a0,"cmovbq	%rdi, %r15",receiver and register window initialization,0,0,4,2,4c0f42ff,0
+Z,Call,0x2a4,"leaq	(%r11,%r15), %rdx",receiver and register window initialization,0,0,5,6,4b8d143b,0
+Z,Call,0x2ac,"movq	0x10(%r14), %rcx",receiver and register window initialization,0,1,2,0,498b4e10,0
+Z,Call,0x2b0,"cmpq	%rcx, %rdx",receiver and register window initialization,0,4,1,1,4839ca,0
+Z,Call,0x2b3,"cmovbq	%rdx, %rcx",receiver and register window initialization,0,0,0,1,480f42ca,0
+Z,Call,0x2b7,"leaq	0x4(%rax), %rdx",receiver and register window initialization,0,0,2,0,488d5004,0
+Z,Call,0x2be,seta	%r9b,receiver and register window initialization,1,1,3,0,410f97c1,0
+Z,Call,0x2c2,"cmpq	%rdx, %rsi",receiver and register window initialization,1,1,6,2,4839d6,0
+Z,Call,0x2c5,jb	+70a,receiver and register window initialization,1,0,1,1,0f823f040000,0
+Z,Call,0x2d5,"movq	0x8(%r14), %rdx",receiver and register window initialization,0,0,2,0,498b5608,0
+Z,Call,0x2d9,"testb	%r9b, %r9b",receiver and register window initialization,0,1,1,1,4584c9,0
+Z,Call,0x2dc,je	+2fa,receiver and register window initialization,0,2,3,3,741c,0
+Z,Call,0x2e2,"movq	%rsi, 0x8(%rdx,%rcx,8)",receiver and register window initialization,1,6,15,13,488974ca08,0
+Z,Call,0x2e7,"movq	%rsi, 0x10(%rdx,%rcx,8)",receiver and register window initialization,1,1,6,1,488974ca10,0
+Z,Call,0x2ec,"movq	%rsi, 0x18(%rdx,%rcx,8)",receiver and register window initialization,0,4,7,5,488974ca18,0
+Z,Call,0x2f1,"addq	$0x4, %rcx",receiver and register window initialization,0,1,10,5,4883c104,0
+Z,Call,0x2f5,"cmpq	%rcx, %rax",receiver and register window initialization,0,0,2,3,4839c8,0
+Z,Call,0x2f8,ja	+2de,receiver and register window initialization,0,0,2,1,77e4,0
+Z,Call,0x2fd,ja	+6ac,receiver and register window initialization,0,0,1,0,0f87a9030000,0
+Z,Call,0x307,"movq	0x38(%rbp), %r9",leading ContextOf and entry PC,0,0,1,0,4c8b4d38,0
+Z,Call,0x30b,"movq	0x188(%r9), %rcx",leading ContextOf and entry PC,2,0,3,2,498b8988010000,0
+Z,Call,0x312,"cmpq	$0x0, 0x18(%rcx)",leading ContextOf and entry PC,0,0,22,13,4883791800,0
+Z,Call,0x317,je	+494,leading ContextOf and entry PC,0,0,43,27,0f8477010000,0
+Z,Call,0x31d,"movq	0x10(%rcx), %rcx",leading ContextOf and entry PC,1,2,5,3,488b4910,0
+Z,Call,0x321,"movq	(%rcx), %rcx",leading ContextOf and entry PC,0,0,1,3,488b09,0
+Z,Call,0x324,"movq	%rcx, %r8",leading ContextOf and entry PC,0,1,30,17,4989c8,0
+Z,Call,0x32b,"testw	%r8w, %r8w",leading ContextOf and entry PC,1,3,1,3,664585c0,0
+Z,Call,0x32f,jne	+494,leading ContextOf and entry PC,0,0,8,2,0f855f010000,0
+Z,Call,0x33d,je	+719,leading ContextOf and entry PC,0,0,5,0,0f84d6030000,0
+Z,Call,0x34a,"cmpw	$0x25c, (%r8)",leading ContextOf and entry PC,1,2,0,0,664181385c02,0
+Z,Call,0x350,jne	+494,leading ContextOf and entry PC,0,1,1,0,0f853e010000,0
+Z,Call,0x35c,"cmpq	%rax, %rcx",leading ContextOf and entry PC,0,1,3,4,4839c1,0
+Z,Call,0x35f,jae	+743,leading ContextOf and entry PC,0,3,4,9,0f83de030000,0
+Z,Call,0x365,"movq	0x48(%rsp), %r8",leading ContextOf and entry PC,0,0,0,1,4c8b442448,0
+Z,Call,0x36d,je	+37f,leading ContextOf and entry PC,0,2,1,0,7410,0
+Z,Call,0x379,"orq	%rax, %r8",leading ContextOf and entry PC,1,0,0,0,4909c0,0
+Z,Call,0x37c,"movq	%r8, %rsi",leading ContextOf and entry PC,0,0,2,0,4c89c6,0
+Z,Call,0x383,"movq	0x50(%rsp), %rax",leading ContextOf and entry PC,1,5,32,20,488b442450,0
+Z,Call,0x39b,je	+72a,write callee frame,1,1,0,1,0f8489030000,0
+Z,Call,0x3a1,"movq	0x8(%rsp), %r8",write callee frame,0,0,0,1,4c8b442408,0
+Z,Call,0x3aa,"movq	0x38(%r14), %rdx",write callee frame,0,0,8,7,498b5638,0
+Z,Call,0x3ae,"movq	%rbx, %rsi",write callee frame,0,1,9,3,4889de,0
+Z,Call,0x3b1,"shlq	$0x4, %rsi",write callee frame,0,0,1,0,48c1e604,0
+Z,Call,0x3bd,"movl	0x2c(%rsp), %ecx",write callee frame,0,1,0,0,8b4c242c,0
+Z,Call,0x3c1,"movl	%ecx, 0x8(%rdx,%rsi)",write callee frame,0,2,0,1,894c3208,0
+Z,Call,0x3c5,"movb	$0x0, 0xc(%rdx,%rsi)",write callee frame,0,0,0,2,c644320c00,0
+Z,Call,0x3ca,"movq	$0x7fffffff, 0x10(%rdx,%rsi)",write callee frame,0,0,7,5,48c7443210ffffff7f,0
+Z,Call,0x3d3,"movq	%rdi, 0x18(%rdx,%rsi)",write callee frame,0,0,8,4,48897c3218,0
+Z,Call,0x3e2,"movq	%rax, 0x30(%rdx,%rsi)",write callee frame,0,0,1,2,4889443230,0
+Z,Call,0x3e7,"movq	$0x0, 0x38(%rdx,%rsi)",write callee frame,0,1,1,0,48c744323800000000,0
+Z,Call,0x3f0,"movq	%r11, 0x40(%rdx,%rsi)",write callee frame,0,1,0,0,4c895c3240,0
+Z,Call,0x3fe,incq	%rbx,write callee frame,0,0,12,2,48ffc3,0
+Z,Call,0x401,"movq	%rbx, 0x40(%r14)",write callee frame,0,0,1,3,49895e40,0
+Z,Call,0x405,"movq	0x8(%r14), %rbx",reload callee and dispatch next handler,0,0,1,0,498b5e08,0
+Z,Call,0x409,"movq	0x38(%r14), %rdx",reload callee and dispatch next handler,0,0,0,1,498b5638,0
+Z,Call,0x40d,"movq	(%rdx,%rsi), %rax",reload callee and dispatch next handler,0,0,0,1,488b0432,0
+Z,Call,0x411,"movq	0x40(%rdx,%rsi), %r9",reload callee and dispatch next handler,0,0,10,5,4c8b4c3240,0
+Z,Call,0x416,"movq	(%rax), %r10",reload callee and dispatch next handler,0,1,5,5,4c8b10,0
+Z,Call,0x419,"movq	0x38(%r10), %rax",reload callee and dispatch next handler,0,2,12,9,498b4238,0
+Z,Call,0x41d,"movl	$0x4, %ecx",reload callee and dispatch next handler,1,3,20,29,b904000000,0
+Z,Call,0x422,"testq	%rax, %rax",reload callee and dispatch next handler,0,2,1,0,4885c0,0
+Z,Call,0x425,je	+76b,reload callee and dispatch next handler,1,1,4,5,0f8440030000,0
+Z,Call,0x43a,"movq	0x18(%rdi), %r8",reload callee and dispatch next handler,2,11,45,31,4c8b4718,0
+Z,Call,0x43e,"movq	-0x20(%r11), %r15",reload callee and dispatch next handler,2,12,49,26,4d8b7be0,0
+Z,Call,0x445,"movq	0x10(%rsp), %r12",reload callee and dispatch next handler,3,2,5,4,4c8b642410,0
+Z,Call,0x44a,jae	+770,reload callee and dispatch next handler,0,0,0,1,0f8320030000,0
+Z,Call,0x450,"movq	0x10(%rdi), %rcx",reload callee and dispatch next handler,3,7,12,2,488b4f10,0
+Z,Call,0x454,"movq	0x288(%rax), %rax",reload callee and dispatch next handler,0,2,2,2,488b8088020000,0
+Z,Call,0x460,"movq	0x6437871(%rip), %rdi",reload callee and dispatch next handler,0,0,7,4,488b3d71784306,0
+Z,Call,0x467,"movq	(%rdi,%rax,8), %rax",reload callee and dispatch next handler,0,0,1,0,488b04c7,0
+Z,Call,0x46b,"movq	(%rcx,%r15,8), %rdi",reload callee and dispatch next handler,2,2,38,26,4a8b3cf9,0
+Z,Call,0x46f,"movq	%r15, -0x18(%r11)",reload callee and dispatch next handler,0,1,10,3,4d897be8,0
+Z,Call,0x476,"movq	%r15, -0x20(%r11)",reload callee and dispatch next handler,0,0,2,0,4d897be0,0
+Z,Call,0x482,"addq	%rdx, %rsi",reload callee and dispatch next handler,0,0,1,0,4801d6,0
+Z,Call,0x489,"movq	0x38(%r10), %r15",reload callee and dispatch next handler,0,1,10,7,4d8b7a38,0
+Z,Call,0x48d,"addq	$0x60, %rsp",reload callee and dispatch next handler,1,1,1,4,4883c460,0
+A,Call,0x0,pushq	%rbp,"entry, budget, callee and native discriminator",2,4,5,6,55,1
+A,Call,0x1,"subq	$0x60, %rsp","entry, budget, callee and native discriminator",0,0,1,2,4883ec60,1
+A,Call,0x5,"movq	%r8, 0x30(%rsp)","entry, budget, callee and native discriminator",0,0,4,1,4c89442430,0
+A,Call,0xa,"movq	%rcx, 0x40(%rsp)","entry, budget, callee and native discriminator",0,1,2,1,48894c2440,0
+A,Call,0xf,"movq	%rdx, 0x10(%rsp)","entry, budget, callee and native discriminator",0,0,3,0,4889542410,0
+A,Call,0x14,"movq	%rsi, 0x28(%rsp)","entry, budget, callee and native discriminator",0,5,6,4,4889742428,0
+A,Call,0x19,"movq	%rdi, 0x20(%rsp)","entry, budget, callee and native discriminator",0,1,4,1,48897c2420,0
+A,Call,0x1e,"movq	%r15, 0x18(%rsp)","entry, budget, callee and native discriminator",0,0,1,0,4c897c2418,1
+A,Call,0x23,"movq	%r12, 0x8(%rsp)","entry, budget, callee and native discriminator",0,3,7,0,4c89642408,0
+A,Call,0x28,"movq	0x8(%r13), %rax","entry, budget, callee and native discriminator",0,1,3,1,498b4508,1
+A,Call,0x2c,"cmpq	$0x0, 0x220(%rax)","entry, budget, callee and native discriminator",0,1,3,1,4883b82002000000,1
+A,Call,0x34,jne	+8bd,"entry, budget, callee and native discriminator",0,4,16,4,0f8583080000,0
+A,Call,0x3a,"movq	0x18(%r13), %rcx","entry, budget, callee and native discriminator",0,1,3,0,498b4d18,1
+A,Call,0x43,jle	+641,"entry, budget, callee and native discriminator",0,2,5,7,0f8ef8050000,0
+A,Call,0x49,"movzbl	0x31(%rcx), %ecx","entry, budget, callee and native discriminator",1,2,2,4,0fb64931,1
+A,Call,0x4d,"testb	%cl, %cl","entry, budget, callee and native discriminator",0,1,3,1,84c9,1
+A,Call,0x4f,jne	+8bd,"entry, budget, callee and native discriminator",0,1,3,0,0f8568080000,0
+A,Call,0x5d,jne	+8bd,"entry, budget, callee and native discriminator",0,0,2,3,0f855a080000,0
+A,Call,0x63,"cmpq	$0x0, 0x1970(%rax)","entry, budget, callee and native discriminator",0,3,1,2,4883b87019000000,1
+A,Call,0x6b,jne	+8bd,"entry, budget, callee and native discriminator",1,1,1,3,0f854c080000,0
+A,Call,0x71,"movabsq	$-0x1000000000000, %r15","entry, budget, callee and native discriminator",0,0,2,2,49bf000000000000ffff,0
+A,Call,0x7b,"movabsq	$-0x8000000000001, %rsi","entry, budget, callee and native discriminator",0,0,3,1,48befffffffffffff7ff,1
+A,Call,0x85,"movabsq	$0xffffffffffff, %rax","entry, budget, callee and native discriminator",0,1,1,1,48b8ffffffffffff0000,1
+A,Call,0x8f,"movq	0x20(%rsp), %r10","entry, budget, callee and native discriminator",0,0,1,0,4c8b542420,0
+A,Call,0x94,"shrq	$0x30, %r10","entry, budget, callee and native discriminator",0,0,1,3,49c1ea30,1
+A,Call,0xa1,"movq	%r8, %rcx","entry, budget, callee and native discriminator",1,2,4,1,4c89c1,1
+A,Call,0xa4,"andq	%r15, %rcx","entry, budget, callee and native discriminator",0,0,0,4,4c21f9,0
+A,Call,0xa7,"movabsq	$-0x4000000000000, %rbx","entry, budget, callee and native discriminator",0,1,2,1,48bb000000000000fcff,1
+A,Call,0xb1,"cmpq	%rbx, %rcx","entry, budget, callee and native discriminator",1,0,3,2,4839d9,1
+A,Call,0xb4,jne	+d2,"entry, budget, callee and native discriminator",0,3,3,2,751c,0
+A,Call,0xb9,"andq	%rax, %rdi","entry, budget, callee and native discriminator",0,0,1,0,4821c7,1
+A,Call,0xbc,"movq	0x40(%rdi), %r11","entry, budget, callee and native discriminator",0,0,1,0,4c8b5f40,0
+A,Call,0xc0,"cmpq	%rsi, %r11","entry, budget, callee and native discriminator",1,6,16,12,4939f3,0
+A,Call,0xc3,jbe	+d2,"entry, budget, callee and native discriminator",0,1,3,0,760d,0
+A,Call,0xc8,"cmpb	$0x1, (%r11)","entry, budget, callee and native discriminator",0,0,0,3,41803b01,0
+A,Call,0xcc,je	+2a4,"entry, budget, callee and native discriminator",1,14,48,33,0f84d2010000,0
+A,Call,0xd5,jne	+8bd,"closure, prepared code and frame eligibility",0,0,0,1,0f85e2070000,0
+A,Call,0xe6,"movzwl	0xe(%r8), %r9d","closure, prepared code and frame eligibility",0,1,2,0,450fb7480e,0
+A,Call,0xeb,"cmpw	0x20(%rdi), %r9w","closure, prepared code and frame eligibility",1,0,0,2,66443b4f20,0
+A,Call,0xf0,jne	+8bd,"closure, prepared code and frame eligibility",0,2,6,1,0f85c7070000,0
+A,Call,0xfb,"movq	0x40(%rdi), %r11","closure, prepared code and frame eligibility",2,3,3,7,4c8b5f40,0
+A,Call,0xff,"addq	%r10, %r11","closure, prepared code and frame eligibility",0,0,1,0,4d01d3,0
+A,Call,0x102,incl	%r10d,"closure, prepared code and frame eligibility",0,0,1,0,41ffc2,0
+A,Call,0x10e,"movq	0x18(%r13), %r9","closure, prepared code and frame eligibility",1,0,0,0,4d8b4d18,0
+A,Call,0x117,"movq	0x38(%rdi), %rdi","closure, prepared code and frame eligibility",0,1,3,5,488b7f38,0
+A,Call,0x11b,"movzwl	%r10w, %edx","closure, prepared code and frame eligibility",0,5,8,1,410fb7d2,0
+A,Call,0x124,"movq	(%r9,%rdx,8), %r9","closure, prepared code and frame eligibility",0,0,2,0,4d8b0cd1,0
+A,Call,0x128,"movq	0x40(%r8), %r8","closure, prepared code and frame eligibility",0,1,0,0,4d8b4040,0
+A,Call,0x12c,"cmpq	%rsi, %r8","closure, prepared code and frame eligibility",0,0,0,1,4939f0,0
+A,Call,0x138,"cmpb	$0x0, (%r8)","closure, prepared code and frame eligibility",1,0,0,1,41803800,0
+A,Call,0x13c,jne	+8bd,"closure, prepared code and frame eligibility",1,4,22,13,0f857b070000,0
+A,Call,0x146,"testq	%r10, %r10","closure, prepared code and frame eligibility",0,0,0,1,4d85d2,0
+A,Call,0x149,je	+8bd,"closure, prepared code and frame eligibility",0,3,1,1,0f846e070000,0
+A,Call,0x153,"movq	%r12, 0x48(%rsp)","closure, prepared code and frame eligibility",0,1,1,3,4c89642448,0
+A,Call,0x158,"movl	0x18(%r8), %r8d","closure, prepared code and frame eligibility",0,0,1,0,458b4018,0
+A,Call,0x15c,"movl	%r8d, 0x3c(%rsp)","closure, prepared code and frame eligibility",0,0,2,2,448944243c,0
+A,Call,0x161,"movq	(%r10), %rbp","closure, prepared code and frame eligibility",2,0,1,0,498b2a,0
+A,Call,0x164,"movq	0x38(%rbp), %r10","closure, prepared code and frame eligibility",0,8,18,6,4c8b5538,0
+A,Call,0x168,"testq	%r10, %r10","closure, prepared code and frame eligibility",3,9,44,21,4d85d2,0
+A,Call,0x16b,je	+8bd,"closure, prepared code and frame eligibility",0,2,3,3,0f844c070000,0
+A,Call,0x171,"andq	%r9, %r15","closure, prepared code and frame eligibility",0,1,0,2,4d21cf,0
+A,Call,0x17d,jne	+874,"closure, prepared code and frame eligibility",1,3,7,5,0f85f1060000,0
+A,Call,0x183,"movzwl	0x184(%r10), %r15d","closure, prepared code and frame eligibility",3,6,12,3,450fb7ba84010000,0
+A,Call,0x18b,"movzwl	0x186(%r10), %eax","closure, prepared code and frame eligibility",0,17,31,19,410fb78286010000,0
+A,Call,0x193,"leaq	0x2(%r15), %rbx","closure, prepared code and frame eligibility",0,0,6,3,498d5f02,0
+A,Call,0x197,"cmpq	%rbx, %rax","closure, prepared code and frame eligibility",0,3,6,2,4839d8,0
+A,Call,0x19a,"cmovaq	%rax, %rbx","closure, prepared code and frame eligibility",0,2,7,14,480f47d8,0
+A,Call,0x19e,"movq	(%r14), %rsi","closure, prepared code and frame eligibility",0,3,7,6,498b36,0
+A,Call,0x1a1,"leaq	(%rbx,%r11), %rax","closure, prepared code and frame eligibility",0,0,0,1,4a8d041b,0
+A,Call,0x1a5,"cmpq	%rax, %rsi","closure, prepared code and frame eligibility",0,3,6,7,4839c6,0
+A,Call,0x1a8,jb	+8bd,"closure, prepared code and frame eligibility",1,0,9,5,0f820f070000,0
+A,Call,0x1b8,"cmpb	$0x0, 0x180(%r10)","closure, prepared code and frame eligibility",0,0,0,1,4180ba8001000000,0
+A,Call,0x1c6,"movq	0x40(%r14), %r8","closure, prepared code and frame eligibility",0,0,1,1,4d8b4640,0
+A,Call,0x1ce,jae	+8bd,"closure, prepared code and frame eligibility",0,0,0,2,0f83e9060000,0
+A,Call,0x1d8,"addq	%r8, %r12","closure, prepared code and frame eligibility",0,1,2,3,4d01c4,0
+A,Call,0x1db,"cmpq	$0x2703, %r12","closure, prepared code and frame eligibility",1,2,11,7,4981fc03270000,0
+A,Call,0x1e2,ja	+8bd,"closure, prepared code and frame eligibility",1,0,0,0,0f87d5060000,0
+A,Call,0x1ec,"cmpb	$0x0, 0x18(%rcx)","closure, prepared code and frame eligibility",0,0,0,1,80791800,0
+A,Call,0x1f0,jne	+8bd,"closure, prepared code and frame eligibility",0,1,1,1,0f85c7060000,0
+A,Call,0x1f6,"cmpq	$0x0, (%r10)","closure, prepared code and frame eligibility",0,1,0,0,49833a00,0
+A,Call,0x1fa,jne	+219,"closure, prepared code and frame eligibility",0,0,1,1,751d,0
+A,Call,0x200,incl	%ecx,"closure, prepared code and frame eligibility",0,0,6,2,ffc1,0
+A,Call,0x202,"movq	0x58(%rsp), %r12","closure, prepared code and frame eligibility",1,3,5,3,4c8b642458,0
+A,Call,0x207,"cmpl	0x1a60(%r12), %ecx","closure, prepared code and frame eligibility",0,0,0,1,413b8c24601a0000,0
+A,Call,0x20f,jae	+8bd,"closure, prepared code and frame eligibility",1,0,1,1,0f83a8060000,0
+A,Call,0x219,"movq	0x18(%rsp), %r12",optional call-site feedback,0,0,0,1,4c8b642418,0
+A,Call,0x21e,"movq	0x230(%r12), %rcx",optional call-site feedback,0,0,2,2,498b8c2430020000,0
+A,Call,0x226,"testq	%rcx, %rcx",optional call-site feedback,0,0,1,1,4885c9,0
+A,Call,0x229,jne	+5c9,optional call-site feedback,0,0,0,1,0f859a030000,0
+A,Call,0x22f,"movq	0x20(%rsp), %rcx",receiver and register window initialization,0,0,1,1,488b4c2420,0
+A,Call,0x234,"shrq	$0x20, %rcx",receiver and register window initialization,0,0,2,0,48c1e920,0
+A,Call,0x238,"movzwl	%cx, %r10d",receiver and register window initialization,0,0,0,1,440fb7d1,0
+A,Call,0x246,"movq	0x10(%rsp), %rcx",receiver and register window initialization,0,0,0,1,488b4c2410,0
+A,Call,0x24b,"movq	%r9, (%rcx,%rdx,8)",receiver and register window initialization,0,0,6,3,4c890cd1,0
+A,Call,0x24f,"cmpq	%r15, %r10",receiver and register window initialization,0,1,7,4,4d39fa,0
+A,Call,0x252,"cmovbq	%r10, %r15",receiver and register window initialization,0,0,0,3,4d0f42fa,0
+A,Call,0x256,"leaq	(%r11,%r15), %rdi",receiver and register window initialization,0,1,1,0,4b8d3c3b,0
+A,Call,0x25a,"addq	$0x2, %rdi",receiver and register window initialization,0,0,1,1,4883c702,0
+A,Call,0x25e,"movq	0x8(%r14), %rdx",receiver and register window initialization,3,0,1,0,498b5608,0
+A,Call,0x269,"cmovbq	%rdi, %rcx",receiver and register window initialization,0,1,4,1,480f42cf,0
+A,Call,0x26d,"leaq	0x4(%rax), %rdi",receiver and register window initialization,0,0,4,3,488d7804,0
+A,Call,0x274,jb	+35b,receiver and register window initialization,0,0,1,3,0f82e1000000,0
+A,Call,0x27d,jbe	+35b,receiver and register window initialization,0,0,1,1,0f86d8000000,0
+A,Call,0x283,"movq	%r12, (%rdx,%rcx,8)",receiver and register window initialization,0,0,1,3,4c8924ca,0
+A,Call,0x287,"movq	%r12, 0x8(%rdx,%rcx,8)",receiver and register window initialization,6,5,21,15,4c8964ca08,0
+A,Call,0x28c,"movq	%r12, 0x10(%rdx,%rcx,8)",receiver and register window initialization,1,1,1,3,4c8964ca10,0
+A,Call,0x291,"movq	%r12, 0x18(%rdx,%rcx,8)",receiver and register window initialization,2,5,7,1,4c8964ca18,0
+A,Call,0x296,"addq	$0x4, %rcx",receiver and register window initialization,2,3,11,5,4883c104,0
+A,Call,0x29a,"cmpq	%rcx, %rax",receiver and register window initialization,0,0,3,1,4839c8,0
+A,Call,0x29d,ja	+283,receiver and register window initialization,0,0,0,1,77e4,0
+A,Call,0x334,"movq	0x18(%rsp), %r15",other or unresolved offsets,0,0,0,1,4c8b7c2418,0
+A,Call,0x35b,"cmpq	%rcx, %rax",receiver and register window initialization,0,1,0,0,4839c8,0
+A,Call,0x35e,ja	+354,receiver and register window initialization,0,0,2,1,77f4,0
+A,Call,0x364,"movq	0x38(%rbp), %rsi",leading ContextOf and entry PC,0,0,4,2,488b7538,0
+A,Call,0x368,"movq	0x188(%rsi), %rcx",leading ContextOf and entry PC,1,1,5,1,488b8e88010000,0
+A,Call,0x36f,"cmpq	$0x0, 0x18(%rcx)",leading ContextOf and entry PC,1,1,18,13,4883791800,0
+A,Call,0x374,je	+5b1,leading ContextOf and entry PC,0,6,37,28,0f8437020000,0
+A,Call,0x37a,"movq	0x10(%rcx), %rcx",leading ContextOf and entry PC,0,2,5,1,488b4910,0
+A,Call,0x37e,"movq	(%rcx), %rcx",leading ContextOf and entry PC,0,0,3,1,488b09,0
+A,Call,0x381,"movq	%rcx, %rdi",leading ContextOf and entry PC,0,12,29,22,4889cf,0
+A,Call,0x388,"testw	%di, %di",leading ContextOf and entry PC,0,1,6,4,6685ff,0
+A,Call,0x38b,jne	+5b1,leading ContextOf and entry PC,0,3,9,8,0f8520020000,0
+A,Call,0x391,"cmpq	$0x0, 0x290(%rsi)",leading ContextOf and entry PC,0,0,0,1,4883be9002000000,0
+A,Call,0x399,je	+648,leading ContextOf and entry PC,0,3,0,1,0f84a9020000,0
+A,Call,0x39f,"movq	0x288(%rsi), %rsi",leading ContextOf and entry PC,1,0,0,0,488bb688020000,0
+A,Call,0x3ab,jne	+5b1,leading ContextOf and entry PC,0,0,1,1,0f8500020000,0
+A,Call,0x3b7,"cmpq	%rax, %rcx",leading ContextOf and entry PC,0,3,5,4,4839c1,0
+A,Call,0x3ba,jae	+861,leading ContextOf and entry PC,0,0,4,3,0f83a1040000,0
+A,Call,0x3ca,"movq	0x48(%rsp), %rsi",leading ContextOf and entry PC,1,0,0,0,488b742448,0
+A,Call,0x3d5,"cmoveq	%r12, %rax",leading ContextOf and entry PC,0,0,1,0,490f44c4,0
+A,Call,0x3dd,"movq	0x50(%rsp), %rax",leading ContextOf and entry PC,2,7,35,32,488b442450,0
+A,Call,0x3eb,"movq	0x90(%rbp), %rcx",write callee frame,0,1,0,0,488b8d90000000,0
+A,Call,0x400,"shrl	$0x10, %edi",write callee frame,0,0,1,1,c1ef10,0
+A,Call,0x407,"movq	%r8, %rsi",write callee frame,0,5,11,6,4c89c6,0
+A,Call,0x416,"movl	0x3c(%rsp), %ecx",write callee frame,0,0,1,0,8b4c243c,0
+A,Call,0x41e,"movb	$0x0, 0xc(%rdx,%rsi)",write callee frame,0,0,2,1,c644320c00,0
+A,Call,0x423,"movq	$0x7fffffff, 0x10(%rdx,%rsi)",write callee frame,0,0,1,0,48c7443210ffffff7f,0
+A,Call,0x42c,"movq	%r10, 0x18(%rdx,%rsi)",write callee frame,1,2,11,10,4c89543218,0
+A,Call,0x436,"movq	%rdi, 0x28(%rdx,%rsi)",write callee frame,0,1,1,0,48897c3228,0
+A,Call,0x440,"xorl	%eax, %eax",write callee frame,0,1,1,2,31c0,0
+A,Call,0x447,"movq	%r11, 0x40(%rdx,%rsi)",write callee frame,0,0,0,1,4c895c3240,0
+A,Call,0x44c,"movq	%rax, 0x48(%rdx,%rsi)",write callee frame,0,1,0,2,4889443248,0
+A,Call,0x451,incq	%r8,write callee frame,1,9,13,8,49ffc0,0
+A,Call,0x458,"movq	0x8(%r14), %rdx",reload callee and dispatch next handler,0,0,1,1,498b5608,0
+A,Call,0x45c,"movq	0x38(%r14), %rcx",reload callee and dispatch next handler,0,0,0,2,498b4e38,0
+A,Call,0x460,"movq	(%rcx,%rsi), %rax",reload callee and dispatch next handler,0,1,1,1,488b0431,0
+A,Call,0x464,"movq	0x40(%rcx,%rsi), %r11",reload callee and dispatch next handler,0,2,5,8,4c8b5c3140,0
+A,Call,0x469,"movq	(%rax), %rbx",reload callee and dispatch next handler,0,2,12,8,488b18,0
+A,Call,0x46c,"movq	0x38(%rbx), %r9",reload callee and dispatch next handler,1,5,21,11,4c8b4b38,0
+A,Call,0x470,"movl	$0x4, %r12d",reload callee and dispatch next handler,4,8,31,22,41bc04000000,0
+A,Call,0x479,je	+84b,reload callee and dispatch next handler,0,1,1,2,0f84cc030000,0
+A,Call,0x48e,"movq	0x18(%rdi), %r8",reload callee and dispatch next handler,2,7,31,16,4c8b4718,0
+A,Call,0x492,"movq	-0x20(%rax), %r15",reload callee and dispatch next handler,5,19,38,29,4c8b78e0,0
+A,Call,0x499,jae	+84b,reload callee and dispatch next handler,2,0,4,1,0f83ac030000,0
+A,Call,0x4a6,"movq	(%rcx,%r15,8), %rdi",reload callee and dispatch next handler,1,1,1,1,4a8b3cf9,0
+A,Call,0x4aa,"movq	0x288(%r9), %r9",reload callee and dispatch next handler,6,11,45,20,4d8b8988020000,0
+A,Call,0x4b6,"movq	0x689daab(%rip), %r10",reload callee and dispatch next handler,0,0,1,0,4c8b15abda8906,0
+A,Call,0x4c1,"movq	%r15, -0x18(%rax)",reload callee and dispatch next handler,1,9,16,14,4c8978e8,0
+A,Call,0x4d0,decq	0x18(%r15),reload callee and dispatch next handler,0,1,5,4,49ff4f18,0
+A,Call,0x4dc,"leaq	-0xbe023(%rip), %r11",reload callee and dispatch next handler,0,1,0,0,4c8d1ddd1ff4ff,0
+A,Call,0x4e3,"cmpq	%r11, %r9",reload callee and dispatch next handler,0,2,2,7,4d39d9,0
+A,Call,0x4f5,"leaq	-0xbe52c(%rip), %rax",reload callee and dispatch next handler,1,0,1,3,488d05d41af4ff,0
+A,Call,0x4fc,"cmpq	%rax, %r9",reload callee and dispatch next handler,0,0,3,1,4939c1,0
+A,Call,0x50e,popq	%rbp,reload callee and dispatch next handler,0,0,1,0,5d,0
+A,Call,0x50f,jmpq	*%r9,reload callee and dispatch next handler,0,1,1,1,41ffe1,0
+A,Call,0x55d,"leaq	-0xce4c4(%rip), %rbx",other or unresolved offsets,0,0,1,0,488d1d3c1bf3ff,0
+A,Call,0x5d1,"cmpq	%r10, %rdi",optional call-site feedback,0,1,2,5,4c39d7,0
+A,Call,0x5d4,jae	+8c9,optional call-site feedback,0,3,3,3,0f83ef020000,0
+A,Call,0x5e2,"movl	(%r10,%rdi,4), %r10d",optional call-site feedback,0,0,1,0,458b14ba,0
+A,Call,0x5e6,"cmpq	%r10, 0x238(%r12)",optional call-site feedback,0,3,6,4,4d39942438020000,0
+A,Call,0x5ee,jbe	+8bd,optional call-site feedback,0,0,3,2,0f86c9020000,0
+A,Call,0x5f8,"cmpl	$0x1, 0x8(%rcx,%r10,8)",optional call-site feedback,0,0,0,1,42837cd10801,0
+A,Call,0x5fe,jne	+8bd,optional call-site feedback,0,6,22,29,0f85b9020000,0
+A,Call,0x604,"movl	0x3c(%rsp), %r12d",optional call-site feedback,0,4,3,3,448b64243c,0
+A,Call,0x60e,jne	+8bd,optional call-site feedback,0,1,2,1,0f85a9020000,0
+A,Call,0x614,"leaq	(%rcx,%r10,8), %rcx",optional call-site feedback,0,0,1,1,4a8d0cd1,0
+A,Call,0x618,"movl	0x20(%rcx), %r10d",optional call-site feedback,0,1,1,1,448b5120,0
+A,Call,0x61c,incl	%r10d,optional call-site feedback,0,1,2,0,41ffc2,0
+A,Call,0x61f,"movl	$0xffffffff, %r12d",optional call-site feedback,0,0,1,1,41bcffffffff,0
+A,Call,0x625,"cmovnel	%r10d, %r12d",optional call-site feedback,0,1,4,3,450f45e2,0
+A,Call,0x629,"movl	%r12d, 0x20(%rcx)",optional call-site feedback,0,1,4,1,44896120,0
+A,Call,0x62d,jmp	+22f,optional call-site feedback,0,0,5,1,e9fdfbffff,0
+A,Call,0x637,"addq	$0x60, %rsp",other or unresolved offsets,0,1,0,0,4883c460,0
+A,Call,0x63b,popq	%rbp,other or unresolved offsets,0,0,1,1,5d,0
+A,Call,0x63c,jmp	0x296d340 <.text+0x16c80>,other or unresolved offsets,0,1,1,0,e98f19f4ff,0
+A,Call,0x8c4,jmp	+32f,other or unresolved offsets,0,0,1,1,e966faffff,0
+Z,GetNamed,0x0,pushq	%rbp,instruction cache entry and receiver type,0,0,0,2,55,1
+Z,GetNamed,0x1,"subq	$0x30, %rsp",instruction cache entry and receiver type,0,1,4,1,4883ec30,1
+Z,GetNamed,0x5,"movq	0x38(%rsi), %rax",instruction cache entry and receiver type,0,0,0,1,488b4638,1
+Z,GetNamed,0x9,"movq	0x198(%r15), %r9",instruction cache entry and receiver type,0,2,6,6,4d8b8f98010000,1
+Z,GetNamed,0x10,"movq	0x1e0(%r15), %r10",instruction cache entry and receiver type,2,3,3,0,4d8b97e0010000,1
+Z,GetNamed,0x17,"movl	(%r10,%rax,4), %eax",instruction cache entry and receiver type,0,0,3,4,418b0482,1
+Z,GetNamed,0x1b,"cmpq	%rax, %r9",instruction cache entry and receiver type,0,0,14,6,4939c1,1
+Z,GetNamed,0x1e,jbe	+664,instruction cache entry and receiver type,0,3,5,1,0f8640060000,0
+Z,GetNamed,0x33,"addq	0x190(%r15), %rax",instruction cache entry and receiver type,0,0,11,3,49038790010000,1
+Z,GetNamed,0x3a,"movzwl	%r9w, %r9d",instruction cache entry and receiver type,0,2,5,4,450fb7c9,1
+Z,GetNamed,0x3e,"movq	(%rdx,%r9,8), %r9",instruction cache entry and receiver type,0,0,1,1,4e8b0cca,1
+Z,GetNamed,0x42,"movq	%r9, %r10",instruction cache entry and receiver type,4,8,13,13,4d89ca,1
+Z,GetNamed,0x45,"shrq	$0x30, %r10",instruction cache entry and receiver type,0,2,3,1,49c1ea30,1
+Z,GetNamed,0x49,"cmpq	$0xfffc, %r10",instruction cache entry and receiver type,0,2,3,3,4981fafcff0000,1
+Z,GetNamed,0x50,"movq	%r14, 0x20(%rsp)",instruction cache entry and receiver type,2,3,8,2,4c89742420,0
+Z,GetNamed,0x55,"movq	%r8, 0x18(%rsp)",instruction cache entry and receiver type,0,0,0,1,4c89442418,0
+Z,GetNamed,0x5a,jne	+3df,instruction cache entry and receiver type,0,0,2,0,0f857f030000,0
+Z,GetNamed,0x60,"movabsq	$0xffffffffffff, %r10",object and cached shape tests,0,1,10,4,49baffffffffffff0000,0
+Z,GetNamed,0x71,"testq	%rbp, %rbp",object and cached shape tests,4,12,45,24,4885ed,0
+Z,GetNamed,0x74,je	+28f,object and cached shape tests,2,3,9,2,0f8415020000,0
+Z,GetNamed,0x7a,"testb	$0x4, 0xc(%r9)",object and cached shape tests,0,0,1,0,41f6410c04,0
+Z,GetNamed,0x7f,je	+3a0,object and cached shape tests,1,2,6,6,0f841b030000,0
+Z,GetNamed,0x85,"cmpq	(%rax), %rbp",object and cached shape tests,1,1,6,10,483b28,0
+Z,GetNamed,0x88,jne	+178,object and cached shape tests,0,1,12,6,0f85ea000000,0
+Z,GetNamed,0x92,"movzbl	0xc(%rax), %r14d",slot lookup and result checks,0,2,3,2,440fb6700c,0
+Z,GetNamed,0x97,"testb	%r14b, %r14b",slot lookup and result checks,0,0,1,1,4584f6,0
+Z,GetNamed,0x9a,jne	+2c4,slot lookup and result checks,0,0,2,0,0f8524020000,0
+Z,GetNamed,0xa4,jb	+171,slot lookup and result checks,1,1,3,2,0f82c7000000,0
+Z,GetNamed,0xfc,"movq	%rbx, %r11",slot lookup and result checks,0,0,4,2,4989db,0
+Z,GetNamed,0xff,"shrq	$0x30, %r11",slot lookup and result checks,0,0,7,0,49c1eb30,0
+Z,GetNamed,0x103,"cmpq	$0xfff7, %r11",slot lookup and result checks,0,3,5,3,4981fbf7ff0000,0
+Z,GetNamed,0x10a,je	+638,slot lookup and result checks,1,3,6,6,0f8428050000,0
+Z,GetNamed,0x117,je	+3a0,slot lookup and result checks,2,2,4,1,0f8483020000,0
+Z,GetNamed,0x11d,"shrl	$0x10, %edi",slot lookup and result checks,0,0,2,0,c1ef10,0
+Z,GetNamed,0x124,"movq	0x30(%rsi), %rax",dispatch next handler,2,2,12,12,488b4630,0
+Z,GetNamed,0x128,"movq	0x18(%rsp), %r8",dispatch next handler,0,1,0,1,4c8b442418,0
+Z,GetNamed,0x12d,"cmpq	%r8, %rax",dispatch next handler,0,0,2,2,4c39c0,0
+Z,GetNamed,0x130,jae	+677,dispatch next handler,0,2,1,2,0f8341050000,0
+Z,GetNamed,0x13a,"movq	0x288(%r15), %r9",dispatch next handler,0,1,3,4,4d8b8f88020000,0
+Z,GetNamed,0x141,"movzwl	(%r9,%rax,2), %r9d",dispatch next handler,0,1,3,1,450fb70c41,0
+Z,GetNamed,0x146,"movq	0x653eaab(%rip), %r10",dispatch next handler,0,2,5,6,4c8b15abea5306,0
+Z,GetNamed,0x14d,"movq	(%r10,%r9,8), %r9",dispatch next handler,0,0,1,2,4f8b0cca,0
+Z,GetNamed,0x151,"movq	%rax, 0x38(%rsi)",dispatch next handler,1,1,23,21,48894638,0
+Z,GetNamed,0x155,incq	%rax,dispatch next handler,0,1,1,0,48ffc0,0
+Z,GetNamed,0x15c,"movq	0x18(%r13), %rax",dispatch next handler,0,0,2,2,498b4518,0
+Z,GetNamed,0x160,decq	0x18(%rax),dispatch next handler,0,0,1,0,48ff4818,0
+Z,GetNamed,0x164,"movq	0x20(%rsp), %r14",dispatch next handler,0,1,12,10,4c8b742420,0
+Z,GetNamed,0x169,"addq	$0x30, %rsp",dispatch next handler,2,1,5,3,4883c430,0
+Z,GetNamed,0x16e,jmpq	*%r9,dispatch next handler,0,1,12,12,41ffe1,0
+Z,GetNamed,0x176,jmp	+fc,slot lookup and result checks,1,0,10,7,eb84,0
+Z,GetNamed,0x17c,"testq	%r11, %r11",other or unresolved offsets,0,0,2,0,4d85db,0
+Z,GetNamed,0x17f,je	+3a0,other or unresolved offsets,1,0,2,0,0f841b020000,0
+Z,GetNamed,0x293,"testq	%r11, %r11",other or unresolved offsets,0,1,0,1,4d85db,0
+Z,GetNamed,0x296,jne	+2af,other or unresolved offsets,0,1,2,1,7517,0
+Z,GetNamed,0x29c,"movabsq	$-0x8000000000001, %rbx",other or unresolved offsets,0,1,1,0,48bbfffffffffffff7ff,0
+Z,GetNamed,0x2a6,"cmpq	%rbx, %r11",other or unresolved offsets,0,0,2,0,4939db,0
+Z,GetNamed,0x2a9,je	+5ab,other or unresolved offsets,0,1,4,2,0f84fc020000,0
+Z,GetNamed,0x2b4,"testb	$0x4, 0xc(%r9)",other or unresolved offsets,0,0,1,0,41f6410c04,0
+Z,GetNamed,0x2b9,jne	+85,other or unresolved offsets,0,1,2,1,0f85c6fdffff,0
+Z,GetNamed,0x3a0,"cmpl	$-0x1, 0x8(%rax)",other or unresolved offsets,0,0,3,1,837808ff,0
+Z,GetNamed,0x3a4,je	+3be,other or unresolved offsets,0,1,0,1,7418,0
+Z,GetNamed,0x3be,"testb	$0x1, 0xc(%r9)",other or unresolved offsets,0,0,2,0,41f6410c01,0
+Z,GetNamed,0x3c3,je	+3a6,other or unresolved offsets,1,2,2,3,74e1,0
+Z,GetNamed,0x3ca,jne	+3a6,other or unresolved offsets,0,0,0,1,75da,0
+Z,GetNamed,0x3cc,"movl	0x50(%r9), %eax",other or unresolved offsets,0,0,2,1,418b4150,0
+Z,GetNamed,0x3d0,"cvtsi2sd	%rax, %xmm0",other or unresolved offsets,0,0,0,1,f2480f2ac0,0
+Z,GetNamed,0x3d5,"movq	%xmm0, %rbx",other or unresolved offsets,1,2,12,15,66480f7ec3,0
+Z,GetNamed,0x3da,jmp	+11d,other or unresolved offsets,0,0,1,2,e93efdffff,0
+A,GetNamed,0x0,pushq	%rbp,instruction cache entry and receiver type,0,0,1,2,55,1
+A,GetNamed,0x5,"movq	0x38(%rsi), %rax",instruction cache entry and receiver type,0,1,7,0,488b4638,1
+A,GetNamed,0x9,"movq	0x198(%r15), %r9",instruction cache entry and receiver type,0,0,3,3,4d8b8f98010000,1
+A,GetNamed,0x10,"movq	0x1e0(%r15), %r10",instruction cache entry and receiver type,0,1,0,0,4d8b97e0010000,1
+A,GetNamed,0x17,"movl	(%r10,%rax,4), %eax",instruction cache entry and receiver type,0,1,5,3,418b0482,1
+A,GetNamed,0x1b,"cmpq	%rax, %r9",instruction cache entry and receiver type,1,9,13,10,4939c1,1
+A,GetNamed,0x1e,jbe	+52e,instruction cache entry and receiver type,1,1,6,2,0f860a050000,0
+A,GetNamed,0x2b,"leaq	(%rax,%rax,2), %rax",instruction cache entry and receiver type,0,0,3,0,488d0440,1
+A,GetNamed,0x2f,"shlq	$0x3, %rax",instruction cache entry and receiver type,0,0,5,0,48c1e003,1
+A,GetNamed,0x33,"addq	0x190(%r15), %rax",instruction cache entry and receiver type,1,1,9,2,49038790010000,1
+A,GetNamed,0x3a,"movzwl	%r9w, %r9d",instruction cache entry and receiver type,0,2,3,5,450fb7c9,1
+A,GetNamed,0x3e,"movq	(%rdx,%r9,8), %r9",instruction cache entry and receiver type,0,0,1,1,4e8b0cca,1
+A,GetNamed,0x42,"movq	%r9, %r10",instruction cache entry and receiver type,2,5,11,3,4d89ca,1
+A,GetNamed,0x45,"shrq	$0x30, %r10",instruction cache entry and receiver type,0,0,0,1,49c1ea30,1
+A,GetNamed,0x49,"cmpq	$0xfffc, %r10",instruction cache entry and receiver type,0,0,1,1,4981fafcff0000,1
+A,GetNamed,0x50,"movq	%r14, 0x18(%rsp)",instruction cache entry and receiver type,2,4,6,1,4c89742418,0
+A,GetNamed,0x5b,"movabsq	$0xffffffffffff, %r10",object and cached shape tests,0,2,5,2,49baffffffffffff0000,0
+A,GetNamed,0x65,"andq	%r10, %r9",object and cached shape tests,0,3,4,6,4d21d1,0
+A,GetNamed,0x68,"movq	0x10(%r9), %rbx",object and cached shape tests,0,0,1,1,498b5910,0
+A,GetNamed,0x6c,"testq	%rbx, %rbx",object and cached shape tests,3,15,23,27,4885db,0
+A,GetNamed,0x6f,je	+117,object and cached shape tests,1,2,3,2,0f84a2000000,0
+A,GetNamed,0x75,"testb	$0x4, 0xc(%r9)",object and cached shape tests,0,1,0,2,41f6410c04,0
+A,GetNamed,0x7a,je	+1ca,object and cached shape tests,0,5,15,9,0f844a010000,0
+A,GetNamed,0x80,"cmpq	(%rax), %rbx",object and cached shape tests,1,3,3,2,483b18,0
+A,GetNamed,0x83,jne	+142,object and cached shape tests,1,3,15,8,0f85b9000000,0
+A,GetNamed,0x8d,"movb	0xc(%rax), %bl",slot lookup and result checks,0,0,1,0,8a580c,0
+A,GetNamed,0x90,"testb	%bl, %bl",slot lookup and result checks,0,1,1,3,84db,0
+A,GetNamed,0x92,jne	+22b,slot lookup and result checks,0,0,8,3,0f8593010000,0
+A,GetNamed,0xa7,"movq	%rbx, %r11",slot lookup and result checks,0,7,9,5,4989db,0
+A,GetNamed,0xae,"cmpq	$0xfff7, %r11",slot lookup and result checks,2,0,4,1,4981fbf7ff0000,0
+A,GetNamed,0xb5,je	+55b,slot lookup and result checks,0,2,10,5,0f84a0040000,0
+A,GetNamed,0xbb,"cmpl	$0xfff8, %r11d",slot lookup and result checks,0,1,0,0,4181fbf8ff0000,0
+A,GetNamed,0xc2,je	+1ca,slot lookup and result checks,0,0,1,0,0f8402010000,0
+A,GetNamed,0xc8,"shrl	$0x10, %edi",slot lookup and result checks,0,1,0,1,c1ef10,0
+A,GetNamed,0xcf,"movq	0x30(%rsi), %rax",dispatch next handler,1,5,17,11,488b4630,0
+A,GetNamed,0xd3,"cmpq	%r8, %rax",dispatch next handler,1,0,2,0,4c39c0,0
+A,GetNamed,0xd6,jae	+541,dispatch next handler,0,1,0,1,0f8365040000,0
+A,GetNamed,0xe0,"movq	0x288(%r15), %r9",dispatch next handler,0,2,2,0,4d8b8f88020000,0
+A,GetNamed,0xe7,"movzwl	(%r9,%rax,2), %r9d",dispatch next handler,1,4,4,4,450fb70c41,0
+A,GetNamed,0xec,"movq	0x695b825(%rip), %r10",dispatch next handler,1,5,12,7,4c8b1525b89506,0
+A,GetNamed,0xf3,"movq	(%r10,%r9,8), %r9",dispatch next handler,0,0,1,1,4f8b0cca,0
+A,GetNamed,0xf7,"movq	%rax, 0x38(%rsi)",dispatch next handler,0,5,19,19,48894638,0
+A,GetNamed,0xfb,incq	%rax,dispatch next handler,0,1,3,1,48ffc0,0
+A,GetNamed,0xfe,"movq	%rax, 0x30(%rsi)",dispatch next handler,0,3,1,0,48894630,0
+A,GetNamed,0x102,"movq	0x18(%r13), %rax",dispatch next handler,0,0,0,1,498b4518,0
+A,GetNamed,0x106,decq	0x18(%rax),dispatch next handler,0,0,3,1,48ff4818,0
+A,GetNamed,0x10a,"movq	0x18(%rsp), %r14",dispatch next handler,0,4,10,8,4c8b742418,0
+A,GetNamed,0x10f,"addq	$0x30, %rsp",dispatch next handler,0,2,3,5,4883c430,0
+A,GetNamed,0x113,popq	%rbp,dispatch next handler,0,1,1,0,5d,0
+A,GetNamed,0x114,jmpq	*%r9,dispatch next handler,0,4,11,11,41ffe1,0
+A,GetNamed,0x11b,"testq	%r11, %r11",other or unresolved offsets,0,0,0,1,4d85db,0
+A,GetNamed,0x11e,jne	+56c,other or unresolved offsets,0,1,2,0,0f8548040000,0
+A,GetNamed,0x128,"movabsq	$-0x8000000000001, %r14",other or unresolved offsets,0,0,1,0,49befffffffffffff7ff,0
+A,GetNamed,0x132,"xorl	%ebx, %ebx",other or unresolved offsets,0,0,0,2,31db,0
+A,GetNamed,0x134,"cmpq	%r14, %r11",other or unresolved offsets,0,1,3,2,4d39f3,0
+A,GetNamed,0x137,sete	%bl,other or unresolved offsets,0,0,3,1,0f94c3,0
+A,GetNamed,0x13a,incq	%rbx,other or unresolved offsets,0,0,2,2,48ffc3,0
+A,GetNamed,0x13d,jmp	+75,other or unresolved offsets,1,0,2,0,e933ffffff,0
+A,GetNamed,0x146,"testq	%r11, %r11",other or unresolved offsets,0,0,1,2,4d85db,0
+A,GetNamed,0x149,je	+1ca,other or unresolved offsets,0,0,1,2,747f,0
+A,GetNamed,0x1ce,je	+39a,other or unresolved offsets,0,0,4,0,0f84c6010000,0
+A,GetNamed,0x39a,"testb	$0x1, 0xc(%r9)",other or unresolved offsets,0,3,4,2,41f6410c01,0
+A,GetNamed,0x39f,je	+1d4,other or unresolved offsets,2,2,7,5,0f842ffeffff,0
+A,GetNamed,0x3a5,"cmpl	$0x0, 0x8(%r9)",other or unresolved offsets,0,0,2,2,4183790800,0
+A,GetNamed,0x3aa,jne	+1d4,other or unresolved offsets,0,1,0,0,0f8524feffff,0
+A,GetNamed,0x3b9,"movq	%xmm0, %rbx",other or unresolved offsets,1,5,14,11,66480f7ec3,0
+A,GetNamed,0x3be,jmp	+c8,other or unresolved offsets,0,0,4,1,e905fdffff,0
