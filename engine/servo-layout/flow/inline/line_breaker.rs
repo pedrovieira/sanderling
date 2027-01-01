@@ -108,7 +108,7 @@ mod test {
     #[test]
     fn test_linebreaker_ranges() {
         let linebreaker = LineBreaker::new("abc def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [Utf8CodeUnits(4), Utf8CodeUnits(7)]);
+        assert_eq!(linebreaker.linebreaks.as_slice(), [Utf8CodeUnits(4), Utf8CodeUnits(7)]);
         assert_eq!(
             linebreaks_in_range_after_current_offset(&linebreaker, 0..5),
             0..1
@@ -121,7 +121,7 @@ mod test {
 
         let linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
         assert_eq!(
-            linebreaker.linebreaks,
+            linebreaker.linebreaks.as_slice(),
             [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
         );
         assert_eq!(
@@ -161,7 +161,7 @@ mod test {
     fn test_linebreaker_stateful_advance() {
         let mut linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
         assert_eq!(
-            linebreaker.linebreaks,
+            linebreaker.linebreaks.as_slice(),
             [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
         );
         assert!(
