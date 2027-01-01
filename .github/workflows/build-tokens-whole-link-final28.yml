@@ -1,0 +1,15 @@
+name: Build single-token attributes with whole-program LTO on Preview 28 main
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-tokens-whole-link-final28.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      release: '28'
+      revision: ffc102c2539cce2942f99e08f7137b638dc051df
+      artifact: linux-tokens-whole-link-final28
+      whole_program_link: true
