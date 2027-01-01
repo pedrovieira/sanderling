@@ -88,6 +88,9 @@ def verify(checked):
     if "Z" in labels or "C" in labels:
         result["cross_version"]={base+"-"+trial:report["pairs"][base+"-"+trial]["changed"]
                                  for trial,base in stock_pairs(labels)}
+    if labels == "RWCAQ":
+        from review_stylo_release import verify as verify_shadow
+        result["shadow"] = verify_shadow(builds["spec"], checked, hashes)
     return result
 
 

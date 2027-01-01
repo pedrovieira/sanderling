@@ -133,6 +133,9 @@ def stage_binaries(spec, apps):
 
 def prepare(spec, apps):
     stage_binaries(spec, apps)
+    if list(apps) == list("RWCAQ"):
+        from review_stylo_release import capture
+        capture(spec, apps)
     within_release = spec.get("preview27_parity", False)
     if spec.get("servo_parity") and not within_release:
         from bench_servo_parity import compare
