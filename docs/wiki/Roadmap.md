@@ -16,11 +16,11 @@ This page describes plans. Where work has begun but isn't in a public version, i
 
 | | Now | RC1 | 1.0 |
 |---|---|---|---|
-| Speedometer 3.1, on the PC of our [README's number](https://github.com/sanderlingbrowser/sanderling/blob/main/README.md) | 7.8 (preview.11) | 10 | 15 |
+| Speedometer 3.1, on [one Windows PC](JavaScript-Performance.md#where-we-stand) | 11.6 (preview.28, one run) | 10 | 15 |
 | Of the 100 most visited sites, right on their first screens | 50, and 30 with flaws (preview.22) | 80 | 95 |
 | Memory with one playing video | about 720 MB (preview.11), more on some computers | below 1,000 MB everywhere we measure | below 900 MB |
 
-For comparison, Brave gets 26 in Speedometer. We don't plan to reach that with 1.0. The goals are what we believe is needed for a browser that doesn't feel slow.
+Speedometer is past the goal for RC1 in this one run. More runs have to confirm it before we call it reached. For comparison, Brave gets 26 there. We don't plan to reach that with 1.0. The goals are what we believe is needed for a browser that doesn't feel slow.
 
 ## First: what stands between this and a daily browser
 

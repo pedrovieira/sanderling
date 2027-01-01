@@ -6,15 +6,19 @@ This page collects what we know about how fast the engine is, what it spends its
 
 | Test | Ours | Compared with |
 |---|---|---|
-| Speedometer 3.1, one Windows PC, preview.11 | 7.8 | Brave: 26 |
+| Speedometer 3.1, one Windows PC, preview.28 | 11.6 | Brave: 26 |
 | JetStream 3, one cloud machine, development builds | 17 to 22 | Chromium: 142 to 170 |
 | Octane, one cloud machine | 8,696 | Boa 0.22: 678 |
 
-So we are about three times slower than a Chromium browser on a test of whole web apps, and seven to eight times on a test of pure computation. The first number is the one that people feel. The caveats of each are in the [README](https://github.com/sanderlingbrowser/sanderling/blob/main/README.md).
+So a Chromium browser is still a bit more than twice as fast on a test of whole web apps, and seven to eight times on a test of pure computation. The first number is the one that people feel.
+
+On 28 December 2026, an early preview got 6.3 in Speedometer on the same PC. On 1 January 2027, preview.28 got 11.6, about 1.8 times as much. No single change did that, [as the next section explains](#speedometer-is-flat). Some were in the engine, such as [freed memory](Garbage-Collection-and-Heap.md#freed-memory), some in the build, and some [in layout and drawing](#speed-that-isnt-in-the-engine).
+
+Each of these scores, Brave's too, is a single run, without ad blocking and without extensions in ours. Brave's is from 28 December. By [our own rules](Measuring.md) that is enough for a direction and not for the digit after the point.
 
 ## Speedometer is flat
 
-Speedometer runs twenty small web apps. Averaged with the weights that the score uses, the page's thread spends its time like this:
+Speedometer runs twenty small web apps. In a preview of late December, averaged with the weights that the score uses, the page's thread spent its time like this:
 
 | Share | On what |
 |---|---|
@@ -34,7 +38,7 @@ So a change only shows if it touches a cost that all parts share. The ones that 
 | Collecting garbage [while idle](Garbage-Collection-and-Heap.md#collecting-while-idle) | removed most of 7 %, the share of collections before it |
 | Drawing groups in SVG without scaling each layer like a photo | one chart test took half the time |
 
-By part, the distance to Chromium runs from 1.8 times for a canvas chart library to between 5 and 6 times for the older frameworks such as jQuery and Backbone. The canvas test is close because most of it is drawing.
+By part, the distance to Chromium at that time ran from 1.8 times for a canvas chart library to between 5 and 6 times for the older frameworks such as jQuery and Backbone. The canvas test is close because most of it is drawing.
 
 ## The start of a page
 
