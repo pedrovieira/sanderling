@@ -20,6 +20,7 @@ use crate::composite::{CompositorKind, CompositeState, CompositorSurfaceKind, Ex
 use crate::composite::{ExternalSurfaceDependency, NativeSurfaceId, NativeTileId};
 use crate::composite::{CompositorClipIndex, CompositorTransformIndex};
 use crate::composite::{CompositeTileDescriptor, CompositeTile};
+use crate::device::TextureFilter;
 use crate::gpu_types::ZBufferId;
 use crate::internal_types::{FastHashMap, FrameId, Filter};
 use crate::invalidation::{InvalidationReason, DirtyRegion, PrimitiveCompareResult};
@@ -242,6 +243,8 @@ pub struct Tile {
     /// If true, the tile was determined to be opaque, which means blending
     /// can be disabled when drawing it.
     pub is_opaque: bool,
+    /// Whether the last primitive recorded for this tile clears every earlier batch.
+    last_primitive_is_spanning_backdrop: bool,
     /// z-buffer id for this tile
     pub z_id: ZBufferId,
     /// Cached surface state (content tracking, invalidation, dependencies)
@@ -265,10 +268,17 @@ impl Tile {
             is_visible: false,
             id,
             is_opaque: false,
+            last_primitive_is_spanning_backdrop: false,
             z_id: ZBufferId::invalid(),
             cached_surface: CachedSurface::new(),
             local_raster_rect: RasterRect::zero(),
         }
+    }
+
+    // Keep conversion from a previously textured tile off the usual texture path.
+    #[inline(never)]
+    fn use_spanning_backdrop(&mut self, color: ColorF) {
+        self.surface = Some(TileSurface::Color { color });
     }
 
     /// Print debug information about this tile to a tree printer.
@@ -312,6 +322,7 @@ impl Tile {
         &mut self,
         ctx: &TilePreUpdateContext,
     ) {
+        self.last_primitive_is_spanning_backdrop = false;
         self.cached_surface.local_rect = PictureRect::new(
             PicturePoint::new(
                 self.tile_offset.x as f32 * ctx.tile_size.width,
@@ -347,6 +358,7 @@ impl Tile {
         info: &PrimitiveDependencyInfo,
         corners_cache: &CornersCache,
         prim_clamp_to_tile: bool,
+        is_spanning_backdrop: bool,
     ) {
         // If this tile isn't currently visible, we don't want to update the dependencies
         // for this tile, as an optimization, since it won't be drawn anyway.
@@ -354,6 +366,7 @@ impl Tile {
             return;
         }
 
+        self.last_primitive_is_spanning_backdrop = is_spanning_backdrop;
         let local_rect = self.cached_surface.local_rect;
         self.cached_surface.add_prim_dependency(
             info,
@@ -529,6 +542,18 @@ impl Tile {
         // rect to be the size of the entire tile.
         if !self.cached_surface.is_valid && !supports_dirty_rects {
             self.cached_surface.local_dirty_rect = self.cached_surface.local_rect;
+        }
+
+        // IS_BACKDROP clears all earlier batches during rasterization. A tile whose
+        // last primitive does that would contain only the opaque clear color.
+        if self.last_primitive_is_spanning_backdrop &&
+            self.is_opaque && self.cached_surface.current_descriptor.prims.len() > 1 &&
+            self.cached_surface.sub_graphs.is_empty()
+        {
+            if let Some(color) = ctx.solid_spanning_color {
+                self.use_spanning_backdrop(color);
+                return;
+            }
         }
 
         // See if this tile is a simple color, in which case we can just draw
@@ -2835,6 +2860,9 @@ impl TileCacheInstance {
         //   (tile_pos - prim_min) / prim_size. Any position or size change
         //   shifts the UV mapping even if the tile stays fully covered.
 
+        let is_spanning_backdrop =
+            vis_flags.contains(PrimitiveVisibilityFlags::IS_BACKDROP) && !prim_clip_chain.needs_mask;
+
         // For each affected tile, record the primitive dependencies.
         for y in p0.y .. p1.y {
             for x in p0.x .. p1.x {
@@ -2846,6 +2874,7 @@ impl TileCacheInstance {
                     &prim_info,
                     &self.corners_cache,
                     prim_clamp_to_tile,
+                    is_spanning_backdrop,
                 );
             }
         }
@@ -3105,6 +3134,7 @@ impl TileCacheInstance {
         let mut ctx = TilePostUpdateContext {
             local_clip_rect: self.local_clip_rect,
             backdrop: None,
+            solid_spanning_color: None,
             current_tile_size: self.current_tile_size,
             z_id: ZBufferId::invalid(),
             underlays: &self.underlays,
@@ -3119,6 +3149,15 @@ impl TileCacheInstance {
             // The backdrop is only relevant for the first sub-slice
             if i == 0 {
                 ctx.backdrop = Some(self.backdrop);
+                if sub_slice.compositor_surfaces.is_empty() && self.underlays.is_empty() &&
+                    matches!(state.composite_state.compositor_kind, CompositorKind::Draw { .. }) &&
+                    state.resource_cache.picture_textures.filter() == TextureFilter::Nearest &&
+                    frame_context.debug_flags.is_empty()
+                {
+                    ctx.solid_spanning_color = self.backdrop.spanning_opaque_color.filter(|color|
+                        color.a == 1.0 && [color.r, color.g, color.b].iter().all(|&c| c == 0.0 || c == 1.0)
+                    );
+                }
             }
 
             for compositor_surface in sub_slice.compositor_surfaces.iter_mut().rev() {
@@ -3334,6 +3373,9 @@ struct TilePostUpdateContext<'a> {
 
     /// The calculated backdrop information for this cache instance.
     backdrop: Option<BackdropInfo>,
+
+    /// Exact channel endpoints that can replace a uniformly cleared primary tile.
+    solid_spanning_color: Option<ColorF>,
 
     /// Current size in device pixels of tiles for this cache
     current_tile_size: DeviceIntSize,
