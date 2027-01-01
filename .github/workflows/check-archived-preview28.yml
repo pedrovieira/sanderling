@@ -1,8 +1,22 @@
-name: Complete repository tests on the archived register-mask browser
+name: Verify an archived Preview 28 browser in the repository test suites
 on:
-  push:
-    branches: [bench/speedometer-windows]
-    paths: [.github/workflows/check-register-masks-recovery28.yml]
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+      archive_id:
+        required: true
+        type: string
+      archive_sha256:
+        required: true
+        type: string
+      binary_sha256:
+        required: true
+        type: string
+      artifact:
+        required: true
+        type: string
 permissions:
   contents: read
   actions: read
@@ -14,24 +28,29 @@ jobs:
     env:
       RELEASE: '28'
       CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
       CARGO_PROFILE_PREVIEW_STRIP: none
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 86b949de0396088590d641bb81d92c7eda871fb7
+          ref: ${{ inputs.revision }}
           persist-credentials: false
       - name: Verify the original package and prepare its compiler profile
         env:
           GH_TOKEN: ${{ github.token }}
+          ARCHIVE_ID: ${{ inputs.archive_id }}
+          ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
+          BINARY_SHA256: ${{ inputs.binary_sha256 }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18380710282/zip" > "$RUNNER_TEMP/original.zip"
-          echo "57ba3315ab00957b8cef324178588b7bb3271e82f7109f6f3ae344d9cbf4017a  $RUNNER_TEMP/original.zip" | sha256sum -c -
+          [[ "$ARCHIVE_ID" =~ ^[0-9]+$ && "$ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ && "$BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARCHIVE_ID/zip" > "$RUNNER_TEMP/original.zip"
+          echo "$ARCHIVE_SHA256  $RUNNER_TEMP/original.zip" | sha256sum -c -
           mkdir output
           unzip -q "$RUNNER_TEMP/original.zip" -d output
           test "$(cat output/revision.txt)" = "$(git rev-parse HEAD)"
-          grep -qx '9d48618c515ba78c3893d46b807dba3b9eace4ea59e2e640f8da78ce623ea5e6  sanderling' output/builds.sha256
+          grep -Fqx "$BINARY_SHA256  sanderling" output/builds.sha256
           (cd output && sha256sum -c builds.sha256)
           sha256sum -c output/inputs.sha256
           rustc -vV | grep 09a4ad6b65feb4e363c5625faf96a1e53db026b5
@@ -80,7 +99,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: register-masks28-recovered-integration
+          name: ${{ inputs.artifact }}
           path: |
             output/*.log
             output/builds.sha256

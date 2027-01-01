@@ -1,0 +1,17 @@
+name: Recover repository tests on the exact JSON scanner binary
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/check-json-lanes-recovery28.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    uses: ./.github/workflows/check-archived-preview28.yml
+    with:
+      revision: 11d43081d751d42bbc24c61e263bfd91e15622d2
+      archive_id: '18380880430'
+      archive_sha256: 8dc1674ea659b8f9c2fee0a1a8d9d3b72684a78f58a439ce4d4de6dd8a85d961
+      binary_sha256: 2733bd8765b22067f28103c7a6c0867a23696bd11b20172fc3038f47324b5840
+      artifact: json-lanes28-recovered-integration
