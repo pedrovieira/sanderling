@@ -1,0 +1,15 @@
+name: Build J8 prepared callee dispatch on final Preview 27
+on:
+  push:
+    branches: [bench/speedometer-windows]
+    paths: [.github/workflows/build-callee-handoff-final27.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build-final27-candidate.yml
+    with:
+      revision: 018a4c53c593a3bd04607b425f0d28be27245e22
+      artifact: linux-callee-handoff-final27
+      fixture: j8-nested-dispatch.js
+      expected: nested dispatch ok
